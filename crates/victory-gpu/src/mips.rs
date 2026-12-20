@@ -1387,15 +1387,22 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     // A queued change may assume a rejected growth supplied the levels
     // between its own reads and the actual copy source. Even a nominal
     // drop can then be a growth. Keep the complete chain and its store
-    // reference until a change covers the gap or hits the store. Leave
-    // queued reads alone, but let a fresh retry request the entire gap.
+    // reference until a change covers the gap or hits the store.
     if r.shown_whole
         && let Some((first, _, old)) = &r.shown
         && c.first < *first
         && (missing != 0 || c.new.1 < *first)
         && !old.unmade()
     {
-        if r.changes.is_empty() {
+        if let Some(next) = r.changes.front_mut() {
+            // A retry opened behind this growth may have an empty new
+            // range. Let its remaining reads detile the gap against the
+            // retained chain. Pieces already missed still fail the coverage
+            // check above. A store hit or an issued drop needs no reads.
+            if !next.found && (!next.issued || next.open != 0) && next.new.1 < *first {
+                next.new.1 = *first;
+            }
+        } else {
             r.target = *first;
         }
         return;
@@ -2354,6 +2361,39 @@ mod tests {
         assert!(matches!(take().as_slice(),
             [Op::Copy { from, into, .. }, Op::Shows { hosted, .. }]
                 if Arc::ptr_eq(from, old) && Arc::ptr_eq(into, hosted) && hosted.holds(0, 0)));
+        release(handle);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn queued_retry_detiles_the_gap_after_a_failed_growth() {
+        let _alone = alone();
+        let layout = mipcard::placed_layout(&desc()).unwrap();
+        let handle = hand_out(&range(Kind::InPlace, 1, layout.size));
+        let at = read_into(handle, 0, layout.size) as usize;
+        issued(handle);
+        landed(destination(at, layout.size as usize), true);
+        let initial = take();
+        let [Op::Shows { hosted: old, .. }] = initial.as_slice() else { panic!("expected initial residency") };
+
+        let (a, b) = place(&layout, 0, 0);
+        let request = || {
+            set_levels(handle, 0);
+            let at = read_into(handle, a, b - a) as usize;
+            issued(handle);
+            destination(at, (b - a) as usize)
+        };
+        let failed = request();
+        let retry = request();
+        landed(failed, false);
+        assert!(reads_pending(handle));
+        assert!(take().is_empty());
+        landed(retry, true);
+        assert!(!reads_pending(handle));
+        assert!(matches!(take().as_slice(),
+            [Op::Copy { from, into, pieces }, Op::Shows { hosted, .. }]
+                if Arc::ptr_eq(from, old) && Arc::ptr_eq(into, hosted) && hosted.holds(0, 0)
+                    && *pieces == (1..layout.desc.mips).map(|level| (level, 0)).collect::<Vec<_>>()));
         release(handle);
     }
 
