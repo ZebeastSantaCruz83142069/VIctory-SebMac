@@ -1,0 +1,387 @@
+{
+ "generated": "2026-12-17",
+ "route": "Scripted fast363 drive, 1280×720 → 1920×1080, M1 Max",
+ "drives": 125,
+ "summary": "Build 404 is 403 with a fix to how each frame waits for the previous one and exact native half-precision math in compute shaders. Driven alternately with 403 on the same route (3 scored drives against 5), it rendered 10.98 FPS against 9.80 (+12%) over the 43-second scored stretch, with p95 frame times of 123 ms against 136 ms, a worst frame of 184 ms against 203 ms and 8.0 long pauses per 43 s against 8.6.",
+ "older": "Builds before 363 were measured on other routes and settings (parked, traffic, 576p), so they are not ranked here. Their best comparable drive reached 11.5 FPS at 576p (build 320). No drive recordings exist for builds 0–302.",
+ "builds": [
+  {
+   "build": "409-rs50",
+   "drives": 1,
+   "fps": 11.88,
+   "best": 11.88,
+   "worst": 195,
+   "gaps": null,
+   "note": "409 profile on the 408 engine, one drive. The shipped 409 profile dropped to 8 FPS."
+  },
+  {
+   "build": "404-codex",
+   "drives": 1,
+   "fps": 11.53,
+   "best": 11.53,
+   "worst": 198,
+   "gaps": 7,
+   "note": "Codex candidate, rejected. One drive, showed a dark frame at 43.8 s."
+  },
+  {
+   "build": "404",
+   "drives": 3,
+   "fps": 11.07,
+   "best": 11.1,
+   "worst": 184,
+   "gaps": 8.0,
+   "note": "In use. 403 with the present-wait fix and exact native f16 compute math. +12% FPS over the 43-second stretch against 403 driven alternately the same night (3 scored drives against 5, 403 at 9.80)."
+  },
+  {
+   "build": "374",
+   "drives": 1,
+   "fps": 10.85,
+   "best": 10.85,
+   "worst": 165,
+   "gaps": 14,
+   "note": ""
+  },
+  {
+   "build": "375",
+   "drives": 1,
+   "fps": 10.71,
+   "best": 10.71,
+   "worst": 182,
+   "gaps": 11,
+   "note": ""
+  },
+  {
+   "build": "407",
+   "drives": 6,
+   "fps": 10.44,
+   "best": 10.82,
+   "worst": 247,
+   "gaps": null,
+   "note": "Codex bench build, flags varied between drives. Not promoted."
+  },
+  {
+   "build": "406",
+   "drives": 2,
+   "fps": 10.44,
+   "best": 10.96,
+   "worst": 370,
+   "gaps": null,
+   "note": ""
+  },
+  {
+   "build": "405",
+   "drives": 5,
+   "fps": 10.32,
+   "best": 10.6,
+   "worst": 689,
+   "gaps": 15.2,
+   "note": ""
+  },
+  {
+   "build": "399",
+   "drives": 6,
+   "fps": 10.32,
+   "best": 10.98,
+   "worst": 344,
+   "gaps": 22.7,
+   "note": "Two of three repeat drives failed with Rosetta errors."
+  },
+  {
+   "build": "403",
+   "drives": 1,
+   "fps": 10.19,
+   "best": 10.19,
+   "worst": 182,
+   "gaps": 6,
+   "note": "Previous build. 378 engine with the refreshed mesh archive."
+  },
+  {
+   "build": "409",
+   "drives": 1,
+   "fps": 10.08,
+   "best": 10.08,
+   "worst": 235,
+   "gaps": null,
+   "note": "Shipped 409 profile."
+  },
+  {
+   "build": "402",
+   "drives": 2,
+   "fps": 10.06,
+   "best": 10.14,
+   "worst": 231,
+   "gaps": 11,
+   "note": "Same engine as 403."
+  },
+  {
+   "build": "394",
+   "drives": 1,
+   "fps": 10.01,
+   "best": 10.01,
+   "worst": 245,
+   "gaps": 36,
+   "note": ""
+  },
+  {
+   "build": "396",
+   "drives": 2,
+   "fps": 9.96,
+   "best": 10.09,
+   "worst": 218,
+   "gaps": null,
+   "note": ""
+  },
+  {
+   "build": "368",
+   "drives": 5,
+   "fps": 9.96,
+   "best": 10.45,
+   "worst": 287,
+   "gaps": null,
+   "note": ""
+  },
+  {
+   "build": "372",
+   "drives": 4,
+   "fps": 9.96,
+   "best": 10.75,
+   "worst": 245,
+   "gaps": 18,
+   "note": ""
+  },
+  {
+   "build": "389",
+   "drives": 3,
+   "fps": 9.93,
+   "best": 10.28,
+   "worst": 289,
+   "gaps": 30.3,
+   "note": ""
+  },
+  {
+   "build": "373",
+   "drives": 2,
+   "fps": 9.88,
+   "best": 9.92,
+   "worst": 435,
+   "gaps": 35.5,
+   "note": ""
+  },
+  {
+   "build": "363",
+   "drives": 4,
+   "fps": 9.82,
+   "best": 10.53,
+   "worst": 400,
+   "gaps": 89.7,
+   "note": "Third drive fell back to spatial upscaling."
+  },
+  {
+   "build": "408",
+   "drives": 1,
+   "fps": 9.73,
+   "best": 9.73,
+   "worst": 284,
+   "gaps": null,
+   "note": ""
+  },
+  {
+   "build": "398",
+   "drives": 9,
+   "fps": 9.69,
+   "best": 10.19,
+   "worst": 638,
+   "gaps": 46.7,
+   "note": ""
+  },
+  {
+   "build": "377",
+   "drives": 1,
+   "fps": 9.64,
+   "best": 9.64,
+   "worst": 278,
+   "gaps": 46,
+   "note": ""
+  },
+  {
+   "build": "395",
+   "drives": 2,
+   "fps": 9.64,
+   "best": 10.98,
+   "worst": 602,
+   "gaps": 73,
+   "note": ""
+  },
+  {
+   "build": "392",
+   "drives": 3,
+   "fps": 9.61,
+   "best": 9.76,
+   "worst": 324,
+   "gaps": 27,
+   "note": ""
+  },
+  {
+   "build": "365",
+   "drives": 2,
+   "fps": 9.6,
+   "best": 9.78,
+   "worst": 416,
+   "gaps": 64,
+   "note": ""
+  },
+  {
+   "build": "382",
+   "drives": 2,
+   "fps": 9.58,
+   "best": 10.36,
+   "worst": 286,
+   "gaps": 41,
+   "note": ""
+  },
+  {
+   "build": "387",
+   "drives": 2,
+   "fps": 9.54,
+   "best": 10.16,
+   "worst": 773,
+   "gaps": 58,
+   "note": ""
+  },
+  {
+   "build": "388",
+   "drives": 1,
+   "fps": 9.49,
+   "best": 9.49,
+   "worst": 256,
+   "gaps": 28,
+   "note": ""
+  },
+  {
+   "build": "386",
+   "drives": 8,
+   "fps": 9.43,
+   "best": 11.56,
+   "worst": 261,
+   "gaps": 23.1,
+   "note": "Experimental profiles, widest spread."
+  },
+  {
+   "build": "378",
+   "drives": 2,
+   "fps": 9.42,
+   "best": 9.62,
+   "worst": 230,
+   "gaps": 13,
+   "note": "Same engine as 403, earlier profile."
+  },
+  {
+   "build": "393",
+   "drives": 2,
+   "fps": 9.38,
+   "best": 10.11,
+   "worst": 248,
+   "gaps": 15,
+   "note": ""
+  },
+  {
+   "build": "390",
+   "drives": 2,
+   "fps": 9.36,
+   "best": 9.39,
+   "worst": 289,
+   "gaps": 54.5,
+   "note": ""
+  },
+  {
+   "build": "384",
+   "drives": 4,
+   "fps": 9.33,
+   "best": 10.12,
+   "worst": 283,
+   "gaps": 38.2,
+   "note": ""
+  },
+  {
+   "build": "391",
+   "drives": 2,
+   "fps": 9.29,
+   "best": 9.33,
+   "worst": 252,
+   "gaps": 32,
+   "note": ""
+  },
+  {
+   "build": "385",
+   "drives": 5,
+   "fps": 9.25,
+   "best": 10.0,
+   "worst": 342,
+   "gaps": 25.4,
+   "note": ""
+  },
+  {
+   "build": "370",
+   "drives": 4,
+   "fps": 9.18,
+   "best": 9.61,
+   "worst": 273,
+   "gaps": 25.2,
+   "note": ""
+  },
+  {
+   "build": "397",
+   "drives": 1,
+   "fps": 8.9,
+   "best": 8.9,
+   "worst": 245,
+   "gaps": 13,
+   "note": ""
+  },
+  {
+   "build": "383",
+   "drives": 5,
+   "fps": 8.88,
+   "best": 10.41,
+   "worst": 273,
+   "gaps": 38.8,
+   "note": ""
+  },
+  {
+   "build": "400",
+   "drives": 4,
+   "fps": 8.76,
+   "best": 10.88,
+   "worst": 598,
+   "gaps": 53.3,
+   "note": ""
+  },
+  {
+   "build": "381",
+   "drives": 2,
+   "fps": 8.45,
+   "best": 9.25,
+   "worst": 510,
+   "gaps": 73,
+   "note": ""
+  },
+  {
+   "build": "380",
+   "drives": 1,
+   "fps": 8.38,
+   "best": 8.38,
+   "worst": 357,
+   "gaps": 74,
+   "note": ""
+  },
+  {
+   "build": "376",
+   "drives": 4,
+   "fps": 8.32,
+   "best": 10.96,
+   "worst": 601,
+   "gaps": 27.3,
+   "note": ""
+  }
+ ]
+}

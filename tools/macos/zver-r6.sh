@@ -1,0 +1,95 @@
+# Zver R6. The launcher and matched runs use this file.
+export VICTORY_METAL_PULL_SIMD=1
+export VICTORY_FRAMEGEN_PAIR=1
+export VICTORY_FRAMEGEN_PACE=0.80
+export VICTORY_METALFX_FAST_PACK=1
+export VICTORY_METAL_SHARPEN_TILE=1
+export VICTORY_METAL_SHARPEN_LIMIT=1
+export VICTORY_FRAMEGEN=mvfg
+export VICTORY_FAULT_TRACKING=0
+export VICTORY_OUTPUT=1920x1080
+export VICTORY_UI_SIZE=1920x1080
+export VICTORY_MIPS_ON_CARD=1
+export VICTORY_METAL_TEX_MIP_DROP=0
+export VICTORY_METAL_TEX_MIP_COPY_REMADE=1
+export VICTORY_PIPELINE_WAIT_MS=50
+export VICTORY_METAL_MSC_FLAGS=0x487
+export VICTORY_METAL_SERIAL_COMPUTE=0
+export VICTORY_METAL_MESH_PULL=1
+export VICTORY_METAL_MESH_PULL_AHEAD=1
+export VICTORY_F16_HOST=1
+export VICTORY_LEGACY_MUL=plain
+export VICTORY_HOST_DAZ=1
+export VICTORY_HALVES_GROUP_SKIP=1
+export VICTORY_METAL_CLAMP_NO_SPLIT=1
+# Keep meshlet visibility counts in order before and after the cull.
+# Other dispatches retain the normal batched path.
+export VICTORY_METAL_CULL_CUT=1
+export VICTORY_METAL_RR_FRAG_WAIT=3
+export VICTORY_METAL_HOLD_RELEASE=1
+export VICTORY_METAL_STREAM_FAST=1
+export VICTORY_METAL_TAKE_DIRTY_BATCH=1
+export VICTORY_METAL_DIRECT_READ=1
+export VICTORY_METAL_VIEWED_FAST=1
+export VICTORY_METAL_DETILE_FAST=1
+export VICTORY_METAL_BG_REFRESH=1
+export VICTORY_FAST_MINMAX=1
+export VICTORY_HALVES_FAST_FIRST=1
+export VICTORY_MSC_STAGE_FLAGS=1
+export VICTORY_METAL_MERGE_PASSES=1
+export VICTORY_METAL_RT_LAZY_USAGE=1
+export VICTORY_METAL_UPSCALER=metalfx
+export VICTORY_TURN_LIMIT_PATCH=1
+export VICTORY_SHADOW_TYPED_EVICT=120
+export VICTORY_SHADOW_TYPED_REFILL=1
+export VICTORY_MIRROR_PUT_OFF=1
+export VICTORY_BUILDING_SHORT=1
+export VICTORY_METAL_MESH_PULL_MORE=clip,linked
+export VICTORY_FLOAT_EMU=plain
+export VICTORY_METAL_CLEAR_PAST_BARRIER=1
+export VICTORY_METAL_TILE16=1
+export VICTORY_DSTORAGE_INFLATE=libdeflate
+export VICTORY_DSTORAGE_INFLATE_CACHE=512
+export VICTORY_DSTORAGE_BATCH=1
+export VICTORY_METAL_NULL_GUARD=1
+export VICTORY_METAL_NOBOUNDS=922e1d0ee1e19a85,be6ce5d849d51127,ab5455fc6abb804f,191ecaed66eea3b1
+export VICTORY_RCP_FAST=1
+export VICTORY_METAL_BLEND_ONES=1
+export VICTORY_VIEW_SHAPE_PADDING=2
+export VICTORY_METAL_INIT_PROBE_RAYS=1
+export VICTORY_CONSERVATIVE_HIZ=1
+export VICTORY_AMBIENT_FLOOR=0.3
+export VICTORY_METAL_AMBIENT_OPT=depth,g84
+export VICTORY_AMBIENT_SKY=0.36,0.05,0.4
+export VICTORY_METAL_CPU_TIMES=1
+export VICTORY_METAL_GPU_TIMES=1
+export VICTORY_METAL_QUEUE_STATS=1
+export VICTORY_METAL_SEND_REPORT=1
+export VICTORY_METAL_DELIVERY_LOG=1
+export VICTORY_DSTORAGE_STATS=1
+export VICTORY_CPU_LOAD=0
+export VICTORY_METAL_CACHE="$HOME/zverdvd-cache-r6"
+export VICTORY_GAME_DIR="${VICTORY_GAME_DIR:-$HOME/Games/VIctory/game-view}"
+export VICTORY_DATA_DIR='C:\vmdata-zver-launcher'
+export VICTORY_EXPOSURE_REALTIME=1
+# No fixed waits at startup. Stop pressing Enter when the world arrives.
+export VICTORY_KEYS=menu:Enter:3
+# Keep the working set of streamed levels on this 64 GiB M1 Max.
+export VICTORY_KEPT_MIPS_MB=4096
+export VICTORY_MIP_PREVIEW=1
+export VICTORY_DSTORAGE_BCPACK_DIRECT=1
+export VICTORY_FRAMEGEN_STABLE=1
+# Full screen at the first picture (docs/macos.md), the 16:9 picture kept in proportion on a 16:10 display, below the notch.
+export VICTORY_METAL_FULLSCREEN=1
+export VICTORY_METAL_PRESENT_ASPECT=fit
+
+# Only the observed transition programs need the quad mask. Keep full
+# coverage for screen passes, lighting, UI and unrecognised masks.
+export VICTORY_LOD_MASK_PS=085d374c5a795549,0f875cb82084eaae,34f783abb39d3bea,3711fdad456538a1,3ec62ecabb36f1d2,43e24028d4a1faef,4a45195a99ac14f7,508693cae88bae04,573d1857e903fab5,57a27c5e2e1d62a9,63051e97862e7dad,64ea0f3428db6a24,6590393ed93ff071,7bdefdfde461f6e3,84fa3f0e36ec63f4,89afedb5b7720e76,8b901a7fb38c169b,909d7b7af414d9e0,939cfeb940ab3530,a2a7199b20d1ae04,e5e9af2bbd2c006a,e6194b7e8d9c145c,ee41ebc3eb3fbbdc,ee78da6862364ddd
+export VICTORY_HIZ_GUARD=1
+# The occlusion estimate uses reversed depth. Leave room for camera motion.
+export VICTORY_HIZ_MARGIN=35
+export VICTORY_LOD_SCALE=1.12
+# Retain smaller objects and vehicle detail longer as the camera moves.
+export VICTORY_SMALL_CULL=0.50
+export VICTORY_VEHICLE_LOD_BIAS=0.35

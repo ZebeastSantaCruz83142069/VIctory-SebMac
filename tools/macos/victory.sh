@@ -1,0 +1,137 @@
+#!/bin/sh
+# Builds VIctory for Windows and runs it on macOS under CrossOver Wine with
+# Apple's D3DMetal. Arguments go to victory.exe, for example:
+#   tools/macos/victory.sh config
+#   tools/macos/victory.sh run --execute <path to the game's executable>
+# WINE defaults to the Wine that tools/macos/build-crossover-wine.sh builds:
+# this checkout's own (target/wine-cx), else the one behind the space-free
+# link in ~/Library/Caches/victory-macos. Every checkout's setup points that
+# link at its own target/ (a fleet task's too), so it names whichever ran
+# setup last; only the build needs it.
+# VICTORY_DIAGNOSTICS=1 builds with the diagnostics feature (debug logs,
+# black-frame reports, frame capture and the other debugging switches).
+set -e
+# Resolve a caller-supplied relative path before entering the checkout.
+case "${WINE:-}" in
+    ''|/*) ;;
+    *) WINE="$PWD/$WINE" ;;
+esac
+cd "$(dirname "$0")/../.."
+ROOT="$PWD"
+TARGET=x86_64-pc-windows-gnullvm
+export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+if [ -z "${WINE:-}" ]; then
+    WINE="$ROOT/target/wine-cx/bin/wine"
+    [ -x "$WINE" ] || WINE="$HOME/Library/Caches/victory-macos/target/wine-cx/bin/wine"
+fi
+[ -x "$WINE" ] || { echo "no Wine at $WINE: run tools/macos/build-crossover-wine.sh first" >&2; exit 1; }
+[ -d "$(dirname "$WINE")/../lib/external/D3DMetal.framework" ] || {
+    echo "D3DMetal is missing: copy the redist/lib folder of Apple's evaluation environment over $(dirname "$WINE")/../lib" >&2
+    exit 1
+}
+# The 64-thread argument clamp is compiled at build time with the DXC that
+# D3DMetal ships: CrossOver's own compiler refuses it, and without it the
+# one-thread form runs instead. A VICTORY_HELPER_DXC already set wins.
+DXC_LIB="$(dirname "$WINE")/../lib/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib"
+if [ -z "${VICTORY_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
+    # A build product of this checkout, as its target/ holds them.
+    helper="$ROOT/target/dxc-d3dmetal"
+    mkdir -p "$ROOT/target"
+    if [ "${FORJAVI_NO_BUILD:-0}" = 1 ]; then
+        # FORJAVI_NO_BUILD=1 (forjavi-play.sh): nothing is built; the helper is used if it is there.
+        [ -x "$helper" ] || { echo "victory.sh: no $helper, and FORJAVI_NO_BUILD=1 builds nothing: running without it" >&2; helper=; }
+    elif [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
+        # Not built in a dry run: named as a run would name it once built.
+        [ -x "$helper" ] && [ ! tools/macos/dxc-d3dmetal.sh -nt "$helper" ] ||
+            echo "victory.sh: dry run: $helper would be built first" >&2
+    elif [ ! -x "$helper" ] || [ tools/macos/dxc-d3dmetal.sh -nt "$helper" ]; then
+        sh tools/macos/dxc-d3dmetal.sh "$helper" || helper=
+    fi
+    if [ -n "$helper" ]; then
+        export DXC_LIB VICTORY_HELPER_DXC="$helper"
+    fi
+fi
+# FORJAVI_NO_BUILD=1: forjavi-play.sh runs what was built (it builds only with ZV_REBUILD=1, through
+# FORJAVI_BUILD_ONLY=1 here, which builds as a run would and stops).
+if [ "${FORJAVI_DRY_RUN:-0}" = 1 ] || [ "${FORJAVI_NO_BUILD:-0}" = 1 ]; then
+    : # nothing is built in a dry run, nor with FORJAVI_NO_BUILD=1
+elif [ "${VICTORY_DIAGNOSTICS:-0}" = 1 ]; then
+    cargo build --quiet --release -p victory --features diagnostics --target "$TARGET"
+else
+    cargo build --quiet --release -p victory --target "$TARGET"
+fi
+[ "${FORJAVI_BUILD_ONLY:-0}" != 1 ] || exit 0
+# Ask Cargo where it built the executable, including any configured target directory.
+metadata=$(cargo metadata --format-version 1 --no-deps)
+target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
+# VICTORY_SET=<name> reads the switches in tools/macos/sets/<name>.txt (one
+# NAME=value a line, # comments), as a named set testers can compare runs by
+# (#555). A variable already set in the environment wins over the set.
+if [ -n "${VICTORY_SET:-}" ]; then
+    case "$VICTORY_SET" in
+        *[!A-Za-z0-9_-]*) echo "VICTORY_SET names a file in tools/macos/sets: $VICTORY_SET" >&2; exit 1 ;;
+    esac
+    applied=
+    set_file="$ROOT/tools/macos/sets/$VICTORY_SET.txt"
+    [ -f "$set_file" ] || { echo "no switch set $VICTORY_SET: the sets are $(ls "$ROOT/tools/macos/sets" | sed 's/\.txt$//' | tr '\n' ' ')" >&2; exit 1; }
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            ''|'#'*) continue ;;
+        esac
+        name=${line%%=*}
+        case "$name" in
+            VICTORY_*|WINE*) ;;
+            *) echo "$set_file: not a VICTORY_ or WINE variable: $line" >&2; exit 1 ;;
+        esac
+        if ! printenv "$name" > /dev/null; then
+            export "$name=${line#*=}"
+        fi
+        applied="${applied:+$applied }$name=$(printenv "$name")"
+    done < "$set_file"
+    echo "switch set $VICTORY_SET: $applied" >&2
+fi
+# Translate a local table path once when crossing the Wine boundary.
+tables=${VICTORY_BCPACK_TABLES:-"$HOME/Library/Application Support/VIctory-SebMac/bcpack-tables.bin"}
+case "$tables" in
+    /*) export VICTORY_BCPACK_TABLES="Z:$(printf '%s' "$tables" | tr '/' '\\\\')" ;;
+    *) export VICTORY_BCPACK_TABLES="$tables" ;;
+esac
+export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-play}"
+export WINEDEBUG="${WINEDEBUG:--all}"
+export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+# Rosetta tells the game about AVX and AVX2, which it may check for.
+export ROSETTA_ADVERTISE_AVX="${ROSETTA_ADVERTISE_AVX:-1}"
+# VICTORY_METAL=1: the native Metal bridge (docs/metal/). Builds the Mac-side
+# dylib and injects it into Wine's process; victory.exe connects to it through
+# the file VICTORY_METAL_BOX names.
+set --  "$WINE" "$target_dir/$TARGET/release/victory.exe" "$@"
+if [ "${VICTORY_METAL:-0}" = 1 ]; then
+    [ "${FORJAVI_DRY_RUN:-0}" = 1 ] || [ "${FORJAVI_NO_BUILD:-0}" = 1 ] ||
+        cargo build --quiet --release -p victory-metal-host --target x86_64-apple-darwin
+    export VICTORY_METAL_BOX="$target_dir/metal-box.txt"
+    [ "${FORJAVI_DRY_RUN:-0}" = 1 ] || rm -f "$VICTORY_METAL_BOX" "${VICTORY_METAL_BOX%.txt}.claimed"
+    set -- /usr/bin/env DYLD_INSERT_LIBRARIES="$target_dir/x86_64-apple-darwin/release/libvictory_metal_host.dylib" "$@"
+fi
+# mac: VICTORY_QOS=1 (off by default; idea from vodka-macos e64c6ae's placement and macbox e02ecac, 3b15bbc run.sh):
+# Wine and the game start under taskpolicy with throughput and latency tier 0, the best, which their children
+# (wineserver, the game) inherit; VICTORY_QOS=app adds the resource management given to applications (-a). Outermost,
+# so that the env above, not taskpolicy (a protected binary, which drops DYLD_ variables), sets the bridge's library.
+# Under Wine nothing pins threads to cores (vodka's SetThreadGroupAffinity has nothing to act on), so this is the
+# level left; Game Mode needs a full-screen window and is not asked for.
+case "${VICTORY_QOS:-0}" in
+    1) set -- /usr/sbin/taskpolicy -t 0 -l 0 "$@" ;;
+    app) set -- /usr/sbin/taskpolicy -a -t 0 -l 0 "$@" ;;
+    0) ;;
+    *) echo "VICTORY_QOS=$VICTORY_QOS: unknown (1 or app), off" >&2 ;;
+esac
+# FORJAVI_DRY_RUN=1: the game's environment (the VICTORY_ variables, then Wine's and the others this chain sets) and
+# its command, one argument a line; nothing is started.
+if [ "${FORJAVI_DRY_RUN:-0}" = 1 ]; then
+    echo "# environment"
+    env | grep '^VICTORY_' | LC_ALL=C sort
+    env | grep -E '^(WINE[A-Z]*|ROSETTA_ADVERTISE_AVX|DXC_LIB)=' | LC_ALL=C sort
+    echo "# command"
+    for a in "$@"; do printf '%s\n' "$a"; done
+    exit 0
+fi
+exec "$@"
