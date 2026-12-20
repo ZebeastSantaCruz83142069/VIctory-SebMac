@@ -15,18 +15,29 @@ trap 'rm -rf "$tmp"' EXIT
 int main(void) {
     const u64 target = 11;
     u64 args[17] = { [1] = 2, [5] = 1, [9] = target };
+    u64 direct[12] = { [1] = target, [6] = 1, [7] = 1, [8] = 1 };
+    u64 ordinary[12] = { [1] = 42, [6] = 1, [7] = 1, [8] = 1 };
     struct cull_scan s = {0};
     // A fresh buffer, even with leading barriers, never emits an empty prefix.
     assert(!cut_before_cull(&s, 0, K_BARRIER, 1, target));
     assert(!cut_before_cull(&s, args, K_INDIRECT, 17, target));
     assert(!cut_before_cull(&s, args, K_INDIRECT, 17, target));
     // A new producer needs one cut. Rescan its consumer at the head of the suffix.
-    assert(!cut_before_cull(&s, 0, K_DISPATCH, 12, target));
+    assert(!cut_before_cull(&s, ordinary, K_DISPATCH, 12, target));
     assert(!cut_before_cull(&s, 0, K_BARRIER, 1, target));
+    assert(cut_before_cull(&s, direct, K_DISPATCH, 12, target));
+    assert(!cut_before_cull(&s, 0, K_DISPATCH, 11, target));
+    for (int i = 6; i <= 8; i++) {
+        direct[i] = 0;
+        assert(!cut_before_cull(&s, direct, K_DISPATCH, 12, target));
+        direct[i] = 1;
+    }
     assert(cut_before_cull(&s, args, K_INDIRECT, 17, target));
     s = (struct cull_scan){0};
+    assert(!cut_before_cull(&s, direct, K_DISPATCH, 12, target));
     assert(!cut_before_cull(&s, args, K_INDIRECT, 17, target));
     assert(!cut_before_cull(&s, 0, K_PASS, 1, target));
+    assert(!cut_before_cull(&s, direct, K_DISPATCH, 12, target));
     assert(!cut_before_cull(&s, args, K_INDIRECT, 17, target));
     assert(!cut_before_cull(&s, 0, K_END_PASS, 1, target));
     assert(cut_before_cull(&s, args, K_INDIRECT, 17, target));
