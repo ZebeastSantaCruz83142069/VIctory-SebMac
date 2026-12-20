@@ -2429,9 +2429,25 @@ fn subresource_spans(layout: &victory_formats::texture::Layout, slices: u32, mip
 }
 
 /// Fast content hash of a subresource's tiled bytes: `1` if every byte is 0,
-/// else `(hash | 2)` (never 0 or 1).
+/// else `(hash | 4)` (never a sentinel).
 fn hash_bytes(bytes: &[u8]) -> u64 {
+    tiled_hash::<false>(bytes)
+}
+
+/// Use the same hash at verification and upload, including the first upload.
+/// An odd multiplier leaves a change in bit 63 in that bit alone. Two such
+/// changes in the same lane (e.g. two A8 texels 32 bytes apart) then cancel.
+/// Swap the halves between blocks only for the selected untracked textures.
+fn verified_hash(bytes: &[u8]) -> u64 {
+    tiled_hash::<true>(bytes)
+}
+
+fn tiled_hash<const VERIFY: bool>(bytes: &[u8]) -> u64 {
     const PRIME: u64 = 0x0100_0000_01b3;
+    let mix = |h: u64, word: u64| {
+        let h = (h ^ word).wrapping_mul(PRIME);
+        if VERIFY { h.rotate_left(32) } else { h }
+    };
     let mut h0 = 0xcbf2_9ce4_8422_2325u64;
     let mut h1 = 0xaf63_dc4c_8601_ec8cu64;
     let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
@@ -2444,17 +2460,17 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
         let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
         let w3 = u64::from_le_bytes(b[24..32].try_into().unwrap());
         nz |= w0 | w1 | w2 | w3;
-        h0 = (h0 ^ w0).wrapping_mul(PRIME);
-        h1 = (h1 ^ w1).wrapping_mul(PRIME);
-        h2 = (h2 ^ w2).wrapping_mul(PRIME);
-        h3 = (h3 ^ w3).wrapping_mul(PRIME);
+        h0 = mix(h0, w0);
+        h1 = mix(h1, w1);
+        h2 = mix(h2, w2);
+        h3 = mix(h3, w3);
     }
     let mut h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME) ^ h2.rotate_left(31)).wrapping_mul(PRIME) ^ h3.rotate_left(47);
     let mut tail = blocks.remainder().chunks_exact(8);
     for c in &mut tail {
         let w = u64::from_le_bytes(c.try_into().unwrap());
         nz |= w;
-        h = (h ^ w).wrapping_mul(PRIME);
+        h = mix(h, w);
     }
     for &b in tail.remainder() {
         nz |= u64::from(b);
@@ -2709,7 +2725,7 @@ fn checked_sum(at: usize, len: usize, verify: Option<&MetalTexture>) -> (u64, bo
         }
         // Reuse this CPU copy. No second title read, persistent snapshot,
         // wait for the uploader or change to the per-frame scan budget.
-        let actual = hash_bytes(slice);
+        let actual = verified_hash(slice);
         let previous = t.state.try_lock().ok().and_then(|s| s.hashes.first().copied());
         (sum, previous == Some(actual))
     })
@@ -3590,6 +3606,7 @@ impl MetalTexture {
             // uploads' levels, by mip, and whether each was uploaded before.
             let repeats = is_tracked && super::upload_repeats::on();
             let mut repeats_seen: Vec<(u32, bool)> = Vec::new();
+            let verify = !is_tracked && verify_untracked(self);
             for (sub, band) in plan {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
                 let info = &layout.mips[mip as usize];
@@ -3671,6 +3688,8 @@ impl MetalTexture {
                     }
                     super::streaming::add(super::streaming::C::PagesOnePass, sub_pages.len() as u64);
                     hash_sub_and_pages(&tiled[a..b], &sub_pages, &mut sub_hashes)
+                } else if verify {
+                    verified_hash(&tiled[a..b])
                 } else {
                     hash_bytes(&tiled[a..b])
                 };
@@ -4028,7 +4047,7 @@ mod tests {
         let at = bytes.as_ptr() as usize;
         let old = sampled_sum(at, bytes.len());
         t.sum.store(old, Ordering::Relaxed);
-        t.state.lock().unwrap().hashes = vec![hash_bytes(&bytes)];
+        t.state.lock().unwrap().hashes = vec![verified_hash(&bytes)];
         // The platform read rejects an unmapped source without reading
         // the remainder of the previous scratch buffer.
         assert_eq!(checked_sum(0, bytes.len(), Some(&t)), (1, true));
@@ -4041,6 +4060,27 @@ mod tests {
         }
         let _busy = t.state.lock().unwrap();
         assert_eq!(checked_sum(at, bytes.len(), Some(&t)), (old, false));
+    }
+
+    #[test]
+    fn full_verification_detects_paired_alpha_writes_in_one_lane() {
+        // Keep the atlas nonempty so the all-zero sentinel cannot reveal the change.
+        let mut bytes = [0u8; 256];
+        bytes[8] = 255;
+        let at = bytes.as_ptr() as usize;
+        let t = bare_texture();
+        let sum = sampled_sum(at, bytes.len());
+        t.sum.store(sum, Ordering::Relaxed);
+        t.state.lock().unwrap().hashes = vec![verified_hash(&bytes)];
+        assert_eq!(checked_sum(at, bytes.len(), Some(&t)), (sum, true));
+
+        // The high bit of the last word in each of two successive blocks.
+        bytes[223] = 128;
+        bytes[255] = 128;
+        assert_eq!(sampled_sum(at, bytes.len()), sum);
+        assert_eq!(checked_sum(at, bytes.len(), Some(&t)), (sum, false));
+        t.state.lock().unwrap().hashes[0] = verified_hash(&bytes);
+        assert_eq!(checked_sum(at, bytes.len(), Some(&t)), (sum, true));
     }
 
     #[test]

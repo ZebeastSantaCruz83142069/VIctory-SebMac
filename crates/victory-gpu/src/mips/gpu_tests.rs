@@ -579,6 +579,46 @@ fn a_view_written_again_after_the_exchange_waits_for_the_work_before() {
     none_left(name);
 }
 
+/// A retry issued while growth is pending can still supply every missing
+/// level if the earlier read fails. Read back the actual Metal subresources.
+#[test]
+fn queued_growth_retry_restores_fine_levels_after_failed_read() {
+    let name = "queued_growth_retry_restores_fine_levels_after_failed_read";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0xF041_0012);
+    for dxgi in [71, 98, 28] {
+        let image = Image::new(dxgi, (256, 256), 1, 9, 0, random.next());
+        let handle = hand_out(&image.range(Kind::InPlace, 5, None));
+        let base = image.reads(handle, 5, 9);
+        issued(handle);
+        image.land(&base, &mut random);
+        submit(m, |_| {});
+        check(m, handle, &image, 5, "initial coarse levels");
+
+        let grow = || {
+            set_levels(handle, 2);
+            let reads = image.reads(handle, 2, 5);
+            issued(handle);
+            reads
+        };
+        let failed = grow();
+        let retry = grow();
+        for (to, _, len) in failed {
+            landed(destination(to, len), false);
+        }
+        assert!(reads_pending(handle));
+        submit(m, |_| {});
+        check(m, handle, &image, 5, "unchanged while retry pending");
+        image.land(&retry, &mut random);
+        assert!(!reads_pending(handle));
+        submit(m, |_| {});
+        check(m, handle, &image, 2, name);
+        release(handle);
+        submit(m, |_| {});
+        none_left(name);
+    }
+}
+
 /// Reads that fail, a queue closed halfway (its requests dropped unrun), and
 /// a handle released with its reads in flight: nothing is shown of them, no
 /// buffer waits after, and what follows works.
