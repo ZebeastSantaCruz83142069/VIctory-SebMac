@@ -13,4 +13,12 @@ See the [original ZverDVD credits](ZverDVD.md#credits-and-origins) and [change h
 - The [texture layout implementation](crates/victory-formats/src/texture.rs) retains the AMD address library notice. The XMA implementation credits FFmpeg’s [WMA Pro decoder](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/wmaprodec.c) and [data tables](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/wmaprodata.h). See the [decoder](crates/victory-formats/src/xma.rs) and [tables](crates/victory-formats/src/xma/tables.rs) for the authors and original license.
 - The optional Wine Bluetooth patch is credited to u4pak, revision `50e629b5`. External tools and libraries retain their respective terms. This repository includes no Wine installation, Apple framework, console SDK or game distribution.
 
+## R7 integration, December 20, 2026
+
+The DirectStorage submission queue reuses its command buffer following
+[WinMac v0.1.14](https://github.com/sahib453/WinMac/blob/77ead6e17fe84a29287cf933c5a7d4d194a7743d/crates/winmac-hle/src/modules/dstorage.rs).
+Copyright © 2026 WinMac contributors, GPL-3.0-or-later. The R7 adaptation
+keeps the existing held-read ordering and tests it across two queues.
+The reporting interval correction is local to R7.
+
 The project source is distributed under [GPL-3.0-or-later](LICENSE). Please report missing attribution or provenance information to the maintainer.
