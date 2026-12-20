@@ -13,9 +13,22 @@ esac
 case "$dry" in 0|1) ;; *) stop 'Invalid dry-run mode.' ;; esac
 here=$(cd -P "$(dirname "$0")" && pwd)
 rt="${SEBMAC_RUNTIME:-$HOME/Library/Application Support/VIctory-SebMac/runtime-dev}"
+case "$rt" in /*) ;; *) stop 'SEBMAC_RUNTIME must be an absolute macOS path.' ;; esac
 [ -d "$rt" ] && [ ! -L "$rt" ] || stop "Missing R7 runtime at $rt"
 cd "$rt"
+[ -f RELEASE.sha256 ] && [ -r RELEASE.sha256 ] || stop 'R7 release verification failed. Missing RELEASE.sha256.'
 /usr/bin/shasum -a 256 --status -c RELEASE.sha256 || stop 'R7 release verification failed.'
+# The manifest checks file contents, but cannot check executable bits or
+# missing symlinks. In particular, we need wineserver to wait before unlock.
+for tool in target/wine-cx/bin/wine target/wine-cx/bin/wineserver \
+    tools/macos/forjavi-play.sh tools/macos/play-main-mac.sh tools/macos/victory.sh; do
+    [ -f "$tool" ] && [ -x "$tool" ] || stop "Missing or non-executable R7 dependency: $tool"
+done
+case "$0" in
+    -s|/bin/sh|sh) wrapper=./tools/macos/forjavi-play.sh ;;
+    *) wrapper="$here/forjavi-r7.sh" ;;
+esac
+[ -f "$wrapper" ] && [ -r "$wrapper" ] || stop "Missing R7 launcher helper at $wrapper"
 unset RUST_LOG WINE WINEDLLPATH FORJAVI_BRIDGE FORJA_LOG_DIR CARGO_TARGET_DIR VICTORY_SET
 . ./tools/macos/zver-r7.sh
 export FORJA_TAG=r7 FORJAVI_DRY_RUN="$dry" FORJAVI_NO_BUILD=1 ZV_REBUILD=0 ZV_ALLOW_STALE=0
@@ -23,19 +36,18 @@ base="$HOME/Library/Application Support/VIctory-SebMac/R7-dev"
 export WINEPREFIX="$base/wineprefix-play"
 export VICTORY_DATA_DIR='C:\vmdata-zver-launcher'
 game="${VICTORY_GAME_DIR:?Missing game directory}/game_scarlett_master.exe"
+case "$game" in /*) ;; *) stop 'VICTORY_GAME_DIR must be an absolute macOS path.' ;; esac
 exe="Z:$(printf '%s' "$game" | tr '/' '\\')"
 if [ "$dry" = 1 ]; then
     printf 'VIctory-SebMac 1.0.0\nProfile: %s/tools/macos/zver-r7.sh\n' "$PWD"
-    if [ "$0" != "-s" ] && [ "$0" != "/bin/sh" ] && [ "$0" != "sh" ]; then
-        exec /bin/sh "$here/forjavi-r7.sh" recomendado "$exe" series-s
-    fi
-    exec ./tools/macos/forjavi-play.sh recomendado "$exe" series-s
+    exec /bin/sh "$wrapper" recomendado "$exe" series-s
 fi
 tables="${VICTORY_BCPACK_TABLES:-$HOME/Library/Application Support/VIctory-SebMac/bcpack-tables.bin}"
+case "$tables" in /*) ;; *) stop 'VICTORY_BCPACK_TABLES must be an absolute macOS path.' ;; esac
 [ -f "$tables" ] && [ -r "$tables" ] || stop "Missing local BCPack tables at $tables"
+[ -f "$game" ] && [ -r "$game" ] && [ -s "$game" ] || stop "The game executable is missing or empty at $game"
 digest=$(/usr/bin/shasum -a 256 "$tables" | cut -c1-64)
 [ "$digest" = 1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b ] || stop 'Incompatible BCPack tables.'
-[ -r "$game" ] || stop "The game executable is missing at $game"
 
 h="$HOME/Library/Caches/victory-macos/harness"
 lock="$h/wine.lock"
@@ -81,16 +93,20 @@ check_data() {
         [ -d "$dir" ] && [ ! -L "$dir" ] || stop "Missing or redirected directory at $dir"
     done
     [ "$root/dosdevices/c:" -ef "$root/drive_c" ] || stop 'The C drive does not point inside its own Wine prefix.'
-    links=$(/usr/bin/find "$saves" -type l -print) || stop 'Could not check the save directory.'
-    [ -z "$links" ] || stop 'A save path is a symbolic link. R7 cannot isolate these saves safely.'
+    [ "$root/dosdevices/z:" -ef / ] || stop 'The Wine Z drive must map to / for R7 game and runtime paths.'
+    [ -w "$saves" ] && [ -x "$saves" ] || stop "Save directory is not writable at $saves"
+    links=$(/usr/bin/find "$saves" \( -type l -o \( -type f -links +1 \) \) -print) ||
+        stop 'Could not check the save directory.'
+    [ -z "$links" ] || stop 'A save path is a symbolic link or hard link. R7 cannot isolate these saves safely.'
 }
 require_idle
-check_disk
 seed="$HOME/Library/Application Support/VIctory-SebMac/seed"
 marker=.victory-r7-100-seeded
 [ ! -L "$base" ] && [ ! -L "$WINEPREFIX" ] || stop 'The R7 play location is redirected.'
 if [ ! -e "$WINEPREFIX" ]; then
     check_data "$seed"
+    [ ! -e "$seed/$marker" ] && [ ! -L "$seed/$marker" ] || stop 'Unexpected seed marker in the original prefix.'
+    check_disk
     mkdir -p "$base"
     scratch=$(mktemp -d "$base/.seed.XXXXXXXX")
     copy="$scratch/wineprefix-play"
@@ -109,6 +125,8 @@ if [ ! -e "$WINEPREFIX" ]; then
     rmdir "$scratch"
     # Copy-on-write might have fallen back to a full copy.
     if [ "$free_kb" -ge 8388608 ]; then check_disk; fi
+else
+    check_disk
 fi
 [ -f "$WINEPREFIX/$marker" ] && [ ! -L "$WINEPREFIX/$marker" ] &&
     [ "$(cat "$WINEPREFIX/$marker")" = 1.0.0-R7 ] || stop 'Unrecognized R7 play prefix. Existing files were left in place.'
@@ -116,7 +134,7 @@ check_data "$WINEPREFIX"
 if [ "$WINEPREFIX" -ef "$seed" ]; then stop 'The original prefix cannot be used for R7.'; fi
 require_idle
 status=0
-/bin/sh "$here/forjavi-r7.sh" recomendado "$exe" series-s || status=$?
+/bin/sh "$wrapper" recomendado "$exe" series-s || status=$?
 trap '' HUP INT TERM
 "$rt/target/wine-cx/bin/wineserver" -w || status=1
 [ "$interrupted" = 0 ] || exit 130

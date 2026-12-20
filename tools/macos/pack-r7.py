@@ -2,16 +2,30 @@
 import argparse
 import datetime
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DEST = Path.home() / "Library/Application Support/VIctory-SebMac/runtime-dev"
 BINARY = "target/x86_64-pc-windows-gnullvm/release/victory.exe"
+WINE = "target/wine-cx"
+FRAMEWORK = f"{WINE}/lib/external/D3DMetal.framework/Versions/A"
+WINE_FILES = (
+    f"{WINE}/bin/wine", f"{WINE}/bin/wineserver",
+    f"{WINE}/lib/wine/x86_64-unix/ntdll.so",
+    f"{WINE}/lib/wine/x86_64-unix/winemac.so",
+    f"{WINE}/lib/wine/x86_64-windows/winemac.drv",
+    f"{FRAMEWORK}/D3DMetal", f"{FRAMEWORK}/Resources/libmetalirconverter.dylib",
+)
+EXECUTABLES = {
+    f"{WINE}/bin/wine", f"{WINE}/bin/wineserver", "target/dxc-d3dmetal",
+    "tools/macos/forjavi-play.sh", "tools/macos/play-main-mac.sh", "tools/macos/victory.sh",
+}
 FILES = [
     BINARY, "target/metal-forja/x86_64-windows/victory_metal.dll",
     "target/metal-forja/x86_64-unix/victory_metal.so", "target/dxc-d3dmetal",
-    "target/wine-cx", "tools/macos/forjavi-play.sh", "tools/macos/play-main-mac.sh",
+    WINE, "tools/macos/forjavi-play.sh", "tools/macos/play-main-mac.sh",
     "tools/macos/victory.sh", "tools/macos/cpu-load.py", "tools/macos/zver-r7.sh",
     "tools/macos/bounded-run.sh", "tools/macos/fps-window.py",
 ]
@@ -68,19 +82,36 @@ verdict() {
         subprocess.run(["sh", "-n", script], check=True)
 
 
+def check_inputs(root):
+    # A directory alone can be a partial Wine install. Check again after
+    # copying because cp -P preserves links and the manifest skips them.
+    wine = (root / WINE).resolve(strict=True)
+    for item in [*FILES, *WINE_FILES]:
+        if item == WINE:
+            continue
+        path = root / item
+        resolved = path.resolve(strict=True)
+        if item in WINE_FILES and wine not in resolved.parents:
+            raise ValueError(f"Wine dependency outside the packaged tree: {item}")
+        if not path.is_file() or not os.access(path, os.R_OK) or not path.stat().st_size:
+            raise ValueError(f"Expected a readable, nonempty file: {item}")
+        if item in EXECUTABLES and not os.access(path, os.X_OK):
+            raise PermissionError(f"Not executable: {item}")
+
+
 def stage(source, dest):
+    check_inputs(source)
     if source == ROOT:
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT)
     else:
         commit, dirty = "synthetic-fixture", True
-    for item in FILES:
-        (source / item).resolve(strict=True)
     dest.mkdir(parents=True, exist_ok=False)
     for item in FILES:
         target = dest / item
         target.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["/bin/cp", "-cpRP", (source / item).resolve(), target], check=True)
+    check_inputs(dest)
     freeze(dest / "tools/macos")
     with (dest / "PROVENANCE.txt").open("x") as f:
         print("VIctory-SebMac R7 dev", datetime.datetime.now(datetime.timezone.utc).isoformat(), file=f)
