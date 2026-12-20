@@ -683,6 +683,10 @@ impl Lanes {
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
         if elapsed.as_secs() >= 5 {
+            // Roll over the counters even when the debug event is filtered out.
+            // The info-level lag line must report this interval only.
+            let staging_waits = std::mem::take(&mut self.refused);
+            let page_destinations = std::mem::take(&mut self.pages);
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             if let Some(stats) = self.stats.as_deref_mut() {
                 let now = stats::Now {
@@ -691,7 +695,7 @@ impl Lanes {
                     held: self.lanes.values().map(|l| l.held.len()).sum(),
                     staged: self.staged,
                     staging: self.staging,
-                    staging_waits: self.refused,
+                    staging_waits,
                 };
                 let line = stats.line(elapsed, &now);
                 if self.awaited {
@@ -707,10 +711,10 @@ impl Lanes {
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
-                staging_waits = std::mem::take(&mut self.refused),
+                staging_waits,
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
-                page_destinations = std::mem::take(&mut self.pages),
+                page_destinations,
                 waiting,
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
@@ -869,7 +873,9 @@ impl Lanes {
             }
             commands = std::mem::take(&mut lane.held);
         }
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        // WinMac v0.1.14 (77ead6e), 2026 WinMac contributors, GPL-3.0-or-later.
+        // Keep the allocation so the next batch can reuse it under the scheduler lock.
+        for command in lane.unsubmitted.drain(..) {
             let seq = ordered.then(|| {
                 self.next_seq += 1;
                 self.next_seq - 1
@@ -2178,6 +2184,45 @@ mod tests {
         lane.unsubmitted.push(Command::Read(r));
     }
 
+    // Adapted from WinMac 77ead6e to cover R7's held page reads.
+    #[test]
+    fn submit_keeps_command_capacity_across_batches() {
+        let mut l = lanes(STAGING);
+        l.ordered = true;
+        l.batched = true;
+        l.lanes.insert(0, Lane::new(1, 4));
+        l.lanes.insert(1, Lane::new(1, 4));
+        read(&mut l, 0, PAGE_DESTINATION, 16);
+        read(&mut l, 0, 0, 32);
+        let pending = &l.lanes[&0].unsubmitted;
+        let allocation = (pending.as_ptr(), pending.capacity());
+        let check_drained = |l: &Lanes| {
+            let pending = &l.lanes[&0].unsubmitted;
+            assert!(pending.is_empty());
+            assert_eq!((pending.as_ptr(), pending.capacity()), allocation);
+        };
+
+        l.submit_as(0, false); // Half full. The page read waits for Submit.
+        check_drained(&l);
+        assert_eq!(l.lanes[&0].held.len(), 1);
+        read(&mut l, 1, 0, 48);
+        l.submit(1);
+        read(&mut l, 0, 0, 64);
+        l.submit(0);
+        check_drained(&l);
+
+        let lane = &l.lanes[&0];
+        assert!(lane.held.is_empty());
+        assert_eq!(l.next_seq, 4);
+        let reads: Vec<_> = lane
+            .reads
+            .iter()
+            .map(|(&seq, r)| (seq, r.source_size))
+            .collect();
+        assert_eq!(reads, [(0, 16), (1, 32), (3, 64)]);
+        assert_eq!(l.lanes[&1].reads[&2].source_size, 48);
+    }
+
     #[test]
     fn priorities_share_by_bytes_about_tenfold() {
         let mut l = lanes(STAGING);
@@ -2200,6 +2245,26 @@ mod tests {
         assert_eq!(started[1] + started[2], 300, "{started:?}");
         assert_eq!(started[0], 30, "{started:?}");
         assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+    }
+
+    #[test]
+    fn reporting_window_resets_even_without_a_debug_subscriber() {
+        let mut l = lanes(STAGING);
+        l.stats = Some(Box::default());
+        l.lanes.insert(0, Lane::new(1, 4));
+        for (waits, pages) in [(2, 3), (0, 0)] {
+            read(&mut l, 0, 0, 4096);
+            l.submit(0);
+            let job = l.start().unwrap();
+            l.finish(&job, Ok(()));
+            l.refused += waits;
+            l.pages += pages;
+            let now = std::time::Instant::now();
+            l.since = Some(now - std::time::Duration::from_secs(6));
+            l.count(&job, now);
+            assert_eq!((l.refused, l.pages, l.done.0), (0, 0, 0));
+            assert!(l.since.is_none());
+        }
     }
 
     /// `VICTORY_DSTORAGE_STATS`: a read is open from its Submit to its
