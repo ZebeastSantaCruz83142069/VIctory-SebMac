@@ -4077,6 +4077,7 @@ static int split_pipe(u64 handle)
 // hash or pipeline-table lookup. This pipeline is shared by all lists.
 static _Atomic(u64) cull_pipe;
 static _Atomic(u64) cull_cuts;
+static _Atomic(u64) direct_culls;
 static void nb_drop(u64 handle);
 static void conc_drop(u64 handle)
 {
@@ -7400,7 +7401,8 @@ static void pull_say(void)
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (atomic_load(&cull_pipe)) {
         if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
-        n += snprintf(line + n, sizeof line - n, "; meshlet visibility cuts %llu", atomic_exchange(&cull_cuts, 0));
+        n += snprintf(line + n, sizeof line - n, "; meshlet visibility cuts %llu, direct culls %llu",
+                      atomic_exchange(&cull_cuts, 0), atomic_exchange(&direct_culls, 0));
     }
     if (ab_name() && !ab_clearpass()) {
         // VICTORY_METAL_AB: this window's half, then the other.
@@ -7432,6 +7434,10 @@ static inline int cut_before_cull(struct cull_scan *scan, const u64 *w, u64 kind
     if (kind == K_PASS) scan->pass = 1;
     if (kind == K_END_PASS) scan->pass = 0;
     if (!scan->pass && kind == K_INDIRECT && len == 17 && w[1] == 2 && w[5] && w[9] == target)
+        return scan->producer;
+    // A direct launch of the same kernel also publishes indirect arguments.
+    // Keep earlier clamp batches from reading past the producer.
+    if (!scan->pass && kind == K_DISPATCH && len == 12 && w[1] == target && w[6] && w[7] && w[8])
         return scan->producer;
     scan->producer = 1;
     return 0;
@@ -8181,7 +8187,10 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                 compute_dirty = 3;
+                const int direct_cull = cull && o[0] == cull && o[5] && o[6] && o[7];
+                if (direct_cull) atomic_fetch_add(&direct_culls, 1);
                 if (sw_chain) { END_COMPUTE sw_chain = sw_chain < SW_MAX ? sw_chain + 1 : 0; }
+                else if (direct_cull) { END_COMPUTE }
                 break;
             case K_BARRIER: {
                 // Inside a compute encoder or a render pass, a memory barrier;
