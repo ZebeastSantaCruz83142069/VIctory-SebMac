@@ -459,6 +459,64 @@ fn slot_shares_of(ranges: &[(u32, u32)], slots: u64, workers: usize, least: u64)
     out
 }
 
+/// Each slice is one shared BUILDING hold in MetalHeap::sync_changed.
+/// In short mode, finish the 256-slot block containing the 256th change.
+/// Blocks 65,536 slots apart use the same stripe lock, so the lock index
+/// alone cannot tell us where to stop. Sorted, distinct slots leave at
+/// most 255 more in this block, for at most 511 changes per hold.
+#[cfg(any(windows, test))]
+fn metal_sync_pieces(
+    mut changed: &[(u32, u64)],
+    short: bool,
+) -> impl Iterator<Item = &[(u32, u64)]> {
+    const SHORT_CHUNK: usize = 256;
+    std::iter::from_fn(move || {
+        if changed.is_empty() {
+            return None;
+        }
+        let mut end = changed.len();
+        if short && end > SHORT_CHUNK {
+            let block = changed[SHORT_CHUNK - 1].0 >> 8;
+            end = SHORT_CHUNK;
+            while end < changed.len() && changed[end].0 >> 8 == block {
+                end += 1;
+            }
+        }
+        let (piece, rest) = changed.split_at(end);
+        changed = rest;
+        Some(piece)
+    })
+}
+
+#[cfg(test)]
+mod metal_sync_tests {
+    use super::metal_sync_pieces;
+
+    #[test]
+    fn aliased_stripe_blocks_have_separate_short_holds() {
+        // The old inner loop consumed all 768 changes under stripe zero.
+        let slots: Vec<_> = [0u32, 65536, 131072]
+            .into_iter()
+            .flat_map(|base| (base..base + 256).map(|i| (i, u64::from(i))))
+            .collect();
+        assert!(slots.iter().all(|&(i, _)| (i >> 8) & 255 == 0));
+        let pieces: Vec<_> = metal_sync_pieces(&slots, true).collect();
+        assert_eq!(pieces, [&slots[..256], &slots[256..512], &slots[512..]]);
+        assert_eq!(metal_sync_pieces(&slots, false).collect::<Vec<_>>(), [slots.as_slice()]);
+    }
+
+    #[test]
+    fn short_holds_finish_the_block_and_cover_the_tail() {
+        let slots: Vec<_> = (0..700u32).map(|i| (i, u64::from(i))).collect();
+        let sizes = |s: &[(u32, u64)]| metal_sync_pieces(s, true).map(|p| p.len()).collect::<Vec<_>>();
+        assert!(sizes(&[]).is_empty());
+        assert_eq!(sizes(&slots[..1]), [1]);
+        assert_eq!(sizes(&slots), [256, 256, 188]);
+        // 255 changes before the next full block, then one final slot.
+        assert_eq!(sizes(&slots[1..513]), [511, 1]);
+    }
+}
+
 #[cfg(test)]
 mod sync_par_tests {
     use super::{slot_shares_of, sync_par};

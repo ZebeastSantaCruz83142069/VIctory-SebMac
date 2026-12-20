@@ -121,7 +121,7 @@ mod unkept {
 /// mac: `VICTORY_BUILDING_SHORT=1` (off by default; from arch/ds-queue
 /// 53d5201c, its readers' part alone): a heap sync's batch
 /// (`MetalHeap::sync_changed`, where it takes `BUILDING` itself) lets the
-/// lock go and takes it again about every [`SHORT_CHUNK`] slots, after
+/// lock go and takes it again about every 256 slots, after
 /// noting the uses of the slots made so far.
 ///
 /// Why: an exclusive take (a mapped view entering or going, 197 a frame)
@@ -154,10 +154,6 @@ fn building_short() -> bool {
         on
     })
 }
-
-/// Slots a heap sync makes under one hold of `BUILDING` with the switch
-/// (to the end of the stripe it is in).
-const SHORT_CHUNK: usize = 256;
 
 /// mac: slots made while mapped views enter and leave, many threads at once.
 #[cfg(test)]
@@ -1332,37 +1328,34 @@ impl MetalHeap {
             return;
         }
         let mut drops = Vec::new();
-        // mac (`VICTORY_BUILDING_SHORT=1`, [`building_short`]): where this sync
-        // takes BUILDING itself, it lets it go about every SHORT_CHUNK slots,
-        // the uses of the slots made so far noted first; one hold otherwise.
-        let chunk = if held.is_none() && building_short() { SHORT_CHUNK } else { usize::MAX };
+        // A caller-supplied guard must cover the entire batch.
+        let short = held.is_none() && building_short();
         let mut held = held;
         let mut noted: Vec<(u64, u32)> = Vec::new();
         let mut stripe_live: Vec<(u32, u64)> = Vec::new();
         let mut batch_keys: Vec<(u32, u32)> = Vec::new();
-        let mut pos = 0usize;
-        while pos < changed.len() {
-            if pos > 0 {
+        for (part, slots) in super::metal_sync_pieces(changed, short).enumerate() {
+            if part > 0 {
                 crate::mirror_cover::let_go();
             }
-            let piece = (changed.len() - pos).min(chunk);
+            let piece = slots.len();
             // mac: tried first and timed with `VICTORY_MIRROR_COVER=1`; else the plain take.
             let _building = held.take().unwrap_or_else(|| crate::mirror_cover::read(&crate::metal::memory::BUILDING, piece));
             // mac: how long a batch holds it shared (`crate::mirror_cover`, log only).
             let _held = (piece >= crate::mirror_cover::LONG_BATCH)
                 .then(|| crate::mirror_cover::SharedHold::begin(crate::mirror_cover::Shared::HeapSync));
             let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
-            let until = pos.saturating_add(chunk);
-            while pos < changed.len() && pos < until {
-                let sid = (changed[pos].0 as usize >> 8) & (SLOT_LOCKS - 1);
+            let mut pos = 0usize;
+            while pos < slots.len() {
+                let sid = (slots[pos].0 as usize >> 8) & (SLOT_LOCKS - 1);
                 let mut end_pos = pos + 1;
-                while end_pos < changed.len() && ((changed[end_pos].0 as usize >> 8) & (SLOT_LOCKS - 1)) == sid {
+                while end_pos < slots.len() && ((slots[end_pos].0 as usize >> 8) & (SLOT_LOCKS - 1)) == sid {
                     end_pos += 1;
                 }
                 let mut stripe = self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
                 stripe_live.clear();
                 batch_keys.clear();
-                for &(idx, handle) in &changed[pos..end_pos] {
+                for &(idx, handle) in &slots[pos..end_pos] {
                     // Re-read under the stripe lock so a slower thread cannot overwrite a newer record.
                     // SAFETY: the caller verified the page containing `handle` is mapped.
                     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
