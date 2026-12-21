@@ -1068,6 +1068,148 @@ pub(crate) fn untracked_line() -> String {
     )
 }
 
+fn first_scene_window(first: &AtomicU64, frame: u64, draws: u64) -> bool {
+    const UNSET: u64 = u64::MAX;
+    let mut start = first.load(Ordering::Relaxed);
+    if start == UNSET {
+        if draws < 2000 {
+            return false;
+        }
+        start = match first.compare_exchange(UNSET, frame, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => frame,
+            Err(actual) => actual,
+        };
+    }
+    frame >= start && frame - start < 64
+}
+
+/// A background look can precede the CPU's first nonzero write. Remember
+/// one already checked blank atlas for that frame only. The ordinary sweep
+/// and its full check stay responsible for all later or non-prefix writes.
+struct BlankAtlas {
+    frame: u64,
+    texture: std::sync::Weak<MetalTexture>,
+    remaining: u8,
+}
+
+static BLANK_ATLAS: Mutex<Option<BlankAtlas>> = Mutex::new(None);
+static BLANK_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn blank_candidate(t: &MetalTexture, frame: u64) -> bool {
+    t.checked.load(Ordering::Relaxed) == frame
+        && t.tried.load(Ordering::Relaxed)
+        && t.live_slots.load(Ordering::Relaxed) != 0
+        && t.tracked_state.load(Ordering::Relaxed) == 2
+        && !t.target && !t.gpu_written.load(Ordering::Relaxed)
+        && !t.uploading.load(Ordering::Acquire)
+        && t.state.try_lock().is_ok_and(|s| s.hashes.as_slice() == [1])
+}
+
+fn watch_blank(frame: u64, todo: &[Arc<MetalTexture>]) {
+    if !verify_early() || background::no_wait() || upload_budget() != 0 {
+        return;
+    }
+    let Some(shape) = verification_shape() else { return };
+    if let Some(t) = choose_blank(frame, todo, shape) {
+        arm_blank(frame, t);
+    }
+}
+
+fn choose_blank(frame: u64, todo: &[Arc<MetalTexture>], shape: (u32, u32, u64)) -> Option<&Arc<MetalTexture>> {
+    // Shape does not establish identity. Rotate ties between blank views.
+    let mut matches = todo.iter().take(1024).filter(|t| verify_shape_matches(t, Some(shape)) && blank_candidate(t, frame));
+    let first = matches.next()?;
+    let Some(second) = matches.next() else { return Some(first) };
+    let more: Vec<_> = [first, second].into_iter().chain(matches).collect();
+    Some(more[frame as usize % more.len()])
+}
+
+fn arm_blank(frame: u64, t: &Arc<MetalTexture>) {
+    let mut slot = BLANK_ATLAS.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|a| a.frame >= frame) {
+        return;
+    }
+    *slot = Some(BlankAtlas { frame, texture: Arc::downgrade(t), remaining: 12 });
+    BLANK_FRAME.store(frame, Ordering::Release);
+}
+
+pub(crate) fn order_first_scene(frame: u64) -> Option<std::sync::MutexGuard<'static, ()>> {
+    // Begin before taking a completed background look. Otherwise a second
+    // caller can queue a freshly written atlas before the older blank copy.
+    ((verify_early() || blank_pending(frame)) && verification_shape().is_some() && !background::no_wait() && upload_budget() == 0)
+        .then(hold_first_scene)
+}
+
+fn hold_first_scene() -> std::sync::MutexGuard<'static, ()> {
+    static ORDER: Mutex<()> = Mutex::new(());
+    ORDER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A cheap gate for the submission lock. Clear only after the upload has
+/// been enqueued. A failed refresh can be retried within the original budget.
+pub(crate) fn blank_pending(frame: u64) -> bool {
+    frame != u64::MAX && BLANK_FRAME.load(Ordering::Acquire) == frame
+}
+
+pub(crate) fn blank_queued(frame: u64) {
+    let _ = BLANK_FRAME.compare_exchange(frame, u64::MAX, Ordering::AcqRel, Ordering::Relaxed);
+}
+
+fn prefix_written(at: usize, len: usize) -> bool {
+    // A small read is just a hint. A failed read cannot force an upload.
+    const BYTES: usize = 64 * 1024;
+    TILED.with(|buf| {
+        let mut bytes = buf.borrow_mut();
+        let len = len.min(BYTES);
+        if bytes.len() < len {
+            bytes.resize(len, 0);
+        }
+        let dst = &mut bytes[..len];
+        len > 0 && crate::host::read_into(at as *const u8, dst) && dst.iter().any(|&b| b != 0)
+    })
+}
+
+/// Check only after joining the background upload and before queueing the
+/// drawing commands. Revalidate the live view without retaining the texture
+/// between submissions. No host reads while holding a descriptor lock.
+pub(crate) fn written_blank(frame: u64, _ordered: &std::sync::MutexGuard<'_, ()>) -> Option<Arc<MetalTexture>> {
+    if !blank_pending(frame) {
+        return None;
+    }
+    let (t, last) = {
+        let mut slot = BLANK_ATLAS.lock().unwrap_or_else(|e| e.into_inner());
+        let atlas = slot.as_mut()?;
+        if atlas.frame != frame || atlas.remaining == 0 {
+            return None;
+        }
+        let Some(t) = atlas.texture.upgrade() else {
+            blank_queued(frame);
+            return None;
+        };
+        atlas.remaining -= 1;
+        (t, atlas.remaining == 0)
+    };
+    // On the last attempt, let the ordinary full checksum catch writes
+    // outside the prefix. The submission guard is still held through enqueue.
+    if last {
+        blank_queued(frame);
+    }
+    if !blank_candidate(&t, frame) || (!last && !prefix_written(t.watched.0, t.watched.1)) || !blank_candidate(&t, frame) {
+        return None;
+    }
+    Some(t)
+}
+
+fn verify_early() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static FIRST: AtomicU64 = AtomicU64::new(u64::MAX);
+    if !*ENABLED.get_or_init(|| crate::switch::on("VICTORY_METAL_VERIFY_FIRST_SCENE")) {
+        return false;
+    }
+    let (frame, draws) = crate::queue::last_presented();
+    first_scene_window(&FIRST, frame, draws)
+}
+
 /// Of the viewed textures with no write watch (`untracked`, their places in
 /// `viewed`), the next [`CHECKS_PER_FRAME`] in turn join `out`: their
 /// checksum is taken this frame.
@@ -1082,16 +1224,27 @@ fn check_untracked(viewed: &[ViewedEntry], untracked: &[usize], out: &mut Vec<Ar
     for k in 0..ordinary {
         out.push(viewed[untracked[(start + k) % untracked.len()]].tex.clone());
     }
-    // With the exact verification shape enabled, recheck at most one matching
-    // CPU texture per four looks. Never displace a streaming texture from the
-    // regular 64 or read back from a GPU-written surface.
-    if ordinary == untracked.len() || start / CHECKS_PER_FRAME % 4 != 0 {
+    // Keep the normal scan and round-robin priority check intact. Between
+    // priority checks, only during the first scene, inspect the first 1,024
+    // untracked entries for one exact match outside the ordinary window.
+    if ordinary == untracked.len() {
         return;
     }
     if let Some(shape) = verification_shape() {
+        if start / CHECKS_PER_FRAME % 4 != 0 {
+            static EARLY_CURSOR: AtomicUsize = AtomicUsize::new(0);
+            if verify_early() {
+                let next = EARLY_CURSOR.load(Ordering::Relaxed);
+                if let Some((slot, tex)) = priority_check(viewed, untracked, start, next, shape, 1024) {
+                    EARLY_CURSOR.store(slot + 1, Ordering::Relaxed);
+                    out.push(tex.clone());
+                }
+            }
+            return;
+        }
         static CURSOR: AtomicUsize = AtomicUsize::new(0);
         let next = CURSOR.load(Ordering::Relaxed);
-        let candidate = priority_check(viewed, untracked, start, next, shape);
+        let candidate = priority_check(viewed, untracked, start, next, shape, untracked.len());
         if let Some((slot, tex)) = candidate {
             CURSOR.store(slot + 1, Ordering::Relaxed);
             out.push(tex.clone());
@@ -1105,13 +1258,15 @@ fn priority_check<'a>(
     start: usize,
     cursor: usize,
     shape: (u32, u32, u64),
+    limit: usize,
 ) -> Option<(usize, &'a Arc<MetalTexture>)> {
     let n = untracked.len();
     if n <= CHECKS_PER_FRAME {
         return None;
     }
-    for k in 0..n {
-        let i = (cursor % n + k) % n;
+    let span = n.min(limit);
+    for k in 0..span {
+        let i = (cursor % span + k) % span;
         if (i + n - start % n) % n < CHECKS_PER_FRAME {
             continue;
         }
@@ -1311,6 +1466,7 @@ fn refresh_viewed_as(frame: u64, stream: &mut Stream, background: bool) -> Vec<S
         }
         batch.finish().into_iter().collect()
     };
+    watch_blank(frame, &todo);
     super::upload_stats::since(Stat::DetileNs, detiling);
     stagings
 }
@@ -2275,7 +2431,7 @@ impl StagingBatch {
                 self.done.push(chunk);
             }
         }
-        (!self.done.is_empty()).then_some(Staging { _late: None, _chunks: self.done })
+        (!self.done.is_empty()).then_some(Staging { _late: None, first_write: None, _chunks: self.done })
     }
 }
 
@@ -2287,6 +2443,8 @@ pub(crate) struct Staging {
     /// Before the chunks, so dropped first: until then a late entry's copy in
     /// them may be written again (`crate::descriptor::metal::repoint`).
     _late: Option<crate::descriptor::metal::Published>,
+    // Follows this staging allocation through both single and merged jobs.
+    first_write: Option<Box<FirstWrite>>,
     _chunks: Vec<StagingChunk>,
 }
 
@@ -2301,10 +2459,48 @@ pub(crate) fn stage(bytes: usize) -> Option<(Handle, *mut u8, Staging)> {
     let chunk = StagingChunk::sized(bytes.max(1).next_multiple_of(SMALL_CHUNK_BYTES))?;
     let raw = chunk.raw();
     let (handle, at) = (raw.handle, raw.at);
-    Some((handle, at, Staging { _late: None, _chunks: vec![chunk] }))
+    Some((handle, at, Staging { _late: None, first_write: None, _chunks: vec![chunk] }))
+}
+
+struct FirstWrite {
+    texture: std::sync::Weak<MetalTexture>,
+    hash: u64,
+}
+
+impl FirstWrite {
+    fn invalidate(&self) -> Option<Arc<MetalTexture>> {
+        let t = self.texture.upgrade()?;
+        {
+            let mut state = t.state.lock().unwrap_or_else(|e| e.into_inner());
+            // A newer upload, detached view, or GPU write supersedes this one.
+            if state.hashes.as_slice() != [self.hash] || t.live_slots.load(Ordering::Relaxed) == 0
+                || t.gpu_written.load(Ordering::Acquire) || t.tracked_state.load(Ordering::Relaxed) != 2
+            {
+                return None;
+            }
+            state.hashes[0] = 0;
+            t.sum.store(0, Ordering::Relaxed);
+            t.needs_mip_upload.store(true, Ordering::Release);
+            t.checked.store(u64::MAX, Ordering::Relaxed);
+        }
+        Some(t)
+    }
 }
 
 impl Staging {
+    pub(crate) fn remember_first_write(&mut self, t: &Arc<MetalTexture>) {
+        let state = t.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let &[hash] = state.hashes.as_slice() && hash > 2 {
+            self.first_write = Some(Box::new(FirstWrite { texture: Arc::downgrade(t), hash }));
+        }
+    }
+
+    pub(crate) fn submission_failed(&self) {
+        if let Some(t) = self.first_write.as_ref().and_then(|first| first.invalidate()) {
+            queue_untried(&t);
+        }
+    }
+
     /// Keeps `late` until the GPU ran what reads this memory.
     pub(crate) fn keep(&mut self, late: crate::descriptor::metal::Published) {
         self._late = Some(late);
@@ -4005,8 +4201,7 @@ mod tests {
         assert!(!verify_shape_matches(t, shape));
     }
 
-    #[test]
-    fn priority_scan_skips_the_ordinary_window_and_wraps() {
+    fn atlas_candidate_for_test() -> Arc<MetalTexture> {
         use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
         let mut t = bare_texture();
         let tex = Arc::get_mut(&mut t).unwrap();
@@ -4027,17 +4222,177 @@ mod tests {
         tex.watched = (tex.memory, layout.size as usize);
         tex.spans = subresource_spans(&layout, 1, 1);
         tex.layout = Some(layout);
+        t
+    }
+
+    #[test]
+    fn equally_shaped_blank_views_take_turns_and_skip_gpu_writes() {
+        let todo = [atlas_candidate_for_test(), atlas_candidate_for_test()];
+        let shape = (256, 32, 10);
+        for frame in 0..4 {
+            for t in &todo {
+                t.tried.store(true, Ordering::Relaxed);
+                t.checked.store(frame, Ordering::Relaxed);
+                t.live_slots.store(1, Ordering::Relaxed);
+                t.state.lock().unwrap().hashes = vec![1];
+            }
+            let got = choose_blank(frame, &todo, shape).unwrap();
+            assert!(Arc::ptr_eq(got, &todo[frame as usize % 2]));
+        }
+        todo[1].gpu_written.store(true, Ordering::Release);
+        assert!(Arc::ptr_eq(choose_blank(3, &todo, shape).unwrap(), &todo[0]));
+        assert!(choose_blank(4, &todo, shape).is_none());
+    }
+
+    #[test]
+    fn priority_scan_skips_the_ordinary_window_and_wraps() {
+        let t = atlas_candidate_for_test();
         let mut viewed: Vec<_> = (0..70).map(|_| ViewedEntry::new(bare_texture())).collect();
         viewed[65] = ViewedEntry::new(t.clone());
         viewed[68] = ViewedEntry::new(t);
         let indices: Vec<_> = (0..70).collect();
-        let pick = |start, cursor| priority_check(&viewed, &indices, start, cursor, (256, 32, 10)).map(|p| p.0);
+        let pick = |start, cursor| priority_check(&viewed, &indices, start, cursor, (256, 32, 10), indices.len()).map(|p| p.0);
         assert_eq!(pick(0, 0), Some(65));
+        assert!(priority_check(&viewed, &indices, 0, 0, (256, 32, 10), 65).is_none());
+        assert_eq!(priority_check(&viewed, &indices, 0, 0, (256, 32, 10), 66).unwrap().0, 65);
         assert_eq!(pick(0, 66), Some(68));
         assert_eq!(pick(0, 69), Some(65));
         assert_eq!(pick(10, 0), None);
         assert_eq!(pick(3, 0), Some(68));
-        assert!(priority_check(&viewed, &indices, 0, 0, (256, 32, 1)).is_none());
+        assert!(priority_check(&viewed, &indices, 0, 0, (256, 32, 1), indices.len()).is_none());
+    }
+
+    #[test]
+    fn first_scene_checks_have_a_single_bounded_window() {
+        let first = AtomicU64::new(u64::MAX);
+        assert!(!first_scene_window(&first, 9_900, 1_999));
+        assert_eq!(first.load(Ordering::Relaxed), u64::MAX);
+        assert!(first_scene_window(&first, 10_000, 2_000));
+        assert!(!first_scene_window(&first, 9_999, 3_000));
+        for frame in 10_001..10_064 {
+            assert!(first_scene_window(&first, frame, 0));
+        }
+        assert!(!first_scene_window(&first, 10_064, 3_000));
+        assert!(!first_scene_window(&first, 14_000, 9_000));
+        assert_eq!(first.load(Ordering::Relaxed), 10_000);
+    }
+
+    #[test]
+    fn submission_probe_accepts_only_a_live_blank_already_checked_this_frame() {
+        let t = bare_texture();
+        t.live_slots.store(1, Ordering::Relaxed);
+        t.checked.store(5, Ordering::Relaxed);
+        t.tried.store(true, Ordering::Relaxed);
+        assert!(!blank_candidate(&t, 5));
+        t.state.lock().unwrap().hashes = vec![1];
+        assert!(blank_candidate(&t, 5));
+        assert!(!blank_candidate(&t, 6));
+        {
+            let _lock = t.state.lock().unwrap();
+            assert!(!blank_candidate(&t, 5));
+        }
+        t.state.lock().unwrap().hashes[0] = 7;
+        assert!(!blank_candidate(&t, 5));
+        t.state.lock().unwrap().hashes[0] = 1;
+        t.tracked_state.store(1, Ordering::Relaxed);
+        assert!(!blank_candidate(&t, 5));
+        t.tracked_state.store(2, Ordering::Relaxed);
+        t.live_slots.store(0, Ordering::Relaxed);
+        assert!(!blank_candidate(&t, 5));
+        t.live_slots.store(1, Ordering::Relaxed);
+        t.uploading.store(true, Ordering::Relaxed);
+        assert!(!blank_candidate(&t, 5));
+        t.uploading.store(false, Ordering::Relaxed);
+        t.gpu_written.store(true, Ordering::Relaxed);
+        assert!(!blank_candidate(&t, 5));
+    }
+
+    #[test]
+    fn a_blank_probe_is_retriable_until_queued_and_cannot_overtake() {
+        let frame = u64::MAX - 10;
+        let bytes = vec![1u8; 32];
+        let mut t = bare_texture();
+        Arc::get_mut(&mut t).unwrap().watched = (bytes.as_ptr() as usize, bytes.len());
+        t.live_slots.store(1, Ordering::Relaxed);
+        t.checked.store(frame, Ordering::Relaxed);
+        t.tried.store(true, Ordering::Relaxed);
+        t.state.lock().unwrap().hashes = vec![1];
+        let first = hold_first_scene();
+        arm_blank(frame, &t);
+        assert!(written_blank(frame - 1, &first).is_none());
+        assert!(written_blank(frame, &first).is_some());
+        // No staging data was enqueued by the first attempt.
+        drop(first);
+        assert!(blank_pending(frame));
+        let ordered = hold_first_scene();
+        assert!(written_blank(frame, &ordered).is_some());
+        assert!(blank_pending(frame));
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let other = scope.spawn(move || {
+                assert!(blank_pending(frame));
+                tx.send(()).unwrap();
+                let _guard = hold_first_scene();
+                assert!(!blank_pending(frame));
+            });
+            rx.recv().unwrap();
+            blank_queued(frame - 1);
+            assert!(blank_pending(frame));
+            blank_queued(frame);
+            drop(ordered);
+            other.join().unwrap();
+        });
+        let ordered = hold_first_scene();
+        arm_blank(frame, &t);
+        assert!(!blank_pending(frame));
+        let next = frame + 1;
+        t.checked.store(next, Ordering::Relaxed);
+        for _ in 0..12 {
+            arm_blank(next, &t);
+            assert!(written_blank(next, &ordered).is_some());
+        }
+        assert!(!blank_pending(next));
+        arm_blank(next, &t);
+        assert!(written_blank(next, &ordered).is_none());
+        arm_blank(next + 1, &t);
+        drop(t);
+        assert!(written_blank(next + 1, &ordered).is_none());
+        assert!(!blank_pending(next + 1));
+        *BLANK_ATLAS.lock().unwrap() = None;
+        drop(bytes);
+    }
+
+    #[test]
+    fn a_failed_first_upload_invalidates_only_the_matching_cpu_copy() {
+        let t = bare_texture();
+        t.live_slots.store(1, Ordering::Relaxed);
+        t.checked.store(42, Ordering::Relaxed);
+        t.state.lock().unwrap().hashes = vec![124];
+        let retry = FirstWrite { texture: Arc::downgrade(&t), hash: 123 };
+        assert!(retry.invalidate().is_none());
+        t.state.lock().unwrap().hashes = vec![123];
+        t.gpu_written.store(true, Ordering::Release);
+        assert!(retry.invalidate().is_none());
+        t.gpu_written.store(false, Ordering::Release);
+        assert_eq!(t.checked.load(Ordering::Relaxed), 42);
+        assert!(retry.invalidate().is_some());
+        assert_eq!(t.checked.load(Ordering::Relaxed), u64::MAX);
+        assert!(t.needs_mip_upload.load(Ordering::Acquire));
+        assert_eq!(t.state.lock().unwrap().hashes, vec![0]);
+        assert!(retry.invalidate().is_none());
+    }
+
+    #[test]
+    fn a_failed_or_outside_prefix_read_cannot_trigger_the_blank_upload() {
+        let mut a = vec![0u8; 65537];
+        let at = a.as_ptr() as usize;
+        assert!(!prefix_written(at, a.len()));
+        a[65536] = 1;
+        assert!(!prefix_written(at, a.len()));
+        a[65535] = 1;
+        assert!(prefix_written(at, a.len()));
+        assert!(!prefix_written(0, a.len()));
+        assert!(!prefix_written(at, 0));
     }
 
     #[test]
