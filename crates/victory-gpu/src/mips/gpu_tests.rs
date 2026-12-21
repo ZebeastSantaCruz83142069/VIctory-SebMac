@@ -579,14 +579,17 @@ fn a_view_written_again_after_the_exchange_waits_for_the_work_before() {
     none_left(name);
 }
 
-/// A retry issued while growth is pending can still supply every missing
-/// level if the earlier read fails. Read back the actual Metal subresources.
+/// A retry issued while growth is pending can supply every missing level
+/// in either completion order. Read back the actual Metal subresources.
 #[test]
 fn queued_growth_retry_restores_fine_levels_after_failed_read() {
     let name = "queued_growth_retry_restores_fine_levels_after_failed_read";
     let Some((m, _one)) = bridge(name) else { return };
     let mut random = Random(0xF041_0012);
-    for dxgi in [71, 98, 28] {
+    // Same target or one more level, with the readback after each ordering.
+    for (dxgi, first, retry_first) in [71, 98, 28].into_iter().flat_map(|f| {
+        [(f, 2, false), (f, 2, true), (f, 3, false), (f, 3, true)]
+    }) {
         let image = Image::new(dxgi, (256, 256), 1, 9, 0, random.next());
         let handle = hand_out(&image.range(Kind::InPlace, 5, None));
         let base = image.reads(handle, 5, 9);
@@ -595,21 +598,28 @@ fn queued_growth_retry_restores_fine_levels_after_failed_read() {
         submit(m, |_| {});
         check(m, handle, &image, 5, "initial coarse levels");
 
-        let grow = || {
-            set_levels(handle, 2);
-            let reads = image.reads(handle, 2, 5);
+        let grow = |level| {
+            set_levels(handle, level);
+            let reads = image.reads(handle, level, 5);
             issued(handle);
             reads
         };
-        let failed = grow();
-        let retry = grow();
-        for (to, _, len) in failed {
-            landed(destination(to, len), false);
-        }
+        let failed = grow(first);
+        let retry = grow(2);
+        let mut finish = |is_retry| {
+            if is_retry {
+                image.land(&retry, &mut random);
+            } else {
+                for &(to, _, len) in &failed {
+                    landed(destination(to, len), false);
+                }
+            }
+        };
+        finish(retry_first);
         assert!(reads_pending(handle));
         submit(m, |_| {});
-        check(m, handle, &image, 5, "unchanged while retry pending");
-        image.land(&retry, &mut random);
+        check(m, handle, &image, 5, "unchanged while one read is pending");
+        finish(!retry_first);
         assert!(!reads_pending(handle));
         submit(m, |_| {});
         check(m, handle, &image, 2, name);
