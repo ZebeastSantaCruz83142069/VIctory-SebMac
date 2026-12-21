@@ -56,6 +56,18 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
             raise AssertionError(f"staged without {rel}")
         assert not runtime.exists()
         parked.rename(missing)
+    # An existing, readable dependency must still resolve inside the Wine tree.
+    driver = src / "target/wine-cx/lib/wine/x86_64-unix/winemac.so"
+    outside = driver.rename(home / "external-driver")
+    driver.symlink_to(outside)
+    try:
+        pack["stage"](src, runtime)
+    except ValueError as error:
+        assert "Wine dependency outside the packaged tree" in str(error), error
+    else:
+        raise AssertionError("staged a Wine dependency outside the package")
+    assert not runtime.exists()
+    outside.replace(driver)
     pack["stage"](src, runtime)
     try:
         pack["stage"](src, runtime)
@@ -81,8 +93,11 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
     server.chmod(0o644)
     reject(launch, env, "non-executable R7 dependency")
     server.chmod(0o755)
+    for key in ("SEBMAC_RUNTIME", "VICTORY_GAME_DIR", "VICTORY_BCPACK_TABLES"):
+        reject(launch, {**env, key: "relative/path"}, f"{key} must be an absolute macOS path")
     reject(launch, env, "Missing local BCPack tables")
     support.mkdir(parents=True, exist_ok=True)
+    reject(launch, dict(env, VICTORY_BCPACK_TABLES=str(support)), "Missing local BCPack tables")
     tables = support / "bcpack-tables.bin"
     tables.write_text("synthetic tables\n")
     game = home / "Games/VIctory/game-view/game_scarlett_master.exe"
@@ -90,9 +105,17 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
     game.mkdir(parents=True)
     reject(launch, env, "game executable is missing")
     game.rmdir()
+    game.symlink_to(home / "missing-game")
+    reject(launch, env, "game executable is missing or empty")
+    game.unlink()
+    game.touch()
+    reject(launch, env, "game executable is missing or empty")
     game.write_text("synthetic executable\n")
     reject(launch, env, "Incompatible BCPack tables")
+    tables.write_bytes(bytes(77_982))  # Correct length, wrong digest.
+    reject(launch, env, "Incompatible BCPack tables")
     assert not play.parent.exists() and not lock.parent.exists()
+    assert not (home / "WINE_STARTED").exists() and not (home / "PLAYED").exists()
 
     # Only the disposable launcher accepts our tables. Stub host process
     # inspection and disk prompts so these checks never depend on live Wine.
@@ -119,6 +142,13 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
     (devices / "z:").symlink_to("/")
     original = seed / saves / "slot"
     original.write_text("seed")
+    marker_name = ".victory-r7-100-seeded"
+    seed_marker = seed / marker_name
+    seed_marker.write_text("1.0.0-R7\n")
+    reject(simulate, env, "Unexpected seed marker")
+    assert original.read_text() == "seed" and not play.exists() and not lock.exists()
+    assert not (home / "PLAYED").exists()
+    seed_marker.unlink()
     slot = play / saves / "slot"
     for expected in ("seed", "updated"):
         subprocess.run(simulate, env=env, check=True, timeout=15)
@@ -131,10 +161,16 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
             assert original.read_text() == "seed"
             seed.rename(home / "retired")
     original = home / "retired" / saves / "slot"
-    marker = (play / ".victory-r7-100-seeded").rename(home / "marker")
+    play_marker = play / marker_name
+    marker = play_marker.rename(home / "marker")
     reject(simulate, env, "Unrecognized R7 play prefix")
-    assert slot.read_text() == "updated"
-    marker.rename(play / ".victory-r7-100-seeded")
+    play_marker.write_text("1.0.0-R6\n")
+    reject(simulate, env, "Unrecognized R7 play prefix")
+    play_marker.unlink()
+    play_marker.symlink_to(marker)  # Valid contents through a redirected marker.
+    reject(simulate, env, "Unrecognized R7 play prefix")
+    assert slot.read_text() == "updated" and not lock.exists()
+    marker.replace(play_marker)
     (play / "dosdevices/c:").unlink()
     (play / "dosdevices/c:").symlink_to(home / "retired/drive_c")
     reject(simulate, env, "C drive")
