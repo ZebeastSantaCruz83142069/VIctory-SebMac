@@ -570,7 +570,7 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     if let Some(r) = &mut report {
         r.synced();
     }
-    upload_viewed();
+    upload_viewed(queue);
     if let Some(r) = &mut report {
         r.uploaded();
     }
@@ -624,7 +624,7 @@ pub(crate) fn hold_late_alone() -> std::sync::MutexGuard<'static, ()> {
 /// On later submissions in the same frame, also uploads any newly bound
 /// untried CPU-fed textures so mid-frame `sync_heaps` does not leave them
 /// blank for a frame.
-fn upload_viewed() {
+fn upload_viewed(queue: This) {
     let frame = crate::frame::current();
     // mac (`VICTORY_METAL_BG_REFRESH=1`): the look begun at the last present
     // (`texture::background`), waited for if it still runs. Its uploads go
@@ -634,6 +634,7 @@ fn upload_viewed() {
     // part of `upload_ms`, as the look it stands for was.
     let started = std::time::Instant::now();
     use super::texture::background::{self, Taken};
+    let first_scene = super::texture::order_first_scene(frame);
     let background = background::take();
     // mac (`VICTORY_METAL_BG_NO_WAIT=1`): a look left running stands for the
     // frame's whole look all the same; a later submission takes it.
@@ -664,8 +665,9 @@ fn upload_viewed() {
     if crate::mips::on() {
         super::mipcard::tick();
     }
+    let probe = first_scene.is_some() && super::texture::blank_pending(frame) && crate::queue::kind(queue as usize) == 0;
     let late = (crate::descriptor::metal::late_pending() || super::mipcard::pending()).then(hold_late);
-    if !full && late.is_none() && !super::texture::has_untried() {
+    if !full && !probe && late.is_none() && !super::texture::has_untried() {
         return;
     }
     if super::metal().is_none() {
@@ -673,7 +675,7 @@ fn upload_viewed() {
     }
     let started = std::time::Instant::now();
     let mut uploads = super::Stream::default();
-    let staging = if full {
+    let mut staging = if full {
         super::texture::refresh_viewed(frame, &mut uploads)
     } else {
         let staging = super::texture::refresh_untried(frame, &mut uploads);
@@ -681,6 +683,15 @@ fn upload_viewed() {
         super::upload_stats::longest(super::upload_stats::C::WorstUntriedNs, started.elapsed().as_nanos() as u64);
         staging
     };
+    let mut refreshed = false;
+    if probe && let Some(ordered) = first_scene.as_ref()
+        && let Some(t) = super::texture::written_blank(frame, ordered)
+        && let Some(mut data) = t.refresh_now(frame, &mut uploads)
+    {
+        data.remember_first_write(&t);
+        staging.push(data);
+        refreshed = true;
+    }
     UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     // mac (`VICTORY_METAL_BG_NO_WAIT=1`): a look left running that has ended
     // meanwhile took its pages before this thread's later look took any of
@@ -692,7 +703,6 @@ fn upload_viewed() {
     {
         enqueue_submit(SubmitJob::Uploads { seq: 0, stream, staging });
     }
-    let mut staging = staging;
     let taken = late.as_ref().map(|_| {
         let (handles, drained) = super::mipcard::drain(&mut uploads);
         staging.extend(handles);
@@ -702,6 +712,9 @@ fn upload_viewed() {
     });
     if !uploads.is_empty() {
         enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+        if refreshed {
+            super::texture::blank_queued(frame);
+        }
     }
     if let Some((drained, taken)) = taken {
         super::mipcard::drained(drained);
@@ -883,6 +896,9 @@ fn workers() {
                                 Some(serial)
                             }
                             Err(bad) => {
+                                for upload in &owed.staging {
+                                    upload.submission_failed();
+                                }
                                 if STREAM_ERRORS.fetch_add(1, Ordering::Relaxed) == 0 {
                                     tracing::error!(word = bad, "metal: a recorded stream did not decode");
                                 }
@@ -908,6 +924,11 @@ fn workers() {
                     }
                     SubmitJob::Uploads { seq, mut stream, staging } => {
                         let res = m.submit(&mut stream);
+                        if res.is_err() {
+                            for upload in &staging {
+                                upload.submission_failed();
+                            }
+                        }
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             match res {
