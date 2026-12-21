@@ -991,7 +991,17 @@ pub fn landed(into: Destination, ok: bool) {
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
-            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
+            // The previous growth may still fail. A retry or a further
+            // growth can land first and already contain the missing levels.
+            // Detile only pieces wholly present in this read, into this
+            // change's private texture. Keep c.new unchanged until complete
+            // knows which source it will copy. Speculative level zero must
+            // never become a CPU image or overwrite a shared store entry.
+            let mut new = c.new;
+            if !cpu && !c.found && r.shown_whole && let Some((first, ..)) = &r.shown {
+                new.1 = new.1.max(*first);
+            }
+            return Some((b, Work::Change { id, shape, hosted, new, cpu, image, origin }));
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
@@ -1395,11 +1405,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         && !old.unmade()
     {
         if let Some(next) = r.changes.front_mut() {
-            // A retry opened behind this growth may have an empty new
-            // range. Let its remaining reads detile the gap against the
-            // retained chain. Pieces already missed still fail the coverage
-            // check above. A store hit or an issued drop needs no reads.
-            if !next.found && (!next.issued || next.open != 0) && next.new.1 < *first {
+            // Count pieces the retry already detiled as well as any reads
+            // still to land. A store hit or an issued drop needs no reads.
+            if !next.found && (!next.issued || next.open != 0 || !next.done.is_empty()) && next.new.1 < *first {
                 next.new.1 = *first;
             }
         } else {
@@ -2367,6 +2375,17 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn queued_retry_detiles_the_gap_after_a_failed_growth() {
+        check_queued_retry(false);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn queued_retry_keeps_fine_levels_that_landed_before_the_growth_failed() {
+        check_queued_retry(true);
+    }
+
+    #[cfg(not(windows))]
+    fn check_queued_retry(retry_first: bool) {
         let _alone = alone();
         let layout = mipcard::placed_layout(&desc()).unwrap();
         let handle = hand_out(&range(Kind::InPlace, 1, layout.size));
@@ -2383,18 +2402,165 @@ mod tests {
             issued(handle);
             destination(at, (b - a) as usize)
         };
-        let failed = request();
-        let retry = request();
-        landed(failed, false);
+        let failed = (request(), false);
+        let retry = (request(), true);
+        let [(first, first_ok), (last, last_ok)] = if retry_first { [retry, failed] } else { [failed, retry] };
+        landed(first, first_ok);
         assert!(reads_pending(handle));
         assert!(take().is_empty());
-        landed(retry, true);
+        landed(last, last_ok);
         assert!(!reads_pending(handle));
         assert!(matches!(take().as_slice(),
             [Op::Copy { from, into, pieces }, Op::Shows { hosted, .. }]
                 if Arc::ptr_eq(from, old) && Arc::ptr_eq(into, hosted) && hosted.holds(0, 0)
                     && *pieces == (1..layout.desc.mips).map(|level| (level, 0)).collect::<Vec<_>>()));
         release(handle);
+    }
+
+    #[cfg(not(windows))]
+    fn coarse_retry_handle() -> (u64, victory_formats::texture::Layout, Arc<Hosted>) {
+        let layout = mipcard::placed_layout(&desc()).unwrap();
+        let handle = hand_out(&range(Kind::InPlace, 2, layout.size));
+        let at = read_into(handle, 0, layout.size) as usize;
+        issued(handle);
+        landed(destination(at, layout.size as usize), true);
+        let initial = take();
+        let [Op::Shows { hosted, .. }] = initial.as_slice() else { panic!("expected initial residency") };
+        (handle, layout, hosted.clone())
+    }
+
+    #[cfg(not(windows))]
+    fn queue_growth<const N: usize>(
+        handle: u64, layout: &victory_formats::texture::Layout, first: u32, levels: [u32; N],
+    ) -> ([Destination; N], Arc<Hosted>) {
+        set_levels(handle, first);
+        let reads = levels.map(|level| {
+            let (a, b) = place(layout, level, 0);
+            destination(read_into(handle, a, b - a) as usize, (b - a) as usize)
+        });
+        issued(handle);
+        let texture = with_mips(|m| record(m, handle).unwrap().changes.back().unwrap().hosted.clone().unwrap());
+        (reads, texture)
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn queued_retry_does_not_replace_a_successful_growth() {
+        let _alone = alone();
+        for retry_first in [true, false] {
+            let (handle, layout, old) = coarse_retry_handle();
+            let ([original], winner) = queue_growth(handle, &layout, 1, [1]);
+            let ([retry], _) = queue_growth(handle, &layout, 1, [1]);
+            let order = if retry_first { [retry, original] } else { [original, retry] };
+            for read in order {
+                landed(read, true);
+            }
+            assert!(!reads_pending(handle));
+            assert!(matches!(take().as_slice(),
+                [Op::Copy { from, into, .. }, Op::Shows { hosted, .. }]
+                    if Arc::ptr_eq(from, &old) && Arc::ptr_eq(into, &winner) && Arc::ptr_eq(hosted, &winner)));
+            release(handle);
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn queued_drop_copies_from_the_successful_early_retry() {
+        let _alone = alone();
+        let (handle, layout, old) = coarse_retry_handle();
+        let ([original], _) = queue_growth(handle, &layout, 0, [0]);
+        let ([fine, middle], retry) = queue_growth(handle, &layout, 0, [0, 1]);
+        set_levels(handle, 1);
+        issued(handle);
+        landed(middle, true);
+        landed(fine, true);
+        assert!(take().is_empty());
+        landed(original, false);
+        assert!(!reads_pending(handle));
+        assert!(matches!(take().as_slice(),
+            [Op::Copy { from, into, .. }, Op::Shows { hosted, .. },
+             Op::Copy { from: source, into: dropped, pieces }, Op::Shows { hosted: last, .. }]
+                if Arc::ptr_eq(from, &old) && Arc::ptr_eq(into, &retry) && Arc::ptr_eq(hosted, &retry)
+                    && Arc::ptr_eq(source, &retry) && Arc::ptr_eq(dropped, last) && !last.holds(0, 0)
+                    && *pieces == (1..layout.desc.mips).map(|l| (l, 0)).collect::<Vec<_>>()));
+        release(handle);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_further_growth_can_supply_the_gap_left_by_a_failed_one() {
+        let _alone = alone();
+        let (handle, layout, old) = coarse_retry_handle();
+        let ([first], _) = queue_growth(handle, &layout, 1, [1]);
+        let ([fine, middle], winner) = queue_growth(handle, &layout, 0, [0, 1]);
+        landed(fine, true);
+        landed(middle, true);
+        assert!(take().is_empty());
+        landed(first, false);
+        assert!(!reads_pending(handle));
+        assert!(matches!(take().as_slice(),
+            [Op::Copy { from, into, pieces }, Op::Shows { hosted, .. }]
+                if Arc::ptr_eq(from, &old) && Arc::ptr_eq(into, &winner) && Arc::ptr_eq(hosted, &winner)
+                    && *pieces == (2..layout.desc.mips).map(|l| (l, 0)).collect::<Vec<_>>()));
+        release(handle);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn an_early_duplicate_cannot_publish_the_cpu_copy_of_level_zero() {
+        let _alone = alone();
+        let layout = mipcard::placed_layout(&desc()).unwrap();
+        let mut range = range(Kind::InPlace, 1, layout.size);
+        range.cpu_read = true;
+        let handle = hand_out(&range);
+        let at = read_into(handle, 0, layout.size) as usize;
+        issued(handle);
+        landed(destination(at, layout.size as usize), true);
+        let _ = take();
+        assert!(cpu_image(handle).is_none());
+        let ([original], _) = queue_growth(handle, &layout, 0, [0]);
+        let ([early], _) = queue_growth(handle, &layout, 0, [0]);
+        landed(early, true);
+        assert!(cpu_image(handle).is_none());
+        landed(original, true);
+        assert!(cpu_image(handle).is_some());
+        assert!(!reads_pending(handle));
+        let _ = take();
+        release(handle);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn interleaved_growths_cannot_combine_partial_retries() {
+        let _alone = alone();
+        for complete in [false, true] {
+            let (handle, layout, old) = coarse_retry_handle();
+            let ([first], _) = queue_growth(handle, &layout, 1, [1]);
+            let ([second], _) = queue_growth(handle, &layout, 0, [0]);
+            let ([middle, fine], retry) = queue_growth(handle, &layout, 0, [1, 0]);
+            // Two textures cover the gap between them. Neither is complete.
+            landed(middle, true);
+            landed(second, true);
+            landed(first, false);
+            assert!(reads_pending(handle));
+            assert!(take().is_empty());
+            landed(fine, complete);
+            assert!(!reads_pending(handle));
+            let ops = take();
+            if complete {
+                assert!(matches!(ops.as_slice(),
+                    [Op::Copy { from, into, pieces }, Op::Shows { hosted, .. }]
+                        if Arc::ptr_eq(from, &old) && Arc::ptr_eq(into, &retry) && Arc::ptr_eq(hosted, &retry)
+                            && *pieces == (2..layout.desc.mips).map(|l| (l, 0)).collect::<Vec<_>>()));
+            } else {
+                assert!(ops.is_empty());
+                with_mips(|m| {
+                    let r = record(m, handle).unwrap();
+                    assert!(r.shown_whole && r.target == 2 && Arc::ptr_eq(&r.shown.as_ref().unwrap().2, &old));
+                });
+            }
+            release(handle);
+        }
     }
 
     #[cfg(not(windows))]
