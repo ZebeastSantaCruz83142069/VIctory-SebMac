@@ -68,6 +68,14 @@ pub(crate) unsafe fn write_entry(dst: *mut Entry, entry: Entry) {
 /// clean unwritten null slots (`0`) can be skipped without locking.
 const FORGOTTEN_KEY: u64 = u64::MAX;
 
+/// A clear can leave the old index and generation behind. Collapse it to the
+/// unwritten key so the scan and the fresh read under the stripe lock both
+/// need just one comparison with the mirrored key.
+#[inline]
+fn slot_key(tag: u32, index: u32, generation: u32) -> u64 {
+    if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(index) } else { 0 }
+}
+
 /// Stripes of per-slot locks on [`MetalHeap`]: concurrent `mirror` calls
 /// cannot tear `entries[index]` against `keys[index]`.
 const SLOT_LOCKS: usize = 256;
@@ -981,9 +989,7 @@ impl MetalHeap {
         }
         // SAFETY: the caller passes a mapped descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        let key = u64::from(generation) << 32 | u64::from(i);
-        let cur = self.keys[index as usize].load(Ordering::Acquire);
-        !((tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0))
+        slot_key(tag, i, generation) != self.keys[index as usize].load(Ordering::Acquire)
     }
 
     /// Mirrors a batch of changed `(index, handle)` slots, sorting by slot index
@@ -1066,9 +1072,8 @@ impl MetalHeap {
         for &(_, handle) in slots {
             // SAFETY: the caller passes mapped descriptor slots in title memory.
             let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-            let key = u64::from(generation) << 32 | u64::from(i);
             // Cleared, or a record no longer current: the slot is made unwritten.
-            let view = if tag != VIEW_TAG || key == 0 { None } else { view_at(i, generation) };
+            let view = if slot_key(tag, i, generation) == 0 { None } else { view_at(i, generation) };
             let Some(view) = view else {
                 out.push((None, None));
                 continue;
@@ -1225,12 +1230,12 @@ impl MetalHeap {
                 let handle = start + u64::from(idx) * step;
                 // SAFETY: caller verified the region containing `handle` is mapped.
                 let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-                let key = u64::from(generation) << 32 | u64::from(i);
+                let key = slot_key(tag, i, generation);
                 let cur = self.keys[idx as usize].load(Ordering::Acquire);
-                if (tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
+                if cur == key {
                     continue;
                 }
-                let clears = tag != VIEW_TAG || key == 0;
+                let clears = key == 0;
                 cleared += u64::from(clears);
                 if report && !clears {
                     seen += u64::from(stats::seen_before(key));
@@ -1283,11 +1288,11 @@ impl MetalHeap {
                 let mut stripe = self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
                 // SAFETY: the caller verified the page containing `handle` is mapped.
                 let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-                let key = u64::from(generation) << 32 | u64::from(i);
+                let key = slot_key(tag, i, generation);
                 let cur = self.keys[idx as usize].load(Ordering::Acquire);
-                let noted = if (tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
+                let noted = if cur == key {
                     None
-                } else if tag != VIEW_TAG || key == 0 {
+                } else if key == 0 {
                     drop_item = self.clear_in_stripe(&mut stripe, idx);
                     kinds[usize::from(kind::EMPTY)] += 1;
                     None
@@ -1359,12 +1364,12 @@ impl MetalHeap {
                     // Re-read under the stripe lock so a slower thread cannot overwrite a newer record.
                     // SAFETY: the caller verified the page containing `handle` is mapped.
                     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-                    let key = u64::from(generation) << 32 | u64::from(i);
+                    let key = slot_key(tag, i, generation);
                     let cur = self.keys[idx as usize].load(Ordering::Acquire);
-                    if (tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
+                    if cur == key {
                         continue;
                     }
-                    if tag != VIEW_TAG || key == 0 {
+                    if key == 0 {
                         if let Some(d) = self.clear_in_stripe(&mut stripe, idx) {
                             drops.push(d);
                         }
@@ -1756,7 +1761,11 @@ impl MetalHeap {
                 }
                 None => false,
             };
-        MIP_KEPT.fetch_add(u64::from(keep), Ordering::Relaxed);
+        // Even adding zero makes all heap workers write the same counter
+        // for every buffer slot, including hits in the made cache.
+        if keep {
+            MIP_KEPT.fetch_add(1, Ordering::Relaxed);
+        }
         let mip_ident = if keep || !meta.mip_null { meta.mip_ident } else { 0 };
         let late = meta.mip;
         // mac: by what it was made, for the heap sync split's line (log only).
@@ -1885,10 +1894,10 @@ impl MetalHeap {
         }
         // SAFETY: the caller passes a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        let key = u64::from(generation) << 32 | u64::from(i);
+        let key = slot_key(tag, i, generation);
         let slot = &self.keys[index as usize];
         let cur = slot.load(Ordering::Acquire);
-        if (tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
+        if cur == key {
             return;
         }
         let drop_item = {
@@ -1897,11 +1906,11 @@ impl MetalHeap {
             // Re-read under the stripe lock so a slower thread cannot overwrite a newer record.
             // SAFETY: the caller passes a descriptor slot in title memory.
             let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-            let key = u64::from(generation) << 32 | u64::from(i);
+            let key = slot_key(tag, i, generation);
             let cur = slot.load(Ordering::Acquire);
-            let (drop_item, noted) = if (tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
+            let (drop_item, noted) = if cur == key {
                 (None, None)
-            } else if tag != VIEW_TAG || key == 0 {
+            } else if key == 0 {
                 (self.clear_in_stripe(&mut stripe, index), None)
             } else {
                 let view = view_at(i, generation);
@@ -2493,7 +2502,9 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 let (shown, ident, stood) = crate::metal::mipcard::shown_and_ident(address, mip_keep_on(), srv);
                 meta.mip = true;
                 meta.mip_ident = ident;
-                MIP_STOOD_IN.fetch_add(u64::from(stood), Ordering::Relaxed);
+                if stood {
+                    MIP_STOOD_IN.fetch_add(1, Ordering::Relaxed);
+                }
                 let made = shown.and_then(|t| texture_entry_of(t, std::ptr::null(), words, *unordered, meta));
                 match made {
                     Some(e) => {
@@ -3609,6 +3620,25 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 mod tests {
     use super::*;
 
+    #[test]
+    fn slot_keys_preserve_view_and_clear_comparisons() {
+        for tag in [VIEW_TAG, 0, VIEW_TAG ^ 1] {
+            for i in [0, 1, u32::MAX] {
+                // Table generations, inline records of all three kinds and a zero payload.
+                for generation in [0, 1, 2, 1 << 30, 2 << 30, 3 << 30, u32::MAX] {
+                    let raw = u64::from(generation) << 32 | u64::from(i);
+                    let key = slot_key(tag, i, generation);
+                    let clear = tag != VIEW_TAG || raw == 0;
+                    assert_eq!(key == 0, clear);
+                    for cur in [0, raw, raw ^ 1, raw ^ (1 << 32), FORGOTTEN_KEY] {
+                        let unchanged = (tag == VIEW_TAG && raw != 0 && cur == raw) || (clear && cur == 0);
+                        assert_eq!(cur == key, unchanged, "tag {tag:x}, record {raw:x}, slot {cur:x}");
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(victory_dxc_metal)]
     const TYPED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-typed.dxil"));
 
@@ -4585,6 +4615,27 @@ mod tests {
         assert_eq!(heap.keys[1].load(Ordering::Acquire), key);
         assert_eq!(heap.slot_wraps[1].load(Ordering::Relaxed), kept.wrap_id);
         assert_eq!(heap.slot_nulls[1].load(Ordering::Relaxed), heap.slot_nulls[0].load(Ordering::Relaxed));
+
+        // The scan saw the cached record. Before the stripe lock the title
+        // replaces it with a different view, then on another pass clears
+        // only its tag. Neither writer may replay the scan's old hit.
+        let at = records + 3 * 16;
+        record(3);
+        assert!(heap.needs_mirror(3, at));
+        let [j, g] = super::super::inline::words(&View::Constant(data + 0x100, 512), false).unwrap();
+        // SAFETY: slot 3 of the allocation above.
+        unsafe { (at as *mut [u32; 3]).write([VIEW_TAG, j, g]) };
+        heap.sync_changed(&[(3, at)], None);
+        assert_eq!(entry_at(3).metadata, 512);
+        record(3);
+        record(4);
+        assert!(heap.needs_mirror(3, at));
+        // SAFETY: the tag of slot 3, leaving the cached record's other words intact.
+        unsafe { (at as *mut u32).write(0) };
+        heap.sync_changed(&[(3, at), (4, at + 16)], None);
+        assert_eq!(heap.keys[3].load(Ordering::Acquire), 0);
+        assert_eq!(heap.slot_wraps[3].load(Ordering::Relaxed), 0);
+        assert_eq!(entry_at(4), marked);
 
         // The wrap is released: its slots are null, and the marked entry is never written again.
         crate::metal::memory::unwrap(data as usize, 0);
