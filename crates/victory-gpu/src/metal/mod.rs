@@ -9,9 +9,10 @@
 
 pub(crate) mod bridge;
 pub(crate) mod buffer_sources;
+pub(crate) mod cpu_pictures;
 pub(crate) mod discards;
 pub(crate) mod format;
-mod frame_hist;
+pub(crate) mod frame_hist;
 pub(crate) mod memory;
 pub(crate) mod mip_keep;
 pub(crate) mod mipcard;
@@ -24,6 +25,7 @@ pub(crate) mod evict_watch;
 pub(crate) mod queue_stats;
 pub(crate) mod rt_usage;
 pub(crate) mod send_report;
+pub(crate) mod small_looks;
 pub(crate) mod stream;
 pub(crate) mod streaming;
 pub(crate) mod texture;
@@ -33,6 +35,10 @@ pub(crate) mod upload_stats;
 mod tests;
 #[cfg(test)]
 pub(crate) mod pull_merge_tests;
+#[cfg(test)]
+mod touched_tests;
+#[cfg(test)]
+mod grid_tests;
 pub(crate) mod waits;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -583,6 +589,9 @@ impl Metal {
             // mac: `VICTORY_MASK_COUNT=1`'s line, which only the D3D12
             // path's frame line wrote (host.rs); nothing without it.
             crate::mask_count::log(frames);
+            // mac: `VICTORY_CULL_LOG=1`'s lines; nothing without it.
+            #[cfg(windows)]
+            crate::cull_log::log();
             crate::texback::log(frames);
             upload_stats::log(frames);
             upload_repeats::log(frames);
@@ -604,6 +613,12 @@ impl Metal {
             }
             if crate::delivery_log::on() {
                 tracing::info!("metal viewed textures with no write watch: {}", texture::untracked_line());
+            }
+            if cpu_pictures::on() {
+                tracing::info!("metal pictures the CPU draws (VICTORY_METAL_CPU_PICTURES), per frame: {}", cpu_pictures::line(frames));
+            }
+            if small_looks::a_frame() > 0 {
+                tracing::info!("metal small pictures (VICTORY_METAL_SMALL_LOOKS): {}", small_looks::line(frames));
             }
             if discards::on() {
                 tracing::info!("metal discards (DiscardResource): {}", discards::line(frames));

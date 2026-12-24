@@ -29,9 +29,12 @@ pub mod map_budget;
 pub mod map_evict;
 pub mod aim_vignette;
 pub mod masked;
+pub mod player;
 pub mod pool_watch;
+pub mod pop_watch;
 pub mod probe_guard;
 pub mod ps5_rumble;
+pub mod speed_detail;
 pub mod srl_slice;
 pub mod time_step;
 pub mod turn_limit;
@@ -72,8 +75,8 @@ mod windows;
 pub use crash::save_on_crash;
 #[cfg(windows)]
 pub use crash::{
-    locate, log_crash, log_crashes_to, nop_clwb_loops, note_title_output, report_crashes,
-    report_unhandled,
+    Fatal, locate, log_crash, log_crashes_to, nop_clwb_loops, note_title_output, on_fatal,
+    report_crashes, report_unhandled,
 };
 #[cfg(windows)]
 pub use patch::patch_code;

@@ -4,7 +4,7 @@
 //! types.
 //!
 //! Host pipelines are made on a pipeline's first draw, not at creation:
-//! Grand Theft Auto VI creates some 60,000 pipelines in its first 20
+//! the title creates some 60,000 pipelines in its first 20
 //! seconds and draws with a few dozen (decision 0007, step 3). Shader
 //! containers are shared by content hash and translated once, on first
 //! use (decision 0003).
@@ -216,6 +216,27 @@ impl Shader {
         })
     }
 
+    /// The pixel stage of ours a pipeline without one has in its variant for
+    /// draws under a sample mask (`victory_shader::emit::coverage_ps`): one
+    /// for all of them.
+    #[cfg(windows)]
+    fn coverage() -> Arc<Shader> {
+        static ONE: OnceLock<Arc<Shader>> = OnceLock::new();
+        ONE.get_or_init(|| {
+            let host = victory_shader::emit::coverage_ps();
+            let shader = Shader { hash: COVERAGE.to_owned(), ..Shader::new("pixel", b"") };
+            let _ = shader.translated.set(Some(Translated { host, used: Vec::new(), format: false }));
+            Arc::new(shader)
+        })
+        .clone()
+    }
+
+    /// Whether it is [`Shader::coverage`] and not one of the title's.
+    #[cfg(windows)]
+    fn is_coverage(&self) -> bool {
+        self.hash == COVERAGE
+    }
+
     #[cfg(all(test, windows))]
     pub(crate) fn for_test(stage: &'static str, translated: Translated) -> Arc<Shader> {
         let shader = Shader::new(stage, b"");
@@ -223,6 +244,10 @@ impl Shader {
         Arc::new(shader)
     }
 }
+
+/// [`Shader::coverage`]'s name in the log, in the place of a hash.
+#[cfg(windows)]
+const COVERAGE: &str = "quad coverage";
 
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
@@ -606,6 +631,16 @@ impl Shader {
     }
 }
 
+/// mac (`VICTORY_METAL_NARROW_OR=1`): `options` for a mesh shader translated
+/// together with `ps`, which sets bits in pictures there as in its own
+/// translation (`crate::shader_cache`, `options_of`).
+#[cfg(windows)]
+fn with_bits(options: victory_shader::emit::Options, ps: Option<&Shader>) -> victory_shader::emit::Options {
+    let narrow_or = crate::mac_switches::narrow_or()
+        && ps.is_some_and(|p| victory_shader::emit::sets_bits_in_pictures(&p.console_container()));
+    victory_shader::emit::Options { narrow_or, ..options }
+}
+
 /// Re-translates a mesh shader together with its paired pixel shader (if any)
 /// so arbitrary mesh outputs unread by the pixel shader are pruned under
 /// Metal's 32 KiB mesh output limit (`victory_shader::emit::METAL_MESH_OUTPUT_BYTES`).
@@ -627,7 +662,7 @@ pub(crate) fn translate_linked(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let options = key.options(crate::shader_cache::runtime_options());
+    let options = with_bits(key.options(crate::shader_cache::runtime_options()), ps);
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
         ps.map(|p| &p.full_hash),
@@ -790,10 +825,16 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 
 /// Return both variants together. Never pair a newly arrived pull shader
 /// with the bindings of a draw already recorded with the base shader.
+/// With `VICTORY_LOD_MASK_ALL=1` a variant not there is asked for.
 #[cfg(windows)]
 pub(crate) fn lod_pipeline<'a>(this: This) -> Option<&'a (metal::MetalPipeline, Option<metal::PullPipeline>)> {
     if this.is_null() { return None; }
-    pipeline(this).host.lod.get()
+    let host = &pipeline(this).host;
+    let lod = host.lod.get();
+    if lod.is_none() && crate::mask_count::all() {
+        make::want_lod(host);
+    }
+    lod
 }
 
 /// The Metal pipeline of a title pipeline (`VICTORY_GPU=metal`).
@@ -853,7 +894,7 @@ pub(crate) fn translate_merged(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let mut options = crate::shader_cache::runtime_options();
+    let mut options = with_bits(crate::shader_cache::runtime_options(), ps);
     options.merged_draws = true;
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
@@ -1019,6 +1060,71 @@ pub(crate) fn pull_invariant() -> bool {
             }
         });
         mask.is_none_or(|m| m & 16 != 0)
+    })
+}
+
+/// `VICTORY_METAL_CONSERVATIVE=1` (Mac, with `VICTORY_METAL_MESH_PULL=1`; off
+/// by default until measured): the pulled draws of a mesh pipeline whose
+/// rasterizer state is conservative cover every pixel their triangles touch,
+/// as the console's do and no Apple GPU can
+/// (`victory_shader::emit::touched_vertex`). 1: pipelines that draw to a depth
+/// target and a colour target, the scene's; 2: every such mesh pipeline. A
+/// line in the log says each pipeline that asks for it and how it is drawn,
+/// also those of vertex programs, which stay as they are.
+#[cfg(windows)]
+pub(crate) fn conservative() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = match std::env::var("VICTORY_METAL_CONSERVATIVE").ok().as_deref().map(str::trim) {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        };
+        if level == 0 || !mesh_pull() {
+            return 0;
+        }
+        tracing::info!(
+            level,
+            programs = ?conservative_programs(),
+            "VICTORY_METAL_CONSERVATIVE: pulled draws of conservative pipelines cover every pixel their triangles touch"
+        );
+        level
+    })
+}
+
+/// `VICTORY_METAL_CONSERVATIVE_GRID=1` (Mac; off by default until measured):
+/// the draws that sort the title's lights and fog volumes into a grid of cells
+/// reach every cell a volume touches (`victory_shader::emit::conservative_gs`;
+/// `metal::volume_draw` has which draws those are). They ask for conservative
+/// rasterization, which no Apple GPU has: a cell whose centre a volume misses
+/// is without its light. `<across>x<down>` in place of 1 is the least size of
+/// the grids, in cells: known, a volume is drawn into fewer that it does not
+/// touch. That size, or `None` with the switch off.
+#[cfg(windows)]
+pub(crate) fn conservative_grid() -> Option<[u32; 2]> {
+    static GRID: OnceLock<Option<[u32; 2]>> = OnceLock::new();
+    *GRID.get_or_init(|| grid_size(&std::env::var("VICTORY_METAL_CONSERVATIVE_GRID").ok()?))
+}
+
+fn grid_size(value: &str) -> Option<[u32; 2]> {
+    let value = value.trim();
+    if value == "1" {
+        return Some(victory_shader::emit::SMALLEST_GRID);
+    }
+    let (across, down) = value.split_once('x')?;
+    let size = [across.parse().ok()?, down.parse().ok()?];
+    size.iter().all(|n| (4..=1024).contains(n)).then_some(size)
+}
+
+/// `VICTORY_METAL_CONSERVATIVE_PROGRAMS=<hash,...>` (a diagnostic, with
+/// `VICTORY_METAL_CONSERVATIVE`): mesh programs whose pipelines are drawn so
+/// whatever their rasterizer state says.
+#[cfg(windows)]
+pub(crate) fn conservative_programs() -> &'static [String] {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let list = std::env::var("VICTORY_METAL_CONSERVATIVE_PROGRAMS").unwrap_or_default();
+        list.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()
     })
 }
 
@@ -1825,6 +1931,16 @@ pub fn wanted_early(key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// `VICTORY_METAL_CONSERVATIVE_GRID`: 1, or a grid's size in cells.
+    #[test]
+    fn a_grid_is_on_or_has_a_size() {
+        assert_eq!(super::grid_size(" 1 "), Some(victory_shader::emit::SMALLEST_GRID));
+        assert_eq!(super::grid_size("40x23"), Some([40, 23]));
+        for off in ["", "0", "2", "40", "40x", "x23", "40x23x1", "0x0", "40x-3", "3x40", "40x5000"] {
+            assert_eq!(super::grid_size(off), None, "{off}");
+        }
+    }
+
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());
@@ -2036,7 +2152,7 @@ mod tests {
         assert_eq!(s.size, 3);
     }
 
-    /// The stream layout Grand Theft Auto VI builds (title+0x86f090): root
+    /// The stream layout the title builds (title+0x86f090): root
     /// signature, five shader slots (the first a mesh shader), blend, sample
     /// mask, rasterizer, depth-stencil 1, sample description, input layout,
     /// topology, render target and depth formats: 0x2b0 bytes.
@@ -2148,6 +2264,8 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod depth_bounds_test;
+#[cfg(all(test, windows))]
+mod mask_tests;
 #[cfg(all(test, windows))]
 mod thread_dispatch_tests;
 

@@ -13,7 +13,7 @@ use super::bitcode::{Attr, Bin, Cast, Module, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{
     DRAW_SEMANTIC, DRAW_TABLE, PULL_RECORD, PULL_TABLE_DWORD, Shader, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_SIGNED,
-    VIEW_STRIDE_BITS, VIEW_STRIDES, flags,
+    NARROW_SIZE_BITS, VIEW_STRIDE_BITS, VIEW_STRIDES, flags,
 };
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
@@ -461,6 +461,9 @@ struct Lower<'a> {
     /// term), by base value, byte offset, dword, offset register, sampler
     /// heap and properties ([`Lower::entry_address`]).
     entry_handles: Map<(EntryAddress, u8, bool, (u32, u32)), V>,
+    /// The program is the water's resolve, with its fix asked for
+    /// ([`super::fixes::is_water_resolve`]).
+    water_resolve: bool,
     /// Handles of descriptors chosen by control flow, made in their join
     /// block, by the choice (its `Debug` text), sampler heap and properties.
     join_handles: Map<(String, bool, (u32, u32)), V>,
@@ -1158,6 +1161,7 @@ impl<'a> Lower<'a> {
             waterfall_loads: x.res.waterfall.loads.iter().copied().collect(),
             handles: Map::default(),
             entry_handles: Map::default(),
+            water_resolve: x.mac.water_fix && super::fixes::is_water_resolve(&x.native.code),
             join_handles: Map::default(),
             edges: Map::default(),
             exported: vec![false; p.blocks.len()],
@@ -9851,6 +9855,13 @@ impl<'a> Lower<'a> {
             }
             let h = self.handle(site, src, false, (kind | 0x1000, 0x105))?;
             let at = self.begin_guarded(guard);
+            // mac: a bit of a picture of 8 bits a texel (`Mac::narrow_or`).
+            if self.x.mac.narrow_or
+                && super::fixes::sets_a_bit(op, kind, wide, cache.glc)
+                && let Some(&index) = self.s.picture_index.get(&h)
+            {
+                (cs[0], cs[1], value) = self.byte_or(index, cs[0], cs[1], value);
+            }
             let (ty, suffix) = if wide {
                 (i64t, "i64")
             } else {
@@ -10040,6 +10051,8 @@ impl<'a> Lower<'a> {
             return Err("sampling a UAV");
         }
         let h = self.handle(site, src, false, props)?;
+        // The water resolve's fallback searches: whether the texel's ray was kept.
+        let mut ray_kept = None;
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
         let r = if sample {
@@ -10380,6 +10393,14 @@ impl<'a> Lower<'a> {
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
+            if self.water_resolve
+                && props.0 == 2
+                && !uav
+                && !*d16
+                && super::fixes::water_fallback_load(inst.machine.offset)
+            {
+                ray_kept = self.water_ray_kept(src, &args);
+            }
             self.s.op(
                 c,
                 "textureLoad.f32",
@@ -10400,6 +10421,15 @@ impl<'a> Lower<'a> {
         let mut xs = Vec::new();
         for ch in channels {
             let x = self.s.m.extract(c, r, ch);
+            // A texel whose ray was rejected was never written: black, as
+            // the search expects (`VICTORY_WATER_FIX`).
+            let x = match ray_kept {
+                Some(kept) => {
+                    let black = self.s.m.f32(0);
+                    self.s.m.select(c, kept, x, black)
+                }
+                None => x,
+            };
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats (rounded to
                 // nearest even); integer formats would keep 16 bits.
@@ -10426,6 +10456,64 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// CS_TemporalResolve2_Water's fallback searches
+    /// (`super::fixes`, `VICTORY_WATER_FIX`): whether the ray of the texel
+    /// that `args` load the radiance of was kept, by the ray ID at the same
+    /// level and texel from the same table (the program reads it there
+    /// itself, at its guided taps). `None` where the radiance is not where
+    /// the program has it; the load is then as without the fix.
+    fn water_ray_kept(&mut self, radiance: &Source, args: &[V]) -> Option<V> {
+        let Source::Loaded { load, first } = *radiance else {
+            return None;
+        };
+        let (param, offset) = self.entry_address(load)?;
+        let rp = *self.x.native.layout.get(param)?;
+        let at = (rp.slot, offset / 4 + u32::from(first));
+        if rp.root != RootType::Table || at != super::fixes::WATER_RADIANCE {
+            return None;
+        }
+        let (slot, ray) = super::fixes::WATER_RAY_ID;
+        self.x
+            .native
+            .used
+            .iter()
+            .any(|u| {
+                u.root == RootType::Table
+                    && u.kind == ResourceType::Srv
+                    && u.user_data == rp.user_data
+                    && (u.slot, u.table_offset_dwords) == (slot, ray)
+                    && u.dwords == 8
+            })
+            .then_some(())?;
+        // A handle as `handle` makes one at a fixed address: once, in the
+        // entry block, read as the program reads that view (floats whose bits
+        // are the IDs).
+        let address: EntryAddress = (param, 4 * ray);
+        let props = (2, 0x409);
+        let key = (address, 0, false, props);
+        let h = match self.entry_handles.get(&key) {
+            Some(&h) => h,
+            None => {
+                let here = std::mem::replace(&mut self.cur, self.s.entry);
+                let index = self.entry_heap_index(address, 0, false);
+                let h = self.s.heap_handle(self.cur, index, false, false, props);
+                self.cur = here;
+                self.entry_handles.insert(key, h);
+                h
+            }
+        };
+        let c = self.cur;
+        let mut args = args.to_vec();
+        args[0] = h;
+        let r = self.s.op(c, "textureLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 66, &args);
+        let id = self.s.m.extract(c, r, 0);
+        let id = self.as_int(id);
+        let bit = self.s.m.i32(super::fixes::WATER_REJECT_BIT);
+        let rejected = self.s.m.bin(c, Bin::And, id, bit);
+        let zero = self.s.m.i32(0);
+        Some(self.s.m.cmp(c, pred::EQ, rejected, zero))
     }
 
     /// The direction a cube sample's face coordinates stand for: the

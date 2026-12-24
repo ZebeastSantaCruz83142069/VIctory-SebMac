@@ -42,10 +42,14 @@
 //!   size; nothing there caps the render size at the output. A scale above
 //!   1.0 (a render size larger than the output, `VICTORY_RENDER_SIZE`)
 //!   turns that `vminss` into a `vmovaps` too, so both sizes are the scale
-//!   asked for. FidelityFX's (+0x28ef680, Series S) multiplies by 1.0 on Series X,
-//!   2/3 on Series S. The fork also changes that one (`VICTORY_FFX_SCALE`),
-//!   but it is left out here: at 0.5 on Series S FidelityFX's jitter phase
-//!   count came back 0 and the title divided by it (+0x28f03e8).
+//!   asked for. FidelityFX's (+0x28ef680, kind 7, what Series S picks)
+//!   multiplies by 1.0 on Series X, 2/3 on Series S: until 22 December 2026
+//!   the switch left it alone, so on Series S it did nothing (two runs at
+//!   0.5 and 0.58 still drew 1280x720). It now writes the scale there too.
+//!   FidelityFX's largest render size (slot 0x58, +0x28ef6f0) is the output
+//!   size whatever the scale. At 0.5 on Series S the jitter phase count once
+//!   came back 0 and the title divided by it (+0x28f03e8); that divisor is
+//!   now always kept from 0 ([`DIV_ZERO`]).
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
 //! - **Interface size.** With `VICTORY_OUTPUT` alone the interface (button
@@ -358,6 +362,31 @@ pub fn own_scale_clamp_code() -> Vec<u8> {
     vec![0xc5, 0xf8, 0x28, 0xc8]
 }
 
+/// FidelityFX's render size method, +0x28ef680, after it asked whether this
+/// is a Series S: `test al, al ; jne +0ah ; vmovss xmm0, [1.0] ; jmp +8 ;
+/// vmovss xmm0, [2/3]`. Both sides of the output are then multiplied by
+/// xmm0 and truncated, as [`render_size`] does.
+pub const FFX_SCALE: Site = Site {
+    at: 0x28ef6a4,
+    what: "FidelityFX's render scale",
+    bytes: &[
+        0x84, 0xc0, 0x75, 0x0a, 0xc5, 0xfa, 0x10, 0x05, 0x28, 0x78, 0x6d, 0x03, 0xeb, 0x08, 0xc5,
+        0xfa, 0x10, 0x05, 0xa2, 0xe2, 0x86, 0x03,
+    ],
+};
+
+/// What goes at [`FFX_SCALE`]: `mov eax, scale ; vmovd xmm0, eax ; jmp` to
+/// its end. `eax` is free there: the next thing written to it is the width.
+pub fn ffx_scale_code(scale: f32) -> Vec<u8> {
+    let len = FFX_SCALE.bytes.len();
+    let mut c = vec![0xb8];
+    c.extend(scale.to_le_bytes());
+    c.extend([0xc5, 0xf9, 0x6e, 0xc0, 0xeb]);
+    c.push((len - (c.len() + 1)) as u8);
+    c.resize(len, 0xcc);
+    c
+}
+
 /// The upscaler's `divl 0x10c(%rdi)` (a round-robin distributor's divisor),
 /// +0x28f03e8. When the resolution patch shrinks the output the divisor can
 /// be zero, which traps (0xc0000094); the patch redirects it to a trampoline
@@ -638,6 +667,11 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             group.push((OWN_SCALE_CLAMP.with_signature(), own_scale_clamp_code()));
         }
         asked.push((group, format!("{s}")));
+        // FidelityFX's, the one a Series S picks, apart from the title's own.
+        asked.push((
+            vec![(FFX_SCALE.with_signature(), ffx_scale_code(s))],
+            format!("{s}"),
+        ));
     }
     if let Some(kind) = asked_upscaler() {
         asked.push((
@@ -735,6 +769,19 @@ mod tests {
         // A scale above what fits at 4K output.
         assert!(!fits((3840, 2160), 1.5));
         assert!(fits((1920, 1080), 2.0));
+    }
+
+    /// `mov eax, imm32 ; vmovd xmm0, eax ; jmp +0bh`, over the whole site.
+    #[test]
+    fn the_fidelityfx_scale_code() {
+        let c = ffx_scale_code(0.5);
+        assert_eq!(c.len(), FFX_SCALE.bytes.len());
+        assert_eq!(c[..11], [0xb8, 0, 0, 0, 0x3f, 0xc5, 0xf9, 0x6e, 0xc0, 0xeb, 0x0b]);
+        assert_eq!(11 + usize::from(c[10]), c.len(), "the jump ends where the site does");
+        assert!(c[11..].iter().all(|&b| b == 0xcc));
+        // The scale of the title's own there is the 2/3 the render size log shows.
+        assert_eq!(render_size((1920, 1080), 0.5), (960, 540));
+        assert_eq!(render_size((1920, 1080), 0.58), (1113, 626));
     }
 
     #[test]

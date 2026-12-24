@@ -691,6 +691,8 @@ fn land_raw(
         ONCE.call_once(|| tracing::warn!(?e, mip, slice, desc = ?layout.desc, "a texture copied back could not be tiled (logged once)"));
         return;
     }
+    let size = layout.desc.width.min(0xfff) << 12 | layout.desc.height.min(0xfff);
+    crate::crash_trail::note(crate::crash_trail::Kind::BackTexture, ticket.at as u64, tiled.len() as u64, size, 0);
     if TICKETS.while_valid(ticket, || write_title(ticket.at, &tiled)) {
         count(LANDED, 1);
         count(BYTES, tiled.len() as u64);

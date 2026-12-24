@@ -1991,7 +1991,7 @@ fn dirty_rows_from_env(value: Option<&std::ffi::OsStr>) -> bool {
 
 /// Opt-in (`VICTORY_TEXTURE_ONCE_PER_FRAME=1`): check already-uploaded
 /// untracked textures at most once per presented frame instead of on every
-/// command-list submission (~35x/frame in GTA VI under Rosetta/Wine where
+/// command-list submission (~35x/frame in the title under Rosetta/Wine where
 /// watch tracking is off). Newly created or not-yet-readable textures are
 /// still checked on every submission until their first real upload lands.
 ///

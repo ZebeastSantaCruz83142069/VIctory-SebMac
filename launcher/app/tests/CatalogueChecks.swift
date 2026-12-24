@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The catalogue, what a profile becomes, and the presets.
+
+import Foundation
+
+/// Every value a setting takes beside standard ones; of a slider its ends, its middle and the steps beside its standard value.
+private func allowed(_ setting: Setting) -> [String] {
+    switch setting.kind {
+    case .toggle: return ["0", "1"]
+    case .choice: return Catalogue.options(setting, [:]).map(\.value)
+    case .slider(let range, let step, _):
+        let standard = Double(setting.standard) ?? range.lowerBound
+        return [range.lowerBound, range.upperBound, (range.lowerBound + range.upperBound) / 2, standard - step, standard, standard + step]
+            .filter(range.contains).map { Catalogue.text($0, setting) }
+    }
+}
+
+/// Values that let a setting act: what it needs, and what that needs.
+private func groundwork(_ setting: Setting) -> Values {
+    guard let needs = setting.needs, let other = Catalogue.byID[needs.id] else { return [:] }
+    var values = groundwork(other)
+    if !needs.values.contains(other.standard) { values[other.id] = needs.values.sorted().first }
+    return values
+}
+
+/// The layer's own rule for a picture size (crates/victory-loader/src/resolution.rs, parse_render_size), in its 32-bit arithmetic.
+private func layerTakes(_ size: String, _ output: String) -> Bool {
+    let (width, height) = Catalogue.sides(size), whole = Catalogue.sides(output)
+    let first = Float(width) / Float(whole.width)
+    for scale in [first, first.nextUp] {
+        let across = Int(Float(whole.width) * scale), down = Int(Float(whole.height) * scale)
+        if across == width && down == height { return scale >= 0.5 && scale <= 2 }
+    }
+    return false
+}
+
+@MainActor func catalogueChecks(_ t: Checks) async throws {
+    // The list itself.
+    t.equal(Set(Catalogue.all.map(\.id)).count, Catalogue.all.count, "ids are unique")
+    for page in Page.settings { t.expect(Catalogue.all.contains { $0.page == page }, "the page \(page.rawValue) has settings") }
+    for setting in Catalogue.all {
+        t.expect(setting.id.hasPrefix(setting.page.rawValue + "."), "\(setting.id) is on its page")
+        t.equal(Catalogue.clean(setting, setting.standard), setting.standard, "\(setting.id): the standard value")
+        t.expect(!setting.title.isEmpty && !setting.help.isEmpty && !setting.group.isEmpty, "\(setting.id) has its texts")
+        for text in [setting.title, setting.help, setting.note] { t.expect(!text.contains("VICTORY_"), "\(setting.id): no switch names in its texts") }
+        for value in setting.tried { t.expect(Catalogue.clean(setting, value) == value && value != setting.standard, "\(setting.id): tried \(value)") }
+        if let needs = setting.needs {
+            let other = Catalogue.byID[needs.id]
+            t.expect(other != nil && needs.values.allSatisfy { Catalogue.clean(other!, $0) == $0 }, "\(setting.id): what it needs exists")
+        }
+        if case .choice(let options) = setting.kind {
+            t.equal(Set(options.map(\.value)).count, options.count, "\(setting.id): its choices are unique")
+        }
+    }
+
+    // The standard gives nothing at all.
+    let standard = Compose.run(Profile(name: "Standard"))
+    t.expect(standard.changes.isEmpty && standard.notes.isEmpty, "the standard profile changes nothing")
+    let spelled = Compose.run(Profile(name: "Spelled out", values: Dictionary(uniqueKeysWithValues: Catalogue.all.map { ($0.id, $0.standard) })))
+    t.expect(spelled.changes.isEmpty && spelled.notes.isEmpty, "every standard value spelled out changes nothing")
+
+    // Every other value of every setting gives something start.sh and the game's file take.
+    for setting in Catalogue.all {
+        for value in Set(allowed(setting)).subtracting([setting.standard]) {
+            var values = groundwork(setting)
+            values[setting.id] = value
+            let base = Compose.run(Profile(name: "", values: groundwork(setting))).changes
+            let result = Compose.run(Profile(name: "", values: values))
+            t.expect(result.changes != base, "\(setting.id)=\(value) changes something")
+            // The only note a single value may bring: the largest output takes no standard picture size.
+            t.expect(result.notes.isEmpty, "\(setting.id)=\(value): \(result.notes)")
+            for change in result.changes {
+                switch change {
+                case .env(let name, let text): t.expect(OwnLine.isName(name) && OwnLine.isValue(text), "\(setting.id)=\(value): \(name)=\(text)")
+                case .unset(let name): t.expect(OwnLine.isName(name), "\(setting.id)=\(value): -\(name)")
+                case .xml(let key, let text):
+                    t.expect(key.wholeMatch(of: #/[A-Za-z][A-Za-z0-9_]*/#) != nil && text.wholeMatch(of: #/true|false|-?[0-9]+(\.[0-9]{6})?/#) != nil, "\(setting.id)=\(value): \(key)=\(text)")
+                }
+            }
+        }
+    }
+
+    // Everything at once: each name once, and the file says the same.
+    let everything = Dictionary(uniqueKeysWithValues: Catalogue.all.map { s in (s.id, allowed(s).first { $0 != s.standard } ?? s.standard) })
+    let names = Compose.optionsFile(Compose.run(Profile(name: "", values: everything))).split(separator: "\n").map { $0.drop { $0 == "-" }.prefix { $0 != "=" } }
+    t.expect(!names.isEmpty && Set(names).count == names.count, "no name twice in the options file")
+
+    // Picture sizes: the layer takes each one offered, whole cells cover it, and an odd one is moved.
+    for output in Catalogue.outputs {
+        let offered = Catalogue.options(Catalogue.byID[Catalogue.renderID]!, [Catalogue.outputID: output]).map(\.value)
+        t.expect(offered.count >= 4, "\(output) offers sizes")
+        // Larger ones fill the memory the game keeps for its picture buffers, and it stops while loading.
+        t.expect(offered.allSatisfy { Catalogue.sides($0).width <= 1280 }, "\(output) offers no size that stops the game")
+        for size in offered {
+            let (width, height) = Catalogue.sides(size)
+            t.expect(width % 4 == 0 && height % 4 == 0 && width * 9 == height * 16 && layerTakes(size, output), "\(size) for \(output)")
+        }
+        for size in Catalogue.renderSizes { t.expect(offered.contains(Catalogue.fitted(size, to: output)), "\(size) is moved to one that \(output) takes") }
+    }
+    for (size, grid) in [("1280x720", "40x23"), ("1152x648", "36x21"), ("1024x576", "32x18"), ("960x540", "30x17"), ("1920x1080", "60x34")] {
+        t.equal(Catalogue.grid(size), grid, "the lamp grid of \(size)")
+    }
+    func options(_ values: Values, _ extra: [String] = []) -> String { Compose.optionsFile(Compose.run(Profile(name: "", values: values, extra: extra))) }
+    t.equal(options([Catalogue.renderID: "1024x576"]), "VICTORY_RENDER_SIZE=1024x576\nVICTORY_METAL_CONSERVATIVE_GRID=32x18\n", "a smaller picture")
+    t.equal(
+        options([Catalogue.outputID: "1664x936"]),
+        "VICTORY_OUTPUT=1664x936\nVICTORY_UI_SIZE=1664x936\nVICTORY_RENDER_SIZE=1280x720\nVICTORY_METAL_CONSERVATIVE_GRID=40x23\n",
+        "another output keeps the standard picture size, said out loud")
+    let moved = Compose.run(Profile(name: "", values: [Catalogue.renderID: "640x360"]))
+    t.expect(Compose.optionsFile(moved).contains("VICTORY_RENDER_SIZE=960x540\nVICTORY_METAL_CONSERVATIVE_GRID=30x17\n") && moved.notes.count == 1, "a size too small for the output is moved, with a note")
+
+    // What cannot act is not passed on.
+    t.equal(options(["frames.mode": "0", "frames.rhythm": "0.80", "frames.light": "0"]), "VICTORY_FRAMEGEN=0\n", "no repairs without generated frames")
+    t.equal(options(["graphics.console": "series-x", "frames.mode": "0", "display.sharpen": "0.50"]), "VICTORY_CONSOLE=series-x\n", "no MetalFX settings on a Series X")
+    t.equal(options(["controls.psrumble": "1"]), "", "nothing for a PlayStation controller that is not switched on")
+
+    // Values from a file nobody checked.
+    for (id, bad) in [
+        ("graphics.lod", "9"), ("graphics.lod", "nan"), ("graphics.lod", "1;rm"), ("display.fullscreen", "yes"), ("display.render", "1279x719"), ("display.render", "1600x900"), ("display.output", "3840x2160"), ("display.output", "2560x1440"),
+        ("start.menus", "$(id)"), ("graphics.small", ""),
+    ] {
+        let result = Compose.run(Profile(name: "", values: [id: bad]))
+        t.expect(result.changes.isEmpty && result.notes.count == 1, "\(id)=\(bad) is left out with a note")
+    }
+    t.equal(Compose.run(Profile(name: "", values: ["no.such": "1"])).notes.count, 1, "an unknown setting is left out with a note")
+    t.equal(options(["graphics.lod": "1.1200"]), "", "the standard number written another way")
+    t.equal(options(["graphics.lod": "1.3"]), "VICTORY_LOD_SCALE=1.30\n", "a number is written one way")
+
+    // The player's own lines.
+    t.equal(options(["graphics.lod": "1.30"], ["VICTORY_LOD_SCALE=0.9"]), "VICTORY_LOD_SCALE=0.9\n", "an own line wins over a setting")
+    t.equal(options([:], ["", "# a remark", "-VICTORY_FOG_FIX", "VICTORY_X=1", "VICTORY_X=2"]), "-VICTORY_FOG_FIX\nVICTORY_X=2\n", "own lines in their order, each name once")
+    let refused = Compose.run(Profile(name: "", extra: ["VICTORY_DATA_DIR=C:/x", "PATH=/tmp", "VICTORY_X=`id`", "nonsense"]))
+    t.expect(refused.changes.isEmpty && refused.notes.count == 4, "own lines that cannot be used are left out with a note each")
+
+    // The game's own settings.
+    let game = Compose.run(Profile(name: "", values: ["graphics.grass": "0.4", "graphics.mirror": "256x128", "effects.blur": "0", "effects.sharpen": "0", "light.brightness": "20"]))
+    t.equal(
+        Set(Compose.gameFile(game).split(separator: "\n").map(String.init)),
+        ["grassLod=0.400000", "waterReflectionResX=256", "waterReflectionResY=128", "motionBlur=false", "sharpenEnabled=false", "gamma=20"], "the game's own file")
+    t.equal(Compose.optionsFile(game), "", "its keys are not in the options file")
+
+    // Presets.
+    t.equal(Set(Presets.all.map(\.id)).count, Presets.all.count, "presets have ids of their own")
+    t.equal(Presets.all.first?.id.uuidString, "5EB3AC00-0000-4000-8000-000000000001", "the ids stay as they are")
+    t.expect(Presets.all.first?.values.isEmpty == true, "the first preset is the standard")
+    for preset in Presets.all {
+        t.expect(preset.builtIn && !preset.name.isEmpty && !preset.about.isEmpty, "\(preset.name) is built in and says what it is for")
+        for (id, value) in preset.values {
+            let setting = Catalogue.byID[id]
+            t.expect(setting != nil && Catalogue.clean(setting!, value) == value && value != setting!.standard, "\(preset.name): \(id)=\(value)")
+            t.expect(setting.map { Catalogue.acts($0, preset.values) } ?? false, "\(preset.name): \(id) acts")
+        }
+        t.expect(Compose.run(preset).notes.isEmpty, "\(preset.name) needs no note")
+    }
+    // A preset that says it was tested uses only tested values.
+    for preset in Presets.all where preset.about.contains("Tested in the game") {
+        for (id, value) in preset.values { t.expect(Catalogue.byID[id]?.isTried(value) == true, "\(preset.name): \(id)=\(value) was tried") }
+    }
+}

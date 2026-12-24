@@ -19,6 +19,8 @@ const EDGES_MS: [u64; 19] = [20, 30, 40, 45, 50, 55, 60, 65, 70, 75, 80, 90, 100
 pub(crate) struct Hist([u32; EDGES_MS.len() + 1]);
 
 impl Hist {
+    pub(crate) const NEW: Hist = Hist([0; EDGES_MS.len() + 1]);
+
     /// Counts a frame of `ns` nanoseconds.
     pub(crate) fn add(&mut self, ns: u64) {
         let bucket = EDGES_MS.partition_point(|&edge| ns >= edge * 1_000_000);

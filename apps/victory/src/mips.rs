@@ -579,6 +579,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
     let t = at();
     let job = job as usize;
     let mut counter: i32 = 0;
+    let (mut entries_seen, mut drops_seen) = (0u32, 0u32);
     // SAFETY: the title's job, its ring and entries, its lists; under the
     // title's lock.
     unsafe {
@@ -620,7 +621,9 @@ extern "system" fn residency_update(job: u64) -> u64 {
                 let texinfo = entry.texinfo();
                 let class = t.class(texinfo);
                 let (cur, w, n) = (entry.cur(), entry.wanted(), class.n());
+                entries_seen += 1;
                 if cur >= w {
+                    drops_seen += 1;
                     // A drop to a coarser whole set (or the
                     // same): one read of the set into a new whole range.
                     if w >= 1 && n >= w {
@@ -636,6 +639,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         t.slot(texinfo).set_requested(entry.wanted());
                     }
                 } else {
+                    times::asked(texinfo);
                     if cur == 0 {
                         let texture = if n >= w {
                             // The first residency, whole.
@@ -690,6 +694,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         put::<usize>(tail, job);
         let seq = t.call0(t.m.calls.issued_seq);
         put::<u64>(job + 0x58, seq);
+        times::job(entries_seen, drops_seen);
         seq
     }
 }
@@ -893,6 +898,9 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
     let slot = t.slot(texinfo);
     let class = t.class(texinfo);
     let n = class.n();
+    if w > cur {
+        times::shown(texinfo);
+    }
     if n >= cur {
         // The old whole range.
         slot.set_requested(w);
@@ -998,6 +1006,10 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
     let (cur, w) = (entry.cur(), entry.wanted());
     let class = t.class(texinfo);
     let n = class.n();
+    if w > cur {
+        // A texture whose memory changes shows the finer levels at its release.
+        times::came_in(texinfo, cur == 0 || (n < cur && n < w));
+    }
     if cur != 0 && (n >= cur || n >= w) {
         let old = memory(texture);
         let pitch = if n >= cur {
@@ -1593,6 +1605,7 @@ pub unsafe fn install(base: usize, m: &'static victory_game::mips::Mips) -> Resu
     if AT.set(At { m, base }).is_err() {
         return Err("placed already".into());
     }
+    times::start();
     let placed = replacements.len();
     for (name, f, hook) in replacements {
         // SAFETY: compared above, and no title code runs yet (this
@@ -1632,6 +1645,9 @@ pub fn said(done: Result<usize, String>) -> Vec<String> {
         }
     }
 }
+
+/// The log-only times of finer levels.
+mod times;
 
 #[cfg(test)]
 mod tests;

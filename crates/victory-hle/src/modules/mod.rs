@@ -27,6 +27,9 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+#[cfg(windows)]
+pub(crate) mod page_check;
+pub(crate) mod page_find;
 pub mod priority;
 pub mod read_stats;
 pub mod rpcrt4;

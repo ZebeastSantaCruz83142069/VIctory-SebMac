@@ -463,8 +463,10 @@ pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Optio
         }
     }
     o.ids[id as usize] = None;
-    for t in o.live() {
-        t.pair(id, 0, 0);
+    if !late_null() {
+        for t in o.live() {
+            t.pair(id, 0, 0);
+        }
     }
     (true, was.exposed)
 }
@@ -497,8 +499,10 @@ pub(crate) fn unmap_pair(id: u32) -> bool {
         return false;
     }
     o.ids[id as usize] = None;
-    for t in o.live() {
-        t.pair(id, 0, 0);
+    if !late_null() {
+        for t in o.live() {
+            t.pair(id, 0, 0);
+        }
     }
     true
 }
@@ -510,7 +514,53 @@ pub(crate) fn free_ids(ids: &[u32]) {
         return;
     }
     let mut o = owners();
+    if late_null() {
+        for t in o.live() {
+            for &id in ids {
+                t.pair(id, 0, 0);
+            }
+        }
+    }
     o.free.extend(ids.iter().copied());
+}
+
+/// mac: `VICTORY_PAIR_LATE_NULL=1` (off by default): an unmapped wrap's or
+/// span's pair is cleared when its id is given back ([`free_ids`]), once the
+/// GPU is done with what was submitted, not at once. Work on its way names a
+/// pair by its id, and one span's pair serves every mesh of its run: the
+/// release of one 64 KiB page of it blanked them all in the frames the GPU
+/// had yet to draw. What the pair names outlives it: a wrap of ours is
+/// buried until later (`metal::memory`'s `reap`, which gives the ids back
+/// first), and a mapped view's buffer is its section's.
+/// The defect is the one WinMac's d89a219 (dartersfloss, GPL-3.0-or-later)
+/// describes; that commit orders the clears on the GPU, this keeps the pair.
+fn late_null() -> bool {
+    #[cfg(test)]
+    match LATE_NULL_TEST.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_PAIR_LATE_NULL");
+        if on {
+            tracing::info!("VICTORY_PAIR_LATE_NULL=1: a released wrap's address pair is cleared once the GPU is done with it");
+        }
+        on
+    })
+}
+
+/// 0 the switch, 1 off, 2 on.
+#[cfg(test)]
+pub(crate) static LATE_NULL_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The GPU addresses id `id`'s pair names in the live tables (tests).
+#[cfg(test)]
+fn pair_names(id: u32) -> Vec<[u64; 2]> {
+    let o = owners();
+    // SAFETY: the twin keeps PAIR_ENTRIES entries from `first`.
+    o.live().map(|t| [0, 1].map(|k| unsafe { t.entries.add((t.first + 2 * id + k) as usize).read() }.gpu)).collect()
 }
 
 /// A page table for a view heap twin whose entries are at `entries`, with
@@ -585,7 +635,7 @@ pub(crate) fn drain_bitmap() -> u64 {
             let slot = &words[base_word + w];
             if slot.load(Ordering::Relaxed) == 0 {
                 if let Some((from, to)) = run.take() {
-                    crate::watch::notify_written(from, to - from);
+                    wrote(from, to - from);
                 }
                 continue;
             }
@@ -600,7 +650,7 @@ pub(crate) fn drain_bitmap() -> u64 {
                 match run {
                     Some((r_from, r_to)) if r_to == from => run = Some((r_from, to)),
                     Some((r_from, r_to)) => {
-                        crate::watch::notify_written(r_from, r_to - r_from);
+                        wrote(r_from, r_to - r_from);
                         run = Some((from, to));
                     }
                     None => run = Some((from, to)),
@@ -608,10 +658,16 @@ pub(crate) fn drain_bitmap() -> u64 {
             }
         }
         if let Some((from, to)) = run.take() {
-            crate::watch::notify_written(from, to - from);
+            wrote(from, to - from);
         }
     }
     marked
+}
+
+/// Tells `crate::watch` of pages shaders wrote, and the crash trail.
+fn wrote(at: usize, len: usize) {
+    crate::crash_trail::note(crate::crash_trail::Kind::GpuPages, at as u64, len as u64, 0, super::queue::pending_token());
+    crate::watch::notify_written(at, len);
 }
 
 /// The view writes every shader with view marks takes (`victory_shader::emit`,
@@ -717,6 +773,37 @@ mod tests {
         assert!(!named(0x77_5002_0000));
         buffer_released(0x77_5000_8000, 0x1_0000);
         assert!(!named(0x77_5000_0000) && !named(0x77_5001_0000), "unnamed once released");
+    }
+
+    /// `VICTORY_PAIR_LATE_NULL=1`: a released span's pair names its memory
+    /// until its id is given back, and none then; without it none at once.
+    /// The id is not given out again in between, either way.
+    #[test]
+    fn a_released_pair_is_cleared_when_its_id_is_given_back() {
+        let name = "a_released_pair_is_cleared_when_its_id_is_given_back";
+        let Some(heap) = crate::descriptor::metal::MetalHeap::new(false, 8) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let (gpu, len) = (0x12_3456_0000u64, 0x4_0000u64);
+        let none = [false, true].map(null_gpu);
+        for (switch, late) in [(1, false), (2, true)] {
+            LATE_NULL_TEST.store(switch, Ordering::Relaxed);
+            let id = add_pair(gpu, len).expect("an id");
+            let named = pair_names(id);
+            assert!(!named.is_empty() && named.iter().all(|p| *p == [gpu; 2]), "{named:x?}");
+            assert!(unmap_pair(id) && !unmap_pair(id), "once");
+            assert!(pair_names(id).iter().all(|p| *p == if late { [gpu; 2] } else { none }), "late {late}");
+            let other = add_pair(gpu + len, len).expect("an id");
+            assert_ne!(other, id, "not given out while the GPU may name it");
+            free_ids(&[id]);
+            assert!(pair_names(id).iter().all(|p| *p == none), "late {late}");
+            assert!(unmap_pair(other));
+            free_ids(&[other]);
+            assert!(pair_names(other).iter().all(|p| *p == none));
+        }
+        LATE_NULL_TEST.store(0, Ordering::Relaxed);
+        drop(heap);
     }
 
     #[test]

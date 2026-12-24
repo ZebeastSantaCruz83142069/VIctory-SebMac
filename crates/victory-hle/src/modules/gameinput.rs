@@ -29,6 +29,10 @@ mod mac;
 #[cfg(any(windows, test))]
 #[path = "gameinput_menu.rs"]
 mod menu;
+// macOS port: `VICTORY_PILOT=<file>`, walks and drives by the player's place.
+#[cfg(any(windows, test))]
+#[path = "gameinput_pilot.rs"]
+mod pilot;
 // macOS port: `VICTORY_DUALSENSE=1`, PlayStation pads read over HID.
 #[cfg(any(windows, test))]
 #[path = "gameinput_ds.rs"]
@@ -106,7 +110,7 @@ const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button), laid out like a
-/// PC Grand Theft Auto over the console title's default pad scheme;
+/// PC driving game over the console title's default pad scheme;
 /// `docs/macos.md` lists it under Controls.
 /// Sticks: W/A/S/D left, I/J/K/L and the mouse right; the mouse buttons are
 /// the triggers ([`Source::mouse`]); V toggles driving, where W/S are the
@@ -1020,7 +1024,7 @@ fn token(out: *mut u64) -> HRESULT {
     S_OK
 }
 
-// shortcut: reading callbacks never run; Grand Theft Auto VI registers none
+// shortcut: reading callbacks never run; the title registers none
 // (it polls).
 extern "system" fn register_reading(
     _: This,
@@ -1222,7 +1226,7 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 // shortcut: trigger motors are dropped (XInput has none). The host API that
 // drives them without a redistributable is Windows.Gaming.Input (WinRT
 // `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
-// diagnostics builds; Grand Theft Auto VI sends trigger levels in slot 0x50.
+// diagnostics builds; the title sends trigger levels in slot 0x50.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1488,8 +1492,8 @@ mod host {
             // SAFETY: plain query.
             scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
             virtual_key: vk,
-            // shortcut: no characters (code point 0); Grand Theft
-            // Auto VI reads scan codes and virtual keys only.
+            // shortcut: no characters (code point 0); the title
+            // reads scan codes and virtual keys only.
             ..Default::default()
         }
     }
@@ -1558,7 +1562,8 @@ mod host {
         }
 
         fn mouse(&mut self) -> PadState {
-            self.mouse.read()
+            // macOS port: with the pilot's (`VICTORY_PILOT`), if there is one.
+            super::merge_pad(self.mouse.read(), super::pilot::pad())
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {

@@ -1,6 +1,6 @@
 //! macOS port: a way out of one title lookup that can loop forever.
 //!
-//! Grand Theft Auto VI 1.0.2.1 (b99f876b...) has a hash-table lookup at
+//! The title's 1.0.2.1 build (b99f876b...) has a hash-table lookup at
 //! RVA 0x50eb750 whose probe loop only ends when it finds its key. On the
 //! Mac the key is sometimes absent a few minutes into the opening sequence:
 //! the calling thread then probes forever at full speed, the title's other

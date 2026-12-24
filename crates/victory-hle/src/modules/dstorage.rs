@@ -1,7 +1,7 @@
 //! The console's DirectStorage (`XCRDAPI.dll`): a factory that opens files
 //! and creates request queues and status arrays the title polls. Its
 //! interfaces have grown since 2020 (new interface ids, new slots); the
-//! slots here are the ones Grand Theft Auto VI calls, read from its call
+//! slots here are the ones the title calls, read from its call
 //! sites. Slots nobody has needed yet log their offset.
 //!
 //! Submitted requests of every queue run on one pool of workers, as the
@@ -27,6 +27,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
 use victory_formats::zlib;
+use victory_gpu::crash_trail::{self as trail, Kind as Trail};
 
 use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put, text};
@@ -36,7 +37,7 @@ use crate::{HleModule, hle_export};
 mod inflate_cache;
 mod stats;
 
-/// The factory interface Grand Theft Auto VI asks for.
+/// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,
     0xd45f,
@@ -176,7 +177,7 @@ extern "system" fn create_status_array(
 }
 
 /// The queue's description: as in 2020 (source type, capacity, priority,
-/// name), plus the queue's options, which Grand Theft Auto VI sets to 1.
+/// name), plus the queue's options, which the title sets to 1.
 /// The console SDK's header: bit 0 is "auto-submit disabled", so the queue
 /// waits for the title's Submit instead of submitting itself half full
 /// (honoured with [`options_on`]).
@@ -247,7 +248,7 @@ extern "system" fn create_queue(
     )
 }
 
-/// Grand Theft Auto VI asks for 32 MiB and stops if this fails.
+/// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     tracing::info!(size, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
@@ -351,7 +352,7 @@ fn poll_status(this: Array, index: u32, awaited: bool) -> HRESULT {
         .map_or(E_INVALIDARG, |e| e.poll(awaited))
 }
 
-/// Grand Theft Auto VI polls this (entry 0, a `Sleep(1)` loop) and never
+/// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let done = poll_status(this, index, awaited_on()) != E_PENDING;
@@ -834,7 +835,7 @@ impl Lanes {
     /// As [`Lanes::submit`]; `explicit` false when a half-full queue submits
     /// itself, which leaves reads into physical pages for the title's
     /// Submit: their page lists point into the title's page table, which
-    /// Grand Theft Auto VI fills for the batch in its own submit path, right
+    /// the title fills for the batch in its own submit path, right
     /// before Submit (`sub_1400e88f0`), so until then they name no page or a
     /// page that now holds something else. A status entry behind a held
     /// read waits with it.
@@ -1091,7 +1092,7 @@ struct Request {
     source_size: u32,
     /// Compressed size between two decompression stages; unused here.
     intermediate_size: u32,
-    /// Matched by cancellation; Grand Theft Auto VI leaves it 0.
+    /// Matched by cancellation; the title leaves it 0.
     tag: u64,
     name: *const c_char,
 }
@@ -1104,7 +1105,7 @@ const BCPACK: u64 = 0xf << 1;
 const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
 // Bits 5-20 select a further transform, bit 23 a source in physical pages;
-// Grand Theft Auto VI's packages need neither, so requests with them fail.
+// the title's packages need neither, so requests with them fail.
 
 const PAGE: usize = 64 * 1024;
 
@@ -1311,7 +1312,7 @@ extern "system" fn submit(this: QueueRef) {
 
 /// Ends the queue whatever its reference count: what was not started never
 /// completes, and this returns once the reads already running have
-/// finished. Grand Theft Auto VI calls this, not `Release`.
+/// finished. The title calls this, not `Release`.
 extern "system" fn close(this: QueueRef) {
     // SAFETY: as above.
     close_lane(unsafe { &*this }.state.id);
@@ -1697,14 +1698,49 @@ fn into_destination_with(
     scratch: Option<&'static std::thread::LocalKey<Scratch>>,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    // mac: what lands where, for the crash trail (one load without it). The
+    // pages of a page destination are noted as they are looked up
+    // (`xmem::runs`).
+    let kept = trail::on();
+    if kept {
+        let at = match request.options & MEMORY_SOURCE {
+            0 => request.offset,
+            _ => request.source as u64,
+        };
+        super::xmem::READ_FROM.set(trail::source(source_name(request), at));
+    }
+    let note = |state: u32| {
+        if kept {
+            let from = super::xmem::READ_FROM.get();
+            trail::note(Trail::ReadTo, request.destination as u64, len as u64, state, from);
+        }
+    };
     if request.options & PAGE_DESTINATION == 0 {
+        note(0);
+        // mac: the pages it goes to are summed when it has ended (lab runs).
+        let targets = (super::page_check::every().is_some() || super::page_find::on())
+            .then(|| super::xmem::read_targets(request.destination as usize, len));
+        if let Some(targets) = targets.as_ref().filter(|_| super::page_check::every().is_some()) {
+            super::page_check::begins(targets);
+        }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first.
         let _writing = victory_gpu::kernel_will_write(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        return fill(out).map(drop);
+        let done = fill(out).map(drop);
+        note(if done.is_ok() { 1 } else { 2 });
+        if let Some(mut targets) = targets {
+            if super::page_find::on() {
+                super::page_find::read(&targets, super::xmem::READ_FROM.get());
+            }
+            if super::page_check::every().is_some() {
+                super::xmem::mark_textures(&mut targets);
+                super::page_check::ends(targets, super::xmem::READ_FROM.get());
+            }
+        }
+        return done;
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);
@@ -1808,8 +1844,8 @@ const LATE_LIST_TRIES: u32 = 8;
 /// Page lists filled after their request started (written late).
 static LATE_LISTS: AtomicU32 = AtomicU32::new(0);
 
-/// Slots by the 2020 order, which the argument shapes at Grand Theft Auto
-/// VI's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
+/// Slots by the 2020 order, which the argument shapes at the title's
+/// call sites match (0x18, 0x20, 0x30 and 0x40 are called).
 static QUEUE_VTABLE: Methods<12> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<Queue> as *const (),

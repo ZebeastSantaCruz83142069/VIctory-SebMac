@@ -46,6 +46,10 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
    `.metal` sources are allowed under `tools/metal/` and
    `crates/victory-metal-proto/tests/metal/`). Exceptions need an entry
    with a reason in `xtask/src/policy.rs`.
+   The Swift launcher adds source files under `launcher/app/Sources` and
+   `launcher/app/tests`, one XML `Info.plist` and the switch generator.
+   The same content and size checks apply. The compiled app and optional
+   original illustration stay outside Git.
 3. At runtime, everything that writes derived data calls
    `victory_core::ensure_outside_repo`.
 4. Tests that need real files take their paths from environment variables

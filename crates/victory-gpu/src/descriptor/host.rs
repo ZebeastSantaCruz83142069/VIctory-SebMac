@@ -2334,6 +2334,61 @@ fn image_words(resource: &[u32; 14], desc: Option<&[u32; 10]>, unordered: bool) 
     ]
 }
 
+/// mac (`VICTORY_METAL_NARROW_OR=1`): what dword 0 of a slot's view address
+/// says of a picture that programs set bits in
+/// (`victory_shader::emit::NARROW_PICTURE`); 0 for anything but an unordered
+/// picture of less than 32 bits a texel.
+pub(super) fn narrow_picture(view: &View) -> u32 {
+    let (resource, desc): ([u32; 14], Option<[u32; 10]>) = match view {
+        View::Unordered(r, _, desc) => match crate::resource::texture_desc(*r as crate::object::This) {
+            Some(resource) => (resource, *desc),
+            None => return 0,
+        },
+        View::Placed(true, resource, desc) if resource[0] != 1 => (*resource, desc[..10].try_into().ok()),
+        _ => return 0,
+    };
+    narrow_words(&resource, desc.as_ref())
+}
+
+/// [`narrow_picture`] of a texture of resource description `resource` (as
+/// words) through an unordered view of description `desc` (none: the
+/// resource's own).
+pub(crate) fn narrow_words(resource: &[u32; 14], desc: Option<&[u32; 10]>) -> u32 {
+    use victory_shader::emit::{NARROW_PICTURE, NARROW_SIZE_BITS};
+    let format = desc.map(|d| d[0]).filter(|&f| f != 0).unwrap_or(resource[8]);
+    // The formats of 16 and of 8 bits a texel.
+    if !matches!(format, 48..=66 | 85 | 86 | 115 | 191) {
+        return 0;
+    }
+    let (width, height, layers, mips, samples) = (resource[4], resource[6], resource[7] & 0xFFFF, resource[7] >> 16, resource[9]);
+    // R8_UINT or R8_SINT, and level 0 of a single 2D picture (the view's dimension 4).
+    let plain = matches!(format, 62 | 64)
+        && (resource[0], resource[5], layers, mips) == (3, 0, 1, 1)
+        && samples <= 1
+        && desc.is_none_or(|d| (d[1], d[2]) == (4, 0));
+    if plain && every_byte_reached(width, height) {
+        return NARROW_PICTURE | height << NARROW_SIZE_BITS | width;
+    }
+    NARROW_PICTURE
+}
+
+/// Whether a 32-bit atomic reaches every byte of a `width` x `height` picture
+/// of 8 bits a texel on an Apple7 GPU (`Lower::byte_or` in `victory_shader`):
+/// it is dropped where the picture has no such texel. Right for all of 250
+/// sizes measured on an M1 Max. A picture no larger than 64 on a side is stored
+/// in smaller squares, whose order depends on both sides: none of those.
+fn every_byte_reached(width: u32, height: u32) -> bool {
+    if !(65..=16384).contains(&width) || !(65..=16384).contains(&height) {
+        return false;
+    }
+    let (across, down, row) = (width.div_ceil(128), height.div_ceil(128), width.div_ceil(64));
+    (0..across * down).all(|square| {
+        let (x, y) = (square % across * 128, square / across * 128);
+        let (last_x, last_y) = (((width - x).min(128) - 1) / 2, ((height - y).min(128) - 1) / 2);
+        square % row * 64 + last_x < width && square / row * 64 + last_y < height
+    })
+}
+
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
@@ -3906,6 +3961,36 @@ mod tests {
     /// it as data (`VICTORY_DESCRIPTOR_AS_DATA=1`): its elements for a
     /// structured or typed view, its bytes for a raw one; and 0 there, as
     /// before, without the switch.
+    #[test]
+    fn a_narrow_picture_gives_its_size_where_every_byte_is_reached() {
+        use victory_shader::emit::{NARROW_PICTURE, NARROW_SIZE_BITS};
+        let picture = |w: u32, h: u32, format: u32| [3, 0, 0, 0, w, 0, h, 1 | 1 << 16, format, 1, 0, 1, 4, 0];
+        let view = |format: u32, dimension: u32, level: u32| [format, dimension, level, 0, 0, 0, 0, 0, 0, 0];
+        let sized = |w: u32, h: u32| NARROW_PICTURE | h << NARROW_SIZE_BITS | w;
+        // The title's mask of hair, leaves and glass.
+        assert_eq!(narrow_words(&picture(320, 180, 60), Some(&view(62, 4, 0))), sized(320, 180));
+        assert_eq!(narrow_words(&picture(16384, 16384, 62), None), sized(16384, 16384));
+        assert_eq!(narrow_words(&picture(320, 180, 62), Some(&view(0, 4, 0))), sized(320, 180), "the resource's format");
+        // Pictures of 32 bits a texel and more are left as they are.
+        for format in [42, 41, 43, 28, 10, 17, 2] {
+            assert_eq!(narrow_words(&picture(320, 180, format), Some(&view(format, 4, 0))), 0, "{format}");
+        }
+        // No bits: 16 bits a texel, another level, an array, a chain of levels.
+        assert_eq!(narrow_words(&picture(320, 180, 57), Some(&view(57, 4, 0))), NARROW_PICTURE);
+        assert_eq!(narrow_words(&picture(320, 180, 62), Some(&view(62, 4, 1))), NARROW_PICTURE);
+        assert_eq!(narrow_words(&picture(320, 180, 62), Some(&view(62, 5, 0))), NARROW_PICTURE);
+        let mut chain = picture(320, 180, 62);
+        chain[7] = 1 | 3 << 16;
+        assert_eq!(narrow_words(&chain, Some(&view(62, 4, 0))), NARROW_PICTURE);
+        // As measured on an M1 Max.
+        for (w, h) in [(320, 180), (640, 360), (1280, 720), (1920, 1080), (960, 540), (3840, 2160), (128, 128), (127, 127), (160, 90), (200, 100), (65, 65), (192, 192)] {
+            assert_eq!(narrow_words(&picture(w, h, 62), None), sized(w, h));
+        }
+        for (w, h) in [(480, 270), (400, 225), (129, 129), (257, 300), (100, 200), (150, 1000), (300, 64), (64, 300), (320, 16), (40, 23), (1, 1)] {
+            assert_eq!(narrow_words(&picture(w, h, 62), None), NARROW_PICTURE, "{w}x{h}");
+        }
+    }
+
     #[test]
     fn a_buffer_views_record_count_is_its_size() {
         let address = 0xd_6013_e000u64;

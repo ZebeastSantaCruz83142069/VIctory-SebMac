@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Saves, profiles and the list of switches, in a home made up for this run.
+
+import Foundation
+
+@MainActor
+func saveChecks(_ t: Checks) async throws {
+    let files = FileManager.default
+    let game = "0009000000000001/00000000-0000-0000-0000-00007952987a"
+    let running = Saves.isGameRunning
+    // The checks must not hang on a game or a test that really runs on this Mac.
+    Saves.isGameRunning = { false }
+    defer { Saves.isGameRunning = running }
+
+    func put(_ text: String, _ file: URL) throws {
+        try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: file)
+    }
+    /// Every file under a folder with its content, and the empty folders.
+    func content(_ root: URL) -> [String: Data] {
+        var found: [String: Data] = [:]
+        for case let name as String in files.enumerator(atPath: root.path) ?? .init() {
+            var folder: ObjCBool = false
+            guard files.fileExists(atPath: (root / name).path, isDirectory: &folder) else { continue }
+            found[name] = folder.boolValue ? Data("folder".utf8) : files.contents(atPath: (root / name).path)
+        }
+        return found
+    }
+    func reason(_ body: () throws -> Void) -> String? { do { try body(); return nil } catch { return error.localizedDescription } }
+    /// Nothing but the title's own folders beside the saves.
+    func isTidy() -> Bool { (try? files.contentsOfDirectory(atPath: Paths.data.path))?.contains { $0.hasPrefix(".saves-") } == false && !files.fileExists(atPath: Paths.lock.path) }
+
+    // Without any saves.
+    t.equal(Saves.present(), Saves.Present(), "no saves: nothing is there")
+    t.expect(try Saves.backUp(note: "", automatic: true, keep: 3) == nil, "no saves: the automatic backup is left out")
+    t.throwing("no saves: a backup by hand says so") { try Saves.backUp(note: "", automatic: false, keep: 3) }
+
+    // Saves as the title keeps them.
+    let slot = Paths.saves / "\(game)/SARC0015~f3ad35e1a05a7da0"
+    try put("manifest one", slot / "v356/manifest")
+    try put(String(repeating: "world", count: 60000), slot / "v356/0")
+    try put("small", slot / "v356/1")
+    try put("manifest two", Paths.saves / "\(game)/SARC0000~f3a9b4e1a0576c96/v1/manifest")
+    try put("me", Paths.saves / "\(game)/Player~333dc56ddffd8ea0/v708/0")
+    try put("<gamma value=\"25\" />", Paths.gameSettings)
+    try files.createDirectory(at: Paths.data / "storage/cloudpers", withIntermediateDirectories: true)
+    let present = Saves.present()
+    t.equal(present.games, 2, "two saved games")
+    t.equal(present.files, 5, "five files")
+
+    // Back up, change everything, go back.
+    let first = content(Paths.saves)
+    let mine = try Saves.backUp(note: "  before   the bridge ", automatic: false, keep: 1)
+    t.expect(mine != nil && mine?.automatic == false, "a backup by hand")
+    t.equal(mine?.note, "before the bridge", "the note is tidied")
+    t.equal(mine?.files, 5, "the backup counts the files of the saves")
+    t.equal(content((mine?.url ?? t.folder) / "saves"), first, "the backup holds the saves byte for byte")
+    t.expect(files.fileExists(atPath: ((mine?.url ?? t.folder) / "storage/settings/settings.xml").path), "the storage folder is copied as well")
+    t.expect(try Saves.backUp(note: "", automatic: true, keep: 5) == nil, "nothing changed: the automatic backup is left out")
+
+    try files.removeItem(at: slot / "v356")
+    try put("manifest three", slot / "v357/manifest")
+    try put("<gamma value=\"15\" />", Paths.gameSettings)
+    let second = content(Paths.saves)
+    if let mine { try Saves.restore(mine) }
+    t.equal(content(Paths.saves), first, "restored byte for byte, with nothing left of the newer state")
+    t.equal(try String(contentsOf: Paths.gameSettings, encoding: .utf8), "<gamma value=\"15\" />", "a restore leaves the graphics settings alone")
+    t.expect(isTidy(), "no leftovers and no lock after a restore")
+    let safety = Saves.backups().first
+    t.expect(safety?.automatic == true && content((safety?.url ?? t.folder) / "saves") == second, "the state before the restore was backed up")
+    if let safety { try Saves.restore(safety) }
+    t.equal(content(Paths.saves), second, "and can be brought back")
+
+    // A restore that fails half way.
+    struct Stop: Error {}
+    Saves.beforeSwap = { throw Stop() }
+    if let mine { t.throwing("a restore that is stopped says so") { try Saves.restore(mine) } }
+    Saves.beforeSwap = nil
+    t.equal(content(Paths.saves), second, "a restore that fails leaves the old state")
+    t.expect(isTidy(), "no leftovers and no lock after a failed restore")
+
+    // The Mac stopped between the two renames: the old saves come back with the next look.
+    try files.moveItem(at: Paths.saves, to: Paths.data / ".saves-old-99999999")
+    try put("half", Paths.data / ".saves-new-99999999/half")
+    t.equal(Saves.present().files, 3, "an interrupted restore is undone")
+    t.equal(content(Paths.saves), second, "with every file")
+    t.expect(isTidy(), "and its leftovers are gone")
+    // After the Mac was off its number can belong to another program: number 1 always does.
+    try files.moveItem(at: Paths.saves, to: Paths.data / ".saves-old-1")
+    t.equal(Saves.present().files, 3, "an interrupted restore is undone although its number is in use again")
+    if !files.fileExists(atPath: Paths.saves.path) { try files.moveItem(at: Paths.data / ".saves-old-1", to: Paths.saves) }
+    // While somebody holds the lock nothing is touched: a restore that goes on right now, or a game.
+    for text in ["\(getpid()) launcher-restore\n", "99999999 game\n"] {
+        try put(text, Paths.lock / "owner")
+        try put("half", Paths.data / ".saves-new-1/half")
+        _ = Saves.present()
+        t.expect(files.fileExists(atPath: (Paths.data / ".saves-new-1/half").path), "nothing is tidied up under the lock “\(text.dropLast())”")
+        try files.removeItem(at: Paths.lock)
+    }
+    _ = Saves.present()
+    t.expect(isTidy(), "and it is afterwards")
+
+    // A launcher that was ended in the middle of a restore leaves its lock: it must not stop every later start. Only that one.
+    for (text, goes) in [("99999999 launcher-restore\n", true), ("1 launcher-restore\n", true), ("\(getpid()) launcher-restore\n", false), ("99999999 game\n", false), ("99999999 launcher-restore 2\n", false), ("", false)] {
+        try put(text, Paths.lock / "owner")
+        _ = Saves.present()
+        t.equal(!files.fileExists(atPath: Paths.lock.path), goes, "the lock “\(text.dropLast())” \(goes ? "is taken away" : "stays")")
+        try? files.removeItem(at: Paths.lock)
+    }
+
+    // Damaged, incomplete and foreign backups.
+    if let mine {
+        let file = mine.url / "saves/\(game)/SARC0015~f3ad35e1a05a7da0/v356/1"
+        try Data("smalL".utf8).write(to: file)
+        t.expect(reason { try Saves.restore(mine) }?.contains("damaged") == true, "a changed file is found")
+        try Data("small".utf8).write(to: file)
+        try put("extra", mine.url / "saves/extra")
+        t.expect(reason { try Saves.restore(mine) }?.contains("damaged") == true, "a file that is not in the manifest is found")
+        try files.removeItem(at: mine.url / "saves/extra")
+        try files.moveItem(at: file, to: t.folder / "away")
+        t.expect(reason { try Saves.restore(mine) }?.contains("damaged") == true, "a missing file is found")
+        try files.createSymbolicLink(at: file, withDestinationURL: t.folder / "away")
+        t.expect(reason { try Saves.restore(mine) } != nil, "a link in a backup is refused")
+        try files.removeItem(at: file)
+        try files.moveItem(at: t.folder / "away", to: file)
+        t.equal(content(Paths.saves), second, "none of them changed the saves")
+        let manifest = mine.url / "backup.json", good = try Data(contentsOf: manifest)
+        try Data(String(decoding: good, as: UTF8.self).replacingOccurrences(of: "\"path\" : \"saves/", with: "\"path\" : \"saves/../").utf8).write(to: manifest)
+        t.expect(!Saves.backups().contains(mine), "a manifest with a path that leads out is no backup")
+        try good.write(to: manifest)
+        t.expect(Saves.backups().contains { $0.id == mine.id }, "and is one again with the right manifest")
+    }
+
+    // The game, and somebody else's lock.
+    if let mine {
+        Saves.isGameRunning = { true }
+        t.expect(reason { try Saves.restore(mine) }?.contains("running") == true, "no restore while the game runs")
+        t.expect(!files.fileExists(atPath: Paths.lock.path), "and the lock is given back")
+        Saves.isGameRunning = { false }
+        try put("4711 game\n", Paths.lock / "owner")
+        t.expect(reason { try Saves.restore(mine) }?.contains("running") == true, "no restore while somebody holds the lock")
+        t.equal(try String(contentsOf: Paths.lock / "owner", encoding: .utf8), "4711 game\n", "another owner's lock stays")
+        try files.removeItem(at: Paths.lock)
+        t.equal(content(Paths.saves), second, "the saves did not change")
+    }
+
+    // A newest backup that looks like the present saves but is damaged does not count: a whole one is made before a restore.
+    if let mine, let last = try Saves.backUp(note: "", automatic: false, keep: 3) {
+        try Data("rotten".utf8).write(to: last.url / "saves/\(game)/SARC0015~f3ad35e1a05a7da0/v357/manifest")
+        try Saves.restore(mine)
+        let whole = Saves.backups().first
+        t.expect(whole?.id != last.id && content((whole?.url ?? t.folder) / "saves") == second, "a damaged newest backup is not relied on")
+        if let whole { try Saves.restore(whole) }
+        t.equal(content(Paths.saves), second, "the present saves are back")
+    }
+
+    // A link among the saves is not followed, neither for a backup nor for a restore.
+    try files.createSymbolicLink(at: Paths.saves / "way-out", withDestinationURL: t.folder)
+    t.expect(reason { try Saves.backUp(note: "", automatic: false, keep: 3) }?.contains("link") == true, "a link among the saves is refused")
+    try files.removeItem(at: Paths.saves / "way-out")
+
+    // Only automatic backups are cleaned up, the oldest first.
+    let before = Saves.backups().filter { !$0.automatic }.count
+    for number in 0..<5 {
+        try put("round \(number)", slot / "v357/0")
+        t.expect(try Saves.backUp(note: "Before playing", automatic: true, keep: 3) != nil, "a changed save is backed up")
+    }
+    let left = Saves.backups()
+    t.equal(left.filter(\.automatic).count, 3, "three automatic backups are kept")
+    t.equal(left.filter { !$0.automatic }.count, before, "the player's own all stay")
+    t.expect(left.first.map { content($0.url / "saves/\(game)/SARC0015~f3ad35e1a05a7da0/v357")["0"] } == Data("round 4".utf8), "the newest is among them")
+    // The oldest automatic backup can be restored although a new one is made on the way.
+    if let oldest = left.last(where: \.automatic) {
+        try put("round 6", slot / "v357/0")
+        try Saves.restore(oldest)
+        t.equal(content(Paths.saves / "\(game)/SARC0015~f3ad35e1a05a7da0/v357")["0"], Data("round 2".utf8), "the oldest automatic backup comes back")
+    }
+    t.throwing("a folder that is no backup is not thrown away") {
+        try Saves.discard(SaveBackup(url: Paths.saves, date: .now, files: 0, bytes: 0, note: ""))
+    }
+
+    try profileChecks(t, put: put, reason: reason)
+    try switchChecks(t)
+}
+
+@MainActor
+private func profileChecks(_ t: Checks, put: @escaping (String, URL) throws -> Void, reason: (() throws -> Void) -> String?) throws {
+    let files = FileManager.default
+    let setting = Catalogue.all.first { if case .toggle = $0.kind { true } else { false } }
+    guard let setting else { return t.expect(false, "the catalogue has a toggle") }
+    let other = setting.standard == "1" ? "0" : "1"
+
+    var mine = Profile(name: "  Night   drive ", about: "For the bridge", values: [setting.id: other], extra: ["VICTORY_LOD_SCALE=1.2", "-VICTORY_METAL_PRESENT_ASPECT"])
+    try ProfileStore.save(mine)
+    mine.name = "Night drive"
+    t.equal(ProfileStore.all().filter { !$0.builtIn }, [mine], "a profile comes back as it was saved")
+    t.expect(ProfileStore.all().prefix(Presets.all.count).allSatisfy(\.builtIn), "the presets come first")
+    t.expect(reason { try ProfileStore.save(Profile(name: "night DRIVE")) }?.contains("already") == true, "two profiles cannot share a name")
+    t.throwing("a name of blanks is refused") { try ProfileStore.save(Profile(name: "  \n ")) }
+    if let preset = Presets.all.first {
+        t.throwing("a preset cannot be changed") { try ProfileStore.save(preset) }
+        t.throwing("a preset cannot be deleted") { try ProfileStore.delete(preset) }
+    }
+    t.equal(ProfileStore.freeName("Night drive", among: ProfileStore.all()), "Night drive 2", "a free name")
+
+    ProfileStore.saveCurrent(mine)
+    t.equal(ProfileStore.current(), mine, "the profile of the next start comes back")
+    var preferences = Preferences()
+    preferences.keepBackups = 5
+    preferences.gameFolder = "/somewhere else"
+    ProfileStore.save(preferences)
+    t.equal(ProfileStore.preferences(), preferences, "the preferences come back")
+
+    // There and back through a file.
+    let file = t.folder / "Night drive.victoryprofile"
+    try ProfileStore.export(mine, to: file)
+    let back = try ProfileStore.read(import: file, among: [])
+    t.expect(back.profile.values == mine.values && back.profile.extra == mine.extra && back.profile.name == mine.name && back.notes.isEmpty, "a profile survives export and import")
+    let twin = try ProfileStore.read(import: file, among: ProfileStore.all())
+    t.expect(twin.profile.name == "Night drive 2" && twin.profile.id != mine.id && twin.notes.count == 1, "the same name: the import gets its own")
+    try ProfileStore.save(twin.profile)
+    t.equal(ProfileStore.all().filter { !$0.builtIn }.count, 2, "and the first one stays")
+    try ProfileStore.delete(twin.profile)
+
+    // Files that are not to be trusted.
+    func read(_ text: String) throws -> ProfileStore.Imported {
+        let file = t.folder / "strange.victoryprofile"
+        try put(text, file)
+        return try ProfileStore.read(import: file, among: [])
+    }
+    for (text, what) in [("", "an empty file"), ("hello", "a text"), ("[1,2]", "a list"), ("{\"name\":\"x\"}", "a file without values"), ("{\"name\":5,\"values\":{}}", "a name that is no text")] {
+        t.expect(reason { _ = try read(text) }?.contains("not a profile") == true, "\(what) is refused")
+    }
+    t.expect(reason { _ = try read(String(repeating: "x", count: ProfileStore.largestFile + 1)) }?.contains("too large") == true, "a large file is refused")
+    t.throwing("a missing file is refused") { _ = try ProfileStore.read(import: t.folder / "none", among: []) }
+    let odd = try read("""
+        {"name": "Odd", "builtIn": true, "values": {"\(setting.id)": "maybe", "no.such": "1", "neither": 3},
+         "extra": ["VICTORY_LOD_SCALE=1.1", "VICTORY_DATA_DIR=C:\\\\other", "PATH=/tmp", "VICTORY_X=$(rm)", 7, "-VICTORY_FOG_FIX"]}
+        """)
+    t.expect(odd.profile.values.isEmpty && !odd.profile.builtIn, "values that do not fit and unknown settings are left out")
+    t.equal(odd.profile.extra, ["VICTORY_LOD_SCALE=1.1", "-VICTORY_FOG_FIX"], "only allowed lines are taken")
+    t.equal(odd.notes.count, 6, "and the player is told about each kind")
+
+    // A damaged file is set aside, not deleted, and stops nothing.
+    let damaged = ProfileStore.folder / "\(UUID().uuidString).json"
+    try put("{\"name\": ", damaged)
+    try put("not json", Paths.support / "current.json")
+    try put("[]", Paths.support / "preferences.json")
+    t.equal(ProfileStore.all().filter { !$0.builtIn }, [mine], "a damaged profile is passed over")
+    t.expect(files.fileExists(atPath: damaged.deletingPathExtension().appendingPathExtension("damaged").path), "and set aside")
+    t.expect(ProfileStore.current() == nil, "a damaged present profile is none")
+    t.equal(ProfileStore.preferences(), Preferences(), "damaged preferences are the usual ones")
+    // Files of another version: what is missing or unknown gets its usual value, the rest stays.
+    try put("{\"keepBackups\": 7, \"lastPage\": \"no such page\", \"later\": [1]}", Paths.support / "preferences.json")
+    preferences = Preferences()
+    preferences.keepBackups = 7
+    t.equal(ProfileStore.preferences(), preferences, "preferences of another version keep what can be read")
+    let older = UUID()
+    try put("{\"id\": \"\(older)\", \"name\": \"Older\", \"values\": {}, \"later\": true}", ProfileStore.folder / "\(older).json")
+    t.expect(ProfileStore.all().contains { $0.id == older && $0.name == "Older" }, "a profile of another version is read")
+    try put("{\"id\": \"\(older)\", \"name\": \"Older\", \"values\": {}}", ProfileStore.folder / "copy.json")
+    t.equal(ProfileStore.all().filter { $0.id == older }.count, 1, "a copy made by hand is not shown twice")
+    for profile in ProfileStore.all() where !profile.builtIn { try ProfileStore.delete(profile) }
+    t.expect(ProfileStore.all().allSatisfy(\.builtIn), "deleted profiles are gone")
+}
+
+@MainActor
+private func switchChecks(_ t: Checks) throws {
+    let all = try Switches.load(Switches.file)
+    t.expect(all.count > 500, "the list of switches is whole: \(all.count)")
+    t.equal(Set(all.map(\.name)).count, all.count, "each switch is there once")
+    for item in all {
+        t.expect(OwnLine.isName(item.name) != item.isKept, "\(item.name) can be set, or is marked as kept")
+        t.expect(!item.place.isEmpty, "\(item.name) says where it is read")
+        if item.state == .used { t.expect(item.installed != nil && !item.what.isEmpty, "\(item.name) is in use: it has a value and a text") }
+        for choice in item.choices ?? [] { t.expect(OwnLine.parse("\(item.name)=\(choice)") != nil || item.isKept, "\(item.name)=\(choice) can be set") }
+        t.expect(!(item.installed ?? "").contains("/Users/"), "\(item.name) holds no path of this Mac")
+    }
+    t.expect(OwnLine.kept.allSatisfy { name in all.first { $0.name == name }?.isKept ?? true }, "what the launcher keeps is marked")
+    let names = Set(all.map(\.name))
+    for setting in Catalogue.all {
+        for change in setting.emit(setting.standard, [:]) {
+            if case .env(let name, _) = change { t.expect(names.contains(name), "\(name) of “\(setting.title)” is in the list") }
+        }
+    }
+    // One switch set by hand: a line only where one is needed, and it goes before the other pages.
+    if let item = all.first(where: { $0.name == "VICTORY_LOD_SCALE" }), let installed = item.installed {
+        let own = Profile(name: "x", extra: ["VICTORY_FOG_FIX=1", "VICTORY_LOD_SCALE=1.3", "-VICTORY_LOD_SCALE"])
+        t.equal(Switches.lines(of: own, setting: item, to: .env(item.name, "1.2")), ["VICTORY_FOG_FIX=1", "VICTORY_LOD_SCALE=1.2"], "a new value replaces the old lines")
+        t.equal(Switches.lines(of: own, setting: item, to: .env(item.name, installed)), ["VICTORY_FOG_FIX=1"], "the build's own value needs no line")
+        t.equal(Switches.lines(of: own, setting: item, to: .unset(item.name)), ["VICTORY_FOG_FIX=1", "-VICTORY_LOD_SCALE"], "a switch can be left out")
+        t.equal(Switches.lines(of: own, setting: item, to: nil), ["VICTORY_FOG_FIX=1"], "a line can be taken away")
+    }
+    for setting in Catalogue.all {
+        guard case .toggle = setting.kind, setting.needs == nil else { continue }
+        let other = setting.standard == "1" ? "0" : "1"
+        guard case .env(let name, let value)? = setting.emit(other, [setting.id: other]).first, let item = all.first(where: { $0.name == name }),
+              let installed = item.installed, installed != value, !item.isKept else { continue }
+        let page = Profile(name: "x", values: [setting.id: other])
+        t.equal(Switches.lines(of: page, setting: item, to: .env(name, installed)), ["\(name)=\(installed)"], "\(name): the build's value needs a line when “\(setting.title)” says otherwise")
+        t.equal(Switches.lines(of: page, setting: item, to: .env(name, value)), [], "\(name): and none for what the page says already")
+        break
+    }
+    t.equal(Switches.find("lod scale", nil, among: all).first?.name, "VICTORY_LOD_SCALE", "a search by the words of a name")
+    t.expect(Switches.find("shadow", .used, among: all).allSatisfy { $0.state == .used }, "a search within one state")
+    t.expect(Switches.find("no such thing at all", nil, among: all).isEmpty, "a search without a match")
+}

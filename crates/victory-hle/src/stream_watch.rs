@@ -1,6 +1,6 @@
 //! Diagnostics: what the title's streaming engine still waits for.
 //!
-//! Grand Theft Auto VI loads by asking its streaming engine for objects and
+//! The title loads by asking its streaming engine for objects and
 //! then waiting, in a `Sleep` loop, until every module (49 of them: models,
 //! textures, scripts and so on) has no request left pending (title+0x1e10090,
 //! module 0xffff from title+0x1c82c0f). When one request never finishes, the

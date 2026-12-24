@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>VIctory Launcher</string>
+<key>CFBundleDisplayName</key><string>VIctory Launcher</string>
+<key>CFBundleIdentifier</key><string>local.victory.sebmac.launcher</string>
+<key>CFBundleExecutable</key><string>VIctoryLauncher</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.1.3</string>
+<key>CFBundleVersion</key><string>6</string>
+<key>LSMinimumSystemVersion</key><string>26.0</string>
+<key>LSApplicationCategoryType</key><string>public.app-category.games</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSDownloadsFolderUsageDescription</key><string>Your copy of the game lies in Downloads. The launcher and the game only read it.</string>
+<key>NSDocumentsFolderUsageDescription</key><string>You chose a folder for the game there. The launcher and the game only read it.</string>
+<key>NSDesktopFolderUsageDescription</key><string>You chose a folder for the game there. The launcher and the game only read it.</string>
+<key>NSRemovableVolumesUsageDescription</key><string>You chose a folder for the game there. The launcher and the game only read it.</string>
+<key>NSHumanReadableCopyright</key><string>GPL-3.0-or-later</string>
+</dict></plist>

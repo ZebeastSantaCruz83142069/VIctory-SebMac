@@ -21,6 +21,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use victory_shader::emit::Culled;
 use victory_shader::emit::root::{Visibility, with_root_signature};
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -59,6 +60,10 @@ pub(crate) struct MetalPipeline {
     /// A pipeline with a geometry program: its draw sizes. Its vertex
     /// program's arguments go to the object stage.
     pub(crate) geometry: Option<GeometrySizes>,
+    /// `VICTORY_METAL_CONSERVATIVE_GRID`: the geometry program stands in for
+    /// conservative rasterization and culls by itself. The same pipeline
+    /// without it, for draws that are no triangle lists (0: another pipeline).
+    pub(crate) grid_plain: Handle,
     /// The title's vertex buffer slots its input layout reads (bit per slot).
     pub(crate) vertex_slots: u32,
     /// Per-vertex input elements `(slot, byte_offset, dxgi_format)` when this
@@ -69,6 +74,9 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+    /// A compute program every dispatch of which a barrier follows
+    /// (`crate::mac_switches::barrier_after`).
+    pub(crate) barrier_after: bool,
 }
 
 /// An input layout as the bridge takes it, its slots, and per-vertex
@@ -120,7 +128,7 @@ impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
     // references): released frames on (`metal::memory::bury`).
     fn drop(&mut self) {
-        for h in [self.handle, self.depth] {
+        for h in [self.handle, self.depth, self.grid_plain] {
             if h != 0 {
                 crate::metal::memory::bury(h);
             }
@@ -306,11 +314,14 @@ impl MetalPipeline {
             && let Some(bytes) = victory_shader::emit::mesh_outputs(&ms.translated()?.host.dxil).map(|o| o.bytes())
             && bytes > super::link_mesh_over()
         {
-            let pixel = find("pixel").map(Arc::as_ref);
+            // (Of a pixel stage of ours the mesh program knows nothing: it is
+            // linked as in the title's pipeline, which has none.)
+            let (ours, title) = (find("pixel").filter(|p| p.is_coverage()), find("pixel").filter(|p| !p.is_coverage()));
+            let pixel = title.map(Arc::as_ref);
             if let Some((ms, ps)) = super::translate_linked(ms, pixel) {
                 stages = vec![(ms, Visibility::Mesh)];
-                stages.extend(ps.map(|ps| (ps, Visibility::Pixel)));
-            } else if pixel.is_some_and(|ps| ps.options.is_some_and(|o| o.lod_mask)) {
+                stages.extend(ps.or_else(|| ours.cloned()).map(|ps| (ps, Visibility::Pixel)));
+            } else if ours.is_some() || pixel.is_some_and(|ps| ps.options.is_some_and(|o| o.lod_mask)) {
                 // prepare_lod runs after the regular draw is ready. Keep
                 // that draw if linking the optional coverage variant fails.
                 return None;
@@ -352,9 +363,11 @@ impl MetalPipeline {
                     layout,
                     stages,
                     geometry: None,
+                    grid_plain: 0,
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
+                    barrier_after: crate::mac_switches::barrier_after(&shaders[0].hash),
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -401,6 +414,29 @@ impl MetalPipeline {
         };
         let is_mesh = stages[0].1 == Visibility::Mesh;
         let fragment = (containers.len() > 1).then(|| containers[1].as_slice());
+        // VICTORY_METAL_CONSERVATIVE_GRID: made first, with the geometry
+        // program that reaches every cell a volume touches; where that is
+        // refused the draws stay as they were.
+        let grid = super::conservative_grid().filter(|_| {
+            geometry.is_none()
+                && inputs.is_empty()
+                && stages[0].1 == Visibility::Vertex
+                && volume_draw(&g.rasterizer, &targets)
+                && host.get(1).is_some_and(|(ps, _)| victory_shader::emit::only_flat_inputs(&ps.dxil))
+        });
+        let grid = grid.and_then(|size| {
+            let culled = match raster.cull {
+                1 => Culled::Front,
+                2 => Culled::Back,
+                _ => Culled::None,
+            };
+            victory_shader::emit::conservative_gs(&host[0].0.dxil, culled, raster.winding == 1, size)
+                .map_err(|e| e.to_string())
+                .and_then(|gs| m.render_pipeline(Program::Geometry { vertex: &containers[0], geometry: &gs }, fragment, &targets, &inputs))
+                .inspect(|_| tracing::info!(?shaders, cull = raster.cull, cells = ?size, "VICTORY_METAL_CONSERVATIVE_GRID: draws into every cell its volumes touch"))
+                .inspect_err(|e| tracing::warn!(error = %e, ?shaders, "VICTORY_METAL_CONSERVATIVE_GRID: refused; drawn as without it"))
+                .ok()
+        });
         let first = match &geometry {
             Some(gs) => Program::Geometry { vertex: &containers[0], geometry: gs },
             None if is_mesh => Program::Mesh(&containers[0]),
@@ -422,9 +458,18 @@ impl MetalPipeline {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: render pipeline refused");
+                    if let Some(p) = grid {
+                        m.release(p.handle);
+                    }
                     return refuse(2, "render pipeline", shaders);
                 }
             }
+        };
+        // The grid's pipeline takes the plain one's place, which stays for
+        // draws that are no triangle lists.
+        let (pipeline, geometry, grid_plain) = match grid {
+            Some(p) => (p, Some(p.threads), pipeline.handle),
+            None => (pipeline, geometry.map(|_| pipeline.threads), 0),
         };
         note_graphics(shaders, pipeline.handle, if geometry.is_some() { "geometry" } else if is_mesh { "mesh" } else { "vertex" }, merged);
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
@@ -438,10 +483,12 @@ impl MetalPipeline {
             raster,
             layout,
             stages,
-            geometry: geometry.map(|_| pipeline.threads),
+            geometry,
+            grid_plain,
             vertex_slots,
             rect_inputs,
             static_samplers,
+            barrier_after: false,
         }))
     }
 }
@@ -474,6 +521,61 @@ pub(crate) struct PullPipeline {
     /// Where `compute`'s root arguments hold the draw's user data (bytes
     /// in, dwords): all that may differ between the draws of a run.
     pub(crate) user: (u64, u64),
+    /// `VICTORY_METAL_CONSERVATIVE` (`super::conservative`): `render`'s vertex
+    /// program is the one of conservative draws, which draws without indices
+    /// and takes more arguments (`victory_shader::emit::touched_root`).
+    pub(crate) touched: bool,
+}
+
+/// Whether a pipeline with rasterizer state `r` and targets `t` sorts volumes
+/// into a grid (`VICTORY_METAL_CONSERVATIVE_GRID`): conservative triangles
+/// without a target, whose pixel program does all there is to do.
+fn volume_draw(r: &D3D12_RASTERIZER_DESC, t: &RenderTargets) -> bool {
+    r.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON
+        && r.FillMode != D3D12_FILL_MODE_WIREFRAME
+        && t.topology == 3
+        && t.colors.iter().all(|&c| c == 0)
+        && (t.depth, t.stencil) == (0, 0)
+}
+
+/// Whether `g`'s rasterizer state asks for conservative rasterization.
+fn asks_conservative(g: &GraphicsState) -> bool {
+    g.rasterizer.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON
+}
+
+/// `VICTORY_METAL_CONSERVATIVE`: whether the pulled draws of the mesh pipeline
+/// of `shaders` and `g` are to cover every pixel their triangles touch.
+fn wants_conservative(shaders: &[Arc<Shader>], g: &GraphicsState) -> bool {
+    let level = super::conservative();
+    if level == 0 {
+        return false;
+    }
+    let targets = &g.targets.RTFormats[..(g.targets.NumRenderTargets as usize).min(8)];
+    let scene = g.depth_format.0 != 0 && targets.iter().any(|f| f.0 != 0);
+    let named = shaders.iter().any(|s| s.stage == "mesh" && super::conservative_programs().contains(&s.hash));
+    named || (asks_conservative(g) && (level >= 2 || scene))
+}
+
+/// `VICTORY_METAL_CONSERVATIVE`: a line for a pipeline just made that asks for
+/// conservative rasterization or is drawn so.
+pub(crate) fn note_conservative(shaders: &[Arc<Shader>], g: &GraphicsState, pull: Option<&PullPipeline>) {
+    if super::conservative() == 0 {
+        return;
+    }
+    let (asks, touched) = (asks_conservative(g), pull.is_some_and(|p| p.touched));
+    if !asks && !touched {
+        return;
+    }
+    let targets: Vec<i32> = g.targets.RTFormats[..(g.targets.NumRenderTargets as usize).min(8)].iter().map(|f| f.0).collect();
+    tracing::info!(
+        ?shaders,
+        asks,
+        covers = if touched { "every pixel touched" } else { "pixels by their centres" },
+        ?targets,
+        depth = g.depth_format.0,
+        cull = g.rasterizer.CullMode.0,
+        "metal: conservative rasterization"
+    );
 }
 
 impl Drop for PullPipeline {
@@ -692,9 +794,11 @@ impl PullPipeline {
             layout,
             stages: vec![(pull, Visibility::All)],
             geometry: None,
+            grid_plain: 0,
             vertex_slots: 0,
             rect_inputs: Vec::new(),
             static_samplers,
+            barrier_after: false,
         };
         let merged = if super::pull_merge() { merged_pull(ms, &pulled, &compute, m) } else { None };
         // The title pipeline's pixel program as that pipeline has it; of a
@@ -710,6 +814,26 @@ impl PullPipeline {
         let (mut targets, ..) = graphics(g).ok()?;
         // Triangles, whatever the mesh pipeline's state names.
         targets.topology = 3;
+        let made = |render: Handle, touched: bool, compute: MetalPipeline, merged: Option<MetalPipeline>| {
+            PULL_MADE[0].fetch_add(1, Ordering::Relaxed);
+            note_graphics(shaders, render, if touched { "mesh pull, conservative" } else { "mesh pull" }, false);
+            Some(PullPipeline { compute, render, record_at, ring_at, stride: u64::from(pulled.stride), merged, user, touched })
+        };
+        if wants_conservative(shaders, g) {
+            // (`fragment` is the program that reads the vertices, of a linked
+            // pair the title's own. One whose console code is gone may read
+            // where it is in its triangle.)
+            let title = pixel.map(|ps| ps.console_container()).filter(|c| !c.is_empty());
+            let barycentrics = title.is_none_or(|c| victory_shader::emit::reads_barycentrics(&c));
+            let render = victory_shader::emit::touched_vertex(&pulled.vertex, fragment.as_deref(), barycentrics)
+                .map_err(|e| e.to_string())
+                .and_then(|v| with_root_signature(&v, &victory_shader::emit::touched_root().serialize()))
+                .and_then(|v| m.render_pipeline(Program::Vertex(&v), fragment.as_deref(), &targets, &[]));
+            match render {
+                Ok(p) => return made(p.handle, true, compute, merged),
+                Err(e) => tracing::warn!(error = %e, ?shaders, "metal: mesh pull: no conservative variant; its draws cover pixels by their centres"),
+            }
+        }
         // The vertex program binds the ring alone.
         use victory_shader::emit::root::{Param, ParamKind, RootLayout};
         let ring = Param {
@@ -734,9 +858,7 @@ impl PullPipeline {
                 return None;
             }
         };
-        PULL_MADE[0].fetch_add(1, Ordering::Relaxed);
-        note_graphics(shaders, render, "mesh pull", false);
-        Some(PullPipeline { compute, render, record_at, ring_at, stride: u64::from(pulled.stride), merged, user })
+        made(render, false, compute, merged)
     }
 }
 
@@ -766,9 +888,11 @@ fn pull_compute(name: &str, pulled: &super::Pulled, m: &crate::metal::Metal) -> 
         layout,
         stages: vec![(pulled.compute.clone(), Visibility::All)],
         geometry: None,
+        grid_plain: 0,
         vertex_slots: 0,
         rect_inputs: Vec::new(),
         static_samplers: vec![0],
+        barrier_after: false,
     })
 }
 

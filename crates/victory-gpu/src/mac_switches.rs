@@ -303,6 +303,23 @@ pub(crate) fn fast_first() -> bool {
     })
 }
 
+/// Whether a compute program run in 32-lane halves is asked for in its exact
+/// form before `VICTORY_HALVES_LOCAL` and `VICTORY_HALVES_SHARED_LDS` make it
+/// approximate (`victory_shader::emit::Options::halves_exact_first`). Only
+/// with `VICTORY_HALVES_EXACT_FIRST=1`.
+pub(crate) fn exact_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_HALVES_EXACT_FIRST").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "VICTORY_HALVES_EXACT_FIRST=1: programs in halves are approximated only where they have no exact form"
+            );
+        }
+        on
+    })
+}
+
 /// Whether the console's flush of 32-bit denormals is left out where the
 /// value cannot be one (`victory_shader::emit::Options::fast_flush`): the
 /// result of a minimum, maximum or median, after an output modifier, a
@@ -821,6 +838,74 @@ pub(crate) fn typed_gap() -> bool {
 /// those programs only ([`uav_size_level0_for`]).
 pub(crate) fn uav_size_level0() -> bool {
     uav_size_rule().0
+}
+
+/// mac (`VICTORY_FOG_FIX=1`, off by default): the title's fog classifier
+/// lists no tile past the visible grid (`victory_shader::emit::Options::fog_fix`;
+/// from WinMac 3c6cd9a, GPL-3.0-or-later).
+pub(crate) fn fog_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_FOG_FIX");
+        if on {
+            tracing::info!("VICTORY_FOG_FIX=1: the fog classifier lists no tile past the visible grid");
+        }
+        on
+    })
+}
+
+/// mac (`VICTORY_WATER_FIX=1`, off by default): seven of the water's programs
+/// read nothing the host did not write
+/// (`victory_shader::emit::Options::water_fix`; from WinMac 49279d0,
+/// GPL-3.0-or-later).
+pub(crate) fn water_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_WATER_FIX");
+        if on {
+            tracing::info!("VICTORY_WATER_FIX=1: the water's programs read nothing the host did not write");
+        }
+        on
+    })
+}
+
+/// mac (`VICTORY_METAL_NARROW_OR=1`, off by default; the native Metal backend
+/// on an Apple7 GPU alone): a bit that a program sets in one step in a picture
+/// of 8 bits a texel lands in that texel
+/// (`victory_shader::emit::Options::narrow_or`), where three quarters of them
+/// went into the memory behind the picture.
+pub(crate) fn narrow_or() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_METAL_NARROW_OR");
+        if on {
+            tracing::info!("VICTORY_METAL_NARROW_OR=1: a bit set in a picture of 8 bits a texel lands in that texel");
+        }
+        on
+    })
+}
+
+/// `VICTORY_METAL_BARRIER_AFTER_PIPES=<hash,...>` (unset by default): compute
+/// programs with a barrier after each of their dispatches. With
+/// `VICTORY_METAL_SERIAL_COMPUTE=0` dispatches overlap unless the title asks
+/// for a barrier, and it asks for none between the clear of the exposure
+/// histogram (d511f57ab09c0a90) and what counts into it.
+/// From WinMac 3056cd6 (dartersfloss, GPL-3.0-or-later).
+pub(crate) fn barrier_after(hash: &str) -> bool {
+    static PIPES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    let pipes = PIPES.get_or_init(|| {
+        let set = hashes(&std::env::var("VICTORY_METAL_BARRIER_AFTER_PIPES").unwrap_or_default());
+        if !set.is_empty() {
+            tracing::info!(programs = ?set, "VICTORY_METAL_BARRIER_AFTER_PIPES: a barrier after each dispatch of these");
+        }
+        set
+    });
+    !pipes.is_empty() && pipes.contains(&hash.to_ascii_lowercase())
+}
+
+/// The program hashes of a comma-separated list, trimmed, in lower case.
+fn hashes(raw: &str) -> std::collections::HashSet<String> {
+    raw.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()
 }
 
 /// Whether the program in `container` gets the level-0 size query: with
@@ -2335,6 +2420,14 @@ pub(crate) mod tests {
         heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, texture_workers,
         uav_size, whole_wave_lds, writers,
     };
+
+    #[test]
+    fn a_list_of_programs_is_trimmed_and_in_lower_case() {
+        assert!(super::hashes("").is_empty() && super::hashes(" , ,").is_empty());
+        let set = super::hashes(" D511F57AB09C0A90 , 214cae4f6e1ef745, ");
+        assert_eq!(set.len(), 2);
+        assert!(set.contains("d511f57ab09c0a90") && set.contains("214cae4f6e1ef745"));
+    }
 
     #[test]
     fn alias_physical_counts_only_when_set() {

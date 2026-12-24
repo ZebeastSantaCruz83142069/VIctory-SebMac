@@ -126,6 +126,17 @@ pub(crate) struct MetalTexture {
     tracked: Mutex<Option<crate::watch::Tracked>>,
     /// `0` = unattached, `1` = attached to write watch, `2` = untracked memory.
     tracked_state: AtomicU8,
+    /// mac (`VICTORY_METAL_CPU_PICTURES=1`, [`super::cpu_pictures`]): the lists
+    /// whose programs read it bring it up to date; false without the switch.
+    pub(crate) picture: bool,
+    turn: super::cpu_pictures::Turn,
+    /// mac (`VICTORY_METAL_SMALL_LOOKS`, [`super::small_looks`]): every byte of
+    /// it is compared, and it has the small ones' turns; false without the switch.
+    small: bool,
+    /// mac (as `small`): the frame a slot last took it in (`u64::MAX`: none
+    /// did), and whether it is to be compared before the next submission.
+    slot_took: AtomicU64,
+    again: AtomicBool,
     /// Dense dirty bit in `crate::watch` (`u32::MAX` if none).
     tracked_bit: AtomicU32,
     /// An upload was tried (made, or failed: not tried again until the
@@ -628,6 +639,26 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
         if !t.tried.load(Ordering::Relaxed) && !t.gpu_written.load(Ordering::Relaxed) {
             queue_untried(t);
         }
+        if t.small && super::small_looks::is_back(t.slot_took.swap(f, Ordering::Relaxed), f) {
+            look_again(t, f);
+        }
+    }
+}
+
+/// mac (`VICTORY_METAL_SMALL_LOOKS`, [`super::small_looks`]): `t`, uploaded
+/// before, comes back into use in frame `frame`: it is compared before the
+/// next submission, with the textures bound for the first time
+/// ([`refresh_untried`]), looked at in this frame already or not. Not one
+/// with a write watch, nor one that the lists that read it bring up to date.
+fn look_again(t: &Arc<MetalTexture>, frame: u64) {
+    if t.tried.load(Ordering::Relaxed)
+        && t.tracked_state.load(Ordering::Relaxed) == 2
+        && !t.gpu_written.load(Ordering::Relaxed)
+        && !t.turn.is_lists(frame)
+    {
+        t.again.store(true, Ordering::Release);
+        t.checked.store(u64::MAX, Ordering::Relaxed);
+        queue_untried(t);
     }
 }
 
@@ -678,6 +709,9 @@ struct Look {
     len: usize,
     tried: bool,
     mip_needed: bool,
+    /// mac ([`super::cpu_pictures`], [`super::small_looks`]): of memory with
+    /// no write watch, every byte is compared and not a sample.
+    whole: bool,
 }
 
 /// mac (from macbox-gdk 25076a8, 60c3ac4; `VICTORY_METAL_TAKE_DIRTY_BATCH=1`,
@@ -826,26 +860,28 @@ fn refresh_untried_taken(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     // mac (`VICTORY_METAL_BG_NO_WAIT=1`): a background look the submission
     // left running takes its pages first if it goes through one of these.
     background::wait_if_shared(&todo);
+    // mac (`VICTORY_METAL_SMALL_LOOKS`): small pictures that came back into use, counted.
+    let mut back = 0;
+    let mut wanted = |t: &MetalTexture| {
+        let again = t.again.swap(false, Ordering::AcqRel);
+        back += u64::from(again);
+        (again || !t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire)) && !t.gpu_written.load(Ordering::Relaxed)
+    };
     let mut work: Vec<DirtyWork> = Vec::new();
     if super::streaming::on(super::streaming::Switch::TakeDirtyBatch) {
         // mac (`VICTORY_METAL_TAKE_DIRTY_BATCH=1`): the same textures, their dirty pages taken together.
-        let picked: Vec<&Arc<MetalTexture>> = todo
-            .iter()
-            .filter(|t| {
-                (!t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire))
-                    && !t.gpu_written.load(Ordering::Relaxed)
-            })
-            .collect();
+        let picked: Vec<&Arc<MetalTexture>> = todo.iter().filter(|t| wanted(t)).collect();
         work = take_dirty_batch(frame, &picked);
     } else {
         for t in todo {
-            if (!t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire)) && !t.gpu_written.load(Ordering::Relaxed) {
-                if let Some(dw) = t.take_dirty(frame) {
-                    work.push(dw);
-                }
+            if wanted(&t)
+                && let Some(dw) = t.take_dirty(frame)
+            {
+                work.push(dw);
             }
         }
     }
+    super::small_looks::back(back);
     if work.is_empty() {
         return Vec::new();
     }
@@ -953,6 +989,7 @@ fn upload_budget() -> u64 {
 /// as the texture is found ([`ViewedEntry::keep`]).
 fn scan_all(viewed: &mut Vec<ViewedEntry>, frame: u64, fast: bool, out: &mut Vec<Arc<MetalTexture>>, detach: &mut Vec<Arc<MetalTexture>>) {
     let mut untracked_indices = Vec::new();
+    let mut small_indices = Vec::new();
     let mut i = 0usize;
     while i < viewed.len() {
         let t = &viewed[i].tex;
@@ -999,6 +1036,8 @@ fn scan_all(viewed: &mut Vec<ViewedEntry>, frame: u64, fast: bool, out: &mut Vec
                 e.keep(false, u32::MAX);
                 if !tried {
                     out.push(t.clone());
+                } else if t.small {
+                    small_indices.push(i);
                 } else {
                     untracked_indices.push(i);
                 }
@@ -1007,6 +1046,7 @@ fn scan_all(viewed: &mut Vec<ViewedEntry>, frame: u64, fast: bool, out: &mut Vec
         i += 1;
     }
     check_untracked(viewed, &untracked_indices, out);
+    check_small(viewed, &small_indices, out);
 }
 
 /// mac (`VICTORY_METAL_VIEWED_FAST=1`, from macbox-gdk 9344fd0): the walk
@@ -1017,6 +1057,7 @@ fn scan_all(viewed: &mut Vec<ViewedEntry>, frame: u64, fast: bool, out: &mut Vec
 /// writes is left where it is, not looked at.
 fn scan_kept(viewed: &[ViewedEntry], out: &mut Vec<Arc<MetalTexture>>) {
     let mut untracked_indices = Vec::new();
+    let mut small_indices = Vec::new();
     let mut passed = 0u64;
     for (i, e) in viewed.iter().enumerate() {
         if e.kept_clean(|bit| crate::watch::clean_bit(Some(bit))) == Some(true) {
@@ -1045,6 +1086,8 @@ fn scan_kept(viewed: &[ViewedEntry], out: &mut Vec<Arc<MetalTexture>>) {
                 e.keep(false, u32::MAX);
                 if !tried {
                     out.push(t.clone());
+                } else if t.small {
+                    small_indices.push(i);
                 } else {
                     untracked_indices.push(i);
                 }
@@ -1053,6 +1096,7 @@ fn scan_kept(viewed: &[ViewedEntry], out: &mut Vec<Arc<MetalTexture>>) {
     }
     super::streaming::add(super::streaming::C::ViewedPassed, passed);
     check_untracked(viewed, &untracked_indices, out);
+    check_small(viewed, &small_indices, out);
 }
 
 /// The viewed textures with no write watch at the last look, and the most
@@ -1221,8 +1265,13 @@ fn check_untracked(viewed: &[ViewedEntry], untracked: &[usize], out: &mut Vec<Ar
     }
     let start = NEXT_CHECK.fetch_add(CHECKS_PER_FRAME as u64, Ordering::Relaxed) as usize;
     let ordinary = CHECKS_PER_FRAME.min(untracked.len());
+    let frame = crate::frame::current();
     for k in 0..ordinary {
-        out.push(viewed[untracked[(start + k) % untracked.len()]].tex.clone());
+        let t = &viewed[untracked[(start + k) % untracked.len()]].tex;
+        // mac (`super::cpu_pictures`): the lists that read it look at it, later than this look.
+        if !t.turn.is_lists(frame) {
+            out.push(t.clone());
+        }
     }
     // Keep the normal scan and round-robin priority check intact. Between
     // priority checks, only during the first scene, inspect the first 1,024
@@ -1248,6 +1297,26 @@ fn check_untracked(viewed: &[ViewedEntry], untracked: &[usize], out: &mut Vec<Ar
         if let Some((slot, tex)) = candidate {
             CURSOR.store(slot + 1, Ordering::Relaxed);
             out.push(tex.clone());
+        }
+    }
+}
+
+/// mac (`VICTORY_METAL_SMALL_LOOKS`, [`super::small_looks`]): of the viewed
+/// small pictures with no write watch (`small`, their places in `viewed`),
+/// the ones whose turn it is join `out`.
+fn check_small(viewed: &[ViewedEntry], small: &[usize], out: &mut Vec<Arc<MetalTexture>>) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = super::small_looks::a_frame();
+    if n == 0 {
+        return;
+    }
+    super::small_looks::viewed(small.len());
+    let (start, frame) = (NEXT.fetch_add(n, Ordering::Relaxed), crate::frame::current());
+    for at in super::small_looks::turn(start, n, small.len()) {
+        let t = &viewed[small[at]].tex;
+        // As in `check_untracked`: the lists that read it look at it.
+        if !t.turn.is_lists(frame) {
+            out.push(t.clone());
         }
     }
 }
@@ -1282,6 +1351,24 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     refresh_viewed_as(frame, stream, false)
 }
 
+/// mac (`VICTORY_METAL_CPU_PICTURES=1`, [`super::cpu_pictures`]): records into
+/// `stream`, which runs in front of a list that reads `pictures`, the uploads
+/// that bring them up to date; the staging memory to keep until the GPU has
+/// run it. One caller at a time (the submission, under the queue's lock).
+pub(crate) fn refresh_for_list(pictures: &[Arc<MetalTexture>], stream: &mut Stream) -> Option<Staging> {
+    let frame = crate::frame::current();
+    let (mut cmds, mut batch) = (Vec::new(), StagingBatch::default());
+    for t in pictures {
+        let (started, before) = (std::time::Instant::now(), cmds.len());
+        t.take_for_list(frame, &mut cmds, &mut batch);
+        super::cpu_pictures::compared(t.watched.1 as u64, cmds.len() > before, started);
+    }
+    for c in cmds {
+        stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+    }
+    batch.finish()
+}
+
 /// [`refresh_viewed`]; `background` for the look begun at a present
 /// (`VICTORY_METAL_BG_REFRESH=1`, [`background`]): the textures bound since
 /// stay listed for the next submission's own look ([`refresh_untried`]), which
@@ -1290,11 +1377,13 @@ fn refresh_viewed_as(frame: u64, stream: &mut Stream, background: bool) -> Vec<S
     let queue_once = super::streaming::on(super::streaming::Switch::UploadQueue);
     // mac (`VICTORY_METAL_VIEWED_FAST=1`, `super::streaming`).
     let fast = super::streaming::on(super::streaming::Switch::ViewedFast);
+    // mac (`VICTORY_METAL_SMALL_LOOKS`): small pictures that came back into use are in the queue too.
+    let small = super::small_looks::a_frame() > 0;
     // mac (`VICTORY_METAL_VIEWED_FAST=1`): the textures of the queue given up
     // below that a walk by the kept bits may pass over.
     let mut waiting: Vec<Arc<MetalTexture>> = Vec::new();
     if !background && HAS_UNTRIED.swap(false, Ordering::AcqRel) {
-        if queue_once || fast {
+        if queue_once || fast || small {
             // Before the newly viewed are listed below: a texture queued before
             // this was listed (or set to be) before it was queued (`add_slot`),
             // so the look finds it in `VIEWED`.
@@ -1302,19 +1391,23 @@ fn refresh_viewed_as(frame: u64, stream: &mut Stream, background: bool) -> Vec<S
             if queue_once {
                 unqueued(&given_up);
             }
-            if fast {
+            if fast || small {
                 // But a texture uploaded before that waits for a finer mip
                 // (`note_viewed_mip`): its entry may keep a clean bit, and the
                 // walk reads nothing more of it. It is looked at from here. (One
                 // never uploaded has no bit kept: the walk reads it.)
+                let mut back = 0;
                 waiting = given_up
                     .into_iter()
                     .filter(|t| {
+                        let again = t.again.swap(false, Ordering::AcqRel);
+                        back += u64::from(again);
                         t.tried.load(Ordering::Relaxed)
-                            && t.needs_mip_upload.load(Ordering::Acquire)
+                            && (again || t.needs_mip_upload.load(Ordering::Acquire))
                             && !t.gpu_written.load(Ordering::Relaxed)
                     })
                     .collect();
+                super::small_looks::back(back);
             }
         } else {
             UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -2020,6 +2113,24 @@ fn usage_for(desc: &ResourceDesc) -> u64 {
         | if desc.flags & UNORDERED != 0 && writable { 2 } else { 0 }
 }
 
+/// `MTLTextureUsageShaderAtomic` (macOS 14; the bridge leaves it out before).
+const ATOMIC: u64 = 0x20;
+
+/// Whether a texture made with `usage` takes [`ATOMIC`] too: one that shaders
+/// write, in one of the two formats Metal allows it for, with layers, depth or
+/// levels.
+///
+/// Without it a shader that sets, adds to or exchanges texels in one step does
+/// so in the wrong layer or slice: of the 187,200 texels of a 160x90x13 volume
+/// 171,584 came out wrong on an M1 Max, and none with it (22 December 2026;
+/// arrays the same). A single 2D picture needs no flag there. The title's
+/// atomics on volumes: fog volumes, and the light probes' counters.
+fn takes_atomics(kind: u64, format: u64, levels: u32, usage: u64) -> bool {
+    usage & 2 != 0
+        && matches!(format, mtl::R32_UINT | mtl::R32_SINT)
+        && (levels > 1 || matches!(kind, kind::THREE | kind::TWO_ARRAY))
+}
+
 /// A texture for `desc` at `memory`, with `more` usage than it needs; made
 /// without shader write and pixel format views where it is a candidate of
 /// `super::rt_usage` and `VICTORY_METAL_RT_LAZY_USAGE` is on, when its place
@@ -2089,9 +2200,14 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey
     if lazy.is_some() {
         usage &= !(2 | 0x10);
     }
+    let mips = crate::resource::mip_count(desc);
+    // (Off first: `more` is an earlier texture's, and Metal ends the process on the flag with another format.)
+    usage &= !ATOMIC;
+    if takes_atomics(kind, format, mips, usage) {
+        usage |= ATOMIC;
+    }
     let layout =
         if target || card.is_some() { None } else { crate::resource::texture_layout(desc).map(|t| t.planes[0].layout.clone()) };
-    let mips = crate::resource::mip_count(desc);
     let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
     let slices = if desc.dimension == TEXTURE_3D { 1 } else { layers };
     let spans = layout.as_ref().map(|l| subresource_spans(l, slices, mips)).unwrap_or_default();
@@ -2114,6 +2230,8 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey
     };
     let full_bytes = est_bytes;
     let est_bytes = est_bytes >> (2 * drop);
+    let picture = layout.as_ref().is_some_and(super::cpu_pictures::is_one) && super::cpu_pictures::on();
+    let small = !target && card.is_none() && layout.as_ref().is_some_and(|l| super::small_looks::is_one(l.size));
     let watched = match layout.as_ref() {
         Some(l) if drop > 0 && super::streaming::on(super::streaming::Switch::DetileFast) => {
             watched_span(memory, l.size as usize, &spans, slices, mips.min(l.mips.len() as u32), drop)
@@ -2168,6 +2286,11 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey
         state: Mutex::new(RefreshState::default()),
         tracked: Mutex::new(None),
         tracked_state: AtomicU8::new(0),
+        picture,
+        turn: super::cpu_pictures::Turn::new(),
+        small,
+        slot_took: AtomicU64::new(u64::MAX),
+        again: AtomicBool::new(false),
         tracked_bit: AtomicU32::new(u32::MAX),
         tried: AtomicBool::new(false),
         min_viewed_mip: AtomicU8::new(u8::MAX),
@@ -2452,6 +2575,12 @@ pub(crate) struct Staging {
 unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
+
+/// The bytes of a level from which on it is detiled on several threads. Not
+/// for a picture a list brings up to date: its caller holds the queue's lock
+/// and `BUILDING`, which those threads may wait for.
+const PARALLEL_BYTES: usize = 512 << 10;
+const _: () = assert!(super::cpu_pictures::MOST_BYTES < PARALLEL_BYTES as u64);
 
 /// `bytes` of staging memory for the GPU to read from: the buffer (from its
 /// start), where the CPU writes it, and what keeps it.
@@ -2818,6 +2947,42 @@ fn detile_weight(dw: &DirtyWork, by_bytes: bool) -> u64 {
     }
 }
 
+/// mac: `VICTORY_METAL_PARTIAL_UNMAP=1` (off by default): memory taken away
+/// from part of a texture leaves the texels on the card (zeros were uploaded
+/// over them, in black bands), and a level finer than any viewed is looked at
+/// when it is first viewed (it was marked empty at the first look at memory
+/// not mapped yet, and what streamed in since was never uploaded).
+/// From WinMac d89a219 (dartersfloss, GPL-3.0-or-later), its part in
+/// `metal/texture.rs`, fitted to `VICTORY_METAL_DIRECT_READ` and
+/// `VICTORY_METAL_DETILE_FAST`.
+fn partial_unmap() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PARTIAL_UNMAP.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_METAL_PARTIAL_UNMAP");
+        if on {
+            tracing::info!("VICTORY_METAL_PARTIAL_UNMAP=1: a texture keeps the texels of memory taken away; finer levels are looked at when first viewed");
+        }
+        on
+    })
+}
+
+/// Pages of textures whose texels were kept as their memory went.
+static PAGES_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// The pages kept since the last call (the "building releases" line).
+pub(crate) fn pages_kept() -> u64 {
+    PAGES_KEPT.swap(0, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PARTIAL_UNMAP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 fn all_pages_unmapped(unmapped: &BTreeSet<usize>, a0: usize, b0: usize) -> bool {
     if a0 >= b0 {
         return true;
@@ -2863,6 +3028,19 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
 /// write watch does not track.
 fn sampled_sum(at: usize, len: usize) -> u64 {
     checked_sum(at, len, None).0
+}
+
+/// mac ([`super::cpu_pictures`]): [`sampled_sum`] of every byte, by the hash
+/// that tells two changes apart where [`hash_bytes`] may not.
+fn whole_sum(at: usize, len: usize) -> u64 {
+    TILED.with(|buf| {
+        let mut bytes = buf.borrow_mut();
+        if bytes.len() < len {
+            bytes.resize(len, 0);
+        }
+        let slice = &mut bytes[..len];
+        if crate::host::read_into(at as *const u8, slice) { verified_hash(slice) } else { 1 }
+    })
 }
 
 // Opt in by measured shape, e.g. VICTORY_METAL_VERIFY_UNTRACKED=256x32@10.
@@ -3219,6 +3397,11 @@ impl MetalTexture {
                         state: Mutex::new(RefreshState::default()),
                         tracked: Mutex::new(None),
                         tracked_state: AtomicU8::new(2),
+                        picture: false,
+                        turn: crate::metal::cpu_pictures::Turn::new(),
+                        small: false,
+                        slot_took: AtomicU64::new(u64::MAX),
+                        again: AtomicBool::new(false),
                         tracked_bit: AtomicU32::new(u32::MAX),
                         tried: AtomicBool::new(true),
                         min_viewed_mip: AtomicU8::new(0),
@@ -3403,6 +3586,25 @@ impl MetalTexture {
         batch.finish()
     }
 
+    /// mac ([`super::cpu_pictures`]): the uploads the texture needs in frame
+    /// `frame`, before a list that reads it runs. None of memory with a write
+    /// watch, which tells the looks of every write.
+    fn take_for_list(&self, frame: u64, cmds: &mut Vec<UploadCmd>, batch: &mut StagingBatch) {
+        if self.tracked_state.load(Ordering::Acquire) != 2 {
+            return;
+        }
+        if self.turn.taken(frame) && self.tried.load(Ordering::Relaxed) {
+            // The upload of a look begun before may still be queued after the
+            // list's: every level is sent again whatever its hash.
+            self.sum.store(0, Ordering::Relaxed);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.hashes.iter_mut().filter(|h| **h != 0).for_each(|h| *h = 2);
+        }
+        let Some(look) = self.look_begin(frame, true) else { return };
+        let Some((tracked, tried, copy, zero, sum)) = self.take_dirty_looked(&Look { whole: true, ..look }) else { return };
+        self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, cmds, batch, None);
+    }
+
     fn take_dirty(self: &Arc<Self>, frame: u64) -> Option<DirtyWork> {
         let (tracked, tried, copy, zero, sum) = self.take_dirty_inner(frame, false)?;
         Some(DirtyWork { tex: self.clone(), tracked, tried, copy, zero, sum })
@@ -3440,14 +3642,14 @@ impl MetalTexture {
         if slices.saturating_mul(mips) == 0 {
             return None;
         }
-        Some(Look { memory, len, tried, mip_needed })
+        Some(Look { memory, len, tried, mip_needed, whole: self.small })
     }
 
     /// The rest of a look begun ([`MetalTexture::look_begin`]): the dirty
     /// pages taken (or the checksum of memory with no write watch) and the
     /// upload claimed.
     fn take_dirty_looked(&self, look: &Look) -> Option<(bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64)> {
-        let Look { memory, len, tried, mip_needed } = *look;
+        let Look { memory, len, tried, mip_needed, whole } = *look;
         let is_tracked = self.ensure_tracked();
         let (copy, zero, sum) = if is_tracked {
             let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
@@ -3463,7 +3665,9 @@ impl MetalTexture {
         } else {
             // mac: a whole copy of the memory each time (`super::upload_stats`, log only).
             let summing = std::time::Instant::now();
-            let (sum, can_skip) = if tried && !mip_needed && verify_untracked(self) {
+            let (sum, can_skip) = if whole {
+                (whole_sum(memory, len), true)
+            } else if tried && !mip_needed && verify_untracked(self) {
                 checked_sum(memory, len, Some(self))
             } else {
                 (sampled_sum(memory, len), true)
@@ -3574,9 +3778,33 @@ impl MetalTexture {
                     st.unmapped.insert(p);
                 }
             }
+            let min_mip = {
+                let v = self.min_viewed_mip.load(Ordering::Acquire);
+                if v == u8::MAX || u32::from(v) >= mips { 0 } else { u32::from(v) }
+            };
+            // The pages wholly inside a subresource, by their index here.
+            let own_pages = |sub: usize| {
+                let (a, b) = span(sub);
+                let (p0, p1) = ((memory + a) / page, (memory + b).div_ceil(page));
+                (p0.max(first_page)..p1.min(first_page + num_pages)).map(move |p| p - first_page).filter(move |&pi| {
+                    let (olo, ohi) = page_range(pi);
+                    olo >= a && ohi <= b
+                })
+            };
+            let keeps = partial_unmap();
             if !tried && copy.is_empty() {
-                st.hashes.fill(1);
-                st.page_hashes.fill(1);
+                if keeps {
+                    // Empty now: the levels viewed. A finer one is looked at when it is first viewed.
+                    for sub in (0..sub_count).filter(|&sub| sub as u32 % mips >= min_mip) {
+                        st.hashes[sub] = 1;
+                        for pi in own_pages(sub) {
+                            st.page_hashes[pi] = 1;
+                        }
+                    }
+                } else {
+                    st.hashes.fill(1);
+                    st.page_hashes.fill(1);
+                }
                 self.tried.store(true, Ordering::Relaxed);
                 self.uploading.store(false, Ordering::Release);
                 TILED.with(|buf| {
@@ -3587,10 +3815,20 @@ impl MetalTexture {
                 });
                 return;
             }
-            let min_mip = {
-                let v = self.min_viewed_mip.load(Ordering::Acquire);
-                if v == u8::MAX || u32::from(v) >= mips { 0 } else { u32::from(v) }
-            };
+            // Writes to levels finer than any viewed are taken here and uploaded nowhere:
+            // those levels are new again, for when they are first viewed.
+            if keeps && tried && min_mip > 0 {
+                for sub in (0..sub_count).filter(|&sub| (sub as u32 % mips) < min_mip) {
+                    let (a, b) = span(sub);
+                    if copy.iter().chain(zero).any(|&(f, e)| f < memory + b && memory + a < e) {
+                        st.hashes[sub] = 0;
+                        for pi in own_pages(sub) {
+                            st.page_hashes[pi] = 0;
+                        }
+                    }
+                }
+            }
+            let mut unmapped_pages: Vec<(usize, usize, usize)> = Vec::new();
             // On re-uploads, hash each touched 64 KiB page slice belonging to this
             // texture first so false-dirty, shared-page and unchanged re-faults
             // skip detiling and GPU blits altogether.
@@ -3627,6 +3865,13 @@ impl MetalTexture {
                             crate::delivery_log::page_marked(crate::dirty_why::marked_as(why), off_hi - off_lo);
                         }
                         let read = if st.unmapped.contains(&p) { 0 } else { off_hi - off_lo };
+                        if keeps && read == 0 {
+                            // Gone, not zeroed: what is on the card stays, no black band is uploaded.
+                            if st.page_hashes[pi] != 1 {
+                                unmapped_pages.push((pi, off_lo, off_hi));
+                            }
+                            continue;
+                        }
                         let new_hash = if st.unmapped.contains(&p) {
                             1
                         } else if let Some(wraps) = direct {
@@ -3662,6 +3907,17 @@ impl MetalTexture {
             } else {
                 Vec::new()
             };
+            // Memory mapped there again is uploaded whatever it holds.
+            for &(pi, olo, ohi) in &unmapped_pages {
+                PAGES_KEPT.fetch_add(1, Ordering::Relaxed);
+                st.page_hashes[pi] = 1;
+                for sub in 0..sub_count {
+                    let (a, b) = span(sub);
+                    if st.hashes[sub] > 1 && olo < b && a < ohi {
+                        st.hashes[sub] = 2;
+                    }
+                }
+            }
             let overlaps = |runs: &[(usize, usize)], a: usize, b: usize| {
                 runs.iter().any(|&(f, e)| f < b && a < e)
             };
@@ -3802,7 +4058,7 @@ impl MetalTexture {
             // uploads' levels, by mip, and whether each was uploaded before.
             let repeats = is_tracked && super::upload_repeats::on();
             let mut repeats_seen: Vec<(u32, bool)> = Vec::new();
-            let verify = !is_tracked && verify_untracked(self);
+            let verify = !is_tracked && (self.picture || self.small || verify_untracked(self));
             for (sub, band) in plan {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
                 let info = &layout.mips[mip as usize];
@@ -3915,7 +4171,7 @@ impl MetalTexture {
                 // SAFETY: `batch.alloc(sub_bytes)` returned a unique slice of at least `sub_bytes`.
                 let linear = unsafe { std::slice::from_raw_parts_mut(ptr, sub_bytes) };
                 let t = clock();
-                let detile_res = if depth == 1 && sub_bytes >= (512 << 10) && info.height >= 128 && row > 0 {
+                let detile_res = if depth == 1 && sub_bytes >= PARALLEL_BYTES && info.height >= 128 && row > 0 {
                     // Split large 2D frames (e.g. 1920x1088 video textures) across rayon workers.
                     // mac (`VICTORY_METAL_DETILE_MACRO=1`): each band begins on a micro tile
                     // (16 rows at most), so that it is detiled block by block (64 KiB blocks
@@ -4023,7 +4279,9 @@ impl MetalTexture {
             if uploaded_any {
                 TEST_UPLOADS.fetch_add(1, Ordering::Relaxed);
             }
-            let _ = uploaded_any;
+            if uploaded_any && self.small && tried {
+                super::small_looks::uploaded();
+            }
         }
         TILED.with(|buf| {
             let mut slot = buf.borrow_mut();
@@ -4579,6 +4837,11 @@ mod tests {
             full_bytes: 0,
             tracked: Mutex::new(None),
             tracked_state: AtomicU8::new(2),
+            picture: false,
+            turn: crate::metal::cpu_pictures::Turn::new(),
+            small: false,
+            slot_took: AtomicU64::new(u64::MAX),
+            again: AtomicBool::new(false),
             tracked_bit: AtomicU32::new(u32::MAX),
             tried: AtomicBool::new(false),
             min_viewed_mip: AtomicU8::new(u8::MAX),
@@ -4991,6 +5254,274 @@ mod tests {
         crate::watch::tests::free(pool_off);
     }
 
+    /// `VICTORY_METAL_PARTIAL_UNMAP=1`: memory that goes from under part of a
+    /// texture uploads nothing, and mapped again uploads its level again; a
+    /// level nothing viewed at a first look at memory that was not there is
+    /// uploaded once it is viewed. Without the switch the first uploads
+    /// zeros and the second never comes.
+    #[test]
+    fn a_texture_keeps_texels_whose_memory_went_and_finds_levels_first_viewed_later() {
+        let name = "a_texture_keeps_texels_whose_memory_went_and_finds_levels_first_viewed_later";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        use crate::metal::streaming::{Switch, test_set};
+        const RGBA8_UNORM: u32 = 28;
+        let (_, mut desc) = crate::resource::texture_memory(crate::resource::test_texture(1024, 1024, RGBA8_UNORM, 1)).expect("desc");
+        desc.mip_levels = 3;
+        let size = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.size as usize;
+        let page = crate::watch::PAGE;
+        let pool = crate::watch::tests::pool(size.div_ceil(page));
+        // SAFETY: the pool, which nothing guards yet.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(pool as *mut u8, size) };
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37) ^ (i >> 5)) | 1) as u8;
+        }
+        // The levels uploaded for a look at `copy` and `zero` (runs of addresses).
+        let look = |t: &MetalTexture, tried: bool, copy: &[(usize, usize)], zero: &[(usize, usize)]| -> Vec<u32> {
+            let (mut cmds, mut batch) = (Vec::new(), StagingBatch::default());
+            t.detile_dirty_inner(true, tried, copy, zero, 0, &mut cmds, &mut batch, None);
+            drop(batch.finish());
+            let mut levels: Vec<u32> = cmds.iter().map(|c| c.mip).collect();
+            levels.dedup();
+            levels
+        };
+        let all = [(pool, pool + size)];
+        for fast in [false, true] {
+            let _fast = test_set(Switch::DetileFast, fast);
+            for keeps in [false, true] {
+                TEST_PARTIAL_UNMAP.with(|c| c.set(Some(keeps)));
+                let what = format!("keeps {keeps}, fast {fast}");
+                // A page wholly inside level 0 goes, then comes back with what it held.
+                let t = make(pool, &desc, 0, None).expect("a texture in the pool");
+                assert_eq!(look(&t, false, &all, &[]), [0, 1, 2], "{what}");
+                let (lo, hi) = t.spans[0];
+                let gone = (pool + lo).div_ceil(page) * page;
+                assert!(gone + page <= pool + hi);
+                let gone = [(gone, gone + page)];
+                assert_eq!(look(&t, true, &[], &gone), if keeps { vec![] } else { vec![0] }, "{what}: a page went");
+                assert_eq!(look(&t, true, &[], &gone), Vec::<u32>::new(), "{what}: again");
+                assert_eq!(look(&t, true, &gone, &[]), [0], "{what}: it came back");
+                assert_eq!(look(&t, true, &gone, &[]), Vec::<u32>::new(), "{what}: as it was");
+                // Nothing mapped at the first look, level 1 and coarser viewed; then it all streams in.
+                let t = make(pool, &desc, 0, None).expect("a texture in the pool");
+                t.min_viewed_mip.store(1, Ordering::Release);
+                assert_eq!(look(&t, false, &[], &all), Vec::<u32>::new(), "{what}");
+                assert_eq!(look(&t, true, &all, &[]), [1, 2], "{what}: the levels viewed");
+                // Level 0 is viewed from now on.
+                t.min_viewed_mip.store(0, Ordering::Release);
+                assert_eq!(look(&t, true, &[], &[]), if keeps { vec![0] } else { vec![] }, "{what}: the finer level");
+                assert_eq!(look(&t, true, &[], &[]), Vec::<u32>::new(), "{what}: once");
+                // Written while only coarser levels are viewed, a level uploaded before is uploaded again when viewed.
+                if keeps {
+                    t.min_viewed_mip.store(1, Ordering::Release);
+                    assert_eq!(look(&t, true, &gone, &[]), Vec::<u32>::new(), "{what}");
+                    t.min_viewed_mip.store(0, Ordering::Release);
+                    assert_eq!(look(&t, true, &[], &[]), [0], "{what}: written unseen");
+                }
+            }
+        }
+        TEST_PARTIAL_UNMAP.with(|c| c.set(None));
+        crate::watch::tests::free(pool);
+    }
+
+    /// mac (`VICTORY_METAL_CPU_PICTURES=1`, `crate::metal::cpu_pictures`): of a
+    /// picture in memory with no write watch, a list that reads it uploads the
+    /// levels that changed, by whatever byte, before it runs, and the looks,
+    /// which sample the bytes, leave it alone. In the first frames every level
+    /// is sent again: a look begun before may upload after the list.
+    #[test]
+    fn a_list_uploads_what_changed_in_a_picture_and_the_looks_leave_it_alone() {
+        let name = "a_list_uploads_what_changed_in_a_picture_and_the_looks_leave_it_alone";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        use crate::metal::cpu_pictures::TEST_ON;
+        const R32_FLOAT: u32 = 41;
+        // The picture of what hides the rest, as the title draws it: rows 256 bytes apart at least.
+        let (_, mut desc) = crate::resource::texture_memory(crate::resource::test_texture(128, 72, R32_FLOAT, 1)).expect("desc");
+        desc.mip_levels = 7;
+        let layout = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.clone();
+        assert_eq!(layout.size, 0xd900);
+        let alloc = |len: usize| {
+            // SAFETY: a fresh allocation of ours.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            at as usize
+        };
+        let (mem, out) = (alloc(1 << 16), alloc(1 << 16));
+        let put = |mip: u32, x: u32, y: u32, texel: f32| {
+            let at = mem + layout.offset(mip, x, y, 0).expect("inside") as usize;
+            // SAFETY: inside `mem`.
+            unsafe { (at as *mut f32).write(texel) };
+        };
+        for mip in 0..7u32 {
+            for y in 0..(72 >> mip).max(1) {
+                for x in 0..128 >> mip {
+                    put(mip, x, y, 1.0 + (mip * 10_000 + y * 128 + x) as f32);
+                }
+            }
+        }
+        TEST_ON.set(Some(false));
+        assert!(!make(mem, &desc, 0, None).expect("a texture").picture, "without the switch");
+        TEST_ON.set(Some(true));
+        let t = Arc::new(make(mem, &desc, 0, None).expect("a texture"));
+        assert!(t.picture);
+        let mut s = Stream::default();
+        let _first = t.refresh(1, &mut s).expect("its first upload");
+        assert_eq!(t.tracked_state.load(Ordering::Relaxed), 2, "no write watch over this memory");
+        let looked = || {
+            let mut out = Vec::new();
+            check_untracked(&[ViewedEntry::new(t.clone())], &[0], &mut out);
+            out.len()
+        };
+        assert_eq!(looked(), 1, "no list reads it yet");
+        let now = crate::frame::current();
+        let list = |frame: u64| -> Vec<u32> {
+            let (mut cmds, mut batch) = (Vec::new(), StagingBatch::default());
+            t.take_for_list(frame, &mut cmds, &mut batch);
+            drop(batch.finish());
+            cmds.iter().map(|c| c.mip).collect()
+        };
+        let all: Vec<u32> = (0..7).collect();
+        assert_eq!([list(now), list(now + 1), list(now + 2)], [all.clone(), all.clone(), all]);
+        assert_eq!(looked(), 0, "the lists' now");
+        assert_eq!(list(now + 3), [], "as it was");
+        // A texel the sample of a look does not see (it reads the first of every 64).
+        let sampled = sampled_sum(mem, layout.size as usize);
+        put(0, 5, 3, 0.25);
+        assert_eq!(sampled_sum(mem, layout.size as usize), sampled);
+        assert_eq!(list(now + 3), [0], "again in the same frame");
+        put(0, 5, 3, 0.75);
+        put(4, 1, 2, 0.5);
+        // And as the submission does it: the uploads in front of what reads them.
+        let mut s2 = Stream::default();
+        let staging = refresh_for_list(std::slice::from_ref(&t), &mut s2);
+        assert!(staging.is_some());
+        let w = m.wrap(out as *const u8, 1 << 16).expect("wrap");
+        s2.download(t.handle, 0, 0, [0; 3], [128, 72, 1], w.handle, 0, 512, 512 * 72);
+        s2.download(t.handle, 4, 0, [0; 3], [8, 4, 1], w.handle, 0xc000, 256, 256 * 4);
+        let errors = m.errors();
+        m.submit(&mut s).expect("submit");
+        let serial = m.submit(&mut s2).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "timed out");
+        assert_eq!(m.errors(), errors);
+        // SAFETY: the GPU is done with it.
+        let texel = |at: usize| unsafe { ((out + at) as *const f32).read() };
+        assert_eq!([texel(3 * 512 + 5 * 4), texel(3 * 512 + 6 * 4), texel(0xc000 + 2 * 256 + 4)], [0.75, 1.0 + (3 * 128 + 6) as f32, 0.5]);
+        // Memory that goes: what is on the card stays.
+        drop((w, staging));
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(mem as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(list(now + 4), []);
+        // SAFETY: as above.
+        unsafe { VirtualFree(out as *mut _, 0, MEM_RELEASE) };
+        TEST_ON.set(None);
+    }
+
+    /// mac (`VICTORY_METAL_SMALL_LOOKS`, `crate::metal::small_looks`): of a strip
+    /// of 13 colours in memory with no write watch a look sees any that
+    /// changed, not the first two alone, and one that a slot takes again after
+    /// a pause is brought up to date before the next submission.
+    #[test]
+    fn a_small_picture_is_compared_in_full_and_when_it_comes_back_into_use() {
+        let name = "a_small_picture_is_compared_in_full_and_when_it_comes_back_into_use";
+        let _alone = PENDING_DETACH_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        use crate::metal::small_looks::TEST_A_FRAME;
+        const RGBA8_SRGB: u32 = 29;
+        let (_, desc) = crate::resource::texture_memory(crate::resource::test_texture(13, 1, RGBA8_SRGB, 1)).expect("desc");
+        let layout = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.clone();
+        assert_eq!(layout.size, 256);
+        let alloc = |len: usize| {
+            // SAFETY: a fresh allocation of ours.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            at as usize
+        };
+        let (mem, out) = (alloc(1 << 16), alloc(1 << 16));
+        // SAFETY: inside `mem`.
+        let put = |x: usize, colour: u32| unsafe { ((mem + 4 * x) as *mut u32).write_volatile(colour) };
+        (0..13).for_each(|x| put(x, 0xff00_0000 | x as u32));
+        let looks = |t: &MetalTexture, frame: u64| {
+            let mut s = Stream::default();
+            t.refresh(frame, &mut s).is_some()
+        };
+
+        TEST_A_FRAME.set(Some(0));
+        let t = make(mem, &desc, 0, None).expect("a texture");
+        assert!(!t.small && looks(&t, 1) && t.tracked_state.load(Ordering::Relaxed) == 2, "no write watch over this memory");
+        put(5, 0xff11_2233);
+        assert!(!looks(&t, 2), "without the switch the sixth colour is not looked at");
+        put(1, 0xff11_2233);
+        assert!(looks(&t, 3), "the second is");
+
+        TEST_A_FRAME.set(Some(8));
+        let t = Arc::new(make(mem, &desc, 0, None).expect("a texture"));
+        assert!(t.small && looks(&t, 1));
+        assert!(!looks(&t, 2), "nothing changed");
+        put(5, 0xff44_5566);
+        assert!(looks(&t, 3) && !looks(&t, 4), "once");
+        // Viewed: the small ones' turns, not the others'.
+        let entry = [ViewedEntry::new(t.clone())];
+        t.live_slots.store(1, Ordering::Relaxed);
+        let mut todo = Vec::new();
+        scan_kept(&entry, &mut todo);
+        assert!(todo.len() == 1 && Arc::ptr_eq(&todo[0], &t));
+        TEST_A_FRAME.set(Some(0));
+        scan_kept(&entry, &mut todo);
+        assert_eq!(todo.len(), 1, "no turns without the switch");
+        TEST_A_FRAME.set(Some(8));
+        t.live_slots.store(0, Ordering::Relaxed);
+        drop(entry);
+
+        // A slot takes it in frame after frame: not compared again for that.
+        let now = crate::frame::current();
+        t.slot_took.store(now, Ordering::Relaxed);
+        add_slot(&t);
+        assert!(!t.again.load(Ordering::Relaxed));
+        remove_slot(&t);
+        // After a pause it is, before the next submission, though this frame's look had it.
+        put(12, 0xff77_8899);
+        t.checked.store(now, Ordering::Relaxed);
+        t.slot_took.store(u64::MAX, Ordering::Relaxed);
+        add_slot(&t);
+        assert!(t.again.load(Ordering::Relaxed) && has_untried());
+        let mut s = Stream::default();
+        let staging = refresh_untried(now, &mut s);
+        assert!(!staging.is_empty() && !t.again.load(Ordering::Relaxed));
+        // And by a whole look, which gives the queue up.
+        put(7, 0xffaa_bbcc);
+        t.slot_took.store(u64::MAX, Ordering::Relaxed);
+        add_slot(&t);
+        TEST_A_FRAME.set(Some(1));
+        let whole = refresh_viewed_as(now, &mut s, false);
+        assert!(!whole.is_empty() && !t.again.load(Ordering::Relaxed));
+        let w = m.wrap(out as *const u8, 1 << 16).expect("wrap");
+        s.download(t.handle, 0, 0, [0; 3], [13, 1, 1], w.handle, 0, 256, 256);
+        let errors = m.errors();
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "timed out");
+        assert_eq!(m.errors(), errors);
+        // SAFETY: the GPU is done with it.
+        let colour = |x: usize| unsafe { ((out + 4 * x) as *const u32).read() };
+        assert_eq!([5, 6, 7, 12].map(colour), [0xff44_5566, 0xff00_0006, 0xffaa_bbcc, 0xff77_8899]);
+
+        remove_slot(&t);
+        remove_slot(&t);
+        drop((w, staging, whole));
+        TEST_A_FRAME.set(None);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(mem as *mut _, 0, MEM_RELEASE) };
+        // SAFETY: as above.
+        unsafe { VirtualFree(out as *mut _, 0, MEM_RELEASE) };
+    }
+
     #[test]
     fn bc_compressed_textures_detile_and_upload_all_mips_including_sub_block_tails() {
         let name = "bc_compressed_textures_detile_and_upload_all_mips_including_sub_block_tails";
@@ -5108,6 +5639,164 @@ mod tests {
         assert!(t2.view((mtl::R32_UINT, kind::TWO, 0, 1, 0, 1, 0)).is_some());
         assert!(t2.promoted().is_some(), "a view in another layout did not promote it");
         m.release(w.handle);
+    }
+
+    #[test]
+    fn only_written_textures_with_layers_depth_or_levels_take_the_atomic_flag() {
+        let write = 1 | 2 | 0x10;
+        for (kind, levels) in [(kind::THREE, 1), (kind::TWO_ARRAY, 1), (kind::TWO, 5), (kind::THREE, 4)] {
+            assert!(takes_atomics(kind, mtl::R32_UINT, levels, write), "{kind} {levels}");
+            assert!(takes_atomics(kind, mtl::R32_SINT, levels, write), "{kind} {levels}");
+            assert!(!takes_atomics(kind, mtl::R32_UINT, levels, 1 | 0x10), "not written");
+            // Metal ends the process on the flag with any other format.
+            for format in [mtl::R32_FLOAT, mtl::RG32_UINT, mtl::R16_UINT, mtl::RGBA8_UINT, mtl::RGBA32_UINT] {
+                assert!(!takes_atomics(kind, format, levels, write), "{kind} {levels} {format}");
+            }
+        }
+        assert!(!takes_atomics(kind::TWO, mtl::R32_UINT, 1, write));
+    }
+
+    /// Runs `host`, whose user data is the table of one unordered view, over
+    /// `t`: the texels of `t` afterwards, of `bytes` each, and how many bytes of
+    /// the pictures in `near` changed. All are filled with zeros first. `mark` is
+    /// dword 0 of the view's address (`emit`, "View addresses").
+    fn after_a_dispatch(t: &MetalTexture, bytes: usize, near: &[Arc<MetalTexture>], host: &victory_shader::emit::HostShader, groups: [u32; 3], mark: u32) -> (Vec<u8>, usize) {
+        use victory_shader::emit::root::{ParamKind, Visibility, with_root_signature};
+        const ROOM: usize = 1 << 20;
+        let m = super::super::metal().expect("the bridge");
+        let alloc = || {
+            // SAFETY: a fresh allocation of ours (left to the process).
+            let at = unsafe { VirtualAlloc(std::ptr::null(), ROOM, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            at as usize
+        };
+        let layout = crate::pipeline::layout::layout(&[(host, Visibility::All)], true, true);
+        let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).expect("root signature");
+        let pipeline = m.compute_pipeline(&container).expect("pipeline");
+        let [heap, ours, zeros] = [alloc(), alloc(), alloc()];
+        // SAFETY: the heap's second entry, and the same slot's address in every table of ours.
+        unsafe {
+            (heap as *mut crate::descriptor::metal::Entry).add(1).write(crate::descriptor::metal::Entry { gpu: 0, view: t.resource_id, metadata: 0 });
+            (ours as *mut [u32; 4]).add(1).write([mark, 0, 0, 0]);
+        }
+        let wrap = |at: usize| m.wrap(at as *const u8, ROOM).expect("wrap");
+        let [heap, ours, zeros] = [heap, ours, zeros].map(wrap);
+        let mut arguments: Vec<u8> = Vec::new();
+        for param in &layout.root.params {
+            match param.kind {
+                ParamKind::Constants { dwords } => {
+                    let mut user = vec![0u32; dwords as usize];
+                    // The table: the heap's second slot, of 32 bytes in the title's.
+                    host.user_data.iter().for_each(|u| user[u.index as usize] = 32);
+                    arguments.extend(user.iter().flat_map(|v| v.to_le_bytes()));
+                }
+                _ => {
+                    arguments.resize(arguments.len().next_multiple_of(8), 0);
+                    arguments.extend(ours.gpu.to_le_bytes());
+                }
+            }
+        }
+        let size = |t: &MetalTexture| [t.width, t.height, t.depth_or_layers];
+        let row = |t: &MetalTexture, bytes: usize| (t.width as usize * bytes).next_multiple_of(256) as u64;
+        let backs: Vec<_> = near.iter().map(|_| alloc()).chain([alloc()]).collect();
+        let mut s = Stream::default();
+        // (The pictures nearby hold 4 bytes a texel.)
+        let all: Vec<(&MetalTexture, usize)> = near.iter().map(|n| (&**n, 4)).chain([(t, bytes)]).collect();
+        for &(t, bytes) in &all {
+            s.upload(zeros.handle, 0, row(t, bytes), row(t, bytes) * u64::from(t.height), t.handle, 0, 0, [0; 3], size(t));
+        }
+        s.barrier();
+        s.dispatch(pipeline.handle, pipeline.threads, (heap.handle, 0), &arguments, groups);
+        s.barrier();
+        for (&(t, bytes), &back) in all.iter().zip(&backs) {
+            s.download(t.handle, 0, 0, [0; 3], size(t), wrap(back).handle, 0, row(t, bytes), row(t, bytes) * u64::from(t.height));
+        }
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let texels = |t: &MetalTexture, bytes: usize, back: usize| -> Vec<u8> {
+            let (row, line) = (row(t, bytes) as usize, t.width as usize * bytes);
+            // SAFETY: the GPU is done with it; `ROOM` bytes.
+            let data = unsafe { std::slice::from_raw_parts(back as *const u8, ROOM) };
+            (0..(t.height * t.depth_or_layers) as usize).flat_map(|y| data[y * row..][..line].iter().copied()).collect()
+        };
+        let changed = near.iter().zip(&backs).map(|(n, &back)| texels(n, 4, back).iter().filter(|&&b| b != 0).count()).sum();
+        (texels(t, bytes, backs[near.len()]), changed)
+    }
+
+    /// Whether the tests that run a program through the converter can run.
+    fn converter(name: &str) -> bool {
+        let there = super::super::metal().is_some() && std::env::var_os("VICTORY_MSC_LIB").is_some();
+        if !there {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+        }
+        there
+    }
+
+    /// An unordered texture of the title's, `depth` deep or (0) a 2D picture.
+    fn unordered(width: u32, height: u32, depth: u16, format: u32) -> Arc<MetalTexture> {
+        // SAFETY: a fresh allocation of ours (left to the process).
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        let (_, mut desc) = crate::resource::texture_memory(crate::resource::test_texture(u64::from(width), height, format, 0)).expect("desc");
+        desc.flags = UNORDERED;
+        if depth > 0 {
+            (desc.dimension, desc.depth_or_array_size) = (TEXTURE_3D, depth);
+        }
+        texture_of(at as usize, &desc).expect("texture")
+    }
+
+    /// Bits a shader sets in a volume land in the slices it names
+    /// ([`takes_atomics`]): a program of the title's kind, through the
+    /// converter, sets one bit in every texel of an 8x8x8 volume made for an
+    /// unordered resource. Without the flag none of the 512 came out right.
+    #[test]
+    fn bits_set_in_a_volume_land_in_their_slices() {
+        use victory_shader::emit::{Options, test_programs};
+        if !converter("bits_set_in_a_volume_land_in_their_slices") {
+            return;
+        }
+        const N: usize = test_programs::VOLUME_THREADS as usize;
+        let t = unordered(N as u32, N as u32, N as u16, 42);
+        assert_eq!((t.kind, t.format, t.usage & (2 | ATOMIC)), (kind::THREE, mtl::R32_UINT, 2 | ATOMIC));
+        let host = test_programs::set_volume_bits(Options::default()).expect("translated");
+        let (texels, _) = after_a_dispatch(&t, 4, &[], &host, [1; 3], 0);
+        let at = |i: usize| u32::from_le_bytes(texels[i * 4..][..4].try_into().expect("a texel"));
+        let wrong = (0..N * N * N).filter(|&i| at(i) != 1 << ((i % N + i / N % N + i / N / N) & 31)).count();
+        assert_eq!(wrong, 0, "of {} texels", N * N * N);
+    }
+
+    /// Bits a shader sets in a picture of 8 bits a texel land in their texels
+    /// and nowhere else (`Options::narrow_or`): a program of the title's kind,
+    /// through the converter, sets one bit in every texel of the picture and in
+    /// some past its edge, with other pictures before and after it in memory.
+    /// Without it three quarters of the bits of a 320x180 one went astray.
+    #[test]
+    fn bits_set_in_a_picture_of_bytes_land_in_their_texels() {
+        use victory_shader::emit::{NARROW_PICTURE, Options, test_programs};
+        if !converter("bits_set_in_a_picture_of_bytes_land_in_their_texels") {
+            return;
+        }
+        let near = |n: usize| (0..n).map(|_| unordered(256, 256, 0, 42)).collect::<Vec<_>>();
+        let on = test_programs::set_mask_bits(Options { narrow_or: true, ..Options::default() }).expect("translated");
+        let off = test_programs::set_mask_bits(Options::default()).expect("translated");
+        assert!(on.view_addresses && !off.view_addresses, "the size comes from the view's address");
+        // The title's mask, larger ones, and one whose bytes are not all reached (no bit is set in it).
+        for (w, h, format, bytes) in [(320, 180, 62, 1), (640, 360, 62, 1), (200, 100, 62, 1), (129, 129, 62, 1), (100, 200, 57, 2), (320, 180, 42, 4)] {
+            let mut others = near(3);
+            let t = unordered(w, h, 0, format);
+            others.extend(near(6));
+            let mark = crate::descriptor::host::narrow_words(&[3, 0, 0, 0, w, 0, h, 1 | 1 << 16, format, 1, 0, 1, 4, 0], None);
+            let groups = [w.div_ceil(test_programs::MASK_THREADS) + 1, h.div_ceil(test_programs::MASK_THREADS) + 1, 1];
+            let count = |host: &victory_shader::emit::HostShader, mark: u32| {
+                let (texels, changed) = after_a_dispatch(&t, bytes, &others, host, groups, mark);
+                let at = |i: usize| texels[i * bytes..][..bytes].iter().rev().fold(0u32, |v, &b| v << 8 | u32::from(b));
+                let set = |i: usize| if mark == NARROW_PICTURE { 0 } else { 1 << ((i % w as usize + i / w as usize) & 7) };
+                ((0..(w * h) as usize).filter(|&i| at(i) != set(i)).count(), changed)
+            };
+            println!("{w}x{h} format {format}: without it (texels wrong, bytes changed nearby) {:?}", count(&off, 0));
+            assert_eq!(count(&on, mark), (0, 0), "{w}x{h} format {format}: texels wrong, bytes changed nearby");
+        }
     }
 
     /// mac (`VICTORY_METAL_DIRECT_READ=1`, from macbox-gdk 60c3ac4): title

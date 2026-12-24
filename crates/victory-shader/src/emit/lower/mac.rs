@@ -177,6 +177,12 @@ pub(crate) struct Mac {
     pub hiz_margin: u8,
     /// Apply the per-draw 2x2 coverage mask before writing color or depth.
     pub lod_mask: bool,
+    /// The water resolve's fallback searches test the ray ID
+    /// (`emit::Options::water_fix`).
+    pub water_fix: bool,
+    /// A bit set in one step in an unordered 2D picture of 8 bits a texel
+    /// lands in that texel ([`Lower::byte_or`], `emit::Options::narrow_or`).
+    pub narrow_or: bool,
     /// Typed accesses add the view's gap to their element index
     /// (`emit::Options::typed_gap`).
     pub typed_gap: bool,
@@ -460,6 +466,85 @@ impl Lower<'_> {
         {
             self.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
+    }
+}
+
+/// The sides of the squares a picture of 8 bits a texel and one of 32 are
+/// stored in on an Apple GPU, as powers of two (16 KiB either way).
+const BYTE_TILE: u32 = 7;
+const DWORD_TILE: u32 = 6;
+
+impl Lower<'_> {
+    /// Where, and with what value, a 32-bit `or` sets `value` in texel (x, y)
+    /// of the unordered 2D picture at heap index `index`
+    /// ([`Mac::narrow_or`]): the place and the value given, unless the picture
+    /// has fewer than 32 bits a texel ([`NARROW_PICTURE`]).
+    ///
+    /// The title marks where hair, leaves and glass are in a picture of 8 bits
+    /// a texel with `image_atomic_or`. An Apple GPU does every such operation
+    /// on 32 bits and finds the texel as in a picture of 32 bits a texel: a
+    /// quarter of the marks landed in the picture, all but a few of them in the
+    /// wrong texel, and the rest in whatever lay behind it in memory. (Seen as
+    /// dark rings on skin: the skin's light table lay there.) Both kinds of
+    /// picture are stored in squares of 16 KiB, row by row, each in the order
+    /// that interleaves the bits of x and y. So the four texels of a 2x2 block
+    /// are one 32-bit word, and that word has a texel of its own in the 32-bit
+    /// reading of the same memory: the operation is done there, on the byte of
+    /// the texel asked for. (Measured on an M1 Max on 22 December 2026, on 250
+    /// sizes. Reading the texel and writing it back does not do: within a
+    /// render pass it reads what was there before the pass.)
+    pub(super) fn byte_or(&mut self, index: V, x: V, y: V, value: V) -> (V, V, V) {
+        let c = self.cur;
+        let k = |l: &mut Self, n: u32| l.s.m.i32(n);
+        let table = self.s.view_addresses_handle();
+        let sixteen = k(self, 16);
+        let at = self.s.m.bin(c, Bin::Mul, index, sixteen);
+        let mark = self.raw_dword(table, at);
+        let (zero, one) = (k(self, 0), k(self, 1));
+        let narrow = self.s.m.cmp(c, pred::NE, mark, zero);
+        let (size, bits) = (k(self, (1 << NARROW_SIZE_BITS) - 1), k(self, NARROW_SIZE_BITS));
+        let w = self.s.m.bin(c, Bin::And, mark, size);
+        let h = self.s.m.bin(c, Bin::LShr, mark, bits);
+        let h = self.s.m.bin(c, Bin::And, h, size);
+        // Outside the picture (all of one without a size): no bit, in the first texel.
+        let (in_x, in_y) = (self.s.m.cmp(c, pred::IULT, x, w), self.s.m.cmp(c, pred::IULT, y, h));
+        let inside = self.s.m.bin(c, Bin::And, in_x, in_y);
+        let [tx, ty, v] = [x, y, value].map(|v| self.s.m.select(c, inside, v, zero));
+        // The squares in a row of the picture, in its own reading and in the
+        // other one (at least 1: a division by 0 has no value).
+        let squares = |l: &mut Self, side: u32| {
+            let (more, shift) = (k(l, (1 << side) - 1), k(l, side));
+            let n = l.s.m.bin(c, Bin::Add, w, more);
+            let n = l.s.m.bin(c, Bin::LShr, n, shift);
+            let some = l.s.m.cmp(c, pred::NE, n, zero);
+            l.s.m.select(c, some, n, one)
+        };
+        let (own, other) = (squares(self, BYTE_TILE), squares(self, DWORD_TILE));
+        let (tile, side, last) = (k(self, BYTE_TILE), k(self, DWORD_TILE), k(self, (1 << BYTE_TILE) - 1));
+        let (across, down) = (self.s.m.bin(c, Bin::LShr, tx, tile), self.s.m.bin(c, Bin::LShr, ty, tile));
+        let square = self.s.m.bin(c, Bin::Mul, down, own);
+        let square = self.s.m.bin(c, Bin::Add, square, across);
+        let row = self.s.m.bin(c, Bin::UDiv, square, other);
+        let before = self.s.m.bin(c, Bin::Mul, row, other);
+        let column = self.s.m.bin(c, Bin::Sub, square, before);
+        let [px, py] = [(column, tx), (row, ty)].map(|(square, t)| {
+            let start = self.s.m.bin(c, Bin::Shl, square, side);
+            let within = self.s.m.bin(c, Bin::And, t, last);
+            let half = self.s.m.bin(c, Bin::LShr, within, one);
+            self.s.m.bin(c, Bin::Add, start, half)
+        });
+        // The byte of the word: 0 and 1 on an even row, 2 and 3 on an odd one.
+        let (three, four, low) = (k(self, 3), k(self, 4), k(self, 0xFF));
+        let (odd_x, odd_y) = (self.s.m.bin(c, Bin::And, tx, one), self.s.m.bin(c, Bin::And, ty, one));
+        let (by_x, by_y) = (self.s.m.bin(c, Bin::Shl, odd_x, three), self.s.m.bin(c, Bin::Shl, odd_y, four));
+        let shift = self.s.m.bin(c, Bin::Or, by_x, by_y);
+        let v = self.s.m.bin(c, Bin::And, v, low);
+        let v = self.s.m.bin(c, Bin::Shl, v, shift);
+        (
+            self.s.m.select(c, narrow, px, x),
+            self.s.m.select(c, narrow, py, y),
+            self.s.m.select(c, narrow, v, value),
+        )
     }
 }
 

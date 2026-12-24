@@ -1,7 +1,7 @@
 //! macOS port: the time a frame the title's streaming request list may
 //! spend issuing its recorded requests, made larger.
 //!
-//! Grand Theft Auto VI 1.0.2.1 (b99f876b...) plays a cutscene's recorded
+//! The title's 1.0.2.1 build (b99f876b...) plays a cutscene's recorded
 //! streaming requests from a request list (state `Prestream` in the title's
 //! crash log). The list's update (+0x227c000, once a frame for each list in
 //! the table at +0xab442c0) issues an entry's steps in a loop that goes on

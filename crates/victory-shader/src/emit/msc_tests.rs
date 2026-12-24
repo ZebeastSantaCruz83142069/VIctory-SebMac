@@ -224,6 +224,48 @@ fn the_converter_takes_a_pulled_vertex_program_with_clip_distances() {
     }
 }
 
+/// The converter takes the vertex program of conservative draws
+/// (`touched_vertex`, `VICTORY_METAL_CONSERVATIVE`), by its own root
+/// signature's parameters, and the programs the GPU test of it runs. With
+/// `VICTORY_DXIL_OUT=<folder>` the metallibs are written there
+/// (`touched_vs.metallib`, `touched_ps.metallib`, `touched_cs.metallib`).
+#[test]
+fn the_converter_takes_the_vertex_program_of_conservative_draws() {
+    use super::root::ParamKind;
+    use super::test_programs::{MESH_THREADS, copied_pixel, copied_vertex, ring_writer};
+    use victory_metal_proto::STAGE_VERTEX;
+    // (`IRShaderStageFragment`; the protocol has no name for it.)
+    const STAGE_PIXEL: u32 = 2;
+    let pixel = copied_pixel();
+    let vertex = super::touched_vertex(&copied_vertex(), Some(&pixel), false).expect("a program");
+    if !installed() {
+        return;
+    }
+    let params = super::touched_root().params.into_iter().map(|p| {
+        let (kind, value) = match p.kind {
+            ParamKind::Constants { dwords } => (RootParam::CONSTANTS, dwords),
+            ParamKind::Srv => (RootParam::SRV, 2), // D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+            kind => panic!("{kind:?}"),
+        };
+        RootParam { kind, register: p.register, space: p.space, value, visibility: 0 }
+    });
+    let vs = msc::convert(&vertex, STAGE_VERTEX, GRAPHICS_FLAGS, params, &[], &[], false).unwrap_or_else(|e| panic!("the vertex program: {e}"));
+    let ps = msc::convert(&pixel, STAGE_PIXEL, GRAPHICS_FLAGS, std::iter::empty(), &[], &[], false).unwrap_or_else(|e| panic!("the pixel program: {e}"));
+    let param = |kind, slot: u8| RootParam { kind, register: u32::from(slot), space: super::ROOT_CBV_SPACE, value: 2, visibility: 0 };
+    let params = [param(RootParam::SRV, 0), param(RootParam::SRV, super::PULL_RECORD), param(RootParam::UAV, super::PULL_RING)];
+    let cs = msc::convert(&ring_writer(64), STAGE_COMPUTE, 0xc00, params.into_iter(), &[], &[], false)
+        .unwrap_or_else(|e| panic!("the compute program: {e}"));
+    assert_eq!(cs.threads, Some([MESH_THREADS, 1, 1]));
+    for (name, made) in [("touched_vs", vs), ("touched_ps", ps), ("touched_cs", cs)] {
+        assert!(!made.metallib.is_empty(), "{name}: no metallib");
+        if let Some(dir) = std::env::var_os("VICTORY_DXIL_OUT") {
+            let dir = std::path::Path::new(&dir);
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.metallib")), &made.metallib).unwrap();
+        }
+    }
+}
+
 /// With `VICTORY_DXIL_OUT=<folder>`: writes the emitter's one-triangle mesh
 /// program (32 threads) as `emitted_ms.dxil`, for
 /// `tools/metal/msc-smoke/run-mesh.sh`, which draws it through the native
