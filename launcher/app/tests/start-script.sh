@@ -38,7 +38,7 @@ X
     cat > "$1/tools/macos/forjavi-play.sh" <<'X'
 #!/bin/sh
 R=$(cd "$(dirname "$0")/../.." && pwd)
-if [ "$FORJAVI_DRY_RUN" = 1 ]; then echo "# environment"; env | grep -E '^(VICTORY|WINEPREFIX|VL|FORJA)' | sort; echo "# command"; printf '%s|%s|%s\n' "$1" "$2" "$3"; exit 0; fi
+if [ "$FORJAVI_DRY_RUN" = 1 ]; then export VICTORY_ONLY_HERE='a  b=c\d;'; echo "# environment"; env | grep -E '^(VICTORY|WINEPREFIX|VL|FORJA)' | sort; echo "# command"; printf '%s|%s|%s\n' "$1" "$2" "$3"; exit 0; fi
 [ -d "$R/runs" ] || exit 9
 log="$R/runs/$(date +%Y%m%d_%H%M%S)_recomendado_r7.log"; env | sort > "$R/runs/environment.txt"; printf '%s|%s|%s\n' "$1" "$2" "$3" >> "$R/runs/started.txt"
 echo playing > "$log"; ln -sfn "$log" "$R/runs/recomendado.log"; cp "$WINEPREFIX/drive_c/vmdata-zver-launcher/7952987A/storage/settings/settings.xml" "$R/runs/seen.xml" 2>/dev/null
@@ -192,5 +192,84 @@ X
     (cd "$b" && shasum -a 256 --status -c RELEASE.sha256) && ok || no 'the build was changed'
 }
 
+# The shaders before the game. The stand-in for Wine notes what it was given; the file "translator" in the home says how it goes.
+check_shaders() {
+    h="$top/shaders home"; b="$h/Skydive/VIctory-SebMac-1.0.0-R7"; base="$h/Library/Application Support/VIctory-SebMac/1.0.0-R7"; p="$base/wineprefix-play"
+    lock="$h/Library/Caches/victory-macos/harness/wine.lock"; o="$top/options"; g="$top/game"; cache="$h/Library/Caches/a cache"; layer=target/x86_64-pc-windows-gnullvm/release
+    mkdir -p "$h/Skydive" "$h/game view" "$base"; : > "$h/game view/game_scarlett_master.exe"; echo one > "$h/game view/shaders.rpf"; : > "$o"; : > "$g"
+    stand_in_build "$b"; stand_in_prefix "$p"; echo 1.0.0-R7 > "$p/.victory-r7-100-seeded"
+    # shellcheck disable=SC2016
+    echo 'export VICTORY_CACHE_DIR="Z:$(printf %s "$HOME/Library/Caches/a cache" | tr / "\\")"' >> "$b/tools/macos/zver-r7.sh"
+    mkdir -p "$b/$layer"; echo synthetic > "$b/$layer/victory.exe"
+    cat > "$b/target/wine-cx/bin/wine" <<'X'
+#!/bin/sh
+printf '%s|' "$@" >> "$HOME/translations.txt"; echo >> "$HOME/translations.txt"; env | sort > "$HOME/surroundings.txt"
+echo 'Z:\game view\common.rpf: 5 of 9 containers (55%), 1 s; all files so far: 0 cached, 5 translated, 0 refused' >&2
+echo 'Z:\game view\shaders.rpf: 1200 of 2400 containers (50%), 1 s; all files so far: 0 cached, 1200 translated, 0 refused' >&2
+case "$(cat "$HOME/translator")" in slow) echo $$ > "$HOME/translator-pid"; exec sleep 30 ;; fails) exit 3 ;; ends) exit 0 ;; esac
+sleep 1.2; mkdir -p "$HOME/Library/Caches/a cache/shaders/0123456789abcdef"
+echo 'containers   2400 in 1.2 s: 0 already cached, 2400 translated, 0 refused'
+X
+    chmod 755 "$b/target/wine-cx/bin/wine"; (cd "$b" && find tools target -type f -exec shasum -a 256 {} + > RELEASE.sha256)
+    # play: a start whose game ends at once. The numbers of the shaders are part of the states. Logs are named by the second:
+    # without the link to the last one, a start in that same second is still seen as a new one.
+    play() { echo 0 > "$p/stop"; rm -f "$b/runs/recomendado.log"; t=$(run "$h" -- "$b" "$o" "$g"); code=$?; states=$(printf '%s\n' "$t" | grep -oE '^STATE [a-z]+( [0-9]+ [0-9]+)?' | tr '\n' ' '); }
+    passes() { wc -l < "$h/translations.txt" | tr -d ' '; }
+    folder="Z:$(printf %s "$h/game view" | tr / '\\')"; mkdir "$h/game view/data"; echo big > "$h/game view/data/world.rpf"; echo text > "$h/game view/readme.txt"
+    without='STATE verify STATE prepare STATE start STATE playing STATE ended '
+    with='STATE verify STATE prepare STATE shaders 0 0 STATE shaders 1200 2400 STATE start STATE playing STATE ended '
+
+    # The first start prepares them, with the surroundings of the game. The next one does not.
+    echo works > "$h/translator"; echo 'VICTORY_POSTFX_AIM_VIGNETTE=0' > "$o"
+    play; same 'the first start, status' "$code" 0; same 'the first start' "$states" "$with"; hasnt 'the first start' "$t" NOTE
+    same 'what the translator is asked' "$(cat "$h/translations.txt")" "$b/$layer/victory.exe|translate|--cache|$folder\\game_scarlett_master.exe|$folder\\shaders.rpf|"
+    for x in VICTORY_LOD_SCALE=1.12 VICTORY_POSTFX_AIM_VIGNETTE=0 "WINEPREFIX=$p" VICTORY_PLAYER_OPTIONS=0 'VICTORY_ONLY_HERE=a  b=c\d;'; do has 'surroundings of the translator' "$(cat "$h/surroundings.txt")" "$x"; done
+    hasnt 'surroundings of the translator' "$(cat "$h/surroundings.txt")" VL_
+    [ ! -e "$cache/prepare-shaders.env" ] && ok || no 'the list of variables was left behind'
+    list="$cache/pipelines/early-pipelines.txt"; cmp -s "$list" "$here/../Resources/first-pipelines.txt" && ok || no 'a first start gets the list of pipelines'
+    grep -qvxE '[0-9a-f]{32}' "$list" && no 'a line of the list is not a hash' || ok
+    echo 0123456789abcdef0123456789abcdef > "$list"
+    play; same 'the second start' "$states" "$without"; same 'prepared once' "$(passes)" 1; same 'the list of the runtime stays' "$(cat "$list")" 0123456789abcdef0123456789abcdef
+
+    # Another pass only for what a translation depends on. What was prepared before stays known.
+    printf 'VICTORY_POSTFX_AIM_VIGNETTE=0\nVICTORY_LOD_SCALE=0.75\nVICTORY_FRAMEGEN=0\nVICTORY_METAL_FULLSCREEN=0\nVICTORY_PAD_RUMBLE=0\nVICTORY_RENDER_SIZE=960x540\nVICTORY_METAL_CONSERVATIVE_GRID=1\n' > "$o"; play; same 'settings that change no shader' "$states" "$without"
+    echo 'VICTORY_POSTFX_DOF=0' > "$o"; play; same 'a setting that changes shaders' "$states" "$with"; play; same 'the same setting again' "$states" "$without"
+    echo 'VICTORY_POSTFX_AIM_VIGNETTE=0' > "$o"; play; same 'the first settings again' "$states" "$without"; same 'two passes' "$(passes)" 2
+    echo other >> "$h/game view/shaders.rpf"; play; same 'other shaders of the game' "$states" "$with"
+    mv "$cache" "$top/cache-before"; play; same 'an emptied cache' "$states" "$with"; same 'four passes' "$(passes)" 4
+
+    mv "$cache/shaders" "$top/shaders-before"; mkdir "$cache/shaders"; play; same 'an emptied folder of shaders' "$states" "$with"; same 'five passes' "$(passes)" 5
+
+    # What goes wrong does not keep the game from starting, and the next start tries again.
+    mkdir -p "$cache/prepared.new"; echo 'VICTORY_POSTFX_DOF=0' > "$o"; play; same 'a note that cannot be written, status' "$code" 0; same 'a note that cannot be written' "$states" "$with"; rmdir "$cache/prepared.new"
+    : > "$o"; for how in fails ends; do
+        echo "$how" > "$h/translator"
+        for _ in 1 2; do play; same "it $how, status" "$code" 0; has "it $how" "$states" 'STATE start STATE playing STATE ended '; has "it $how" "$t" 'NOTE Not all shaders could be prepared'; done
+    done
+    same 'tried again every time' "$(passes)" 10
+    mv "$cache" "$top/cache-between"; : > "$cache"; play; same 'no folder for the cache, status' "$code" 0; has 'no folder for the cache' "$t" 'NOTE The shaders could not be prepared'; has 'no folder for the cache' "$states" 'STATE playing'; rm "$cache"
+
+    # Called off in the middle, or only the rest left out.
+    echo slow > "$h/translator"
+    for how in TERM USR1; do
+        started=$(wc -l < "$b/runs/started.txt"); echo 0 > "$p/stop"; : > "$top/out5"
+        run_direct "$h" -- "$b" "$o" "$g" > "$top/out5" 2>&1 & child=$!
+        n=0; while ! grep -q '^STATE shaders 1200 2400' "$top/out5" && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done
+        kill -"$how" "$child"; wait "$child"; code=$?; t=$(cat "$top/out5"); [ ! -e "$lock" ] && ok || no "the lock after $how"
+        kill -0 "$(cat "$h/translator-pid")" 2>/dev/null && no "the translator still runs after $how" || ok
+        if [ "$how" = TERM ]; then same 'called off, status' "$code" 130; has 'called off' "$t" 'STATE cancelled'; hasnt 'called off' "$t" 'STATE start'; same 'no game after that' "$(wc -l < "$b/runs/started.txt")" "$started"
+        else same 'the rest left out, status' "$code" 0; has 'the rest left out' "$t" 'NOTE You skipped preparing the shaders'; has 'the rest left out' "$t" 'STATE playing'; fi
+    done
+    echo works > "$h/translator"; play; same 'the next start goes on' "$states" "$with"; play; same 'and then it is done' "$states" "$without"
+    (cd "$b" && shasum -a 256 --status -c RELEASE.sha256) && ok || no 'the build was changed'
+
+    # No switch that the translator reads may be left out of the comparison.
+    local apart=; eval "$(sed -n '/^apart=/p' "$start")"; from="$here/../../.."
+    read_by=$(grep -rhoE 'VICTORY_[A-Z0-9_]+' "$from/crates/victory-shader" "$from/crates/victory-gpu/src/shader_cache.rs" "$from/crates/victory-gpu/src/mac_switches.rs" "$from/apps/victory/src/translate.rs" | sort -u)
+    has 'the switches of the translator are found' "$read_by" VICTORY_POSTFX_DOF; [ -n "$apart" ] && ok || no 'no list of switches that do not count'
+    same 'switches that change shaders but are not compared' "$(printf '%s\n' "$read_by" | grep -xE "VICTORY_($apart)")" ''
+}
+
 check_start
+check_shaders
 echo "$good passed, $bad failed"; [ "$bad" = 0 ]

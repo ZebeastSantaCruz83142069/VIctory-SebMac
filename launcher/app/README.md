@@ -1,22 +1,33 @@
-# VIctory Launcher 1.1.3 (build 7)
+# VIctory Launcher 1.1.4 (build 8)
 
-The [VIctory-SebMac v1.00 ZIP](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v1.00/VIctory-SebMac-v1.00-macOS-arm64.zip) includes this native SwiftUI app for macOS 26 or later on Apple silicon, its artwork, setup guide, checksums and matching source. The app opens on its own and reuses existing R7 build and save locations. Play needs a separate local build of the experimental R7 Visual runtime, Rosetta 2 and the inputs below.
+The [VIctory-SebMac v1.0.1 ZIP](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v1.0.1/VIctory-SebMac-v1.0.1-macOS-arm64.zip) includes this native SwiftUI app for macOS 26 or later on Apple silicon, its artwork, setup guide, checksums and matching source. The app opens on its own and reuses existing R7 build and save locations. Play needs a separate local build of the experimental R7 Visual runtime, Rosetta 2 and the inputs below.
 
-The [M1 Max manual run](../../docs/BENCHMARKS-M1MAX.md) averaged 14.56 rendered and 28.55 displayed FPS with 2× frame generation. The automated drive logged a GPU error.
+The [M1 Max manual run](../../docs/BENCHMARKS-M1MAX.md) with v1.00 averaged 14.56 rendered and 28.55 displayed FPS with 2× frame generation. The automated drive logged a GPU error.
 
 ## First launch
 
-1. Download **VIctory-SebMac-v1.00-macOS-arm64.zip** and its SHA-256 file from [GitHub Releases](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v1.00). In the download folder, run `shasum -a 256 -c VIctory-SebMac-v1.00-macOS-arm64.zip.sha256`. Once it reports OK, extract the ZIP. Keep a copy of any existing launcher and move **VIctory Launcher.app** into your user Applications folder.
+1. Download **VIctory-SebMac-v1.0.1-macOS-arm64.zip** and its SHA-256 file from [GitHub Releases](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v1.0.1). In the download folder, run `shasum -a 256 -c VIctory-SebMac-v1.0.1-macOS-arm64.zip.sha256`. Once it reports OK, extract the ZIP. Keep a copy of any existing launcher and move **VIctory Launcher.app** into your user Applications folder.
 2. This build is ad hoc signed and has no Apple notarization. If macOS blocks it, you can build the app locally from the reviewed source below.
 3. If you already have a compatible build under `~/Skydive`, open **Builds**, select it and choose **Verify files**. Existing preferences take priority. The original measured build appears as **v1.00 · Visual**. Locally rebuilt runtimes have their own manifest IDs.
-4. For a fresh runtime, follow steps 1 and 2 of [Building R7](../../docs/sebmac-setup.md) in a clean checkout of tag `v1.00`. Use your own compatible files, BCPack tables, Apple tooling and separate seed prefix. Then stage a new folder from the checkout root.
+4. For a fresh runtime, follow steps 1 and 2 of [Building R7](../../docs/sebmac-setup.md) in a clean checkout of tag `v1.0.1`. Use your own compatible files, BCPack tables, Apple tooling and separate seed prefix. Then stage a new folder from the checkout root.
 
 ```sh
 mkdir -p "$HOME/Skydive"
-python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v1.00"
+python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v1.0.1"
 ```
 
 The packer refuses to replace a folder. Keep its output private. Open **Builds → Refresh**, select the new build and verify its files. Use **Launch options** to choose another game folder. The launcher uses the selected build’s own default when no override is set. It keeps its play prefix in `~/Library/Application Support/VIctory-SebMac/1.0.0-R7/wineprefix-play`. Builds in this launcher share that prefix. Back up important saves before switching versions.
+
+## Shaders before the first start
+
+The first time you press Play, the launcher translates the game’s shaders before the game starts. Up to v1.00 the game did this while you played and stood still for the slow ones. The Play page shows how many are done. The last few take the longest.
+
+- **Skip** starts the game right away. It may stutter while it builds the rest, and the next start continues where this one stopped. **Cancel** calls the start off and keeps what is done.
+- Once it has finished, the step runs again only when the runtime build, the game’s shader files or a setting that can change shaders is different, or when the cache was emptied. Shaders that are still in the cache are not translated again.
+- On the M1 Max the translator needed 99 to 134 seconds for 25,770 shaders, which take 897 MB on the disk. A changed effect such as the vignette needs a set of its own: about the same time and space again. Other Macs are unmeasured.
+- The first start also gets `first-pipelines.txt`, a list of 4,615 Metal pipelines that earlier sessions used, so the runtime makes them while the game loads. Its lines are hashes and hold nothing of the game. The runtime then keeps the list up to date by itself.
+- Metal still makes those pipelines after the game has started, so short stutters can remain, and loading into the world takes longer than on later starts.
+- If something goes wrong, the game starts anyway and the launcher says so. The details are in `prepare-shaders.log` in the build’s folder for translated shaders, `~/Library/Caches/VIctory-SebMac/translated-…`.
 
 ## Build the launcher
 
@@ -28,9 +39,9 @@ bash launcher/app/build.sh test target/launcher
 bash launcher/app/tests/start-script.sh "target/launcher/VIctory Launcher.app/Contents/MacOS/VIctoryLauncher" target/launcher/shell-fixture
 ```
 
-The Swift checks use an off-screen window and a temporary home. The shell checks use an empty output folder and a synthetic build. Run them one at a time with Wine idle. Neither suite needs game data. The optional Swift test groups are `catalogue`, `start`, `page`, `session`, `save` and `click`.
+The Swift checks use an off-screen window and a temporary home. The shell checks use an empty output folder and a synthetic build. Run them one at a time with Wine idle. Neither suite needs game data. The shell checks also cover the shader step with a stand-in translator: a first and a repeated start, changed settings and game files, an emptied cache, a failed pass, Skip and Cancel. The optional Swift test groups are `catalogue`, `start`, `page`, `session`, `save` and `click`.
 
-## Getting around in 1.1.3
+## Getting around in 1.1.4
 
 - On Play, choose the active profile next to the Play button. Quick settings opens the exact control for output resolution, render resolution or frame generation. Last session opens the corresponding session in the history, even during another run.
 - The 2× setting requests one generated frame per pair. Real FPS measures frames rendered by the game. Displayed FPS includes generated frames that reached the screen. Sessions includes the slowest 30 seconds and a graph of real FPS. The graph leaves gaps where the log has no continuous samples.
@@ -46,12 +57,13 @@ The Swift checks use an off-screen window and a temporary home. The shell checks
 2. `Compose` turns it into two lists: switches of the layer (`NAME=value`, or `-NAME` to take one away) and keys of the game's own `settings.xml`. A setting that cannot act now is left out, and a picture size that does not fit the output is replaced by the nearest one. The Play page says so.
 3. If the player wants it, the saves are backed up when they changed since the last backup.
 4. `start.sh BUILD OPTIONS GAME_SETTINGS` checks the options and every file of the build against its `RELEASE.sha256`, reads the build's own profile (`tools/macos/zver-r7.sh`) and puts the options on top. Then it takes the lock, makes sure that no Wine and no game runs, and checks the free disk space and the folder the game plays in.
-5. Just before the game starts it calls the app back (`--game-settings`), which edits `settings.xml` in the play prefix. It remembers the original of each key it changes, and puts it back when the key is no longer wanted. A key that the game or the player changed since stays as it is.
-6. It hands over to the build's `forjavi-play.sh`. The script and the game do not belong to the app: closing the launcher does not end them, and a launcher opened later finds them again.
+5. If the build has not prepared the shaders for these switches yet, it runs `victory.exe translate --cache` on the `.exe`, `.dll` and `.rpf` files beside the game’s program, with the surroundings the game would get: a translation only fits the switches it was made with. Before that, a cache without `pipelines/early-pipelines.txt` gets the launcher’s own list. Skip sends the script the signal USR1, which ends this step alone. `prepared.txt` in the cache says what was prepared. A pass that failed or was cut off is not noted there, so the next start goes on with it.
+6. Just before the game starts it calls the app back (`--game-settings`), which edits `settings.xml` in the play prefix. It remembers the original of each key it changes, and puts it back when the key is no longer wanted. A key that the game or the player changed since stays as it is.
+7. It hands over to the build's `forjavi-play.sh`. The script and the game do not belong to the app: closing the launcher does not end them, and a launcher opened later finds them again.
 
-7. If the game ends itself, the page Play says whether that was while loading (`Sessions.read` finds no picture of the world in the log) and how many settings were changed. "Start once with the tested settings" then starts it without them; the player's profile stays as it is.
+8. If the game ends itself, the page Play says whether that was while loading (`Sessions.read` finds no picture of the world in the log) and how many settings were changed. "Start once with the tested settings" then starts it without them; the player's profile stays as it is.
 
-With the profile Standard no switch is changed. The start is then the same as the old launcher's, except that the file `render-size` is not read (`VICTORY_PLAYER_OPTIONS=0`).
+With the profile Standard no switch is changed. The start is then the same as the old launcher's, except that the shaders are prepared first and the file `render-size` is not read (`VICTORY_PLAYER_OPTIONS=0`).
 
 ## Rules
 
@@ -69,7 +81,7 @@ Run the two test commands in sequence. The start script checks for other game se
 
 ## What it writes
 
-In `~/Library/Application Support/VIctory-SebMac/Launcher`: `profiles/`, `current.json` (what the next start uses), `preferences.json`, `save-backups/`, `run/` (options and output of the last start), `starts.json`, `sessions.json` (what was read from the logs), `game-settings.json` and `game-settings-before/` (originals of `settings.xml`). Outside of it: `settings.xml` in the play prefix, `saves` in a restore, the lock, and the folder `runs` of a build that has none.
+In `~/Library/Application Support/VIctory-SebMac/Launcher`: `profiles/`, `current.json` (what the next start uses), `preferences.json`, `save-backups/`, `run/` (options and output of the last start), `starts.json`, `sessions.json` (what was read from the logs), `game-settings.json` and `game-settings-before/` (originals of `settings.xml`). Outside of it: `settings.xml` in the play prefix, `saves` in a restore, the lock, the translated shaders with `prepared.txt` and `prepare-shaders.log` beside them, and the folder `runs` of a build that has none.
 
 ## Command line
 

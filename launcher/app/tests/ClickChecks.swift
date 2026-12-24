@@ -246,6 +246,17 @@ final class Hand {
     for _ in 0..<100 where app.runner.isBusy { await hand.settle(50) }
     t.equal(try String(contentsOf: folder / "given.txt", encoding: .utf8), "VICTORY_LOD_SCALE=0.80\n", "starts with the player's own settings")
     t.equal(StartRecord.all().last?.profile, "Mine", "and is noted with their name")
+    // While the shaders are prepared: how far they are, a way past them and a way out. The bar of the other pages has the way out.
+    app.runner.state = .preparing(done: 1200, total: 2400)
+    await hand.settle(200)
+    t.expect(hand.find("Skip", "AXButton") != nil && hand.find("Cancel", "AXButton") != nil, "the rest can be left out, and the start called off")
+    t.expect(hand.find("Try again", "AXButton") == nil && hand.things().contains { $0.role == "AXButton" && $0.label == "Preparing" && !$0.enabled }, "no second start")
+    t.expect(hand.things().contains { $0.role == "AXProgressIndicator" && $0.label == "Shaders prepared" }, "the bar has a name")
+    t.expect(hand.things().contains { $0.value.contains("1,200 of 2,400 shaders") || $0.label.contains("1,200 of 2,400 shaders") }, "the count can be read")
+    app.page = .graphics
+    await hand.settle(200)
+    t.expect(hand.find("Skip", "AXButton") == nil && hand.find("Cancel", "AXButton") != nil, "the bar keeps to the way out")
+    app.page = .play
     (app.builds, app.preferences, app.runner.script, app.runner.program, app.runner.state) = (builds, preferences, oldScript, oldProgram, .idle)
     app.runner.gameFailed = false
     app.profile = current ?? Profile(name: "Standard")
