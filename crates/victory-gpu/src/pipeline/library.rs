@@ -1048,7 +1048,13 @@ pub(crate) fn keep_early_list() {
 
 /// Whether the title pipeline with `key` was drawn with in an earlier run.
 pub(crate) fn wanted_early(key: &str) -> bool {
-    used().as_ref().is_some_and(|u| u.before.contains_key(key))
+    early_place(key).is_some()
+}
+
+/// Its place in the list of those, if it is there: the lower, the more recent
+/// the run (in the list that comes with a launcher: the sooner it is needed).
+pub(crate) fn early_place(key: &str) -> Option<usize> {
+    used().as_ref().and_then(|u| u.before.get(key).copied())
 }
 
 /// The title pipeline with `key` was drawn or dispatched with.

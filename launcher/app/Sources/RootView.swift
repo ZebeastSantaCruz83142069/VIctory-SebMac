@@ -383,7 +383,7 @@ extension LookWords {
         switch state {
         case .idle: ""
         case .starting(let what): what
-        case .preparing(let done, let total): "Preparing shaders" + (share(done, total).map { ", \($0)" } ?? "")
+        case .preparing(_, let done, let total): headline(state) + (share(done, total).map { ", \($0)" } ?? "")
         case .running(let since): "Running since \(clock(since))"
         case .stopping: "Closing the game"
         case .failed: headline(state)

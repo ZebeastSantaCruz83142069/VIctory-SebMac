@@ -233,6 +233,22 @@ impl Pending {
     }
 }
 
+/// The pre-build on Metal: what a run makes of `shaders` and `graphics`
+/// ([`Pending::make`], the variants included), and lets go again. The bridge
+/// keeps on disk what the converter and Metal's compiler made
+/// (`VICTORY_METAL_CACHE`), and a run finds it there. Whether there is one.
+pub(crate) fn prebuild_metal(
+    shaders: Vec<Arc<Shader>>,
+    graphics: Option<Box<GraphicsState>>,
+) -> bool {
+    let p = Pending::new(shaders, graphics, super::skip_hashes());
+    p.make();
+    let made = p.metal.get().is_some_and(Option::is_some);
+    drop(p);
+    crate::metal::memory::release_buried();
+    made
+}
+
 /// Whether a pipeline is a pass over the screen (see [`screen`]): a vertex
 /// shader without vertex input or depth. Mesh pipelines have no vertex input
 /// either and are not meant.

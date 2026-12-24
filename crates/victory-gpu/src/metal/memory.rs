@@ -1675,6 +1675,25 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     }
 }
 
+/// Releases the objects [`bury`] holds back, at once: for the pre-build, where
+/// no list is recorded and no frame ends.
+pub(crate) fn release_buried() {
+    let Some(m) = super::metal() else { return };
+    let mut gone = Vec::new();
+    let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
+    grave.retain(|(_, g)| match g {
+        Gone::Object(handle) => {
+            gone.push(*handle);
+            false
+        }
+        Gone::Memory(_) => true,
+    });
+    drop(grave);
+    for handle in gone {
+        m.release(handle);
+    }
+}
+
 /// Waits for the GPU to finish the work submitted so far, however long it
 /// takes: the title reuses unmapped pages for its own data, so work still
 /// to run there would write over it. Stops early only once the GPU has failed

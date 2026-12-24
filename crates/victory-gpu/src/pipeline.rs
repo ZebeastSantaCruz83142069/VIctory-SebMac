@@ -1881,13 +1881,21 @@ impl Prebuild {
     }
 
     /// Makes the host pipeline, or finds it in the library; why not if it
-    /// gets none.
-    pub fn make(&self) -> Result<(), String> {
-        let key = self.key();
-        library::keep_early_list();
+    /// gets none. On Metal: the Metal pipelines a run makes of it, for the
+    /// bridge's cache ([`make::prebuild_metal`]).
+    pub fn make(self) -> Result<(), String> {
         // Without the run's log lines per shader and pipeline: tens of
         // thousands of them would bury the pre-build's own report.
         let quiet = tracing::Dispatch::none();
+        if crate::metal::on() {
+            let shaders = self.shaders.clone();
+            let made = tracing::dispatcher::with_default(&quiet, || {
+                make::prebuild_metal(self.shaders, self.graphics)
+            });
+            return if made { Ok(()) } else { Err(no_pipeline(&shaders)) };
+        }
+        let key = self.key();
+        library::keep_early_list();
         let made = tracing::dispatcher::with_default(&quiet, || {
             host::HostPipeline::new(&self.shaders, self.graphics.as_deref())
         });
@@ -1901,12 +1909,30 @@ impl Prebuild {
         library::save(false);
         match made {
             Some(_) => Ok(()),
-            None => Err(match self.shaders.iter().find(|s| s.translated().is_none()) {
-                Some(s) => format!("{} shader does not translate", s.stage),
-                None => "the host refuses it".into(),
-            }),
+            None => Err(no_pipeline(&self.shaders)),
         }
     }
+}
+
+/// Why the pre-build got no pipeline of `shaders`.
+#[cfg(windows)]
+fn no_pipeline(shaders: &[Arc<Shader>]) -> String {
+    match shaders.iter().find(|s| s.translated().is_none()) {
+        Some(s) => format!("{} shader does not translate", s.stage),
+        None => "the host refuses it".into(),
+    }
+}
+
+/// Whether pipelines are Metal's (`VICTORY_GPU=metal`).
+#[cfg(windows)]
+pub fn on_metal() -> bool {
+    crate::metal::on()
+}
+
+/// Whether Metal pipelines can be made: the bridge loads and has a device.
+#[cfg(windows)]
+pub fn metal_ready() -> bool {
+    crate::metal::metal().is_some()
 }
 
 /// Host pipelines made, and loaded from the library, since the start.
@@ -1923,10 +1949,11 @@ pub fn prebuilt(key: &str) -> bool {
     library::prebuilt(key)
 }
 
-/// Whether an earlier run drew or dispatched with the title pipeline `key`.
+/// The place of the title pipeline `key` in the list of those earlier runs
+/// drew or dispatched with, the ones to make first ahead; none if not on it.
 #[cfg(windows)]
-pub fn wanted_early(key: &str) -> bool {
-    library::wanted_early(key)
+pub fn early_place(key: &str) -> Option<usize> {
+    library::early_place(key)
 }
 
 #[cfg(test)]

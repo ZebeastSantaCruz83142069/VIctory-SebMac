@@ -12,8 +12,9 @@ final class Runner {
         case idle
         /// Getting ready; the text says with what.
         case starting(String)
-        /// The game's shaders are translated before it starts: how many are done, and how many there are. 0: not known yet.
-        case preparing(done: Int, total: Int)
+        /// The game's shaders are translated before it starts, and then Metal builds pipelines of them: how many are done, and
+        /// how many there are. 0: not known yet.
+        case preparing(Step, done: Int, total: Int)
         case running(since: Date)
         case stopping
         /// The last start did not work; the text says why, in plain words.
@@ -21,6 +22,8 @@ final class Runner {
         /// A game runs that this launcher did not start.
         case elsewhere
     }
+
+    enum Step: Equatable { case shaders, pipelines }
 
     var state = State.idle
     /// The log of the game that runs or ran last.
@@ -229,9 +232,11 @@ final class Runner {
         case "ended": ended = Int32(rest)
         case "cancelled": cancelled = true
         case "verify", "prepare", "start": if !stopAsked { state = .starting(rest) }
-        case "shaders":
+        case "shaders", "pipelines":
             let count = rest.split(separator: " ").compactMap { Int($0) }
-            if !stopAsked && !skipAsked && count.count == 2 { state = .preparing(done: min(count[0], count[1]), total: count[1]) }
+            if !stopAsked && !skipAsked && count.count == 2 {
+                state = .preparing(parts[0] == "shaders" ? .shaders : .pipelines, done: min(count[0], count[1]), total: count[1])
+            }
         default: break
         }
     }
