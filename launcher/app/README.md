@@ -26,7 +26,8 @@ The first time you press Play, the launcher translates the game’s shaders befo
 - Once it has finished, the step runs again only when the runtime build, the game’s shader files or a setting that can change shaders is different, or when the cache was emptied. Shaders that are still in the cache are not translated again.
 - On the M1 Max the translator needed 99 to 134 seconds for 25,770 shaders, which take 897 MB on the disk. A changed effect such as the vignette needs a set of its own: about the same time and space again. Other Macs are unmeasured.
 - The first start also gets `first-pipelines.txt`, a list of 4,615 Metal pipelines that earlier sessions used, so the runtime makes them while the game loads. Its lines are hashes and hold nothing of the game. The runtime then keeps the list up to date by itself.
-- Metal still makes those pipelines after the game has started, so short stutters can remain, and loading into the world takes longer than on later starts.
+- Metal still makes those pipelines after the game has started. When the world loads for the first time, the picture can stop for about 15 seconds. Let it finish.
+- With all caches empty, the M1 Max stood still for 18.9 seconds in the first two minutes, in three freezes of a second or more. With v1.00 it was 52.5 seconds in six. That is one run each, with other apps open.
 - If something goes wrong, the game starts anyway and the launcher says so. The details are in `prepare-shaders.log` in the build’s folder for translated shaders, `~/Library/Caches/VIctory-SebMac/translated-…`.
 
 ## Build the launcher

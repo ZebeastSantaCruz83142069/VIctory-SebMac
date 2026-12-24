@@ -92,7 +92,7 @@ enum LookWords {
         switch state {
         case .idle: idle
         case .starting(let what): what
-        case .preparing: "This keeps the game from freezing while it builds them. It runs on the first start and after some changes, and the last few take the longest."
+        case .preparing: "This saves you most of the freezing in a first session. It runs on the first start and after some changes, and the last few take the longest."
         case .running(let since): "Since \(clock(since))."
         case .stopping: "This takes a few seconds."
         case .failed(let why): why
