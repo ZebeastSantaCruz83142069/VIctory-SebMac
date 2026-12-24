@@ -1,27 +1,37 @@
-# VIctory-SebMac
+# VIctory-SebMac v1.0.1
+
+**[Download the Mac launcher and source ↓](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v1.0.1/VIctory-SebMac-v1.0.1-macOS-arm64.zip)** · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v1.0.1/VIctory-SebMac-v1.0.1-macOS-arm64.zip.sha256) · [Release notes](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v1.0.1) · [Setup guide](launcher/app/README.md) · [Buy me a coffee](https://buymeacoffee.com/sebastianletamendi)
+
+VIctory-SebMac pairs a native macOS launcher with **R7 Visual**, an experimental runtime that runs a compatible Xbox Series title on Apple silicon through Rust, Wine, Rosetta 2 and a native Metal bridge. The launcher manages local builds, profiles, save backups and performance history. It targets **M1 Pro and M1 Max** on macOS 26 or later.
+
+**New in v1.0.1:** the launcher prepares the game’s shader cache before the first start instead of while you play, and tells the runtime which Metal pipelines to make while the game loads. A progress bar shows how far it is, and you can skip it. On the M1 Max this cut the freezes in the first two minutes of a first session from 52.5 to 18.9 seconds. One of about 15 seconds is left, when the world loads for the first time. The R7 runtime has not changed since v1.00. [How the first start works](launcher/app/README.md#shaders-before-the-first-start)
+
+## Measured on M1 Max
+
+The manual run with v1.00 averaged **14.56 rendered FPS** and **28.55 displayed FPS**. v1.0.1 changes only the launcher, so these figures were not measured again. The 24-core GPU M1 Max had 64 GB of unified memory. M1 Pro performance has yet to be measured.
+
+| Manual run | Rendered FPS | Displayed FPS with 2× frame generation |
+| --- | ---: | ---: |
+| Average of 35 qualifying windows | 14.56 | 28.55 |
+| Best 30 seconds by displayed FPS | 14.93 | 29.87 |
+| Best five seconds by displayed FPS | 16.34 | 32.67 |
+
+The Series S profile renders at 1280×720 and uses MetalFX to upscale to 1920×1080. Generated frames smooth motion while input and simulation follow the rendered frame rate. A separate automated drive logged a GPU error and a background pause. [See the full results, lows and test method](docs/BENCHMARKS-M1MAX.md).
+
+## Get started
+
+1. **Download** `VIctory-SebMac-v1.0.1-macOS-arm64.zip` and its checksum file from [GitHub Releases](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v1.0.1). GitHub’s automatic source archives omit the compiled launcher.
+2. **Verify and open.** Run `shasum -a 256 -c VIctory-SebMac-v1.0.1-macOS-arm64.zip.sha256` in the download folder. After it reports OK, extract the ZIP and read `START HERE.txt`. **VIctory Launcher 1.1.4 (build 8)** is ad hoc signed and has no Apple notarization. You can also [build it locally](launcher/app/README.md#build-the-launcher).
+3. **Choose a runtime.** If you already have R7, open **Builds → Refresh** and verify your build. For a fresh setup, [build R7 locally](docs/sebmac-setup.md) using your own compatible game files, BCPack tables, separate Wine seed prefix, Rosetta 2 and Apple tooling.
+
+The ZIP includes the launcher, original artwork, setup guide, checksums, license and matching source with tests and benchmarks. Game data and third-party runtime binaries stay outside the package. The launcher opens without a runtime. Its GitHub and optional Buy me a coffee buttons open the corresponding page in your browser only when clicked.
+
+## Start without a game
 
 [![Source checks](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/actions/workflows/ci.yml/badge.svg)](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
-**VIctory-SebMac v1.0.1** pairs the R7 Visual source with **VIctory Launcher 1.1.4 (build 8)** for Apple silicon Macs running macOS 26 or later. The experimental R7 runtime uses a Rust compatibility layer, Wine, Rosetta 2 and a native Metal bridge to run a compatible Xbox Series title.
-
-The R7 profile renders at **1280×720** and uses MetalFX temporal upscaling for **1920×1080 output**. Motion-vector frame generation adds an intermediate image between rendered frames. Report rendered and displayed FPS separately.
-
 [Contribute](CONTRIBUTING.md) · [Build for macOS](docs/sebmac-setup.md) · [Track 1.0.0](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/milestone/1) · [Report a bug](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/issues/new/choose)
-
-## v1.0.1 for Apple silicon
-
-[Download the launcher and source ZIP](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v1.0.1/VIctory-SebMac-v1.0.1-macOS-arm64.zip) · [GitHub Releases and SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v1.0.1) · [Launcher setup](launcher/app/README.md) · [M1 Max results](docs/BENCHMARKS-M1MAX.md)
-
-**New in v1.0.1:** the launcher prepares the game’s shader cache before the first start instead of while you play, and tells the runtime which Metal pipelines to make while the game loads. A progress bar shows how far it is, and you can skip it. On the M1 Max this cut the freezes in the first two minutes of a first session from 52.5 to 18.9 seconds. One of about 15 seconds is left, when the world loads for the first time. The R7 runtime has not changed since v1.00. [How the first start works](launcher/app/README.md#shaders-before-the-first-start)
-
-Choose **VIctory-SebMac-v1.0.1-macOS-arm64.zip** in GitHub Releases. It contains the compiled SwiftUI app, original artwork, a setup guide, checksums and the matching source with benchmarks, tests and license. GitHub’s automatic source archives contain code only. The app is ad hoc signed and has no Apple notarization.
-
-The app opens without a runtime. Its **GitHub** and optional [**Buy me a coffee**](https://buymeacoffee.com/sebastianletamendi) buttons open the corresponding page in your default browser when clicked. To play, [build R7 locally](docs/sebmac-setup.md) with your own compatible game files, BCPack tables, separate Wine seed prefix, Rosetta 2 and Apple tooling. The ZIP excludes game files and third-party runtime binaries.
-
-The manual M1 Max run with v1.00 averaged **14.56 rendered FPS** and **28.55 displayed FPS** with 2× frame generation. Its best five-second window showed 32.67 displayed FPS at 16.34 rendered FPS. The automated run recorded one GPU error. Endurance testing is still open.
-
-## Start without a game
 
 Clone the source and run the portable checks with Rust, Git, Bash, Python 3 and a C compiler. The macOS development toolchain is pinned in [rust-toolchain.toml](rust-toolchain.toml). CI also checks current stable Rust on Linux.
 
