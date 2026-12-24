@@ -2,7 +2,7 @@
 
 **[Download the Mac launcher and source ↓](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v1.0.1/VIctory-SebMac-v1.0.1-macOS-arm64.zip)** · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v1.0.1/VIctory-SebMac-v1.0.1-macOS-arm64.zip.sha256) · [Release notes](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v1.0.1) · [Setup guide](launcher/app/README.md) · [Buy me a coffee](https://buymeacoffee.com/sebastianletamendi)
 
-VIctory-SebMac pairs a native macOS launcher with **R7 Visual**, an experimental runtime that runs a compatible Xbox Series title on Apple silicon through Rust, Wine, Rosetta 2 and a native Metal bridge. The launcher manages local builds, profiles, save backups and performance history. It targets **M1 Pro and M1 Max** on macOS 26 or later.
+VIctory-SebMac pairs a native macOS launcher with **R7 Visual**, an experimental runtime that runs a compatible Xbox Series title on Apple silicon through Rust, Wine, Rosetta 2 and a native Metal bridge. The launcher manages local builds, profiles, save backups and performance history. It primarily targets **M1 Pro and M1 Max** on macOS 26 or later.
 
 **New in v1.0.1:** the launcher prepares the game’s shader cache before the first start instead of while you play, and tells the runtime which Metal pipelines to make while the game loads. A progress bar shows how far it is, and you can skip it. On the M1 Max this cut the freezes in the first two minutes of a first session from 52.5 to 18.9 seconds. One of about 15 seconds is left, when the world loads for the first time. The R7 runtime has not changed since v1.00. [How the first start works](launcher/app/README.md#shaders-before-the-first-start)
 
