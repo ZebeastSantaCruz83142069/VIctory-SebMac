@@ -8,8 +8,9 @@
 #   GAME_SETTINGS_FILE  a line key=value for each value wanted in the game's own settings.xml (GameSettings.swift)
 # From the environment: VL_APP, the launcher's own program, and VL_GAME_DIR, the game's folder if it is not at the usual
 # place. Based on ZverR7.sh of VIctory Metal Launcher 404.1; the order of the checks is the same.
-# It says what it does in lines for the launcher: "STATE <word> <text>" (verify, prepare, start, playing with the log's
-# path, ended with the exit status, cancelled), "NOTE <sentence>", and "PROBLEM <sentence>" when it stops here.
+# It says what it does in lines for the launcher: "STATE <word> <text>" (verify, prepare, shaders with how many are done
+# and how many there are, start, playing with the log's path, ended with the exit status, cancelled), "NOTE <sentence>", and
+# "PROBLEM <sentence>" when it stops here. The signal TERM calls the start off, USR1 leaves out the rest of the shaders.
 set -eu
 unset CDPATH
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -21,7 +22,7 @@ stop() { printf 'PROBLEM %s\n' "$*"; exit 1; }
 dry=0
 if [ "${1:-}" = --dry-run ]; then dry=1; shift; fi
 [ "$#" = 3 ] || stop 'The launcher called its start script without a build and its options.'
-rt=$1 options=$2 wanted=$3
+rt=$1 options=$2 wanted=$3 own=$(cd "$(dirname "$0")" && pwd)
 app=${VL_APP:-} place=${VL_GAME_DIR:-}
 unset VL_APP VL_GAME_DIR
 
@@ -105,8 +106,9 @@ h="$HOME/Library/Caches/victory-macos/harness"
 lock="$h/wine.lock"
 mkdir -p "$h"
 # Asked to stop: looked at between the steps. Set before the lock is taken, or a stop at that very moment would leave it behind.
-interrupted=0
+interrupted=0 skipped=0
 trap 'interrupted=1' HUP INT TERM
+trap 'skipped=1' USR1
 if ! mkdir "$lock" 2>/dev/null; then
     owner=$(cut -d' ' -f1 "$lock/owner" 2>/dev/null || true)
     case "$owner" in
@@ -162,6 +164,102 @@ check_data() {
     links=$(/usr/bin/find "$saves" -type l -print) || stop 'The folder with the saves could not be checked.'
     [ -z "$links" ] || stop 'A part of the saves is a link. They could be written somewhere else, so nothing was started.'
 }
+# The game's shaders are translated before it starts, not while it plays: it waits for a shader that is not there, and one
+# of them takes 45 to 76 seconds (M1 Max), so a first session stood still for up to 14 seconds at a time. victory.exe does
+# it (translate --cache) with the surroundings of this very start, since a translation fits only the switches it was made
+# with. What the cache has is kept: a pass that was cut off goes on where it was. No failure here stops the game.
+#
+# Switches that no translation depends on, so that a change of them is no reason for another pass. Only names that the
+# translator does not read may stand here (tests/start-script.sh looks); one that is missing costs a short pass, no more.
+apart='FRAMEGEN|FRAMEGEN_[A-Z_]*|WINDOW_[A-Z_]*|RENDER_SIZE|LOD_SCALE|SMALL_CULL|VEHICLE_LOD_BIAS|SPEED_DETAIL_PATCH'
+apart="$apart|METAL_(UPSCALER|UPSCALER_SHARPEN|FULLSCREEN|PRESENT_ASPECT|PRESENT_SHARP|RETINA|DISPLAY_SYNC|FPS_OVERLAY|BUDGET_GB|HIGH_PRIORITY|CONSERVATIVE_GRID)"
+apart="$apart|PAD_[A-Z_]*|STICK_DEADZONE|ONE_PAD|MOUSE|MOUSE_SENS|INPUT_[A-Z_]*|DUALSENSE|DS_[A-Z_]*|PROMPTS|SILENT_AUDIO|DSP_[A-Z_]*"
+apart="$apart|TIME_STEP_MAX|PIPELINE_WAIT_MS|KEPT_MIPS_MB|DSTORAGE_INFLATE_CACHE|THREAD_PRIORITY|QOS|CRASH_TRAIL|CPU_LOAD|NO_HANG_WATCHDOG|KEYS"
+apart="$apart|AMBIENT|AMBIENT_[A-Z_]*|LOD_MASK_ALL|DISPATCH_WAIT|STEP_OVER|CONSOLE"
+#
+# Then Metal makes pipelines of them. The runtime does that while the game loads for those that an earlier start used, and
+# keeps a list of them; without one, hundreds are wanted at the same moment in the world and wait for each other. So a first
+# start gets the list that comes with the launcher. A line is a hash of shaders and their state, the same on every Mac; one
+# that does not fit is never asked for. From then on the list is the runtime's own.
+prepare_shaders() {
+    wine="$rt/target/wine-cx/bin/wine" layer=target/x86_64-pc-windows-gnullvm/release/victory.exe
+    # The profile names the cache as Wine sees it.
+    cache=${VICTORY_CACHE_DIR:-}
+    cache=$(printf '%s' "${cache#[Zz]:}" | tr '\\' '/')
+    case "$cache" in /*) ;; *) return 0 ;; esac
+    [ -x "$wine" ] && [ -f "$rt/$layer" ] || return 0
+    list="$cache/pipelines/early-pipelines.txt"
+    if [ ! -e "$list" ] && [ -r "$own/first-pipelines.txt" ]; then
+        { mkdir -p "$cache/pipelines" && cp "$own/first-pipelines.txt" "$list"; } 2>/dev/null || true
+    fi
+    # Done before with this translator, these switches and these files of the game: nothing to do, and nothing is started.
+    mark=$({
+        grep -F "$layer" RELEASE.sha256 || true
+        env | LC_ALL=C grep '^VICTORY_' | LC_ALL=C grep -vE "^VICTORY_($apart)=" | LC_ALL=C sort
+        stat -L -f '%N %z %m' "$game" "$VICTORY_GAME_DIR/shaders.rpf" 2>/dev/null || true
+    } | /usr/bin/shasum -a 256 | cut -c1-64)
+    if [ -n "$(ls -A "$cache/shaders" 2>/dev/null)" ] && grep -qxF "$mark" "$cache/prepared.txt" 2>/dev/null; then return 0; fi
+
+    state 'shaders 0 0'
+    plan="$cache/prepare-shaders.env" record="$cache/prepare-shaders.log"
+    # A dry run of the build prints every variable the game would get, the defaults of its scripts included.
+    if ! mkdir -p "$cache" 2>/dev/null ||
+        ! FORJAVI_DRY_RUN=1 ./tools/macos/forjavi-play.sh recomendado "$exe" "$console" 2>/dev/null > "$plan"; then
+        note 'The shaders could not be prepared, so the game may stutter while it builds them.'
+        return 0
+    fi
+    (
+        trap - HUP INT TERM USR1 EXIT
+        given=0
+        while IFS= read -r line; do
+            case "$line" in
+                '# environment') given=1 ;;
+                '# command') break ;;
+                *=*) [ "$given" = 0 ] || export "${line%%=*}=${line#*=}" ;;
+            esac
+        done < "$plan"
+        # The game's shaders are in files beside its program. The folders below hold tens of GB without any, and the
+        # translator would read them all.
+        set --
+        for file in "$VICTORY_GAME_DIR"/*.exe "$VICTORY_GAME_DIR"/*.dll "$VICTORY_GAME_DIR"/*.rpf; do
+            [ ! -f "$file" ] || set -- "$@" "Z:$(printf '%s' "$file" | tr '/' '\\')"
+        done
+        exec "$wine" "$rt/$layer" translate --cache "$@"
+    ) > "$record" 2>&1 < /dev/null &
+    translating=$! shown=
+    while kill -0 "$translating" 2>/dev/null; do
+        if [ "$interrupted" != 0 ] || [ "$skipped" != 0 ]; then
+            # The way the launcher ends a game: by the Wine of the play folder, which is ours while the lock is held.
+            "$rt/target/wine-cx/bin/wineserver" -k 2>/dev/null || true
+            kill "$translating" 2>/dev/null || true
+            break
+        fi
+        sleep 1
+        # "<file>: 13420 of 26503 containers (50%), ...". A file with only a few of them is no measure of the way to go.
+        now=$(tail -c 4096 "$record" | LC_ALL=C tr '\r' '\n' | LC_ALL=C sed -nE 's/^.*: ([0-9]+) of ([0-9]{4,}) containers .*$/\1 \2/p' | tail -1)
+        if [ -n "$now" ] && [ "$now" != "$shown" ]; then shown=$now; state "shaders $now"; fi
+    done
+    # A signal ends a wait early, so it is asked again until the child is gone.
+    while :; do
+        status=0
+        wait "$translating" || status=$?
+        kill -0 "$translating" 2>/dev/null || break
+    done
+    # Wine itself takes a moment longer. A signal cuts that short too.
+    "$rt/target/wine-cx/bin/wineserver" -w 2>/dev/null &
+    leaving=$!
+    until wait "$leaving" || ! kill -0 "$leaving" 2>/dev/null; do "$rt/target/wine-cx/bin/wineserver" -k 2>/dev/null || true; done
+    rm -f "$plan"
+    if [ "$interrupted" != 0 ]; then return 0; fi
+    if [ "$status" = 0 ] && grep -q '^containers ' "$record"; then
+        { tail -n 40 "$cache/prepared.txt" 2>/dev/null || true; printf '%s\n' "$mark"; } > "$cache/prepared.new" &&
+            mv -f "$cache/prepared.new" "$cache/prepared.txt" || true
+    elif [ "$skipped" != 0 ]; then
+        note 'You skipped preparing the shaders, so the game may stutter while it builds the rest. The next start goes on where this one stopped.'
+    else
+        note "Not all shaders could be prepared, so the game may stutter while it builds the rest. Details are in $record"
+    fi
+}
 require_idle
 check_disk
 seed="$HOME/Library/Application Support/VIctory-SebMac/seed"
@@ -196,6 +294,8 @@ fi
     [ "$(cat "$WINEPREFIX/$marker")" = 1.0.0-R7 ] || stop 'The folder the game plays in is not one of this version. It was left as it is.'
 check_data "$WINEPREFIX"
 if [ "$WINEPREFIX" -ef "$seed" ]; then stop 'The original Wine folder cannot be played in.'; fi
+require_idle
+prepare_shaders
 require_idle
 
 # The game is closed and the lock is held: the only time its own settings may be written.
