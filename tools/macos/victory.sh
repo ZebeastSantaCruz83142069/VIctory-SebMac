@@ -91,7 +91,7 @@ if [ -n "${VICTORY_SET:-}" ]; then
     echo "switch set $VICTORY_SET: $applied" >&2
 fi
 # Translate a local table path once when crossing the Wine boundary.
-tables=${VICTORY_BCPACK_TABLES:-"$HOME/Library/Application Support/VIctory-SebMac/bcpack-tables.bin"}
+tables=${VICTORY_BCPACK_TABLES:-"$ROOT/launcher/app/Resources/bcpack-tables.bin"}
 case "$tables" in
     /*) export VICTORY_BCPACK_TABLES="Z:$(printf '%s' "$tables" | tr '/' '\\\\')" ;;
     *) export VICTORY_BCPACK_TABLES="$tables" ;;

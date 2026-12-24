@@ -115,3 +115,6 @@ screenshots/
 *.ips
 *.crash
 *.xcarchive
+
+# The one binary file kept in git (docs/asset-policy.md, "The one exception")
+!launcher/app/Resources/bcpack-tables.bin

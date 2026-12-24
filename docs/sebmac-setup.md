@@ -24,11 +24,10 @@ Keep everything below outside the checkout. The default locations work with both
 | Local input | Expected location |
 | --- | --- |
 | Compatible game directory | `~/Games/VIctory/game-view` containing `game_scarlett_master.exe` and the matching files |
-| BCPack format tables | `~/Library/Application Support/VIctory-SebMac/bcpack-tables.bin` |
 | Idle seed Wine prefix for the launcher | `~/Library/Application Support/VIctory-SebMac/seed` |
 | Development saves after first launch | `~/Library/Application Support/VIctory-SebMac/R7-dev/wineprefix-play` |
 
-Only use a compatible table file you are authorized to use. This source distribution excludes it. The launcher expects 77,982 bytes with SHA-256 `1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b`. The Rust decoder reads the file on demand. Without it BCPack requests fail. The synthetic tests still run.
+You no longer need to supply the BCPack format tables. Since v1.0.2 the file is included as `launcher/app/Resources/bcpack-tables.bin`, 77,982 bytes with SHA-256 `1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b`. The packer puts it into your build. VIctory Launcher 1.1.5 and later also bring a copy for builds staged earlier. The [asset policy](asset-policy.md#the-one-exception) says where it comes from.
 
 For a new seed, use a separate empty Wine prefix with a local `drive_c`, a `dosdevices/c:` link to that drive, and an ordinary `drive_c/vmdata-zver-launcher` directory. To initialize a fresh test prefix after setup, run the following in the checkout while Wine is idle.
 
@@ -66,4 +65,4 @@ For a direct shell launch, use `launcher/scripts/ZverR7.sh` with optional absolu
 - **Destination exists** — choose a new output directory. Neither builder overwrites the previous result.
 - **Missing or redirected directory** — check the seed or dev prefix. Keep the C drive and save folder inside that prefix.
 - **Another session holds the lock** — wait for the previous run to exit and check active processes before diagnosing a stale lock.
-- **Table verification fails** — compare your local file with the digest above. Never attach it to an issue.
+- **Missing local BCPack tables** — the launcher and the build are both older than v1.0.2. Install the current launcher or stage the build again.

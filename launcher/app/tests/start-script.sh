@@ -131,13 +131,17 @@ X
     nothing_left 'a wrong game folder'
     t=$(run "$h" VL_APP=/nowhere -- "$b" "$o" "$g"); has 'no launcher program' "$t" 'PROBLEM The launcher'; nothing_left 'no launcher program'
 
-    # A locally built runtime needs external tables before it touches a prefix or a lock.
-    t=$(run "$h" CHECK_EXTERNAL_TABLES=1 -- "$b" "$o" "$g")
-    has 'no tables' "$t" 'PROBLEM Missing local BCPack tables'
-    echo invalid > "$base/../bcpack-tables.bin"
-    t=$(run "$h" CHECK_EXTERNAL_TABLES=1 -- "$b" "$o" "$g")
-    has 'wrong tables' "$t" 'PROBLEM Incompatible BCPack tables.'
-    nothing_left 'missing or wrong tables'
+    # The table file for textures comes with the launcher, and a build that names none gets it. Only the right one is taken,
+    # and without it nothing starts. A held lock ends the starts that get past this check, so none of them plays.
+    local bare="$top/bare" own_tables="$here/../Resources/bcpack-tables.bin" support="$base/../bcpack-tables.bin" past='PROBLEM Another VIctory session runs' stopped="PROBLEM The launcher's table file"
+    mkdir -p "$bare" "$lock"; echo "$$ test-owner x" > "$lock/owner"; cp "$here/../Resources/start.sh" "$here/../Resources/first-pipelines.txt" "$bare/"
+    tables() { t=$(start="$2" run "$h" CHECK_EXTERNAL_TABLES=1 -- "$b" "$o" "$g"); has "$1" "$t" "$3"; }
+    tables 'the tables of the launcher' "$start" "$past"
+    tables 'no tables at all' "$bare/start.sh" "$stopped"
+    echo invalid > "$support"; tables 'wrong tables of the player' "$bare/start.sh" "$stopped"; tables 'wrong tables of the player beside the right ones' "$start" "$past"
+    cp "$own_tables" "$support"; tables 'the tables a player put there' "$bare/start.sh" "$past"; rm "$support"
+    cp "$own_tables" "$bare/"; tables 'a copy of the launcher' "$bare/start.sh" "$past"; printf x >> "$bare/bcpack-tables.bin"; tables 'damaged tables' "$bare/start.sh" "$stopped"
+    rm "$lock/owner"; rmdir "$lock"; nothing_left 'missing or wrong tables'
 
     # A held lock: of a running session, of one that has ended. Neither is removed.
     mkdir -p "$lock"; echo "$$ test-owner x" > "$lock/owner"; t=$(run "$h" -- "$b" "$o" "$g"); same 'held lock' "$?" 1; has 'held lock' "$t" 'Another VIctory session runs'
@@ -176,7 +180,8 @@ X
     [ ! -e "$lock" ] && ok || no 'the lock after the end'; hasnt 'surroundings of the game' "$(cat "$b/runs/environment.txt")" VL_; same 'started once' "$(wc -l < "$b/runs/started.txt" | tr -d ' ')" 1
     if [ -n "$xml" ]; then has 'settings before the start' "$(cat "$b/runs/seen.xml")" '<grassLod value="0.400000" />'; has 'settings before the start' "$(cat "$b/runs/seen.xml")" '<motionBlur value="false" />'
         : > "$g"; echo 0 > "$p/stop"; run "$h" -- "$b" "$o" "$g" > "$top/out2"; same 'the settings put back' "$(shasum -a 256 < "$set1")" "$before"; fi
-    : > "$g"; rm "$set1" 2>/dev/null; echo 'grassLod=0.4' > "$g"; echo 0 > "$p/stop"; t=$(run "$h" -- "$b" "$o" "$g"); same 'no settings file yet, status' "$?" 0; has 'no settings file yet' "$t" 'NOTE The game has no settings file yet'; : > "$g"
+    : > "$g"; rm "$set1" 2>/dev/null; echo 'grassLod=0.4' > "$g"; echo 0 > "$p/stop"; t=$(run "$h" CHECK_EXTERNAL_TABLES=1 -- "$b" "$o" "$g"); same 'no settings file yet, status' "$?" 0; has 'no settings file yet' "$t" 'NOTE The game has no settings file yet'; : > "$g"
+    has 'the tables the game gets' "$(cat "$b/runs/environment.txt")" "VICTORY_BCPACK_TABLES=$(cd "$here/../Resources" && pwd)/bcpack-tables.bin"
 
     # A signal while it plays: nothing is torn away, the lock is given back at the end. The same before the game starts.
     rm "$b/runs/started.txt"; ( run "$h" -- "$b" "$o" "$g" > "$top/out3"; echo "$?" > "$top/status3" ) & sleep 2.5; own=$(cut -d' ' -f1 "$lock/owner"); kill -TERM "$own"; sleep 0.5

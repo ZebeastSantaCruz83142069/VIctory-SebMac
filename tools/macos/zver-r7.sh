@@ -80,6 +80,10 @@ export VICTORY_METAL_CACHE="$HOME/Library/Caches/VIctory-SebMac/dev-r7"
 # The translation cache is versioned separately from R6 and the player prefix.
 export VICTORY_CACHE_DIR="Z:$(printf '%s' "$HOME/Library/Caches/VIctory-SebMac/translated-dev-r7" | tr '/' '\\')"
 export VICTORY_GAME_DIR="${VICTORY_GAME_DIR:-$HOME/Games/VIctory/game-view}"
+# The tables packed textures are read with. They are in the source tree, and pack-r7.py puts them into every build.
+if [ -z "${VICTORY_BCPACK_TABLES:-}" ] && [ -f "$PWD/launcher/app/Resources/bcpack-tables.bin" ]; then
+    export VICTORY_BCPACK_TABLES="$PWD/launcher/app/Resources/bcpack-tables.bin"
+fi
 export VICTORY_DATA_DIR='C:\vmdata-zver-launcher'
 export VICTORY_EXPOSURE_REALTIME=1
 # No fixed waits at startup. Stop pressing Enter when the world arrives.

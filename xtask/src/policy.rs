@@ -3,7 +3,7 @@
 //!
 //! This is an allowlist, not a blocklist: a file passes only if its name is
 //! on the list, it is not too big, it is text, and it does not smuggle data
-//! inside text (long hex/base64 runs).
+//! inside text (long hex/base64 runs). One binary file is exempt ([`TABLES`]).
 
 use std::path::Path;
 use std::process::Command;
@@ -17,6 +17,14 @@ const MAX_FILE_SIZE: usize = 512 * 1024;
 /// to stay under the limit is not done).
 const SIZE_EXEMPT: &[&str] = &["tools/macos/metal-bridge.sh"];
 const MAX_ENCODED_RUN: usize = 512;
+/// The one binary file, by its exact path and BLAKE3 hash: the constant
+/// tables of the BCPack texture format. No packed texture can be read without
+/// exactly these bytes, and nothing else yields them (the owner's decision of
+/// 24 December 2026; docs/asset-policy.md, "The one exception").
+const TABLES: (&str, &str) = (
+    "launcher/app/Resources/bcpack-tables.bin",
+    "f0f032aa310e7cfd431c075d2816decdd39d21b1927cbffc38386599c0de73c0",
+);
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
@@ -143,6 +151,9 @@ fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
 /// All problems with one file. Pure, for testing.
 pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
+    if path == TABLES.0 && blake3::hash(content).to_hex().as_str() == TABLES.1 {
+        return problems;
+    }
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
     // Our own pictures for the README (drawings and screenshots of the Mac
@@ -281,6 +292,24 @@ mod tests {
             return;
         }
         super::run(&crate::workspace_root(), false).unwrap();
+    }
+
+    /// The BCPack tables alone may be binary: at their path, byte for byte.
+    #[test]
+    fn only_the_bcpack_tables_may_be_binary() {
+        let path = super::TABLES.0;
+        let tables = std::fs::read(crate::workspace_root().join(path)).unwrap();
+        assert!(check(path, &tables).is_empty());
+        let mut changed = tables.clone();
+        changed[0] ^= 1;
+        assert!(!check(path, &changed).is_empty(), "other bytes");
+        for other in [
+            "launcher/app/Resources/other.bin",
+            "crates/victory-formats/src/bcpack-tables.bin",
+            "x/launcher/app/Resources/bcpack-tables.bin",
+        ] {
+            assert!(!check(other, &tables).is_empty(), "{other}");
+        }
     }
 
     /// The bridge alone is exempt from the size limit, by its exact path,
