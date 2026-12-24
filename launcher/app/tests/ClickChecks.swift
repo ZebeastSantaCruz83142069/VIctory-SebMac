@@ -9,12 +9,17 @@ import SwiftUI
 @MainActor
 final class Hand {
     let window: NSWindow
+    private(set) var openedURLs: [URL] = []
     private let program = AXUIElementCreateApplication(getpid())
 
     init(width: CGFloat = 1180, height: CGFloat = 3200) {
         NSApplication.shared.setActivationPolicy(.accessory)
-        let root = RootView().environment(AppModel.shared).frame(width: width, height: height).environment(\.colorScheme, .dark)
         window = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: width, height: height), styleMask: [.borderless], backing: .buffered, defer: false)
+        let root = RootView().environment(AppModel.shared).frame(width: width, height: height).environment(\.colorScheme, .dark)
+            .environment(\.openURL, OpenURLAction { [weak self] url in
+                self?.openedURLs.append(url)
+                return .handled
+            })
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: root)
         window.alphaValue = 0
@@ -111,11 +116,14 @@ final class Hand {
     if ProcessInfo.processInfo.environment["SHOW_THINGS"] != nil { hand.things().forEach { print("\($0.role) | \($0.label) | \($0.value) | \($0.enabled)") } }
     let controls = ["AXButton", "AXCheckBox", "AXRadioButton", "AXSlider", "AXTextField", "AXPopUpButton", "AXMenuButton", "AXDisclosureTriangle"]
 
-    // Found, not pressed: a press opens the browser.
-    let sidebar = hand.things()
+    // Capture the real button actions without launching a browser or making network requests.
+    var expectedURLs: [URL] = []
+    t.equal(hand.openedURLs, expectedURLs, "no site opens on launch")
     for link in ProjectLink.allCases {
-        let button = sidebar.first { $0.role == "AXButton" && $0.label == link.title }
-        t.equal(button?.enabled, link.url != nil, "availability of “\(link.title)”")
+        t.expect(hand.find(link.title, "AXButton") != nil, "enabled button for “\(link.title)”")
+        t.expect(await hand.press(link.title, "AXButton"), "press “\(link.title)”")
+        expectedURLs.append(link.url)
+        t.equal(hand.openedURLs, expectedURLs, "one correct destination per press of “\(link.title)”")
     }
     for page in Page.allCases {
         t.expect(await hand.press(page.title, "AXButton"), "the sidebar has “\(page.title)”")

@@ -1,10 +1,12 @@
-# VIctory Launcher 1.1.3
+# VIctory Launcher 1.1.3 (build 7)
 
-VIctory-SebMac v1.00 includes the native SwiftUI launcher for Apple silicon Macs running macOS 26 or later. The launcher uses the existing R7 build and save locations. Installing the app does not install a runtime.
+The [VIctory-SebMac v1.00 ZIP](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v1.00/VIctory-SebMac-v1.00-macOS-arm64.zip) includes this native SwiftUI app for macOS 26 or later on Apple silicon, its artwork, setup guide, checksums and matching source. The app opens on its own and reuses existing R7 build and save locations. Play needs a separate local build of the experimental R7 Visual runtime, Rosetta 2 and the inputs below.
+
+The [M1 Max manual run](../../docs/BENCHMARKS-M1MAX.md) averaged 14.56 rendered and 28.55 displayed FPS with 2× frame generation. The automated drive logged a GPU error.
 
 ## First launch
 
-1. In the [v1.00 release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v1.00), compare the ZIP digest with the published SHA-256 file. Extract the ZIP. Move **VIctory Launcher.app** into your user Applications folder. Keep a copy of any launcher you already use.
+1. Download **VIctory-SebMac-v1.00-macOS-arm64.zip** and its SHA-256 file from [GitHub Releases](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v1.00). In the download folder, run `shasum -a 256 -c VIctory-SebMac-v1.00-macOS-arm64.zip.sha256`. Once it reports OK, extract the ZIP. Keep a copy of any existing launcher and move **VIctory Launcher.app** into your user Applications folder.
 2. This build is ad hoc signed and has no Apple notarization. If macOS blocks it, you can build the app locally from the reviewed source below.
 3. If you already have a compatible build under `~/Skydive`, open **Builds**, select it and choose **Verify files**. Existing preferences take priority. The original measured build appears as **v1.00 · Visual**. Locally rebuilt runtimes have their own manifest IDs.
 4. For a fresh runtime, follow steps 1 and 2 of [Building R7](../../docs/sebmac-setup.md) in a clean checkout of tag `v1.00`. Use your own compatible files, BCPack tables, Apple tooling and separate seed prefix. Then stage a new folder from the checkout root.
@@ -35,7 +37,7 @@ The Swift checks use an off-screen window and a temporary home. The shell checks
 - Select Refresh in Builds after adding a new R7 folder. New packages without built-in notes use the folder suffix or a short manifest ID to distinguish builds from the same day. If the launcher can’t find a build, select Check builds to open the list and scan again.
 - Use Profiles to preview the changes in each of the six presets before applying one. Sidebar counts show where your active settings differ from Standard. If a control depends on another setting, follow its link to see what to change first.
 - Press `⌘F` to search. Use the up and down arrows to select a match, Return to open it and Escape to clear the search. If no setting matches, Return looks for the term in All switches. Press `⌘1` to return to Play.
-- GitHub opens the public project in your browser. The locked Buy me a coffee control is inactive until a creator page is verified.
+- **GitHub** opens the public project. **Buy me a coffee** opens [the creator’s page](https://buymeacoffee.com/sebastianletamendi) in your default browser. Both links open only when clicked. The launcher never processes payments.
 - The window supports 1040 × 700 points and up. The launcher respects the macOS Reduce Motion setting.
 
 ## How a start works

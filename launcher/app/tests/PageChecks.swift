@@ -33,8 +33,8 @@ private func contrast(_ a: Color, _ b: Color) -> Double {
     let order = Page.library + Page.settings + Page.tools
     t.equal(Set(order), Set(Page.allCases), "all pages in the sidebar")
     t.equal(order.count, Set(order).count, "no duplicate pages")
-    t.equal(ProjectLink.github.url?.absoluteString, "https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac", "the repository link")
-    t.expect(ProjectLink.coffee.url == nil, "no unverified donation URL")
+    t.equal(ProjectLink.github.url.absoluteString, "https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac", "the repository link")
+    t.equal(ProjectLink.coffee.url.absoluteString, "https://buymeacoffee.com/sebastianletamendi", "the verified creator page")
     t.equal(Builds.title(manifest: "4e4afd688304", among: []), "v1.00 · Visual", "identify the benchmark build by its manifest")
     for link in ProjectLink.allCases { t.expect(NSImage(systemSymbolName: link.symbol, accessibilityDescription: nil) != nil, "the sign of \(link.title) exists") }
     t.expect(Theme.motion(true) == nil, "reduce motion disables custom animations")

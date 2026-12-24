@@ -276,12 +276,16 @@ enum ProjectLink: String, CaseIterable, Identifiable {
     var id: Self { self }
     var title: String { self == .github ? "GitHub" : "Buy me a coffee" }
     var symbol: String { self == .github ? "curlybraces" : "cup.and.saucer" }
-    /// Never route a payment to an unverified handle.
-    var url: URL? {
+    /// Only the project's pinned public destinations can be opened.
+    var url: URL {
         switch self {
-        case .github: URL(string: "https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac")
-        case .coffee: nil
+        case .github: URL(string: "https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac")!
+        case .coffee: URL(string: "https://buymeacoffee.com/sebastianletamendi")!
         }
+    }
+    var hint: String {
+        self == .github ? "Opens the project on GitHub in your browser" :
+            "Opens the creator’s Buy Me a Coffee page in your browser"
     }
 }
 
@@ -290,12 +294,12 @@ private struct LinkRow: View {
     let link: ProjectLink
 
     var body: some View {
-        Button { if let url = link.url { open(url) } } label: {
+        Button { open(link.url) } label: {
             HStack(spacing: 9) {
                 Image(systemName: link.symbol).font(.system(size: 13)).frame(width: 17)
                 Text(link.title).font(.system(size: 13)).foregroundStyle(Theme.dim)
                 Spacer(minLength: 4)
-                Image(systemName: link.url == nil ? "lock" : "arrow.up.right")
+                Image(systemName: "arrow.up.right")
                     .font(.system(size: 10, weight: .medium)).accessibilityHidden(true)
             }
             .foregroundStyle(Theme.faint)
@@ -304,11 +308,9 @@ private struct LinkRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(SidebarButton(chosen: false))
-        .disabled(link.url == nil)
-        .opacity(link.url == nil ? 0.65 : 1)
-        .help(link.url?.absoluteString ?? "Donations are not available yet.")
+        .help(link.url.absoluteString)
         .accessibilityLabel(link.title)
-        .accessibilityHint(link.url == nil ? "Donations are not available yet." : "Opens in your browser")
+        .accessibilityHint(link.hint)
     }
 }
 
