@@ -202,7 +202,7 @@ impl Bench {
                 ring_at = f.bytes;
             }
             bytes[f.bytes + 8..].copy_from_slice(&draw.other.to_le_bytes());
-            s.pull_args((0, 0), &bytes, f.record_at as u64, ring_at as u64, f.pipeline, STRIDE, f.threads, merged, (f.user_at as u64, 4));
+            s.pull_args((0, 0), &bytes, f.record_at as u64, ring_at as u64, f.pipeline, STRIDE, f.threads, merged, (f.user_at as u64, 4), false);
             if draw.direct {
                 s.draw_mesh([draw.groups, 1, 1], f.threads);
             } else {

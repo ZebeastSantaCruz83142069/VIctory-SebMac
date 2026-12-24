@@ -165,7 +165,15 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     ) || (path.starts_with("tools/macos/zverdvd/")
         && ext.as_deref() == Some("swift"))
         || (path.starts_with("tools/macos/") && ext.as_deref() == Some("py"))
-        || (path.starts_with("launcher/") && matches!(ext.as_deref(), Some("m" | "h")));
+        || (path.starts_with("launcher/") && matches!(ext.as_deref(), Some("m" | "h")))
+        // The Swift launcher uses plain text sources and one XML bundle manifest.
+        // Keep binaries, local settings and artwork outside the checkout.
+        || ((path.starts_with("launcher/app/Sources/") || path.starts_with("launcher/app/tests/"))
+            && ext.as_deref() == Some("swift"))
+        || matches!(
+            path,
+            "launcher/app/Resources/Info.plist" | "launcher/app/tests/make-switches.py"
+        );
     let allowed = mac_source
         || readme_art
         || metal_source
@@ -363,6 +371,10 @@ mod tests {
             "tools/macos/zverdvd/Package.swift",
             "tools/macos/pack-r7.py",
             "launcher/main/App.m",
+            "launcher/app/Sources/RootView.swift",
+            "launcher/app/tests/PageChecks.swift",
+            "launcher/app/tests/make-switches.py",
+            "launcher/app/Resources/Info.plist",
             "crates/victory-gpu/src/shader_cache.encoding",
         ] {
             assert!(check(path, b"// source").is_empty(), "{path}");
@@ -370,6 +382,10 @@ mod tests {
         }
         for path in [
             "launcher/local.env",
+            "launcher/app/Resources/other.plist",
+            "launcher/app/Resources/Causeway.jpg",
+            "launcher/app/tests/local.py",
+            "launcher/app/Resources/other.swift",
             "tools/macos/secret.env",
             "data/game.encoding",
             "app.py",

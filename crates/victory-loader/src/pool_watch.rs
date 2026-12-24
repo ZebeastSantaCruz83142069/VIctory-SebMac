@@ -1,6 +1,6 @@
 //! macOS port: the title's pools of buildings and objects, watched.
 //!
-//! Grand Theft Auto VI 1.0.2.1 (b99f876b...) stops on its own `int3` at
+//! The title's 1.0.2.1 build (b99f876b...) stops on its own `int3` at
 //! +0x5149aec about five minutes into the opening sequence: its pool of
 //! buildings (22,500 entries) has no free entry when the entities of a piece
 //! of map are made (notes/pool-crash.md).
@@ -442,7 +442,7 @@ fn line(buildings: Option<Pool>, objects: Option<Pool>, waiting: Option<(u32, bo
 
 /// Whether the image mapped at `base` is the build these offsets are for.
 #[cfg(windows)]
-fn known(base: u64) -> bool {
+pub(crate) fn known(base: u64) -> bool {
     let at = |rva: u32| (base + u64::from(rva)) as *const u8;
     // SAFETY: the image is mapped and these RVAs are inside its code.
     unsafe {
@@ -516,7 +516,7 @@ impl Reader {
 
     /// The entries in use of the pool whose pointer is at `at`: each one's
     /// address goes to `each`. `None` if the pool is not there.
-    fn in_use(&mut self, at: usize, mut each: impl FnMut(&mut Self, usize)) -> Option<()> {
+    pub(crate) fn in_use(&mut self, at: usize, mut each: impl FnMut(&mut Self, usize)) -> Option<()> {
         let header = self.pointer(at)?;
         let h = self.bytes::<0x38>(header)?;
         let pointer = |at: usize| usize::from_le_bytes(h[at..at + 8].try_into().unwrap());

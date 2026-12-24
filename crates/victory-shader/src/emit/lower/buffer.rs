@@ -7,6 +7,7 @@ use super::*;
 
 impl Lower<'_> {
     /// Mac (`Mac::store_guard`): the lanes whose store of `width` at `at`
+    /// (an atomic, and a byte's or a half's two atomics, are stores too)
     /// lies inside buffer view `h` of the heap, among those of `guard`: in
     /// elements of a typed or structured view, in bytes of a raw one, as
     /// the view's length is counted. `guard` itself without the option, and
@@ -467,7 +468,20 @@ impl Lower<'_> {
                 Some(v) if returns => self.i32_of(v)?,
                 _ => self.s.m.i32(0),
             };
-            let at = self.begin_guarded(guard);
+            // (A raw view's place and length are bytes, a structured one's elements.)
+            let width = if index.is_some() { 1 } else { 4 };
+            let inside = self.store_inside(h, coords[0], width, guard);
+            // An active lane outside the view gets 0, as the hardware gives it.
+            let missed = if returns && inside != guard {
+                let zero = self.s.m.i32(0);
+                match guard {
+                    Some(g) => self.s.m.select(self.cur, g, zero, old),
+                    None => zero,
+                }
+            } else {
+                old
+            };
+            let at = self.begin_guarded(inside);
             if self.device_sync && returns {
                 self.barrier_with(self.cur, 2);
             }
@@ -496,7 +510,7 @@ impl Lower<'_> {
             }
             let bytes = self.s.m.i32(4);
             self.mark_view_write(h, byte, bytes, None);
-            let r = self.end_guarded(at, &[(r, old)])[0];
+            let r = self.end_guarded(at, &[(r, missed)])[0];
             if returns {
                 self.write(inst, Reg::V(reg), r, None);
             }
@@ -522,6 +536,7 @@ impl Lower<'_> {
             let all = self.s.m.i32(u32::MAX);
             let keep = self.s.m.bin(c, Bin::Xor, mask, all);
             let (h, at) = self.raw_view(site, src, at, 4, (11 | u, 0), true, coherent, guard)?;
+            let guard = self.store_inside(h, at, 4, guard);
             let begin = self.begin_guarded(guard);
             for (op, v) in [(1, keep), (2, x)] {
                 let args = [h, self.s.m.i32(op), at, iu, iu, v];

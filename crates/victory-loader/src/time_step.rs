@@ -1,7 +1,7 @@
 //! macOS port: the longest step the title's clamped timers take in a frame,
 //! made longer.
 //!
-//! Grand Theft Auto VI 1.0.2.1 (b99f876b...) updates its timers once a frame
+//! The title's 1.0.2.1 build (b99f876b...) updates its timers once a frame
 //! (the caller around +0x2226600 measures the real frame time and calls the
 //! timer update +0x2226040 nine times: timer in rcx, real frame time in
 //! xmm1, time scale in xmm2, "clamp" in r9b). A clamped timer's step is

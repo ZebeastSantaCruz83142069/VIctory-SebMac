@@ -570,6 +570,8 @@ impl Stream {
     /// compute pipeline for a run of such draws (0: none), which takes the
     /// same arguments, and `user` where they hold the user data (bytes in,
     /// dwords), all that may differ in a run (`VICTORY_METAL_PULL_MERGE`).
+    /// `touched`: the render pipeline is a conservative one
+    /// (`victory_shader::emit::touched_vertex`), whose draw has no indices.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn pull_args(
         &mut self,
@@ -582,12 +584,14 @@ impl Stream {
         threads: [u64; 3],
         merged: Handle,
         user: (u64, u64),
+        touched: bool,
     ) {
         let at = self.keep(arguments);
         self.patches.push((self.words.len() + 1, at));
+        let [x, y, z] = threads;
         self.push(
             Kind::PullArgs,
-            &[0, arguments.len() as u64, heaps.0, heaps.1, record_at, ring_at, compute, stride, threads[0], threads[1], threads[2], merged, user.0, user.1],
+            &[0, arguments.len() as u64, heaps.0, heaps.1, record_at, ring_at, compute, stride, x, y, z, merged, user.0, user.1, u64::from(touched)],
         );
     }
 

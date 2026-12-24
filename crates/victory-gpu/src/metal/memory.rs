@@ -398,6 +398,7 @@ pub(crate) fn resolve(va: u64, len: u64) -> (super::Handle, u64, u64, u64, Optio
     match translate(va, len) {
         Some(p) => {
             if (p.left as u64) < len {
+                crate::crash_trail::note(crate::crash_trail::Kind::Short, va, len, 0, p.left as u64);
                 note_short(va, len, p.left as u64);
             }
             (p.handle, p.offset, p.wrap_offset, p.gpu, p.id)
@@ -672,6 +673,17 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
 static SPANS: RwLock<BTreeMap<(usize, usize), Wrap>> = RwLock::new(BTreeMap::new());
 /// The longest span made: one starting further below an address cannot hold it.
 static SPAN_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// Where a span that reaches past `at` can start at the lowest (`SPANS`'
+/// lock held: a span made since is counted in [`SPAN_MAX`] before it is in).
+fn lowest_span(at: usize) -> usize {
+    at.saturating_sub(SPAN_MAX.load(Ordering::Relaxed) as usize)
+}
+
+/// Spans now and the longest one's bytes (`crate::mirror_cover`, log only).
+pub(crate) fn spans() -> (usize, u64) {
+    (SPANS.read().unwrap_or_else(|e| e.into_inner()).len(), SPAN_MAX.load(Ordering::Relaxed))
+}
 
 #[derive(Clone, Copy, Default)]
 struct CachedWrap {
@@ -1170,7 +1182,7 @@ fn overlapped(map: &WrapsTable, at: usize, len: usize) -> bool {
     }
     let end = at.saturating_add(len.max(1));
     let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
-    spans.range(..(end, 0)).any(|(&(s, l), _)| s + l > at)
+    spans.range((lowest_span(at), 0)..(end, 0)).any(|(&(s, l), _)| s + l > at)
 }
 
 /// mac: `VICTORY_MIRROR_VIEW_NOLOCK=1` (off by default): a mapped view of
@@ -1197,20 +1209,84 @@ fn overlapped(map: &WrapsTable, at: usize, len: usize) -> bool {
 /// anew) takes them out first, under `BUILDING` alone as before; every
 /// release still takes it alone.
 fn view_nolock() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static HOW: std::sync::OnceLock<How> = std::sync::OnceLock::new();
     if cfg!(test) && VIEW_NOLOCK_TEST.load(Ordering::Relaxed) {
         return true;
     }
-    *ON.get_or_init(|| {
-        let on = crate::switch::on("VICTORY_MIRROR_VIEW_NOLOCK");
-        if on {
+    HOW.get_or_init(|| {
+        let how = How::of("VICTORY_MIRROR_VIEW_NOLOCK");
+        if how != How::Off {
             tracing::info!(
+                ?how,
                 "VICTORY_MIRROR_VIEW_NOLOCK=1: a mapped view that takes no wrap's place enters without BUILDING taken alone \
                  (the \"building holds\" line counts them)"
             );
         }
-        on
+        how
     })
+    .now()
+}
+
+/// How a switch of the mapping path is set: off, on, or with
+/// `VICTORY_METAL_AB=mapping` on in every other half of [`HALF_FRAMES`]
+/// frames, so that one drive compares both on the same road
+/// (`crate::mirror_cover`'s "mapping halves" line).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum How {
+    Off,
+    On,
+    Halves,
+}
+
+/// Frames a half lasts at a time with `VICTORY_METAL_AB=mapping`.
+const HALF_FRAMES: u64 = 64;
+
+impl How {
+    fn of(switch: &str) -> How {
+        How::rule(crate::switch::on(switch), mapping_halves())
+    }
+
+    fn rule(on: bool, halves: bool) -> How {
+        match (on, halves) {
+            (false, _) => How::Off,
+            (true, true) => How::Halves,
+            (true, false) => How::On,
+        }
+    }
+
+    fn now(self) -> bool {
+        self == How::On || self == How::Halves && half_b(crate::frame::current())
+    }
+}
+
+/// Whether frame `frame` is of half B, the one with the switches.
+pub(crate) fn half_b(frame: u64) -> bool {
+    frame / HALF_FRAMES % 2 == 1
+}
+
+/// Whether the halves of this run differ by the mapping path's switches.
+pub(crate) fn mapping_halves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "mapping"))
+}
+
+/// mac: `VICTORY_RELEASE_TOGETHER=1` (off by default): the views one title
+/// call replaces are let go of in one take of `BUILDING`
+/// ([`unwrap_deferred_all`]).
+pub(crate) fn release_together() -> bool {
+    static HOW: std::sync::OnceLock<How> = std::sync::OnceLock::new();
+    HOW.get_or_init(|| {
+        let how = How::of("VICTORY_RELEASE_TOGETHER");
+        if how != How::Off {
+            tracing::info!(
+                ?how,
+                "VICTORY_RELEASE_TOGETHER=1: the views one mapping call replaces are released in one exclusive take of \
+                 BUILDING (the \"building holds\" line counts them)"
+            );
+        }
+        how
+    })
+    .now()
 }
 
 /// Tests turn the switch on and off for the process.
@@ -1713,6 +1789,50 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
         remove_in(&mut map, at, len)
     };
+    settle_deferred(removed)
+}
+
+/// Views released in one exclusive hold of `BUILDING` at most
+/// ([`unwrap_deferred_all`]): a hold of about a millisecond at the 15 to
+/// 35 us a release took in play (21 Dec 2026).
+const RELEASES_A_HOLD: usize = 32;
+
+/// mac: [`unwrap_deferred`] for each of `views` (`(at, len)`), many in one
+/// exclusive hold of `BUILDING`; what it returns, in their order.
+///
+/// Why: a title call that maps pages anew releases one view a page, and each
+/// release waited for its own turn behind the heap sync's shared holds,
+/// while the shared takes that came meanwhile queued behind it. In frame
+/// 4830 of the run of 21 Dec 2026 (107.6 ms) 64 releases waited 68 ms for
+/// holds of 0.8 ms in all. The releases themselves are as before: nothing of
+/// a view is found once it is taken out, and the caller, which holds its own
+/// lock over all of them, changes no page before this returns.
+pub(crate) fn unwrap_deferred_all(views: &[(usize, usize)]) -> Vec<Option<u64>> {
+    if super::metal().is_none() {
+        return vec![None; views.len()];
+    }
+    let mut out = Vec::with_capacity(views.len());
+    for some in views.chunks(RELEASES_A_HOLD) {
+        let removed: Vec<Removed> = {
+            let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::UnwrapDeferred);
+            let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+            some.iter()
+                .map(|&(at, len)| {
+                    let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
+                    remove_in(&mut map, at, len)
+                })
+                .collect()
+        };
+        crate::mirror_cover::released_together(some.len());
+        out.extend(removed.into_iter().map(settle_deferred));
+    }
+    out
+}
+
+/// What [`unwrap_deferred`] does once the locks are let go: the ids and
+/// views of what was taken out go when the GPU is done with them, and the
+/// token the pages' next use waits for is returned.
+fn settle_deferred(removed: Removed) -> Option<u64> {
     if removed.is_empty() {
         return None;
     }
@@ -1723,6 +1843,7 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
             super::pages::free_ids(&removed.ids);
             None
         } else {
+            crate::mirror_cover::released_in_flight(removed.ids.len());
             if !removed.ids.is_empty() {
                 DEFERRED_IDS.lock().unwrap_or_else(|e| e.into_inner()).push_back((token, removed.ids));
             }
@@ -1746,10 +1867,16 @@ fn remove_in(map: &mut WrapsTable, at: usize, len: usize) -> Removed {
     // Spans over any of it go first (with their typed views).
     {
         let end = at.saturating_add(len.max(1));
-        let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
-        let gone: Vec<(usize, usize)> = spans.range(..(end, 0)).filter(|&(&(s, l), _)| s + l > at).map(|(&k, _)| k).collect();
+        // Looked for as a reader: most views have no span over them, and one taken alone keeps every
+        // lookup out. None can come in between: spans are made under `WRAPS`' read lock, and the
+        // caller holds it alone for `map` (the order of the looks is WinMac's c83faa4, GPL-3.0-or-later).
+        let gone: Vec<(usize, usize)> = {
+            let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+            spans.range((lowest_span(at), 0)..(end, 0)).filter(|&(&(s, l), _)| s + l > at).map(|(&k, _)| k).collect()
+        };
+        let mut spans = (!gone.is_empty()).then(|| SPANS.write().unwrap_or_else(|e| e.into_inner()));
         for key in gone {
-            if let Some(w) = spans.remove(&key) {
+            if let Some(w) = spans.as_mut().and_then(|s| s.remove(&key)) {
                 removed.any_unmapped = true;
                 removed.needs_wait = true;
                 if let Some(id) = w.id
@@ -1888,6 +2015,15 @@ mod tests {
             table.insert(at, a_wrap(at, len, gpu));
         }
         table
+    }
+
+    /// `VICTORY_METAL_AB=mapping` flips a switch that is on, and turns none on.
+    #[test]
+    fn halves_flip_only_a_switch_that_is_on() {
+        assert_eq!([How::rule(false, false), How::rule(false, true)], [How::Off; 2]);
+        assert_eq!((How::rule(true, false), How::rule(true, true)), (How::On, How::Halves));
+        assert!(!How::Off.now() && How::On.now());
+        assert!(!half_b(0) && !half_b(63) && half_b(64) && half_b(127) && !half_b(128));
     }
 
     /// mac (`VICTORY_METAL_DIRECT_READ=1`, from macbox-gdk 68188b2): the bytes

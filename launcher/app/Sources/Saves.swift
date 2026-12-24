@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copies of the player's saves, and the way back.
+//
+// The title keeps a save as a folder of its own under `saves`, with a manifest and its data; `storage` holds its graphics
+// settings and two cloud folders. A backup copies both, a restore puts back `saves` alone: the graphics settings belong to
+// the launcher's pages and to the game's own menu, not to a save.
+
+import CryptoKit
+import Foundation
+
+struct SaveBackup: Identifiable, Hashable {
+    var url: URL
+    var id: String { url.path }
+    var date: Date
+    var files: Int
+    var bytes: Int64
+    var note: String
+    var automatic = false
+}
+
+/// Why something with the saves did not work, in words for the player.
+struct SaveError: LocalizedError, Equatable {
+    let text: String
+    init(_ text: String) { self.text = text }
+    var errorDescription: String? { text }
+}
+
+enum Saves {
+    /// The saves as they are now.
+    struct Present: Equatable {
+        var games = 0
+        var files = 0
+        var bytes: Int64 = 0
+        var written: Date?
+    }
+
+    private struct Manifest: Codable {
+        struct File: Codable, Equatable { var path: String; var bytes: Int64; var sha256: String }
+        var version = 1
+        var date: Date
+        var note: String
+        var automatic: Bool
+        var files: [File]
+        /// The files of the saves alone: what a restore puts back, and what tells whether anything changed.
+        var saves: [File] { files.filter { $0.path.hasPrefix("saves/") } }
+    }
+
+    static var folder: URL { Paths.support / "save-backups" }
+    private static let parts = ["saves", "storage"]
+    private static var files: FileManager { .default }
+
+    // MARK: Looking
+
+    static func present() -> Present {
+        finishInterrupted()
+        guard let entries = try? list(Paths.saves) else { return Present() }
+        var found = Present()
+        var games: Set<Substring> = []
+        for file in entries {
+            found.files += 1
+            found.bytes += file.bytes
+            found.written = max(found.written ?? .distantPast, file.date)
+            // A saved game is a folder SARC…, with a folder for its version. The title keeps the player's profile and the
+            // settings of its menu the same way: they are not games.
+            if let name = file.path.split(separator: "/").first(where: { $0.hasPrefix("SARC") }) { games.insert(name) }
+        }
+        found.games = games.count
+        return found
+    }
+
+    /// All backups, the newest first. A folder without a readable manifest is not one.
+    static func backups() -> [SaveBackup] {
+        let names = (try? files.contentsOfDirectory(atPath: folder.path)) ?? []
+        return names.compactMap { name -> SaveBackup? in
+            guard !name.hasPrefix("."), let manifest = try? manifest(folder / name) else { return nil }
+            return SaveBackup(
+                url: folder / name, date: manifest.date, files: manifest.saves.count,
+                bytes: manifest.saves.reduce(0) { $0 + $1.bytes }, note: manifest.note, automatic: manifest.automatic)
+        }.sorted { ($0.date, $0.url.path) > ($1.date, $1.url.path) }
+    }
+
+    // MARK: Copying
+
+    /// Copies the saves of the play prefix. `keep`: automatic backups beyond this many are removed, oldest first; the player's
+    /// own never. An automatic one is left out (nil) when no save changed since the newest backup, or when there is none yet.
+    @discardableResult
+    static func backUp(note: String, automatic: Bool, keep: Int) throws -> SaveBackup? {
+        finishInterrupted()
+        guard isFolder(Paths.saves) else {
+            if automatic { return nil }
+            throw SaveError("There are no saves yet. Play once, then back them up.")
+        }
+        // The game may be writing a save at this moment: a copy counts only if nothing moved while it was made.
+        for attempt in 0..<4 {
+            if attempt > 0 { Thread.sleep(forTimeInterval: 0.4) }
+            let before = try listParts()
+            if before.allSatisfy({ !$0.path.hasPrefix("saves/") }) {
+                if automatic { return nil }
+                throw SaveError("There are no saves yet. Play once, then back them up.")
+            }
+            if automatic, let last = backups().first, let old = try? manifest(last.url), isSame(old, before), (try? check(last, old)) != nil {
+                try prune(keep)
+                return nil
+            }
+            guard let made = try copy(before, note: note, automatic: automatic) else { continue }
+            if automatic { try prune(keep) }
+            return made
+        }
+        throw SaveError("The game is saving right now. Try again in a moment.")
+    }
+
+    /// One try; nil when a file changed meanwhile.
+    private static func copy(_ before: [Entry], note: String, automatic: Bool) throws -> SaveBackup? {
+        try files.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let date = Date()
+        let scratch = folder / ".new-\(UUID().uuidString)"
+        defer { try? files.removeItem(at: scratch) }
+        try files.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        do {
+            // copyItem clones on APFS: the copy takes no room until one of the two changes.
+            for part in parts where isFolder(Paths.data / part) { try files.copyItem(at: Paths.data / part, to: scratch / part) }
+        } catch {
+            if (try? listParts()) != before { return nil }
+            throw SaveError("The saves could not be copied: \(error.localizedDescription)")
+        }
+        guard try listParts() == before else { return nil }
+        let sums = try before.map { Manifest.File(path: $0.path, bytes: $0.bytes, sha256: try sum(scratch / $0.path)) }
+        let manifest = Manifest(date: date, note: tidy(note), automatic: automatic, files: sums)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .secondsSince1970
+        try encoder.encode(manifest).write(to: scratch / "backup.json", options: .atomic)
+        var name = stamp(date) + (automatic ? "-automatic" : "")
+        var number = 2
+        while files.fileExists(atPath: (folder / name).path) {
+            name = stamp(date) + (automatic ? "-automatic" : "") + "-\(number)"
+            number += 1
+        }
+        try files.moveItem(at: scratch, to: folder / name)
+        return backups().first { $0.url.lastPathComponent == name }
+    }
+
+    /// Removes automatic backups beyond `keep`, the oldest first.
+    private static func prune(_ keep: Int) throws {
+        for old in backups().filter(\.automatic).dropFirst(max(keep, 1)) { try files.removeItem(at: old.url) }
+    }
+
+    /// Moves one of the player's own backups to the Trash.
+    static func discard(_ backup: SaveBackup) throws {
+        guard backup.url.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL else {
+            throw SaveError("That is not one of the launcher's backups.")
+        }
+        try files.trashItem(at: backup.url, resultingItemURL: nil)
+    }
+
+    // MARK: Putting back
+
+    /// Puts a backup in place. The present saves are backed up first; if anything goes wrong they stay as they are.
+    static func restore(_ backup: SaveBackup) throws {
+        finishInterrupted()
+        let manifest: Manifest
+        do { manifest = try self.manifest(backup.url) } catch {
+            throw SaveError("This backup cannot be read. Nothing was changed.")
+        }
+        try check(backup, manifest)
+        try withoutGame {
+            guard isFolder(Paths.data), !isLink(Paths.data), !isLink(Paths.saves) else {
+                throw SaveError("The game's save folder is missing or is a link. Nothing was changed.")
+            }
+            // Nothing is pruned here: the oldest automatic backup may be the very one that is wanted.
+            try backUp(note: "Before a restore", automatic: true, keep: .max)
+
+            // The new state is built beside the old one and checked there. Then two renames change them over: a stop at any
+            // point leaves either the old saves or the new ones, never a mix.
+            let new = Paths.data / ".saves-new-\(getpid())", old = Paths.data / ".saves-old-\(getpid())"
+            defer { try? files.removeItem(at: new) }
+            do {
+                try files.copyItem(at: backup.url / "saves", to: new)
+                for file in manifest.saves where try sum(new / String(file.path.dropFirst("saves/".count))) != file.sha256 {
+                    throw SaveError("A file came out different when it was copied.")
+                }
+            } catch { throw SaveError("The backup could not be copied. Your saves were not changed. (\(error.localizedDescription))") }
+            let had = isFolder(Paths.saves)
+            do {
+                if had { try files.moveItem(at: Paths.saves, to: old) }
+                try beforeSwap?()
+                try files.moveItem(at: new, to: Paths.saves)
+            } catch {
+                if had, !files.fileExists(atPath: Paths.saves.path) { try? files.moveItem(at: old, to: Paths.saves) }
+                throw SaveError("The saves could not be changed over. Your old ones are back in place. (\(error.localizedDescription))")
+            }
+            try? files.removeItem(at: old)
+        }
+    }
+
+    /// If the Mac or the launcher stopped in the middle of a restore: its lock away, the old saves back in place when the new ones
+    /// are not, and the leftovers away. A restore holds the lock from before its first step until after its last one: while
+    /// anybody else holds it, everything stays as it is.
+    static func finishInterrupted() {
+        if files.fileExists(atPath: Paths.lock.path) {
+            let owner = Paths.lock / "owner"
+            guard let text = try? String(contentsOf: owner, encoding: .utf8), text.hasSuffix(lockMark),
+                  let pid = pid_t(text.dropLast(lockMark.count)), isGone(pid, owner) else { return }
+            try? files.removeItem(at: owner)
+            rmdir(Paths.lock.path)
+        }
+        for name in (try? files.contentsOfDirectory(atPath: Paths.data.path)) ?? [] {
+            guard let mark = [".saves-old-", ".saves-new-"].first(where: name.hasPrefix) else { continue }
+            if mark == ".saves-old-", !files.fileExists(atPath: Paths.saves.path) {
+                try? files.moveItem(at: Paths.data / name, to: Paths.saves)
+            } else {
+                try? files.removeItem(at: Paths.data / name)
+            }
+        }
+    }
+
+    /// What follows the launcher's number in the lock of a restore. No game and no other tool writes that.
+    private static let lockMark = " launcher-restore\n"
+
+    /// Whether the launcher that wrote `file` has ended. Its number may belong to another program by now: that one is another
+    /// user's, or it is younger than the file.
+    private static func isGone(_ pid: pid_t, _ file: URL) -> Bool {
+        var about = stat(), program = proc_bsdinfo()
+        guard lstat(file.path, &about) == 0 else { return false }
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &program, size) == size else { return true }
+        return program.pbi_uid != getuid() || Int(program.pbi_start_tvsec) > about.st_ctimespec.tv_sec + 1
+    }
+
+    /// The checks make a restore fail here.
+    nonisolated(unsafe) static var beforeSwap: (() throws -> Void)?
+
+    /// Every file of a backup against its manifest, and nothing in it that the manifest does not name.
+    private static func check(_ backup: SaveBackup, _ manifest: Manifest) throws {
+        let damaged = SaveError("This backup is damaged: a file is missing or was changed. Nothing was restored.")
+        guard !manifest.saves.isEmpty, let found = try? list(backup.url / "saves") else { throw damaged }
+        guard Set(found.map { "saves/\($0.path)" }) == Set(manifest.saves.map(\.path)) else { throw damaged }
+        for file in manifest.saves where try sum(backup.url / file.path) != file.sha256 { throw damaged }
+    }
+
+    // MARK: The game
+
+    /// Holds the lock that every start of the game takes, for as long as `body` runs. Another owner's lock is never touched.
+    private static func withoutGame(_ body: () throws -> Void) throws {
+        let running = SaveError("The game is running. Quit it first, then restore.")
+        try? files.createDirectory(at: Paths.lock.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard mkdir(Paths.lock.path, 0o755) == 0 else {
+            throw files.fileExists(atPath: Paths.lock.path) ? running : SaveError("The launcher cannot tell whether the game is running. Nothing was changed.")
+        }
+        let owner = Paths.lock / "owner", mine = "\(getpid())\(lockMark)"
+        defer {
+            if (try? String(contentsOf: owner, encoding: .utf8)) == mine { try? files.removeItem(at: owner) }
+            rmdir(Paths.lock.path)
+        }
+        try mine.write(to: owner, atomically: false, encoding: .utf8)
+        if isGameRunning() { throw running }
+        try body()
+    }
+
+    /// Wine or the game, started by whomever. When the look itself fails, that counts as running.
+    nonisolated(unsafe) static var isGameRunning: () -> Bool = {
+        func matches(_ arguments: [String]) -> Bool {
+            let look = Process()
+            look.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+            look.arguments = arguments
+            look.standardOutput = FileHandle.nullDevice
+            look.standardError = FileHandle.nullDevice
+            guard (try? look.run()) != nil else { return true }
+            look.waitUntilExit()
+            return look.terminationStatus != 1
+        }
+        return matches(["-x", "wine|wine64|wineserver|wineserver64|wine-preloader|wine64-preloader"])
+            || matches(["-f", "victory[.]exe run|game_scarlett_master[.]exe|/wine-cx/bin/wine(server)?( |$)"])
+    }
+
+    // MARK: Files
+
+    private struct Entry: Equatable { var path: String; var bytes: Int64; var date: Date }
+
+    private static func isFolder(_ url: URL) -> Bool {
+        (try? files.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType == .typeDirectory
+    }
+
+    private static func isLink(_ url: URL) -> Bool {
+        (try? files.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType == .typeSymbolicLink
+    }
+
+    private static func listParts() throws -> [Entry] {
+        try parts.filter { files.fileExists(atPath: (Paths.data / $0).path) || isLink(Paths.data / $0) }.flatMap { part in
+            try list(Paths.data / part).map { Entry(path: "\(part)/\($0.path)", bytes: $0.bytes, date: $0.date) }
+        }
+    }
+
+    /// Every file under a folder, by its path from there. A link, or anything that is neither file nor folder, is refused: it
+    /// could lead out of the folder.
+    private static func list(_ root: URL) throws -> [Entry] {
+        var found: [Entry] = []
+        func walk(_ url: URL, _ path: String) throws {
+            let facts = try files.attributesOfItem(atPath: url.path)
+            switch facts[.type] as? FileAttributeType {
+            case .typeDirectory:
+                for name in try files.contentsOfDirectory(atPath: url.path).sorted() where name != ".DS_Store" {
+                    try walk(url / name, path.isEmpty ? name : "\(path)/\(name)")
+                }
+            case .typeRegular:
+                found.append(Entry(path: path, bytes: (facts[.size] as? NSNumber)?.int64Value ?? 0, date: facts[.modificationDate] as? Date ?? .distantPast))
+            default:
+                throw SaveError("The save folder holds a link (\(path.isEmpty ? root.lastPathComponent : path)). The launcher does not follow it.")
+            }
+        }
+        try walk(root, "")
+        return found
+    }
+
+    private static func manifest(_ folder: URL) throws -> Manifest {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        let manifest = try decoder.decode(Manifest.self, from: Data(contentsOf: folder / "backup.json"))
+        // A path that leads out of the backup is no path of ours.
+        guard manifest.version == 1, manifest.files.allSatisfy({ file in
+            parts.contains { file.path.hasPrefix($0 + "/") } && !file.path.split(separator: "/", omittingEmptySubsequences: false).contains { $0 == ".." || $0.isEmpty }
+        }) else { throw SaveError("This backup cannot be read.") }
+        return manifest
+    }
+
+    private static func sum(_ file: URL) throws -> String {
+        SHA256.hash(data: try Data(contentsOf: file, options: .mappedIfSafe)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Whether the saves are what a backup holds: names and sizes first, the content only then.
+    private static func isSame(_ manifest: Manifest, _ now: [Entry]) -> Bool {
+        let now = now.filter { $0.path.hasPrefix("saves/") }.sorted { $0.path < $1.path }, then = manifest.saves.sorted { $0.path < $1.path }
+        guard now.map(\.path) == then.map(\.path), now.map(\.bytes) == then.map(\.bytes) else { return false }
+        return then.allSatisfy { file in (try? sum(Paths.data / file.path)) == file.sha256 }
+    }
+
+    private static func tidy(_ note: String) -> String {
+        String(note.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(120))
+    }
+
+    private static func stamp(_ date: Date) -> String {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.dateFormat = "yyyy-MM-dd_HH.mm.ss"
+        return format.string(from: date)
+    }
+}

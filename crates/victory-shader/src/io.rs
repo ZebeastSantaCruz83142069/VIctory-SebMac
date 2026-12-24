@@ -206,6 +206,35 @@ pub struct Io {
     pub initialized_sgprs: Option<u8>,
 }
 
+impl Io {
+    /// Mac (`emit::touched`): whether `p`, the program this is of, reads the
+    /// barycentrics loaded for it other than to interpolate with them. A copy
+    /// of one is such a read, and so is one of a join that may hold one. Not
+    /// looked for: a lane that skips a write of the register and reads it
+    /// later.
+    pub fn reads_barycentrics(&self, p: &Program, wave64: bool) -> bool {
+        let loaded = self.inputs.iter().filter(|(_, i)| matches!(i, Input::Barycentric { .. }));
+        let mut held: std::collections::HashSet<Value> = loaded.map(|i| i.0).collect();
+        let mut before = 0;
+        while held.len() > before {
+            before = held.len();
+            for phi in p.blocks.iter().flat_map(|b| &b.phis) {
+                if phi.args.iter().any(|a| held.contains(a)) {
+                    held.insert(phi.value);
+                }
+            }
+        }
+        let holds = |v: Option<Value>| v.is_some_and(|v| held.contains(&v));
+        p.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+            !inst.name().starts_with("v_interp_")
+                && match crate::ir::walk::operand_vgprs(inst, wave64) {
+                    Some(regs) => regs.into_iter().any(|r| holds(inst.read(Reg::V(r)))),
+                    None => inst.reads.iter().any(|r| holds(Some(r.1))),
+                }
+        })
+    }
+}
+
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for
 /// stages whose stage data is not read and on constructs not covered yet.
 pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
@@ -718,6 +747,27 @@ mod tests {
             (Target::Color(0), true, false)
         );
         assert_eq!(e.values[0], p.blocks[0].insts[1].write(Reg::V(2)));
+    }
+
+    /// Interpolating with the barycentrics and writing over them is no read
+    /// of them; adding one to something, copying it or joining it is.
+    #[test]
+    fn barycentrics_are_read_or_only_interpolated_with() {
+        let reads = |words: &[u32]| {
+            let p = program(words);
+            raise(&p, &pixel(vec![TEXCOORD], 2)).unwrap().reads_barycentrics(&p, false)
+        };
+        let interpolate = [0xC808_0000, 0xC809_0001]; // v_interp_p1_f32 v2, v0, attr0.x; v_interp_p2_f32 v2, v1, attr0.x
+        let export = [0xF800_180F, 0x0202_0202, S_ENDPGM]; // exp mrt0, v2, v2, v2, v2 done vm
+        let with = |extra: &[u32]| reads(&[&interpolate[..], extra, &export].concat());
+        assert!(!with(&[]));
+        assert!(!with(&[0x7E00_0302, 0x7E02_0302, 0x0604_0300])); // v_mov_b32 v0, v2; v_mov_b32 v1, v2; v_add_f32 v2, v0, v1
+        assert!(with(&[0x0604_0302])); // v_add_f32 v2, v2, v1
+        assert!(with(&[0x7E06_0300])); // v_mov_b32 v3, v0
+        // v0 written on one of two ways and read where they meet:
+        // s_cbranch_scc0 +1; v_mov_b32 v0, v2; v_add_f32 v2, v0, v2
+        assert!(with(&[0xBF84_0001, 0x7E00_0302, 0x0604_0500]));
+        assert!(!with(&[0xBF84_0001, 0x7E00_0302]));
     }
 
     #[test]

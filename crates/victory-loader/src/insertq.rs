@@ -2,7 +2,7 @@
 //!
 //! Console CPUs are Zen 2, which has SSE4a; Rosetta does not, so each
 //! `insertq` traps and the crash handler's `sse4a` does its job: an
-//! exception under Wine on Rosetta per instruction. Grand Theft Auto VI
+//! exception under Wine on Rosetta per instruction. The title
 //! runs one of them about 2,000 times a second in the world.
 //!
 //! `insertq xmm1, xmm2, imm8 (length), imm8 (index)` (`f2 [rex] 0f 78 /r ib

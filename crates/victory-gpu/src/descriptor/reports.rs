@@ -2,7 +2,7 @@
 //! (`VICTORY_HEAP_REPORTS`, off by default; avatarmanz 9997d255 and
 //! 4cb90bee, "renderer port 2", fitted to this line).
 //!
-//! What the title does (Grand Theft Auto VI 1.0.2.1; `victory-loader`'s
+//! What the title does (build 1.0.2.1; `victory-loader`'s
 //! `descriptor_sites` has the code): its placed shader-visible view heap is
 //! the memory of its frame allocator, and the descriptor tables of draws
 //! and dispatches are filled there one 32-byte record at a time by six

@@ -159,6 +159,10 @@ pub(crate) struct Segment {
     pub(crate) after: Vec<(u64, Written, usize)>,
     /// Depth/stencil textures used in this segment, synced at submission in order.
     pub(crate) twin_uses: Vec<TwinUse>,
+    /// mac (`VICTORY_METAL_CPU_PICTURES=1`, `crate::metal::cpu_pictures`): the
+    /// pictures the title's processor draws that its compute programs read,
+    /// brought up to date at submission.
+    pub(crate) pictures: Vec<Arc<MetalTexture>>,
     /// What its commands name, kept alive until then.
     keep: Vec<Arc<MetalTexture>>,
     /// Staging memory of the uploads it records (copy sources brought up
@@ -221,12 +225,22 @@ impl Segment {
     pub(crate) fn finish_downloads(&self) {
         for d in &self.buffer_downloads {
             if d.len > 0 {
+                crate::crash_trail::note(crate::crash_trail::Kind::BackBuffer, d.dst_va, d.len as u64, 0, 0);
                 let _writing = crate::watch::writing(d.dst_va as usize, d.len);
                 crate::host::copy_mapped(d.dst_va as *mut u8, d.src_ptr, d.len, true);
             }
         }
         for &(at, len) in &self.gpu_writes {
+            crate::crash_trail::note(crate::crash_trail::Kind::GpuWritten, at as u64, len as u64, 0, 0);
             crate::watch::notify_written(at, len);
+        }
+    }
+
+    /// mac: the title memory its copies and fills write, for the crash trail,
+    /// as submission `token` takes it.
+    pub(crate) fn trail_writes(&self, token: u64) {
+        for &(at, len) in &self.gpu_writes {
+            crate::crash_trail::note(crate::crash_trail::Kind::GpuWrite, at as u64, len as u64, 0, token);
         }
     }
 }
@@ -818,6 +832,15 @@ impl Recording {
                     && rects[0].right >= size.0 as i32
                     && rects[0].bottom >= size.1 as i32);
             let first = a.slice;
+            // An integer clear a load action's colour does not carry (R32_UINT cleared to +inf, which D3D
+            // saturates to all ones) is written as integers, as a clear of rectangles is.
+            let int_kind = if int_clears() { int_kind(view_format) } else { 0 };
+            let inexact = int_kind != 0 && colour.iter().any(|c| !(c.abs() < 16_777_216.0));
+            if inexact && !said_int_clear() {
+                tracing::info!(view_format, ?colour, full_clear, "VICTORY_METAL_INT_CLEARS=1: an integer target is cleared past a float's integers");
+            }
+            let whole = [super::Rect { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 }];
+            let (rects, full_clear) = if full_clear && inexact { (&whole[..], false) } else { (rects, full_clear) };
             // mac: a target made without shader write is promoted for it
             // (`VICTORY_METAL_RT_LAZY_USAGE`).
             let t = if !full_clear && format::shader_writable(view_format) {
@@ -841,7 +864,8 @@ impl Recording {
                         crate::metal::texture::kind::THREE => 7,
                         _ => 1,
                     };
-                    let vals = colour.map(f32::to_bits);
+                    let vals = clear_words(colour, int_kind);
+                    let base = base + int_kind;
                     for rc in rects {
                         let x0 = rc.left.max(0) as u32;
                         let y0 = rc.top.max(0) as u32;
@@ -1704,10 +1728,10 @@ impl Recording {
                         if dirty_twin.is_some_and(|dt| !std::ptr::eq(dt, twin)) {
                             let prev = dirty_twin.unwrap();
                             if !dirty_heap.is_empty() {
-                                self.mirror_slots(prev, &mut dirty_heap);
+                                self.mirror_slots(prev, &mut dirty_heap, compute);
                                 dirty_heap.clear();
                             } else {
-                                self.mirror_slots(prev, &mut dirty_stack[..dirty_len]);
+                                self.mirror_slots(prev, &mut dirty_stack[..dirty_len], compute);
                             }
                             dirty_len = 0;
                         }
@@ -1728,25 +1752,35 @@ impl Recording {
                         if let Some(res) = twin.texback_at(index) {
                             self.note_texback(res);
                         }
+                        if compute && let Some(t) = twin.picture_at(index) {
+                            self.note_picture(t);
+                        }
                     }
                 }
             }
         }
         if let Some(twin) = dirty_twin {
             if !dirty_heap.is_empty() {
-                self.mirror_slots(twin, &mut dirty_heap);
+                self.mirror_slots(twin, &mut dirty_heap, compute);
             } else if dirty_len > 0 {
-                self.mirror_slots(twin, &mut dirty_stack[..dirty_len]);
+                self.mirror_slots(twin, &mut dirty_stack[..dirty_len], compute);
             }
         }
         true
     }
 
+    /// mac ([`Segment::pictures`]): a compute program reads picture `t`.
+    fn note_picture(&mut self, t: Arc<MetalTexture>) {
+        if !self.current.pictures.iter().any(|x| Arc::ptr_eq(x, &t)) {
+            self.current.pictures.push(t);
+        }
+    }
+
     /// Mirrors changed `slots` of `twin` and notes what the draw needs of
     /// them at once: the depth twins it reads and the copy-back textures it
     /// writes (mac: from their view records where `crate::put_off` put the
-    /// slots off to the heap sync).
-    fn mirror_slots(&mut self, twin: &crate::descriptor::metal::MetalHeap, slots: &mut [(u32, u64)]) {
+    /// slots off to the heap sync), and a dispatch (`compute`) the pictures.
+    fn mirror_slots(&mut self, twin: &crate::descriptor::metal::MetalHeap, slots: &mut [(u32, u64)], compute: bool) {
         match twin.sync_indices(slots) {
             None => {
                 for &(idx, _) in slots.iter() {
@@ -1756,16 +1790,22 @@ impl Recording {
                     if let Some(res) = twin.texback_at(idx) {
                         self.note_texback(res);
                     }
+                    if compute && let Some(t) = twin.picture_at(idx) {
+                        self.note_picture(t);
+                    }
                 }
             }
             Some(uses) => {
                 self.put_off_any = true;
-                for (depth, texback) in uses {
-                    if let Some(dt) = depth {
+                for u in uses {
+                    if let Some(dt) = u.depth {
                         self.pending_twin_uses.push(dt);
                     }
-                    if let Some(res) = texback {
+                    if let Some(res) = u.texback {
                         self.note_texback(res);
+                    }
+                    if compute && let Some(t) = u.picture {
+                        self.note_picture(t);
                     }
                 }
             }
@@ -2114,8 +2154,23 @@ impl Recording {
             crate::pipeline::note_left_out(self.pipeline as This);
             return None;
         };
-        let lod = if self.lod_excluded != 0 { crate::pipeline::lod_pipeline(self.pipeline as This) } else { None };
+        let lod = if self.lod_excluded != 0 {
+            if self.lod_excluded == 15 && crate::mask_count::all() {
+                return None; // no pixel of any quad is kept
+            }
+            let lod = crate::pipeline::lod_pipeline(self.pipeline as This);
+            crate::mask_count::drawn(lod.is_some());
+            lod
+        } else {
+            None
+        };
+        // (A draw goes through a geometry program or does not by the title's own
+        // pipeline: a variant that differs in that cannot take its place.)
+        let lod = lod.filter(|pair| pair.0.geometry.is_some() == p.geometry.is_some());
         let p = lod.map_or(p, |pair| &pair.0);
+        // VICTORY_METAL_CONSERVATIVE_GRID: a draw that is no triangle list goes
+        // without the grid's geometry program, as `geometry_draw` has it.
+        let plain = (p.grid_plain != 0 && !matches!(self.geometry_draw(), Ok(Some(_)))).then_some(p.grid_plain);
         let pull = if pullable && p.mesh { self.pull_variant(lod.and_then(|pair| pair.1.as_ref())) } else { None };
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
@@ -2131,7 +2186,7 @@ impl Recording {
                 Visibility::Mesh => RenderStage::Mesh,
                 // The converter's geometry emulation runs the vertex
                 // program as an object program.
-                _ if p.geometry.is_some() => RenderStage::Object,
+                _ if p.geometry.is_some() && plain.is_none() => RenderStage::Object,
                 _ => RenderStage::Vertex,
             };
             let entry = &mut stages[i];
@@ -2201,12 +2256,15 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        let handle = pull.map_or(p.handle, |q| q.render);
+        let handle = plain.unwrap_or_else(|| pull.map_or(p.handle, |q| q.render));
         if self.pass_rpipe != Some((handle, p.depth)) {
             s.render_pipeline(handle, p.depth);
             self.pass_rpipe = Some((handle, p.depth));
         }
-        let r = p.raster;
+        let mut r = p.raster;
+        if p.grid_plain != 0 && plain.is_none() {
+            r.cull = 0; // the grid's geometry program culls by the triangle's own facing
+        }
         let rkey = (r.cull, r.winding, r.fill, r.bias.map(f32::to_bits), r.clip);
         if self.pass_raster != Some(rkey) {
             s.raster(r.cull, r.winding, r.fill, r.bias, r.clip);
@@ -2279,7 +2337,7 @@ impl Recording {
             match pull {
                 Some(q) if *stage == RenderStage::Mesh => {
                     let merged = q.merged.as_ref().map_or(0, |m| m.handle);
-                    s.pull_args(heaps, args, q.record_at, q.ring_at, q.compute.handle, q.stride, q.compute.threads, merged, q.user)
+                    s.pull_args(heaps, args, q.record_at, q.ring_at, q.compute.handle, q.stride, q.compute.threads, merged, q.user, q.touched)
                 }
                 _ => s.args(*stage, heaps, args),
             }
@@ -2406,6 +2464,61 @@ impl Recording {
         self.current.gpu_writes.push((va as usize, size as usize));
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::info!(size, "metal: probe ray directions zeroed before EvaluateRayRequests"));
+    }
+
+    /// `VICTORY_CULL_LOG=1` (log only, [`crate::cull_log`]): before an indirect
+    /// dispatch whose record is at `records`, if a culling list's group count
+    /// is there, that count is copied out for the log.
+    fn cull_list_read(&mut self, records: u64) {
+        if crate::cull_log::on()
+            && let Some(to) = crate::cull_log::reads_count(records)
+        {
+            self.copy_word_out(records, to);
+        }
+    }
+
+    /// `VICTORY_CULL_LOG=1`: after a compute dispatch, the lists it filled are
+    /// noted, or the counter it gave the draws their places from is copied out.
+    fn cull_counts(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::cull_log::{Buffer, Role};
+        use victory_shader::native::ResourceType;
+        if !crate::cull_log::on() {
+            return;
+        }
+        let Some((shader, _)) = p.stages.first() else { return };
+        let Some(role) = crate::cull_log::role(&shader.hash) else { return };
+        let Some(translated) = shader.translated() else { return };
+        let mut buffers = Vec::new();
+        for u in translated.used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table) {
+            let Some(&Root::Table(table)) = self.roots[1].get(usize::from(u.slot)) else { continue };
+            let at = u.table_offset_dwords * 4;
+            let Some(view) = crate::descriptor::view(table + u64::from(at)) else { continue };
+            let Some((va, bytes)) = crate::descriptor::host::buffer_range(&view) else { continue };
+            buffers.push(Buffer { slot: u.slot, at, va, bytes });
+        }
+        match role {
+            Role::Lister(name) => crate::cull_log::fills(name, &buffers),
+            Role::Places => {
+                // Its user data: the table at 4, then the four constants.
+                let constant = |index: u32| {
+                    let u = translated.host.user_data.iter().find(|u| u.index == index && u.root == RootType::Constants)?;
+                    let Some(Root::Constants(values)) = self.roots[1].get(usize::from(u.slot)) else { return None };
+                    values.get(u.dword as usize).copied()
+                };
+                let constants: Vec<u32> = (5..9).map_while(constant).collect();
+                let Some(counters) = buffers.iter().find(|b| b.at == 0) else { return };
+                if let Some((va, to)) = crate::cull_log::gives_places(&constants, counters.va) {
+                    self.copy_word_out(va, to);
+                }
+            }
+        }
+    }
+
+    /// Copies the dword of title memory at `va` to `to` on the GPU.
+    fn copy_word_out(&mut self, va: u64, to: (crate::metal::Handle, u64)) {
+        let Some(from) = self.translate_cached(va, 4).filter(|p| p.left >= 4) else { return };
+        self.current.stream.copy((from.handle, from.offset), to, 4);
+        self.current.stream.fix_place(0, 1, va, 4);
     }
 
     fn alpha_light(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
@@ -2997,11 +3110,54 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.init_probe_rays(p);
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
+        if p.barrier_after {
+            r.current.stream.barrier();
+        }
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
         r.ambient(p);
         r.alpha_light(p);
+        r.cull_counts(p);
     });
+}
+
+/// mac: `VICTORY_METAL_INT_CLEARS=1` (off by default): a render target of an
+/// integer format is cleared with integers. `ClearRenderTargetView`
+/// saturates its floats to the format, so R32_UINT cleared to +inf is all
+/// ones ("nothing in front"); as a load action's colour it did not land so,
+/// and a clear of rectangles wrote the floats' bits. From WinMac
+/// (`WINMAC_METAL_INT_CLEARS`, `list/metal.rs` at d58509e, GPL-3.0-or-later),
+/// which saw a depth-of-field pass draw large blocks.
+fn int_clears() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_INT_CLEARS"))
+}
+
+/// Whether the first such clear was logged already.
+fn said_int_clear() -> bool {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Which of the bridge's clear programs writes a view of `view_format`: 0
+/// float, 1 unsigned, 2 signed (after its base mode).
+fn int_kind(view_format: u64) -> u64 {
+    use format::mtl::*;
+    match view_format {
+        R8_UINT | R16_UINT | R32_UINT | RG8_UINT | RG16_UINT | RG32_UINT | RGBA8_UINT | RGBA16_UINT | RGBA32_UINT | RGB10A2_UINT => 1,
+        R8_SINT | R16_SINT | R32_SINT | RG8_SINT | RG16_SINT | RG32_SINT | RGBA8_SINT | RGBA16_SINT | RGBA32_SINT => 2,
+        _ => 0,
+    }
+}
+
+/// A clear colour as the four words the clear program of `kind` writes:
+/// float bits, or integers as D3D converts them (saturating, NaN as 0).
+fn clear_words(colour: [f32; 4], kind: u64) -> [u32; 4] {
+    match kind {
+        1 => colour.map(|c| c as u32),
+        2 => colour.map(|c| (c as i32) as u32),
+        _ => colour.map(f32::to_bits),
+    }
 }
 
 extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
@@ -3292,14 +3448,19 @@ impl Recording {
             let read = [(records_va, len), (count_va.unwrap_or(0), 4)];
             self.wave_dry_dispatch(p, &read[..if count_va.is_some() { 2 } else { 1 }]);
             self.init_probe_rays(p);
+            self.cull_list_read(records_va);
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
+            if p.barrier_after {
+                self.current.stream.barrier();
+            }
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
             self.ambient(p);
             self.alpha_light(p);
+            self.cull_counts(p);
             return true;
         }
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
@@ -4272,6 +4433,16 @@ mod tests {
     use super::*;
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
+
+    #[test]
+    fn an_integer_clear_saturates_as_d3d_converts_it() {
+        let c = [f32::INFINITY, -3.7, f32::NAN, 5.9];
+        assert_eq!(clear_words(c, 1), [u32::MAX, 0, 0, 5]);
+        assert_eq!(clear_words(c, 2), [i32::MAX as u32, -3i32 as u32, 0, 5]);
+        assert_eq!(clear_words(c, 0), c.map(f32::to_bits));
+        assert_eq!([format::mtl::R32_UINT, format::mtl::R16_SINT, format::mtl::RGBA8_UINT].map(int_kind), [1, 2, 1]);
+        assert_eq!(int_kind(format::mtl::R32_FLOAT), 0);
+    }
 
     #[test]
     fn a_fresh_list_blends_with_ones_only_under_the_switch() {

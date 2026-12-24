@@ -23,7 +23,8 @@
 //!
 //! shortcut: the budget (half a second of waiting per title frame) is a
 //! guess; a pass the title runs only once and whose pipeline takes longer
-//! is lost.
+//! is lost. mac: not a dispatch with `VICTORY_DISPATCH_WAIT=1`
+//! ([`dispatches_wait`]).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -51,9 +52,18 @@ pub(crate) struct Pending {
     merged: OnceLock<Option<super::metal::MetalPipeline>>,
     /// `VICTORY_METAL_MESH_PULL`: a mesh pipeline's pull variant.
     pull: OnceLock<Option<super::metal::PullPipeline>>,
+    /// The variant for draws under a sample mask (`crate::mask_count`), and
+    /// whether a worker has it to make or has tried.
     pub(super) lod: OnceLock<(super::metal::MetalPipeline, Option<super::metal::PullPipeline>)>,
+    lod_asked: AtomicBool,
     /// A pass over the screen (see [`screen`]).
     screen: bool,
+    /// A compute program's: what waits for it is a dispatch. And whether one
+    /// waited its long wait in vain ([`wait_dispatch`]), and whether the log
+    /// has that one was left out ([`note_left_out`]).
+    compute: bool,
+    gave_up: AtomicBool,
+    said_left_out: AtomicBool,
     /// Its shader named by `VICTORY_SKIP_PIPELINES`, if one is: it has no
     /// host pipeline and is never queued.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -94,6 +104,9 @@ impl Pending {
         }
         Pending {
             screen: screen::budget().is_some() && screen_pass(&shaders, graphics.as_deref()),
+            compute: shaders.first().is_some_and(|s| s.stage == "compute"),
+            gave_up: AtomicBool::new(false),
+            said_left_out: AtomicBool::new(false),
             key,
             shaders,
             graphics,
@@ -105,6 +118,7 @@ impl Pending {
             merged: OnceLock::new(),
             pull: OnceLock::new(),
             lod: OnceLock::new(),
+            lod_asked: AtomicBool::new(false),
             skipped_shader,
             used: AtomicBool::new(false),
             waited_us: AtomicU64::new(0),
@@ -157,6 +171,9 @@ impl Pending {
                     tracing::debug!(shaders = ?self.shaders, made = pull.is_some(), "metal mesh-pull pipeline made");
                     let _ = self.pull.set(pull);
                 }
+                if let Some(g) = self.graphics.as_deref() {
+                    super::metal::note_conservative(&self.shaders, g, self.pull.get().and_then(Option::as_ref));
+                }
                 return None;
             }
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
@@ -178,7 +195,11 @@ impl Pending {
         drop(_held);
         // Compile only after the normal draw is ready. Never make a draw
         // wait or disappear if the optional crossfade is unavailable.
-        if crate::mask_count::enabled() && self.metal.get().is_some_and(Option::is_some) {
+        if crate::mask_count::enabled()
+            && self.metal.get().is_some_and(Option::is_some)
+            && self.shaders.iter().any(|s| s.stage == "pixel" && crate::mask_count::selected(&s.hash))
+            && !self.lod_asked.swap(true, Ordering::Relaxed)
+        {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.prepare_lod()));
         }
     }
@@ -188,17 +209,17 @@ impl Pending {
         if g.samples.Count > 1 || self.screen || super::merge_draws() {
             return None;
         }
-        let index = self.shaders.iter().position(|s| s.stage == "pixel")?;
-        let ps = &self.shaders[index];
-        if !crate::mask_count::selected(&ps.hash) {
-            return None;
-        }
-        let bytes = ps.console_container();
-        if bytes.is_empty() { return None; }
         let mut shaders = self.shaders.clone();
-        let mut options = crate::shader_cache::runtime_options();
-        options.lod_mask = true;
-        shaders[index] = Shader::own("pixel", &bytes, options);
+        if let Some(ps) = shaders.iter_mut().find(|s| s.stage == "pixel") {
+            let bytes = ps.console_container();
+            if bytes.is_empty() { return None; }
+            let mut options = crate::shader_cache::runtime_options();
+            options.lod_mask = true;
+            *ps = Shader::own("pixel", &bytes, options);
+        } else {
+            // Depth alone: a pixel stage of ours that only discards.
+            shaders.push(Shader::coverage());
+        }
         let base = super::metal::MetalPipeline::new(&shaders, Some(g))?;
         let bound = base.stages.iter().any(|(s, _)| s.stage == "pixel" &&
             s.translated().is_some_and(|t| t.host.user_data.iter().any(|u|
@@ -207,7 +228,7 @@ impl Pending {
         let pull = if base.mesh && super::mesh_pull() {
             Some(super::metal::PullPipeline::new(&shaders, Some(g), &base)?)
         } else { None };
-        tracing::info!(pixel = %ps.hash, "metal quad coverage ready");
+        tracing::info!(?shaders, "metal quad coverage ready");
         self.lod.set((base, pull)).ok()
     }
 }
@@ -348,6 +369,41 @@ pub(crate) fn ready_pull(p: &Arc<Pending>) -> Option<&super::metal::PullPipeline
     p.pull.get()?.as_ref()
 }
 
+/// `VICTORY_LOD_MASK_ALL=1`: a draw under a sample mask uses `p`, whose
+/// variant for such draws is not there. It is made by two threads of their
+/// own below the title's, so that no pipeline a draw waits for stands behind
+/// it; asked for once, and where it is refused the draws stay whole.
+pub(super) fn want_lod(p: &Arc<Pending>) {
+    use std::sync::mpsc::{Sender, channel};
+    if p.lod_asked.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    static ASKED: OnceLock<Sender<Arc<Pending>>> = OnceLock::new();
+    let asked = ASKED.get_or_init(|| {
+        let (asked, queue) = channel::<Arc<Pending>>();
+        let queue = Arc::new(Mutex::new(queue));
+        for i in 0..2 {
+            let queue = queue.clone();
+            let spawned = std::thread::Builder::new().name(format!("victory-pipelines-mask-{i}")).spawn(move || {
+                set_priority(windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL);
+                loop {
+                    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(p) = next else { break };
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.prepare_lod())).ok().flatten();
+                    if made.is_none() {
+                        tracing::info!(shaders = ?p.shaders, "no variant for draws under a sample mask; they are drawn whole");
+                    }
+                }
+            });
+            if let Err(e) = spawned {
+                tracing::warn!(error = %e, "no worker for the variants of draws under a sample mask");
+            }
+        }
+        asked
+    });
+    let _ = asked.send(p.clone());
+}
+
 /// Starts making `p` now, without waiting for it.
 pub(crate) fn begin(p: &Arc<Pending>) {
     if !p.shaders.is_empty() {
@@ -373,8 +429,13 @@ static LEFT_OUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Counts a draw or dispatch left out for want of `p`'s pipeline, by
 /// [`state`] (nothing for one that is made: the draw went for another
-/// reason).
+/// reason). The log names each compute pipeline whose dispatch was left out
+/// before it was made: what the title has it write only once is missing from
+/// then on.
 pub(crate) fn note_left_out(p: &Pending) {
+    if p.compute && p.made.get().is_none() && !p.said_left_out.swap(true, Ordering::Relaxed) {
+        tracing::warn!(shaders = ?p.shaders, "a dispatch was left out: its pipeline is not made yet");
+    }
     match state(p) {
         None => LEFT_OUT[0].fetch_add(1, Ordering::Relaxed),
         Some(false) => LEFT_OUT[1].fetch_add(1, Ordering::Relaxed),
@@ -421,7 +482,7 @@ pub(crate) fn early(p: &Arc<Pending>) {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    if p.screen && wait_long(p) {
+    if p.screen && wait_long(p) || p.compute && dispatches_wait() && wait_dispatch(p) {
         return;
     }
     static FRAME: FrameWait = FrameWait::new();
@@ -487,6 +548,19 @@ fn wait_long(p: &Pending) -> bool {
     let Some(left) = screen::left(crate::queue::presented()) else {
         return false;
     };
+    let (made, ms) = until_made(p, left);
+    if !made {
+        screen::ran_out();
+    }
+    if ms >= 100 {
+        tracing::info!(shaders = ?p.shaders, ms, made, "waited for a screen-pass pipeline");
+    }
+    true
+}
+
+/// Waits for `p` for up to `left`: whether it is made, and how long that was,
+/// in milliseconds.
+fn until_made(p: &Pending, left: Duration) -> (bool, u64) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -501,24 +575,59 @@ fn wait_long(p: &Pending) -> bool {
             .0;
     }
     drop(held);
-    let made = p.made.get().is_some();
-    if !made {
-        screen::ran_out();
+    (p.made.get().is_some(), started.elapsed().as_millis() as u64)
+}
+
+/// `VICTORY_DISPATCH_WAIT=1` (mac; off by default): a dispatch waits for its
+/// pipeline as passes over the screen do, up to their time between two presents
+/// ([`screen::left_for_dispatches`]), and compute pipelines are made ahead of
+/// the draws'. A draw left out is missing for some frames. A dispatch may write
+/// what the title does not write again: with 2 to 25 draws and dispatches left
+/// out as the world came up, its palms stood without some of their fronds for
+/// the rest of the run, and in no run without any left out.
+fn dispatches_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_DISPATCH_WAIT") && screen::budget().is_some();
+        if on {
+            tracing::info!("VICTORY_DISPATCH_WAIT=1: dispatches wait for their pipelines, which are made ahead of the draws'");
+        }
+        on
+    })
+}
+
+/// A dispatch's own wait ([`dispatches_wait`]). False if its time before the
+/// next present is used up, or `p` was waited for so in vain before: then it
+/// waits as a draw's pipeline does. (A compile that never ends costs one long
+/// frame that way, not each.)
+fn wait_dispatch(p: &Pending) -> bool {
+    if p.gave_up.load(Ordering::Relaxed) {
+        return false;
     }
-    let ms = started.elapsed().as_millis() as u64;
-    if ms >= 100 {
-        tracing::info!(shaders = ?p.shaders, ms, made, "waited for a screen-pass pipeline");
+    let Some(left) = screen::left_for_dispatches(crate::queue::presented()) else {
+        return false;
+    };
+    let (made, ms) = until_made(p, left);
+    if !made {
+        p.gave_up.store(true, Ordering::Relaxed);
+    }
+    if ms >= 100 || !made {
+        tracing::info!(shaders = ?p.shaders, ms, made, "waited for a dispatch's pipeline");
     }
     true
 }
 
 /// Pipelines for the workers: those draws wait for, then those started
-/// early. The second pair is the screen passes' (see [`screen`]).
-type Queues = (Mutex<[VecDeque<Arc<Pending>>; 2]>, Condvar);
-static QUEUES: [Queues; 2] = [
-    (Mutex::new([VecDeque::new(), VecDeque::new()]), Condvar::new()),
-    (Mutex::new([VecDeque::new(), VecDeque::new()]), Condvar::new()),
-];
+/// early, each after those of dispatches that go ahead of them ([`place`]).
+/// The second four are the screen passes' (see [`screen`]).
+type Queues = (Mutex<[VecDeque<Arc<Pending>>; 4]>, Condvar);
+static QUEUES: [Queues; 2] = [const { (Mutex::new([const { VecDeque::new() }; 4]), Condvar::new()) }; 2];
+
+/// Which of a worker's four queues takes a pipeline: the first is emptied
+/// first. `dispatch`: a compute one, with [`dispatches_wait`].
+fn place(now: bool, dispatch: bool) -> usize {
+    2 * usize::from(!now) + usize::from(!dispatch)
+}
 
 /// Hands `p` to the workers (half the logical processors, 2 to 8, and
 /// [`screen::WORKERS`] for screen passes), started on first use.
@@ -562,7 +671,8 @@ fn queue(p: Arc<Pending>, now: bool) {
         return;
     }
     let (lock, work) = &QUEUES[kind];
-    lock.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!now)].push_back(p);
+    let place = place(now, p.compute && dispatches_wait());
+    lock.lock().unwrap_or_else(|e| e.into_inner())[place].push_back(p);
     work.notify_one();
 }
 
@@ -700,6 +810,34 @@ mod tests {
         assert_eq!(enqueue(&r, false), None);
         // Counted as waiting by `enqueue`, never handed to a worker.
         WAITING.fetch_sub(3, Ordering::Relaxed);
+    }
+
+    /// What something waits for goes first, a dispatch's ahead of a draw's;
+    /// then what was started early, likewise.
+    #[test]
+    fn dispatches_go_ahead_of_draws() {
+        assert_eq!([(true, true), (true, false), (false, true), (false, false)].map(|(now, dispatch)| place(now, dispatch)), [0, 1, 2, 3]);
+    }
+
+    /// A dispatch waits past a frame's allowance until its pipeline is made;
+    /// for one that is not, once.
+    #[test]
+    fn a_dispatch_waits_for_its_pipeline() {
+        let p = Arc::new(Pending::new(Vec::new(), None, &[]));
+        let maker = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                p.make();
+            })
+        };
+        assert!(wait_dispatch(&p));
+        maker.join().unwrap();
+        assert!(p.made.get().is_some() && !p.gave_up.load(Ordering::Relaxed));
+        let never = Pending::new(Vec::new(), None, &[]);
+        assert_eq!(until_made(&never, Duration::from_millis(5)).0, false);
+        never.gave_up.store(true, Ordering::Relaxed);
+        assert!(!wait_dispatch(&never), "not a second time");
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

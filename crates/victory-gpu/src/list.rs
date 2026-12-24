@@ -32,7 +32,7 @@ const ALLOCATOR_IIDS: [Iid; 4] = [
 
 /// The list interfaces up to `ID3D12GraphicsCommandList6` (the table has
 /// all their slots): those whose ids are the same as on PC, the console's
-/// own List5 and List6 (Grand Theft Auto VI asks for List6), then the
+/// own List5 and List6 (the title asks for List6), then the
 /// device child's.
 const LIST_IIDS: [Iid; 10] = [
     guid(
@@ -106,7 +106,7 @@ struct List {
     graphics_root_headers: [u32; 128],
     compute_root_headers: [u32; 128],
     pipeline_shadow: [u32; 8],
-    /// Newer titles' lists are larger: Grand Theft Auto VI's state flush
+    /// Newer titles' lists are larger: the title's state flush
     /// (title+0x32786) copies a pipeline's 32 bytes to +0x544..+0x564 and
     /// tests +0x548, so its layout runs past 0x560. Its size is unknown;
     /// this keeps our fields clear of whatever the title writes there.
@@ -184,8 +184,8 @@ pub(crate) fn segments(this: This) -> Vec<std::sync::Arc<crate::host::HostList>>
 static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Lists reset or released while a queue still held some of their host
-/// lists: D3D12 lets a list be reset as soon as it is submitted (Grand
-/// Theft Auto VI does, 0-21 times a world frame).
+/// lists: D3D12 lets a list be reset as soon as it is submitted (the title
+/// does, 0-21 times a world frame).
 static EARLY_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Cuts and early resets since the last call (the frame line).
@@ -426,7 +426,7 @@ fn restart(this: This) -> Option<std::sync::Arc<crate::host::HostList>> {
 
 /// Host lists [`restart`] left to a queue, back once they ran: the next
 /// ones it hands out (a host list and its allocators are not free to make;
-/// Grand Theft Auto VI resets up to 21 lists a frame while they are held).
+/// the title resets up to 21 lists a frame while they are held).
 #[cfg(windows)]
 static SPARE: std::sync::Mutex<Vec<crate::host::HostList>> = std::sync::Mutex::new(Vec::new());
 
@@ -1525,7 +1525,7 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 
 /// Newer lists' 0x4a0 `(size, alignment) -> pointer`: memory the list
 /// owns until it is reset, which the CPU writes and the GPU reads at the
-/// same address; null on failure. Grand Theft Auto VI's BVH builder puts
+/// same address; null on failure. The title's BVH builder puts
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer). Both arguments are 32-bit (the console SDK's
 /// `AllocateFromCommandAllocatorX`, `cargo xtask gdk-slots`): the high
@@ -1557,6 +1557,93 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 static METAL_UPLOAD_POOL: std::sync::Mutex<(Vec<(usize, usize)>, usize)> =
     std::sync::Mutex::new((Vec::new(), 0));
 
+/// Upload blocks made new, not taken from the pool, since [`warm_uploads`]
+/// last asked.
+#[cfg(windows)]
+static FRESH_UPLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The bytes the pool holds at most once [`warm_uploads`] has filled it, below
+/// what it may hold in all, so that the title's own blocks still fit.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WARM_POOL: usize = 48 << 20;
+
+/// The 64 KiB blocks `VICTORY_LIST_UPLOAD_WARM` asks for: none unless it is a
+/// number, at most [`WARM_POOL`]'s.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn warm_blocks(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).map_or(0, |n| n.min(WARM_POOL >> 16))
+}
+
+/// mac: `VICTORY_LIST_UPLOAD_WARM=<blocks>` (off by default): from a frame of
+/// the menus on, a thread of its own makes that many 64 KiB upload blocks and
+/// puts them into the pool, a few at a time. Without it the world's first frame
+/// makes some 500 new ones while the title records it, each wrapped for the
+/// GPU under an exclusive take of `BUILDING`. A block from the pool is zeroed
+/// as before, so nothing a list sees changes. Called at every present; once the
+/// blocks are made it names the first frames that still made new ones.
+#[cfg(windows)]
+pub(crate) fn warm_uploads(frame: u64) {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    /// Past the title's own reservations at its start, well before a world.
+    const FROM: u64 = 240;
+    static BLOCKS: OnceLock<usize> = OnceLock::new();
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let blocks = *BLOCKS.get_or_init(|| {
+        if !crate::metal::on() {
+            return 0;
+        }
+        warm_blocks(std::env::var("VICTORY_LIST_UPLOAD_WARM").ok().as_deref())
+    });
+    if blocks == 0 || frame < FROM {
+        return;
+    }
+    if DONE.load(Ordering::Acquire) {
+        let made = FRESH_UPLOADS.swap(0, Ordering::Relaxed);
+        if made > 0 && SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::info!(frame, made, "VICTORY_LIST_UPLOAD_WARM: list upload blocks still made new since the last present");
+        }
+        return;
+    }
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("victory-list-uploads".into()).spawn(move || {
+        let started = std::time::Instant::now();
+        let (mut made, mut lowest, mut highest) = (0, usize::MAX, 0);
+        while made < blocks {
+            if METAL_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner()).1 >= WARM_POOL {
+                break;
+            }
+            // Dropped at once: that puts it into the pool.
+            let Some(block) = Upload::fresh(1 << 16, true) else { break };
+            (lowest, highest) = (lowest.min(block.at), highest.max(block.at + block.len));
+            drop(block);
+            made += 1;
+            // The takes of `BUILDING` are kept apart for the title's threads.
+            if usize::is_multiple_of(made, 4) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        tracing::info!(
+            asked = blocks,
+            made,
+            from_frame = frame,
+            ms = started.elapsed().as_millis() as u64,
+            lowest = format_args!("{lowest:#x}"),
+            highest = format_args!("{highest:#x}"),
+            "VICTORY_LIST_UPLOAD_WARM: list upload blocks of 64 KiB made ahead of the world"
+        );
+        FRESH_UPLOADS.store(0, Ordering::Relaxed);
+        DONE.store(true, Ordering::Release);
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "VICTORY_LIST_UPLOAD_WARM: no thread");
+    }
+}
+
 /// Memory [`allocate_upload`] hands out, zeroed, freed when the list is
 /// reset. On Windows it lies in [4 GiB, 2^40), where translated shaders
 /// find title memory by address (`crate::memory`; the console's GPU
@@ -1574,10 +1661,6 @@ pub(crate) struct Upload {
 impl Upload {
     #[cfg(windows)]
     fn new(len: usize) -> Option<Upload> {
-        use windows_sys::Win32::System::Memory::{
-            MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
-            MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
-        };
         let on_metal = crate::metal::on();
         let alloc_len = if on_metal { len.next_multiple_of(1 << 16) } else { len };
         if on_metal {
@@ -1601,6 +1684,16 @@ impl Upload {
                 return Some(Upload { at, len: plen });
             }
         }
+        Self::fresh(alloc_len, on_metal)
+    }
+
+    /// A block of `alloc_len` bytes made new, whatever the pool holds.
+    #[cfg(windows)]
+    fn fresh(alloc_len: usize, on_metal: bool) -> Option<Upload> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
+            MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
+        };
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         let mut requirements = MEM_ADDRESS_REQUIREMENTS {
             LowestStartingAddress: (1usize << 32) as *mut _,
@@ -1634,6 +1727,7 @@ impl Upload {
         }
         UPLOADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         UPLOADS[1].fetch_add(alloc_len as u64, std::sync::atomic::Ordering::Relaxed);
+        FRESH_UPLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Upload { at, len: alloc_len })
     }
 
@@ -2029,7 +2123,7 @@ extern "system" fn draw(_: This) {
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
-/// offset)`. Grand Theft Auto VI's signatures (title+0x2479466, 2026-11-24)
+/// offset)`. The title's signatures (title+0x2479466, 2026-11-24)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
 /// (12), mesh dispatch (12), and the console's single-pass dispatch, type
 /// 105 (stride 12: the three group counts; its flags live in the
@@ -2317,7 +2411,7 @@ const MORE_METHODS: [(usize, *const ()); 12] = [
 /// base list, after the clears (0x198/0x1a0 as before) and before
 /// ExecuteIndirect, which moved from 0x1d8 to 0x1e8: every slot from 0x1d8
 /// on is two later (taken here as starting exactly at 0x1d8). Inferred from
-/// Grand Theft Auto VI's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
+/// the title's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
 /// writes 0x238/0x240, waits 0x248/0x250, depth bounds 0x230, shading rate
 /// 0x3f0/0x400, syncs 0x418/0x420, ResetX 0x458 (asserts on failure).
 const fn newer_slot(slot: usize) -> usize {
@@ -2327,7 +2421,7 @@ const fn newer_slot(slot: usize) -> usize {
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from Grand Theft Auto VI's state flush: the console SDK's header
+/// called from the title's state flush: the console SDK's header
 /// names it `OMSetSampleMaskX`, a sample mask over a quad of pixels
 /// (`cargo xtask gdk-slots`). shortcut: ignored, so every sample is
 /// written; that is wrong only for a mask that leaves some out.
@@ -2397,6 +2491,58 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tracing::{Event, Metadata, Subscriber, span};
+
+    /// mac: `VICTORY_LIST_UPLOAD_WARM`: off unless it is a number, and never
+    /// more than the pool keeps.
+    #[test]
+    fn warm_upload_blocks_are_off_by_default_and_bounded() {
+        assert_eq!(warm_blocks(None), 0);
+        assert_eq!(warm_blocks(Some("")), 0);
+        assert_eq!(warm_blocks(Some("0")), 0);
+        assert_eq!(warm_blocks(Some("yes")), 0);
+        assert_eq!(warm_blocks(Some(" 640 ")), 640);
+        assert_eq!(warm_blocks(Some("100000")), 768);
+    }
+
+    /// mac: `VICTORY_LIST_UPLOAD_WARM` on Metal: a block made ahead serves the
+    /// next request of its size, zeroed, with no block made new. In a child
+    /// process (the backend is read once, and the pool is the process's).
+    #[cfg(windows)]
+    #[test]
+    fn a_warm_upload_block_serves_the_next_request() {
+        const TEST: &str = "list::tests::a_warm_upload_block_serves_the_next_request";
+        const CHILD: &str = "VICTORY_TEST_UPLOAD_WARM_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            if crate::metal::metal().is_none() {
+                println!("SKIPPED {TEST}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+                return;
+            }
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("VICTORY_GPU", "metal")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && out.contains("1 passed"),
+                "{out}\n{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+        let warm = Upload::fresh(1 << 16, true).unwrap();
+        let at = warm.start();
+        // SAFETY: the block is ours and 64 KiB long.
+        unsafe { at.write_bytes(0xab, 64) };
+        drop(warm);
+        let made = FRESH_UPLOADS.load(Ordering::Relaxed);
+        let served = Upload::new(64).unwrap();
+        assert_eq!(served.start(), at, "the block made ahead");
+        assert_eq!(FRESH_UPLOADS.load(Ordering::Relaxed), made, "none made new");
+        // SAFETY: as above.
+        assert!(unsafe { std::slice::from_raw_parts(at, 64) }.iter().all(|&b| b == 0));
+    }
 
     /// mac: `VICTORY_MASK_COUNT=1` on Metal (`VICTORY_GPU=metal`): a newer
     /// list made through Metal's table counts its 0x470 calls and its draws
@@ -3215,7 +3361,7 @@ void main(uint3 g : SV_GroupID) {
             (at(0x18), at(0x28), at(0x30))
         };
         assert!(put >= draw_limit && put >= api_limit);
-        // The console's ID3D12GraphicsCommandList6, as Grand Theft Auto VI asks.
+        // The console's ID3D12GraphicsCommandList6, as the title asks.
         let mut same = null;
         assert_eq!(list_query(list, &LIST_IIDS[7], &mut same), S_OK);
         assert_eq!(same, list);

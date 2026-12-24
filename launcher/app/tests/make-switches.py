@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Writes Resources/switches.json: every VICTORY_ switch the source reads, for the launcher's page "All switches".
+
+usage: make-switches.py SOURCE_TREE PACKAGE OUT.json
+
+The texts come from docs/macos.md, tools/macos/zverdvd/flags.json, the comments where a switch is read, and WORDS below, in
+the order WORDS, docs, comment, catalogue. A switch without any text gets none: its place in the source is named instead.
+The values of the installed profile come from a dry run of the package itself, in an invented home: nothing is started.
+"""
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT, PACKAGE, OUT = (pathlib.Path(a).resolve() for a in sys.argv[1:4])
+NAME = re.compile(r"VICTORY_[A-Z0-9_]*[A-Z0-9]")
+
+# Set by the launcher or the package for their own use. A wrong value could write into another copy (OwnLine.kept in Core.swift).
+KEPT = {
+    "VICTORY_DATA_DIR", "VICTORY_GAME_DIR", "VICTORY_PLAYER_OPTIONS", "VICTORY_SET", "VICTORY_METAL_DLL", "VICTORY_MSC_LIB",
+    "VICTORY_CACHE_DIR", "VICTORY_METAL_CACHE", "VICTORY_BCPACK_TABLES", "VICTORY_PILOT",
+}
+
+# Plain words where the source's own are too short, too long or need its context, a line each:
+# name without VICTORY_ | accepted values, by semicolons; - for none | what it does | one more line, or nothing
+WORDS = {}
+for line in """
+OUTPUT | 1280x720;1664x936;1920x1080;2560x1440;3840x2160 | The size of the picture the game puts out. It has to be one of its own modes. | VICTORY_UI_SIZE has to be changed with it.
+UI_SIZE | 1280x720;1664x936;1920x1080;2560x1440;3840x2160 | The size the game draws its menus and its HUD for. | It goes with VICTORY_OUTPUT.
+RENDER_SIZE | WIDTHxHEIGHT | The size the 3D picture is drawn at before it is enlarged: the shape of the output, half to twice its size, at most 3840x2160. | VICTORY_METAL_CONSERVATIVE_GRID has to follow: one cell for 32x32 pixels, rounded up.
+RENDER_SCALE | 0.5 to 2 | The size the game draws at, as a share of the output. VICTORY_RENDER_SIZE says it in pixels. | Some shares give odd widths, with dotted lines in window glass. VICTORY_RENDER_SIZE avoids that.
+CONSOLE | series-s;series-x | The console the game is told it runs on. Series X means its heavier settings. | Only Series S was tried on this Mac.
+SERIES_S | 1 | The game sees an Xbox Series S, with its lighter settings. | This build says it with VICTORY_CONSOLE.
+UPSCALER | 6;7 | Which upscaler the game picks: its own (6) or FidelityFX (7). |
+UPSCALER_PATCH | 1;0 | Lets the game reach the upscaler that the layer answers on the Series S profile. |
+METAL_UPSCALER | metalfx;probe | What enlarges the 3D picture to the output's size: Apple's MetalFX, or nothing but a note in the log (probe). |
+METAL_UPSCALER_SHARPEN | 0 to 1 | How strongly the enlarged picture is sharpened. 0 is none, 0.2 when it is not set. |
+METAL_UPSCALER_JITTER | x,y | What the small shift of each frame is multiplied by before the upscaler gets it. | Only 1,1 fits this build.
+METALFX_FAST_PACK | 1;0 | A shorter way to hand the picture to MetalFX and take it back. |
+METALFX_WIRES | 1;0 | Wires and thin masts are drawn as lines before MetalFX takes the picture, not as strings of beads. |
+METALFX_DITHER | 1;0 | The dots at the edges of shadows are evened out before MetalFX takes the picture. |
+METALFX_CLEAN_INPUT | 1;0 | Broken pixels (negative or endless brightness) are cleaned before MetalFX takes the picture, so that they do not spread. | It costs one more pass a frame.
+METAL_SHARPEN_LIMIT | 1;0 | Keeps the sharpening from drawing bright or dark rims at hard edges. |
+METAL_SHARPEN_TILE | 1;0 | The sharpening reads each pixel once for a whole tile. The same picture, faster. |
+METAL_PRESENT_SHARP | 1;0 | How the finished picture is fitted to the display: smooth and slightly sharpened (1, also when not set) or pixel by pixel (0). |
+METAL_PRESENT_ASPECT | fit | Keeps the picture in 16:9 with black bars. Without it the picture is stretched to the whole display. |
+METAL_FULLSCREEN | 1;0 | The game goes to full screen with its first picture. |
+METAL_RETINA | 1;0 | The game's window has all the pixels of the display, not half of them in each direction. |
+METAL_DISPLAY_SYNC | 1;0 | 0 shows pictures without waiting for the display. That can tear the picture. |
+METAL_FPS_OVERLAY | 1;0 | The small frame rate counter on the picture. 0 hides it. |
+WINDOW_SECONDARY | 1;x,y | Opens the game on the other display: the only second one (1) or the one that holds a point of the desktop. |
+WINDOW_MAX | WIDTHxHEIGHT | The largest window the game may open. The size of the 3D picture stays the same. |
+PRESENT_PLANE | number | Which of the game's two pictures is shown as the base, counted from 0. |
+PRESENT_COMPOSITE | 1;0 | Lays the game's HUD picture over the 3D picture. Without it the HUD is missing. |
+PRESENT_MAX | WIDTHxHEIGHT | The finished picture is fitted into this size. |
+FRAMEGEN | mvfg;metalfx;0 | Shows one generated frame between two real ones: with the layer's own generator (mvfg), Apple's (metalfx) or not at all (0). |
+FRAMEGEN_PACE | seen;even;0.1 to 1 | The rhythm the frames are shown in: seen and even keep it regular, a number like 0.80 shows real frames sooner but less evenly. |
+FRAMEGEN_PAIR | 1;0 | Real and generated frame are handed to the display as a pair, in the right order. |
+FRAMEGEN_QUEUE | 1;0 | Frames go to the display by a queue of their own, so that none is left out. | It cannot be compared by GPU time, only by real frames a second.
+FRAMEGEN_LIGHT | 1;0 | Keeps your car's own shadow whole in generated frames. | It needs _CAMERA and _PLANE. Faint outlines remain.
+FRAMEGEN_DETAIL | 1;0 | Generated frames keep the fine detail of the real ones. | It needs _ROAD.
+FRAMEGEN_SHADE | 1;0 | Road under trees keeps its spots of light and shade in generated frames, without torn patches behind your car. | It needs _ROAD.
+FRAMEGEN_CAMERA | 1;0 | Works out how the camera itself moved, so that what stands still stays sharp in generated frames. |
+FRAMEGEN_PLANE | 1;0 | Generated frames are made without the HUD, so that text does not smear. |
+FRAMEGEN_STABLE | 1;0 | Parts of the picture that do not move are taken over as they are. |
+FRAMEGEN_FILL | 1;0 | Fills the gaps that near, fast things leave with the background around them. |
+FRAMEGEN_RIM | 1;0 | Keeps the shadow at the lower edge of the picture from being carried along with the road. |
+FRAMEGEN_EDGES | 1;0 | Removes checkered patterns at the edges of near, fast things. |
+LOD_SCALE | 0.05 to 1.5 | How far away detailed models are drawn. The game's own is 1. Higher means farther, with more to draw. |
+SMALL_CULL | 0.25 to 16 | From which size on small things are left out. The game's own is 1. Lower keeps more of them. |
+VEHICLE_LOD_BIAS | -2 to 4 | How long vehicles keep their detailed model. The game's own is 0. Higher is longer. |
+SPEED_DETAIL_PATCH | 1;2 | Takes out the game's cut of texture detail above about 100 km/h. 2 is a smaller form of it. |
+TURN_LIMIT_PATCH | 1;0 | Takes out a limit in the game that makes the picture smear when the camera turns fast. |
+METAL_TEX_MIP_DROP | 0;1;2;3 | How many of the finest texture steps are left out. 0 is full detail; each step needs about a quarter of the memory. |
+METAL_TEX_MIP_COPY_REMADE | 1;0 | Textures made again with more detail are also right where the game copies them. |
+KEPT_MIPS_MB | megabytes | How much texture detail is kept for when you come back to a place. |
+MIPS_ON_CARD | 1;0 | Texture detail is loaded straight into the GPU's own textures. |
+MIP_PREVIEW | 1;0 | Shows a coarser texture until the fine one is there, not an empty one. |
+MIP_FINE_PREVIEW | 1;0 | While a texture loads, its finest step that is already there is shown. |
+MAPDATA_BUDGET | 2 to 200 | How much time of a frame the game may use to put new pieces of the map in place, as a multiple of its own limit. |
+MAPDATA_EVICT | 1;0 | Removes pieces of the map that are no longer needed, in place of the game. |
+LOD_MASK_ALL | 1;0 | Every draw follows the game's dither mask, so that models change over softly. |
+LOD_MASK_PS | list of programs | The draws of these programs follow the game's dither mask, so that models change over softly. | VICTORY_LOD_MASK_ALL covers it.
+SCREEN_PASS_WAIT | seconds, up to 25 | How long programs that draw the whole screen may keep a frame waiting while they are translated. 0 is not at all. |
+POSTFX_VIGNETTE | 0 | 0 leaves out the darker corners of the picture. | The next start translates some programs again.
+POSTFX_DARK_EDGES | 0 | 0 leaves out the dark band around the picture. | The next start translates some programs again.
+POSTFX_DOF | 0 | 0 leaves out the blur of what is near or far (depth of field). | The next start translates some programs again.
+POSTFX_HEAT_HAZE | 0 | 0 leaves out the shimmer of hot air. | The next start translates some programs again.
+POSTFX_AIM_VIGNETTE | 0 | 0 leaves out the darkening while aiming or moving fast. |
+AMBIENT | estimate;1;0 | The soft light from all around, in place of the ray tracing this GPU cannot do: worked out from the picture (estimate), constant (1) or none (0). |
+AMBIENT_FLOOR | 0 to 1 | The least soft light a dark place gets. Higher makes shadows and rooms brighter. |
+AMBIENT_SKY | gain,least,power;off | How strongly the soft light follows the sky: its gain, the least of it at night, and its curve. |
+AMBIENT_LEVEL | number | The strength of the soft light while it does not follow the sky (0.6). |
+AMBIENT_TINT | red,green,blue | The colour of the constant soft light (1,0.98,0.94). |
+AMBIENT_SHADE | strength,radius,near,tangent | How dark corners and creases get, and how far that reaches in metres. |
+AMBIENT_LEFT | multiple | How much of the light the game worked out itself counts beside the estimate. |
+AMBIENT_AIR | multiple | Limits how bright fog and air may get against the light around them. |
+AMBIENT_MIX | mean,turn,least,most | How the soft light of a spot is put together from the whole picture and its surroundings. |
+AMBIENT_REFLECT | 0 to 1 | The most a reflection may hold, as a share of the light around. 0 leaves reflections alone. |
+AMBIENT_REFLECT_FLOOR | 0 to 1 | The least light a reflection gets, so that metal does not turn black. |
+AMBIENT_SETTLE | milliseconds,jump | How fast the soft light follows a change. |
+AMBIENT_FAST_PACK | 1;0 | A shorter way to store the soft light. |
+METAL_AMBIENT_OPT | depth,g84 | Shorter ways to work out the soft light. The same picture. |
+EXPOSURE_REALTIME | 1;0 | The eye gets used to light and dark in real time. Without it, white after a cut lasts for many seconds. |
+ALPHA_LIGHT | 0;scale | The ray-traced light in fog, glass and hair. This GPU cannot make it; 0 clears it, so that no wrong light shows. |
+RAY_SKIP | activate,shadow | Leaves out two ray tracing steps that only show coloured noise on this GPU. |
+MOUSE | 1;0 | The mouse moves the camera, aims and shoots. 0 turns it off. |
+MOUSE_SENS | above 0 | How fast the mouse turns the camera. 1 is the normal speed. |
+AUTO_DRIVE | 1;0 | The mouse changes to driving by itself when you sit in a car. 0 turns that off. |
+STICK_DEADZONE | 0 to 0.9 | How far a stick has to move before it counts, as a share of its way. |
+PAD_RUMBLE | 1;0 | Controller vibration. 0 leaves it out. |
+ONE_PAD | 1;0 | Keyboard, mouse and controller count as one controller, so that you can change between them at any time. |
+HOST_PADS | 0 | 0 leaves controllers out. Only keyboard and mouse then count. |
+INPUT_LATCH | 1;0 | A short press between two frames is not lost. |
+INPUT_REFOCUS | 1;0 | Keys that are held while the game's window comes to the front do not count until you let go. |
+INPUT_WATCH | 1;0 | Writes to the log what the controller reports while something is pressed. |
+PAD_REARM | 1;0 | Wakes a controller whose readings have stopped. |
+PAD_STALE_REST | seconds, from 5 | Lets go of everything on a controller that has reported nothing new for this long. |
+DUALSENSE | 1;0 | Reads PlayStation controllers directly, by cable or Bluetooth. |
+DS_RUMBLE | 1;0 | Vibration on a PlayStation controller as on the PS5. | It needs VICTORY_DUALSENSE=1.
+DS_TRIGGERS | 1;0 | The adaptive triggers and the light bar of a PlayStation controller. | It needs VICTORY_DUALSENSE=1.
+DS_HAPTICS | 1;0 | The fine haptic feedback of a DualSense. | It needs VICTORY_DUALSENSE=1.
+DS_HAPTICS_GAIN_DB | -24 to 24 | The strength of the haptic feedback in decibels (8 when not set). |
+PROMPTS | playstation;auto;xbox | Which button pictures the game shows. auto follows the controller. |
+KEYS | menu:KEY:SECONDS | Presses a key in the start menus until the world is there. Empty: you press it yourself. |
+SILENT_AUDIO | 1;0 | The game plays without sound. |
+DSP_GAIN | number | The loudness of televisions, phone calls and echo (2). |
+DSP_CONVOLVE | 1;0 | Works out echo and the sound of televisions and phone calls. 0 leaves them silent. |
+TIME_STEP_MAX | over 0.067 up to 2 seconds | How much time may pass in the game in one frame. Higher keeps the game at real speed below 15 frames a second. | Physics and animation then take larger steps than the game was made for.
+NO_HANG_WATCHDOG | 1;0 | Turns off the game's own watchdog, which ends it when it seems to hang. |
+STEP_OVER | pool;addresses | Steps over a stop the game makes on purpose when one of its lists is full. |
+CRASH_TRAIL | 1;0 | Keeps about the last minute in memory and writes it to a file if the game crashes. | Measured cost: 0.02 ms a frame.
+CPU_LOAD | 1;0 | Writes a line a minute on how busy the processor is. |
+THREAD_PRIORITY | ds;title | Which threads go first: those that load files (ds) or the game's own background threads (title). |
+QOS | 1;app;0 | Starts the game with the system's highest priority. |
+METAL_HIGH_PRIORITY | 0;1;2 | The threads that hand work to the GPU go first (1), and those that prepare textures as well (2). |
+METAL_QOS | 1;0 | Threads that hand over or show pictures stay on the fast processor cores. |
+PIPELINE_WAIT_MS | milliseconds | How long a frame waits for a program that is not translated yet. Longer: fewer gaps in the picture, more jerks. |
+PIPELINE_WAITED_FAST | 1;0 | Programs that a frame waits for are translated first. |
+DISPATCH_WAIT | 1;0 | Calculations wait for their program and are never left out. That prevents damage that would stay in the picture. |
+DSTORAGE_INFLATE | libdeflate;miniz | Which library unpacks the game's files. libdeflate is the faster one. |
+DSTORAGE_INFLATE_CACHE | megabytes | Keeps unpacked pieces, for when the game asks for them again. |
+DSTORAGE_BATCH | 1;0 | Small file requests go first when they were waiting for large ones. |
+DSTORAGE_BCPACK_DIRECT | 1;0 | Unpacks textures without a detour through new memory. |
+DSTORAGE_ORDER | 1;0 | File requests are done in the order the game made them. |
+DSTORAGE_SKIP_ADLER | 1;0 | Leaves out the check of unpacked data. |
+DSTORAGE_OPTIONS | 1;0 | File queues are sent only when the game says so, as on the console. |
+METAL_NOBOUNDS | list of programs | The heavy programs in this list run without checking each memory access. It saves about 1.4 ms a frame. | A wrong list can read wrong memory. Watch gpu_errors in the log.
+METAL_CONSERVATIVE_GRID | COLUMNSxROWS;1 | The grid lamps and fog are sorted into: one cell for 32x32 pixels of the 3D picture. | It has to fit VICTORY_RENDER_SIZE, or lamps flicker.
+METAL_CONSERVATIVE | 1;0 | Draws some shapes over every pixel they touch, as the console does. |
+METAL_BUDGET_GB | gigabytes | Above this much GPU memory, unused memory is given back at once. For Macs with little memory. |
+GPU_BUDGET_MB | megabytes | How much memory textures may take. |
+RAM_LOW | 0 to 0.5 | From which share of free memory on textures are given up. It goes with VICTORY_RAM_FREE. |
+RAM_FREE | 0 to 0.5 | How much memory is freed when it gets tight. It goes with VICTORY_RAM_LOW. |
+SKIP_PIPELINES | list of programs | Leaves out everything these programs draw. |
+NO_DEPTH_WRITE | list of programs | The programs in this list do not write depth. It mends a fault in the picture. |
+UAV_SIZE_LEVEL0 | list of programs | Mends the size of a texture that these programs ask for. |
+SPILL_SHADERS | 1;0 | Keeps programs that are not needed yet on the disk. For Macs with little memory. |
+SHADER_HASH_PIN | 16 digits | Uses the translated programs of an earlier build when they are the same. |
+FAULT_TRACKING | 1;0 | How changed memory is found: by write protection (1) or by comparing (0). |
+METAL_VERIFY_UNTRACKED | WIDTHxHEIGHT@frames | Large pictures of this size are compared as a whole, so that text never stays old. |
+METAL_VERIFY_FIRST_SCENE | 1;0 | Checks once more for the first text and signs when a scene starts. |
+METAL_CPU_PICTURES | 1;0 | Small pictures the processor draws reach the GPU before they are used. |
+METAL_SMALL_LOOKS | number | Small pictures are compared in full, so that colours of the last owner do not show. |
+METAL_NARROW_OR | 1;0 | Mends marks for hair, leaves and glass that the M1's GPU writes to the wrong place. |
+METAL_PARTIAL_UNMAP | 1;0 | A texture keeps its content when the game gives back a part of its memory. |
+METAL_CLEAR_BARRIER | 1;0 | Clearing a picture is finished before something reads it. |
+METAL_CLEAR_PAST_BARRIER | 1;0 | Clearing a picture is joined with the next drawing into it. Fewer steps. |
+METAL_INT_CLEARS | 1;0 | Clears pictures that hold whole numbers with the right number. |
+METAL_BLEND_ONES | 1;0 | Blending starts with the values the console starts with. |
+METAL_BARRIER_AFTER_PIPES | list of programs | The GPU waits after these programs. It keeps the brightness steady. |
+METAL_NULL_GUARD | 1;0 | Reading from nowhere gives zeros, not an error of the GPU. |
+METAL_INIT_PROBE_RAYS | 1;0 | Clears a buffer that ray tracing would fill, so that no random light shows. |
+WATER_FIX | 1;0 | Mends seven water programs that read memory nobody wrote. |
+FOG_FIX | 1;0 | Removes old rectangles of sky in the fog while the camera turns. |
+HIZ_GUARD | 1;0 | Keeps things from being hidden too early while the camera moves. |
+HIZ_MARGIN | 0 to 100 percent | How much room that check leaves. |
+CONSERVATIVE_HIZ | 1;0 | A careful form of the test that hides what is behind something else. |
+METAL_MESH_PULL | 1;0 | Draws the game's geometry in a way that suits the M1, which has no mesh shaders. |
+METAL_MESH_PULL_AHEAD | 1;0 | Prepares that geometry ahead. |
+METAL_MESH_PULL_MORE | clip,linked | Two rarer kinds of geometry take the short way of VICTORY_METAL_MESH_PULL too. |
+METAL_PULL_SIMD | 1;0 | A faster way to read that geometry. |
+METAL_CULL_CUT | 1;0 | Counts of visible geometry are finished before they are used. |
+METAL_MERGE_PASSES | 1;0 | Drawing steps into the same picture are joined. |
+METAL_RR_FRAG_WAIT | 0;1;2;3 | How early a drawing step may start while the one before still runs. |
+METAL_CLAMP_NO_SPLIT | 1;0 | Fewer breaks between calculations. |
+METAL_SERIAL_COMPUTE | 1;0 | Calculations one after another (1) or side by side (0). |
+METAL_SERIAL_NO_BARRIER | 1;0 | Fewer waits, only while calculations run one after another. |
+METAL_CONCURRENT_PIPES | list of programs | The programs in this list may run side by side; all others run one after another. |
+METAL_CONCURRENT_RUN | number | From this many calculations in a row on they run side by side. |
+METAL_TILE16 | 1;0 | Small pictures are drawn in smaller tiles, so that all GPU cores take part. |
+METAL_RT_LAZY_USAGE | 1;0 | Pictures that are only drawn into stay compressed in memory. |
+METAL_MSC_FLAGS | number | Settings of Apple's shader converter. |
+METAL_MSC_APPLE10_FLAGS | 1;0 | The converter's settings for the newest Macs. VICTORY_METAL_MSC_FLAGS goes before it. |
+MSC_STAGE_FLAGS | 1;0 | The converter's settings fit each kind of program. |
+METAL_STREAM_FAST | 1;0 | Five faster ways to bring new textures to the GPU while the world loads. |
+METAL_TAKE_DIRTY_BATCH | 1;0 | Changed textures are looked at together. |
+METAL_DIRECT_READ | 1;0 | Reads textures where they are, without a copy. |
+METAL_VIEWED_FAST | 1;0 | Passes over textures that did not change. |
+METAL_DETILE_FAST | 1;0 | A faster way to unpack the console's texture order. |
+METAL_BG_REFRESH | 1;0 | Looks for changed textures beside the frame, not in it. |
+METAL_HOLD_RELEASE | 1;0 | Memory is given back only when the GPU is done with it. |
+METAL_ASYNC_RESIDENCY | 1;0 | New memory is made known to the GPU beside the frame. |
+METAL_RESIDENCY_BATCH | 1;0 | Memory is given back in groups. |
+METAL_WRITABLE_ALIAS | 1;0 | Lets the GPU write into the game's memory. |
+METAL_BC_CASTS | 1;0 | Compressed textures can be written block by block. |
+METAL_CPU_TIMES | 1;0 | Writes the processor's times to the log. |
+METAL_GPU_TIMES | 1;0 | Writes the GPU's times to the log. |
+METAL_QUEUE_STATS | 1;0 | Writes to the log how much is drawn and calculated. |
+METAL_SEND_REPORT | 1;0 | Writes to the log how the frame's work is handed over. |
+METAL_DELIVERY_LOG | 1;0 | Writes to the log how fast textures arrive. |
+DSTORAGE_STATS | 1;0 | Writes to the log how fast files are read. |
+F16_HOST | 1;0 | Small numbers are converted by the GPU itself. |
+HOST_DAZ | 1;0 | Relies on the GPU treating tiny numbers as zero, as the console does. Shorter programs. |
+FAST_MINMAX | 1;0 | Shorter programs for the smaller or larger of two numbers. |
+LEGACY_MUL | plain | Multiplies the plain way. Shorter programs. |
+FLOAT_EMU | plain;ftz;minmax;trig | Which of the console's special number rules are left out. |
+RCP_FAST | 1;0 | A faster way to divide. |
+SHADER_OPT | number | Which clean-up steps translated programs get. |
+QUAD_SWAP | 1;0 | A shorter way to compare neighbouring pixels. |
+HALVES_WALK | 1;0 | How programs made for 64 threads run on a GPU with 32: step by step in two halves. |
+HALVES_WHOLE_WAVE | 1;0 | Programs run in two halves of 32 threads wait for each other where a step needs all 64. It mends blocks in water and far reflections. |
+HALVES_WHOLE_WAVE_LDS | list of programs | The programs that share memory while they do it. |
+HALVES_LOCAL | 1;0 | Lets a half answer from its own threads where it cannot matter. |
+HALVES_SHARED_LDS | 1;0 | Programs run in two halves of 32 threads wait for each other where they share memory. |
+HALVES_EXCHANGE | 1;0 | The two halves hand values to each other. |
+HALVES_LDS_ROUNDS | 1;0 | The two halves wait for each other in loops. |
+HALVES_GROUP_SKIP | 1;0 | Skips parts of a program that no thread needs. |
+HALVES_FAST_FIRST | 1;0 | Tries the short translation of a program first. |
+HALVES_EXACT_FIRST | 1;0 | Tries the exact translation of a program before a rough one. |
+DESCRIPTOR_AS_DATA | 1;0 | Lets programs treat a reference as plain numbers, as some of the game's do. |
+VIEW_SHAPE_PADDING | number | Compares references without their unused parts. |
+VIEW_INLINE | all;1 | References are written in full where they are used. |
+SLOT_STEPS | batch;verify | Changed references are worked through in groups. |
+HEAP_LOCKS | 1;0 | More, smaller locks, so that threads wait less for each other. |
+HEAP_SYNC_FAST | 1;0 | A faster way to keep the game's references up to date. |
+HEAP_SYNC_THREADS | number | How many threads do that. |
+CENSUS_FAST | 1;0 | A faster count of what is in use. |
+CENSUS_BATCH | 1;0 | Does that count in groups. |
+MIRROR_PUT_OFF | 1;0 | Leaves small updates to the next step that needs them. |
+MIRROR_VIEW_NOLOCK | 1;0 | New memory is taken up without stopping other threads. |
+BUILDING_SHORT | 1;0 | Long work is done in pieces, so that others can go between. |
+RELEASE_TOGETHER | 1;0 | Memory the game gives back in one go is taken back in one go. |
+PAIR_LATE_NULL | 1;0 | Memory is forgotten only when the GPU is done with it. |
+LIST_UPLOAD_WARM | 1 to 768 | Prepares memory in the menus, so that the first minutes are smoother. |
+SHADOW_TYPED_EVICT | frames | Copies that have not been used for this many frames are given up. |
+SHADOW_TYPED_REFILL | 1;0 | Such a copy is filled again when it is needed. |
+TEXTURE_BACK | list of sizes | Pictures of these sizes are copied back to the game after the GPU made them. |
+PLACED_TWIN | 1;0 | Finds a picture again under its other description. |
+PLACED_AT_ONCE | keep;1 | Uses the memory of a picture as soon as it is there. |
+ALIAS_BUFFERS | 1;0 | The GPU works in the game's own memory, not in a copy. |
+BATCH_CLAMPS | 1;hoist;0 | Checks of the GPU's own draw lists are done together. |
+COPY_ORDER | split | Work is split where a copy has to be finished first. |
+VETTED_PAGES | 1;0 | Remembers which memory was already checked. |
+WATCH_RUNS | 1;0 | Asks for whole stretches of memory at once. |
+GUARD_LOOKUP | 1;0 | A shorter way through a search the game does very often. |
+NULL_PAGE | 1;0 | Reading from address zero gives zeros, as on the console. |
+PATCH_AMD | wait | Replaces the wait instructions of the console's processor. |
+PATCH_MASKED | all;address | Replaces instructions that stop Rosetta. |
+MWAITX_WAKE | 1;0 | Waiting threads sleep until the GPU is done and do not keep asking. |
+MWAITX_US | microseconds | How long such a sleep may last. |
+NATIVE_CLEAR_LOOPS | 1;0 | Clears memory with the processor's own fast way. |
+NATIVE_SSE4A | 1;0 | Replaces instructions that only AMD processors have. |
+ASYNC_SUBMIT | 1;0 | A part of the older way over D3DMetal. It does nothing on this build. |
+ASYNC_PREWARM | 1;0 | A part of the older way over D3DMetal. It does nothing on this build. |
+ASYNC_HEAP_SYNC | 1;0 | A part of the older way over D3DMetal. It does nothing on this build. |
+ASYNC_SIGNALS | 1;0 | A part of the older way over D3DMetal. It does nothing on this build. |
+ASYNC_SETTLE_ALL | 1;0 | A part of the older way over D3DMetal. It does nothing on this build. |
+GPU | metal | How the game's graphics reach the GPU: with the layer's own Metal part. |
+HELPER_DXC | path | A shader compiler the layer uses for its own small programs. |
+DATA_DIR | - | The folder with your saves. The launcher sets it. |
+GAME_DIR | - | Choose the folder containing your copy of the game in Launch options. |
+PLAYER_OPTIONS | - | Whether the package reads its own small file with the picture size. The launcher sets the size itself. |
+SET | - | Takes a prepared list of switches from the package. The launcher has profiles for that. |
+METAL_DLL | - | Where the Metal part of the layer is. The package sets it. |
+MSC_LIB | - | Where Apple's shader converter is. The package sets it. |
+CACHE_DIR | - | Where translated programs are kept. The package sets it. |
+METAL_CACHE | - | Where finished Metal programs are kept. The package sets it. |
+BCPACK_TABLES | - | Tables to unpack textures. The package sets it. |
+PILOT | - | Steers the game by itself in tests. It never belongs in a normal game. |
+KEYS_FROM_WORLD | 1;0 | Counts the times in VICTORY_KEYS from the moment the world is there. |
+LOW_GUARDS | 1;0 | Keeps the lowest addresses protected. |
+XMEM_CONSOLE_STATUS | 1;0 | The game is told the console's memory size, not the Mac's. |
+XMEM_TITLE_USED | megabytes | The game is told that it uses this much memory. |
+TEXTURE_WORKERS | number | How many threads prepare textures. |
+TEXTURE_ONCE_PER_FRAME | 1;0 | Looks at each texture at most once a frame. |
+RELOOK_MS | milliseconds | How long at most until missing memory is looked for again. |
+METAL_UPLOAD_BUDGET_MB | megabytes | How much texture memory is looked at in one frame at most. The rest waits. |
+METAL_KEEP_HEAPS | tex,rt,buf | How many empty blocks of memory are kept in reserve. |
+CONFIG | path | A file with the layer's settings. The launcher does not use one. |
+ALLOC | system | Uses the system's memory manager, not the layer's faster one. |
+""".strip().splitlines():
+    cells = [c.strip() for c in (line + " ").split(" | ")] + [""]
+    if len(cells) < 4:
+        cells[2:] = [cells[2].rstrip(" |"), ""]
+    WORDS["VICTORY_" + cells[0]] = (cells[2].rstrip(" |"), [] if cells[1] == "-" else cells[1].split(";"), cells[3].rstrip(" |"))
+
+# docs/PLAYBOOK.md, section 2. name: (value it was refuted with, or "" for the switch as a whole, the result)
+# The source no longer reads the others of that section.
+REFUTED = {
+    "VICTORY_HEAP_SYNC_PAR_MIN": ("", "Slower: the wait it should shorten doubled in two drives."),
+    "VICTORY_MERGE_DRAWS": ("", "No gain: without it the GPU was 2 to 3 ms faster."),
+    "VICTORY_HOT_OPEN": ("2", "2 made uploads and the slowest frames worse."),
+    "VICTORY_LOOP_CONSTANTS": ("", "No effect: 0.1 ms, within the noise."),
+    "VICTORY_METAL_CLEAR_PAST_PASS": ("", "No effect: nothing was gained by waiting."),
+    "VICTORY_XMEM_UNMAP_PLACEHOLDER": ("", "It was not the cause of the memory leak it was made for."),
+    "VICTORY_FLOAT_EMU": ("ftz,minmax", "ftz,minmax brought less than the threshold and one failure; plain is in use."),
+    "VICTORY_LOD_SCALE": ("1.3", "1.3 was not visible in the game and cost 0.3 ms."),
+    "VICTORY_VEHICLE_LOD_BIAS": ("0.5", "0.5 was not visible in the game."),
+    "VICTORY_FRAMEGEN": ("metalfx", "metalfx works, but costs 3.7 ms a picture instead of about 0.9 and looks worse than mvfg."),
+    "VICTORY_METAL_RR_FRAG_WAIT": ("", "Neutral in play. It stays in the profile together with CLAMP_NO_SPLIT."),
+    "VICTORY_METAL_CLAMP_NO_SPLIT": ("", "Neutral in play. It stays in the profile together with RR_FRAG_WAIT."),
+}
+
+
+def files():
+    for folder in ("crates", "apps", "tools/macos"):
+        for path in sorted((ROOT / folder).rglob("*")):
+            rel = path.relative_to(ROOT).as_posix()
+            if path.suffix in (".rs", ".sh", ".m", ".c", ".h", ".py") and path.is_file() and "/zverdvd/" not in rel and "/target/" not in rel:
+                yield rel, path.read_text(errors="replace")
+
+
+def installed():
+    """The environment the installed package gives the game: its own dry run, with a home that does not exist."""
+    home = tempfile.gettempdir() + "/victory-no-home"
+    run = subprocess.run(
+        ["/bin/sh", "-c", '. ./tools/macos/zver-r7.sh; env | grep "^VICTORY_" | cut -d= -f1 | sort; echo ==; export FORJA_TAG=r7 FORJAVI_DRY_RUN=1 '
+         'FORJAVI_NO_BUILD=1 ZV_REBUILD=0; exec ./tools/macos/forjavi-play.sh recomendado "Z:\\\\game.exe" series-s'],
+        cwd=PACKAGE, capture_output=True, text=True,
+        env={"HOME": home, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "VICTORY_PLAYER_OPTIONS": "0", "LANG": "en_US.UTF-8"})
+    profile, _, rest = run.stdout.partition("==\n")
+    values = {}
+    for line in rest.splitlines():
+        m = re.match(r"\s*(?:export )?(VICTORY_[A-Z0-9_]+)=(.*)$", line)
+        if m:
+            values[m[1]] = m[2].strip().strip("'\"")
+    if len(values) < 100:
+        sys.exit(f"the dry run gave only {len(values)} switches:\n{run.stdout[-1500:]}\n{run.stderr[-1500:]}")
+    return values, set(profile.split())
+
+
+def clean(text):
+    text = re.sub(r"\[(`[^`]*`)\](\([^)]*\))?", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"\s+", " ", text.replace("\\|", "|").replace("`", "")).strip()
+    return text
+
+
+def sentences(text):
+    # Not after "e.g.", a single letter or a number's point.
+    return [s.strip() for s in re.split(r"(?<=[a-z0-9)\"%][.;])\s+(?=[A-Z0-9\"(])", text) if s.strip()]
+
+
+LEAD = re.compile(r"^(Off by default|Unset by default|Not set by default)\b[^.]*[.]\s*")
+
+
+def shorten(text, most=300):
+    """The first sentences that say what it does: without the lead on its default."""
+    text = clean(text)
+    lead = LEAD.match(text)
+    if lead and len(text) > lead.end() + 20:
+        text = text[lead.end():]
+    out = ""
+    for s in sentences(text):
+        if out and len(out) + len(s) > most:
+            break
+        out = f"{out} {s}".strip()
+        if len(out) > 170:
+            break
+    if len(out) > most + 120:
+        out = out[:most].rsplit(" ", 1)[0] + " …"
+    out = out.rstrip(";,")
+    if out and out[-1] not in ".!?…":
+        out += "."
+    return out[:1].upper() + out[1:]
+
+
+def from_docs():
+    """Table rows of docs/macos.md: | `VICTORY_X=<n>`, `VICTORY_Y=1` | text |"""
+    found = {}
+    for line in (ROOT / "docs/macos.md").read_text().splitlines():
+        m = re.match(r"^\| (`VICTORY_.*?) \| (.*?)( \|)?$", line)
+        if not m:
+            continue
+        head = m[1].replace("\\|", "|")
+        for name in dict.fromkeys(NAME.findall(head)):
+            values = [v for v in re.findall(re.escape(name) + r"=([^`]*)`", head)]
+            also = re.findall(r"`=([^`]+)`", head)
+            old = found.get(name)
+            if old:  # A second row for the same name: another of its values.
+                old[1].extend(values + also)
+            else:
+                found[name] = [m[2], values + also]
+    return found
+
+
+def tidy(text):
+    """A comment without its addresses for programmers."""
+    text = re.sub(r"\[(derive|cfg|cfg_attr|test|path|ignore)\b[^\]]*\]\.?", "", text)
+    text = re.sub(r"\s*\((?:[^()]|\([^()]*\))*(?:::|VICTORY_|notes/|\.rs|\.hlsl)(?:[^()]|\([^()]*\))*\)", "", text)
+    text = re.sub(r"^(Hand port of|From) [^:.]{3,120}:\s*|\s*\(#\d+[^)]*\)|\s*From notmytempo[^.]*\.", "", text)
+    text = re.sub(r"^(mac(OS port)?|From [^:]{3,60}|Mac \([^)]*\))\s*:\s*", "", text, flags=re.I)
+    return re.sub(r"\s+([,.;:])", r"\1", re.sub(r"\s+", " ", text)).strip()
+
+
+COMMENT = re.compile(r"^\s*(///|//!|//|#)\s?(.*)$")
+
+
+def from_comments(name, places, texts):
+    """The comment that explains the name best: one that starts a sentence with it."""
+    best = None
+    for rel, number in places:
+        lines = texts[rel]
+        m = COMMENT.match(lines[number])
+        if not m:
+            continue
+        first = number
+        while first > 0 and COMMENT.match(lines[first - 1]) and COMMENT.match(lines[first - 1])[2].strip():
+            first -= 1
+        last = number
+        while last + 1 < len(lines) and COMMENT.match(lines[last + 1]) and COMMENT.match(lines[last + 1])[2].strip():
+            last += 1
+        block = clean(" ".join(COMMENT.match(l)[2] for l in lines[first:last + 1]))
+        at = block.find(name)
+        if at < 0:
+            continue
+        start = max(block.rfind(". ", 0, at) + 2, 0) if block.rfind(". ", 0, at) >= 0 else 0
+        rest = block[start:]
+        m = re.match(r"^(?:mac(?:OS port)?: ?)?\(?" + name + r"(?:=(?:<[^>]*>|\"[^\"]*\"|[^\s:,;)]*))?(?:,? or =?[^\s:,;)]+)?\)?\s*(?:\([^)]*\))?\s*[:,]?\s*", rest)
+        value = re.match(r".*?" + name + r"=(<[^>]*>|[^\s:,;)\]]+)", rest)
+        text, score = (rest[m.end():], 3) if m else (rest, 1)
+        if len(text) < 25:
+            continue
+        if "/tests/" in rel or "test" in rel.rsplit("/", 1)[-1]:
+            score -= 2
+        found = (score, -number, text, [value[1].rstrip(".")] if value else [])
+        if best is None or found[0] > best[0]:
+            best = found
+    return (best[2], best[3]) if best else None
+
+
+def stands_alone(text):
+    """Whether a comment can be read without what stands around it. If not, the switch shows its place instead."""
+    text = clean(text)
+    return bool(re.match(r"[A-Za-z0-9]", text)) and not re.match(
+        r"(So|Only|And|Also|With|Without|Neither|Whether|Which|Is|Its|It|Their|They|These|This|There|Since|Either|Else|Ones?|Has|Have|Had|See|Exact|Changes|Per|Read once|Decides|That|How Cmd|On unless|As|Counts?|Under|The rule|The value|A pass of ours)\b", text, re.I) and not re.match(r"['_,;)-]|s rule|\d", text) and "[test]" not in text
+
+
+# Read by the tests, the bench, the replay and the profiler alone, or of use only with them.
+LAB = re.compile(r"_CHILD$|^VICTORY_(PROFILE|RECORD|STACKS|XMA_|WIDE_|REF_|PAIRS|PC_DXC|P10|P20|INFLATE_|MESH_PROBE|METAL_SEQUENCE|METAL_SPLIT_FNV|METAL_LABELS|"
+                 r"METAL_PAD$|METAL_SPY|SAVE_|RELAUNCHED_FROM|METAL_ARCHIVE_FAIL|METAL_DIRTY_WHY|METAL_ERROR_DETAIL|METAL_GPU_BY_PASS|METAL_UPLOAD_REPEATS|METAL_CPU_WRITES|"
+                 r"METAL_BOX|MEMORY_KINDS|HOT_PAGES|PHYSICAL_RUNS|MIRROR_COVER|WHOLE_CHANGED|PEEK|PRESENT_TARGET|BCPACK_CASES|COPY_MODE|CONSOLE_DXC|DXIL|REQUIRE_MSC|FRAMEGEN_OFF|"
+                 r"SHADER_SOURCE_HASH|SHADER_CLEAN_TESTS|AUDIO_CAPTURE|PILOT|RENDER_SIZE_LOG|MERGE_MESH_ROWS|OPENED_FAULTS|FAST_KEYS)")
+
+TESTS = re.compile(
+    r"(_LOG|_REPORT|_STATS|_TRACE|_DUMP|_PROBE|_SHOT|_SHOTS|_COUNT|_WATCH|_CAPTURE|_TIMES|_CHECK|_CHECKS|_VERIFY|_DEBUG|_AB|_BENCH|_AUDIT|_DRY_RUN|_TIMELINE|_MEMLOG|_SAVE|_FIND|_EVERY|_SPLIT|_ONLY|_CENSUS|_REPLAY|_BREAKPOINTS|_DELAY_US|_WARP|_GBV|_DRED)$"
+    r"|^VICTORY_(CAPTURE|TRACE|DUMP|DEBUG|D3D12|AB|REPLAY|LOG|STREAM_WATCH|TEST|PROBE|DIFF|GUEST|HELPER|DIAGNOSTICS|WINE)")
+TEST_WORDS = re.compile(r"log only|diagnos|for the lab|only for (a )?test|for tests|a probe|debugging|to measure|for measuring|measurement", re.I)
+
+
+def main():
+    texts, places, quoted = {}, {}, {}
+    for rel, text in files():
+        lines = texts[rel] = text.splitlines()
+        for number, line in enumerate(lines):
+            for name in NAME.findall(line):
+                places.setdefault(name, []).append((rel, number))
+                # Read: a string of exactly the name in code, or a shell expansion.
+                if not COMMENT.match(line) or rel.endswith(".sh") and not line.lstrip().startswith("#"):
+                    if re.search(r'"' + name + r'"', line) or rel.endswith((".sh", ".py")) and re.search(r"\$\{?" + name + r"\b", line):
+                        quoted.setdefault(name, []).append((rel, number))
+    values, profile = installed()
+    docs = from_docs()
+    catalogue = {f["name"]: f for f in json.loads((ROOT / "tools/macos/zverdvd/flags.json").read_text())["flags"]}
+    strange = [n for n in list(REFUTED) + list(WORDS) if n not in quoted]
+    if strange:
+        sys.exit(f"the source does not read {strange}")
+    playbook = (ROOT / "docs/PLAYBOOK.md").read_text().split("\n## 2.")[1].split("\n## 3.")[0]
+
+    out, unread = [], []
+    for name in sorted(places):
+        reads = [p for p in quoted.get(name, []) if "/tests/" not in p[0]]
+        if not reads:
+            unread.append(name)
+            continue
+        what, accepted, source = "", [], ""
+        if name in docs:
+            what, accepted, source = shorten(docs[name][0]), docs[name][1], "docs"
+        else:
+            comment = from_comments(name, places[name], texts)
+            text = tidy(comment[0]) if comment else ""
+            if len(text) > 24 and stands_alone(text):
+                what, accepted, source = shorten(text), comment[1], "comment"
+            elif name in catalogue:
+                what, source = shorten(catalogue[name]["en-GB"]["what"]), "catalogue"
+        choices = [v["value"] for v in catalogue.get(name, {}).get("values", []) if v["value"]]
+        if name in catalogue and catalogue[name]["type"] == "bool":
+            choices = ["1", "0"]
+        accepted = list(dict.fromkeys(clean(a) for a in accepted if a))
+        raw = docs[name][0] if name in docs else what
+        note = ""
+        if name in WORDS:
+            words = WORDS[name]
+            what, source = words[0], "words"
+            if words[1] is not None:
+                accepted = words[1]
+            note = words[2]
+        if not choices and accepted in (["1"], ["0"], ["1", "0"], ["0", "1"]):
+            choices = ["1", "0"]
+        elif not choices and accepted and all(re.fullmatch(r"[a-z0-9.]+", a) for a in accepted) and len(accepted) > 1:
+            choices = accepted
+        value = values.get(name)
+        if value is not None:
+            state = "used"
+        elif TESTS.search(name) or LAB.search(name) or name not in WORDS and TEST_WORDS.search(raw):
+            state = "tests"
+        else:
+            state = "open"
+        if name in REFUTED:
+            tried, result = REFUTED[name]
+            short = {"VICTORY_FRAMEGEN": "frame interpolation"}.get(name) or name.removeprefix("VICTORY_").removeprefix("METAL_")
+            if short not in playbook and name not in playbook:
+                sys.exit(f"{name} is not in the playbook's section 2 any more")
+            note = f"{note} {result}".strip()
+            if not tried and state != "used":
+                state = "refuted"
+        entry = {"name": name, "what": what, "state": state}
+        if source == "comment":  # The programmer's own words: the page says so.
+            entry["quoted"] = True
+        if accepted:
+            entry["values"] = [a.replace("<", "").replace(">", "") if a.startswith("<") else a for a in accepted]
+        if choices:
+            entry["choices"] = choices
+        if value is not None:
+            entry["installed"] = "" if name in KEPT else value.replace(str(PACKAGE), "…")
+        if note:
+            entry["note"] = note
+        if name in KEPT:
+            entry["kept"] = True
+        entry["where"] = f"{reads[0][0]}:{reads[0][1] + 1}"
+        entry["_source"] = source
+        out.append(entry)
+    missing = [n for n in values if n not in {e["name"] for e in out}]
+    report = {s: sum(e["state"] == s for e in out) for s in ("used", "open", "tests", "refuted")}
+    print(f"{len(out)} switches: {report}; without a text {sum(not e['what'] for e in out)}; not read {len(unread)}; in the environment but not read: {missing}")
+    if os.environ.get("REVIEW"):
+        for e in out:
+            print(f"[{e['state']}|{e['_source']}] {e['name']} ({', '.join(e.get('values', []))}) = {e.get('installed')}\n      {e['what'] or e['where']}")
+        print("not read:", " ".join(unread))
+    for e in out:
+        del e["_source"]
+    OUT.write_text("[\n" + ",\n".join(json.dumps(e, ensure_ascii=False) for e in out) + "\n]\n")
+
+
+main()

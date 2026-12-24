@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Sessions and builds, on logs and folders invented here.
+
+import CryptoKit
+import Foundation
+
+/// A log as the layer writes it, from invented numbers.
+private struct InventedLog {
+    var text: String
+    let start: Date
+    let coloured: Bool
+
+    init(_ started: String = "2026-12-22 19:50:13 -0800", coloured: Bool = true, manifest: String = String(repeating: "ab", count: 32)) {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
+        start = format.date(from: started)!
+        self.coloured = coloured
+        text = "forjavi-play: started \(started) profile=recomendado tag=r7 log=/somewhere/x.log\nforjavi-play: VIctory-SebMac R7 dev verified SHA-256 \(manifest)\n"
+    }
+
+    private func stamp(_ second: Double) -> String {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(secondsFromGMT: 0)
+        format.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSS'000Z'"
+        return format.string(from: start.addingTimeInterval(second))
+    }
+
+    mutating func summary(_ second: Double, fps: Double, gpu: Double, errors: Int = 0, shown: Double? = nil) {
+        if let shown { text += String(format: "victory_metal: delivery 5.045 s: real 72 generated 72 unshown 0 gaps90 0 visible_fps %.2f\n", shown) }
+        let fields = [("frame", "99"), ("fps", String(format: "%.2f", fps)), ("frame_ms", String(format: "%.1f", 1000 / fps)), ("gpu_ms", String(format: "%.1f", gpu)), ("gpu_errors", "\(errors)"), ("worst_ms", "79")]
+        if coloured {
+            text += "\u{1B}[2m\(stamp(second))\u{1B}[0m \u{1B}[32m INFO\u{1B}[0m \u{1B}[2mvictory_gpu::metal\u{1B}[0m\u{1B}[2m:\u{1B}[0m metal frame summary "
+            text += fields.map { "\u{1B}[3m\($0.0)\u{1B}[0m\u{1B}[2m=\u{1B}[0m\($0.1)" }.joined(separator: " ") + "\n"
+        } else {
+            text += "\(stamp(second))  INFO victory_gpu::metal: metal frame summary " + fields.map { "\($0.0)=\($0.1)" }.joined(separator: " ") + "\n"
+        }
+    }
+
+    mutating func line(_ second: Double, _ words: String) { text += "\(stamp(second))  INFO victory_hle: \(words)\n" }
+
+    func parsed(_ name: String = "20261222_195013_recomendado_r7.log", changed: Date? = nil) -> Session? {
+        Array(text.utf8).withUnsafeBytes { Sessions.parse($0, log: URL(fileURLWithPath: "/nowhere/\(name)"), changed: changed) }
+    }
+}
+
+@MainActor func sessionChecks(_ t: Checks) async throws {
+    // The same numbers with and without colour codes: menus, then the world with one slow stretch and one short stop.
+    var seen: [Session] = []
+    for coloured in [true, false] {
+        var log = InventedLog(coloured: coloured)
+        log.summary(20, fps: 33.8, gpu: 1.8, shown: 33.9)
+        log.summary(25, fps: 30, gpu: 1.2, shown: 30)
+        // 20 values of 15 FPS, 6 of 12 (100 s to 125 s), 10 of 15; one single value of 5 far from the slow stretch.
+        for i in 0..<36 {
+            let fps = i == 32 ? 13.5 : (14..<20).contains(i) ? 12.0 : 15.0
+            log.summary(30 + Double(i) * 5, fps: fps, gpu: 62, errors: i == 30 ? 2 : 0, shown: fps * 2)
+        }
+        log.line(212, "the last line with a time")
+        log.text += "victory_metal: a line without a time\n"
+        guard let session = log.parsed() else { t.expect(false, "an invented log is read"); continue }
+        let how = coloured ? "with colours" : "without colours"
+        t.equal(session.points.count, 36, "only the world counts, \(how)")
+        t.equal(session.typical, 15, "typical, \(how)")
+        t.equal(session.slowest, 12, "slowest half minute, \(how)")
+        t.equal(session.slowStretch, 100...125, "where it is, \(how)")
+        t.equal(session.shown, 30, "shown with generated frames, \(how)")
+        t.equal(session.gpuErrors, 2, "graphics errors, \(how)")
+        t.equal(session.duration, 212, "length, \(how)")
+        t.equal(session.manifest, "abababababab", "the build's number, \(how)")
+        t.expect(!session.crashed, "no crash, \(how)")
+        t.equal(session.start, log.start, "start, \(how)")
+        seen.append(session)
+    }
+    if seen.count == 2 { t.equal(seen[0].points, seen[1].points, "colours change nothing") }
+
+    // One stop of five seconds is not the slowest half minute by itself.
+    var stop = InventedLog()
+    for i in 0..<20 { stop.summary(30 + Double(i) * 5, fps: i == 10 ? 3 : 15, gpu: 60) }
+    t.equal(stop.parsed()?.slowest, 13, "a short stop counts for its own time only")
+    t.equal(stop.parsed()?.shown, nil, "no generated frames: nothing is claimed")
+
+    // A loading screen between two parts: neither the line nor the slowest half minute goes across it.
+    var parts = InventedLog()
+    for i in 0..<4 { parts.summary(30 + Double(i) * 5, fps: 10, gpu: 60) }
+    for i in 0..<8 { parts.summary(80 + Double(i) * 5, fps: 16, gpu: 60) }
+    t.equal(parts.parsed()?.slowest, 16, "no half minute across a gap")
+    t.equal(Sessions.stretches(parts.parsed()?.points ?? []).map(\.count), [4, 8], "two parts of the line")
+
+    // How sessions end.
+    var handled = InventedLog()
+    handled.summary(30, fps: 15, gpu: 60)
+    handled.text += "VIctory: first-chance exception 0xc0000005 at image.dll+0x10 (read 0x4: nothing mapped there)\n"
+    t.equal(handled.parsed()?.crashed, false, "a first-chance exception is not a crash")
+    handled.text += "VIctory: unhandled exception 0xc0000005 at image.dll+0x10 (read 0x4: nothing mapped there)\n"
+    t.equal(handled.parsed()?.crashed, true, "an unhandled one is")
+
+    // Only menus, a log that is cut off inside a number, an empty and a strange one.
+    var menus = InventedLog()
+    for i in 0..<5 { menus.summary(20 + Double(i) * 5, fps: 34, gpu: 1.5) }
+    t.equal(menus.parsed()?.typical, nil, "menus only")
+    t.equal(menus.parsed()?.points.count, 0, "menus have no line")
+    t.equal(menus.parsed()?.duration, 40, "menus have a length")
+    var cut = InventedLog(coloured: false)
+    cut.summary(30, fps: 15, gpu: 60)
+    cut.summary(35, fps: 14, gpu: 60)
+    if let field = cut.text.range(of: "gpu_ms=", options: .backwards) { cut.text = String(cut.text[..<cut.text.index(after: field.upperBound)]) }
+    t.equal(cut.parsed()?.points.count, 1, "a cut-off line is left out")
+    t.equal(cut.parsed()?.duration, 35, "and still tells the time")
+    t.expect([UInt8]().withUnsafeBytes { Sessions.parse($0, log: URL(fileURLWithPath: "/nowhere/20261222_195013_x_r7.log"), changed: nil) } == nil, "an empty log")
+    let strange = Array("nothing of ours\n".utf8).withUnsafeBytes { Sessions.parse($0, log: URL(fileURLWithPath: "/nowhere/20261222_195013_x_r7.log"), changed: nil) }
+    t.expect(strange != nil && strange?.points.isEmpty == true, "a strange log has a date from its name and no speed")
+
+    t.equal(Sessions.median([3, 1, 2]), 2, "median of three")
+    t.equal(Sessions.median([4, 1, 2, 3]), 2.5, "median of four")
+    t.equal(Sessions.median([]), nil, "median of nothing")
+
+    // Texts and what the chart draws.
+    if let session = seen.first {
+        t.equal(SessionTable.rows(session.points).map(\.0), ["0 to 1", "1 to 2", "2 to 3", "3 to 4"], "the table's rows")
+        t.equal(SessionChart.thinned(session.points, most: 9).flatMap { $0 }.count, 9, "a long session is averaged down")
+        var named = session
+        named.options = ["Output: 2560 x 1440", "\(Paths.home.path)/somewhere"]
+        let report = SessionText.report(named)
+        t.expect(report.contains("typical 15") && report.contains("slowest half minute 12"), "the report has the figures: \(report)")
+        t.expect(!report.contains(Paths.home.path) && !report.contains(NSUserName()), "the report has no path with the user's name")
+    }
+    t.equal([30, 90, 3600, 9000].map { SessionText.length($0) }, ["30 s", "2 min", "1 h 0 min", "2 h 30 min"], "lengths in words")
+    t.equal(SessionChart.minutes(2.9), [0, 1, 2], "a short axis in whole minutes")
+    t.equal(SessionChart.minutes(147), [0, 30, 60, 90, 120], "a long axis")
+    t.equal([0, 5, 60, 90].map { SessionText.minute($0) }, ["0", "5 min", "1 h", "90 min"], "names on the axis")
+    t.equal(SessionChart.hasHoles(seen.first?.points ?? []), false, "a session without a hole")
+    t.equal([75, 3675].map { SessionText.clock($0) }, ["01:15", "1:01:15"], "clock times")
+
+    let series = [10.0, 15.0, 45.0, 50.0].map { Session.Point(second: $0, fps: 20, gpu: 40) }
+    t.expect(SessionChart.hasHoles(series), "the gap explanation agrees with the chart")
+    t.equal(SessionChart.sample(at: 12.9, in: series), series[1], "nearby reading")
+    t.equal(SessionChart.sample(at: 30, in: series), nil, "no phantom FPS during loading")
+    t.equal(SessionChart.sample(at: 0, in: series), nil, "no reading before play")
+    t.equal(SessionChart.sample(at: 50, in: series), series.last, "last reading")
+    t.equal(SessionChart.sample(at: 60, in: series), nil, "no reading after play")
+    t.equal(SessionChart.sample(at: 1, in: []), nil, "empty chart")
+    try await buildChecks(t)
+}
+
+@MainActor private func buildChecks(_ t: Checks) async throws {
+    let files = FileManager.default
+    func make(_ name: String, _ provenance: String, day: Int) throws -> URL {
+        let folder = Paths.skydive / name
+        try files.createDirectory(at: folder / "tools/macos", withIntermediateDirectories: true)
+        try files.createDirectory(at: folder / "runs", withIntermediateDirectories: true)
+        try Data(provenance.utf8).write(to: folder / "PROVENANCE.txt")
+        try Data("profile of \(name)\n".utf8).write(to: folder / "tools/macos/zver-r7.sh")
+        let list = try ["PROVENANCE.txt", "tools/macos/zver-r7.sh"].map { path -> String in
+            SHA256.hash(data: try Data(contentsOf: folder / path)).map { String(format: "%02x", $0) }.joined() + "  \(path)\n"
+        }.joined()
+        try Data(list.utf8).write(to: folder / "RELEASE.sha256")
+        try files.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_797_000_000 + Double(day) * 86400)], ofItemAtPath: (folder / "RELEASE.sha256").path)
+        return folder
+    }
+    t.equal(Builds.find().count, 0, "no builds in an empty home")
+    let installed = try make("VIctory-SebMac-1.0.0-R7", "Local candidate\nBase commit 0123456789abcdef0123456789abcdef01234567; more\n", day: 1)
+    let older = try make("VIctory-SebMac-1.0.0-R7-before-a", "Checkout at staging fedcba9876543210fedcba9876543210fedcba98 clean\n", day: 2)
+    _ = try make("VIctory-SebMac-1.0.0-R7-before-b", "no commit in here\n", day: 3)
+    try files.createDirectory(at: Paths.skydive / "VIctory-SebMac-1.0.0-R7-Review", withIntermediateDirectories: true)
+    try files.createSymbolicLink(at: Paths.skydive / "VIctory-SebMac-1.0.0-R7-link", withDestinationURL: older)
+    defer { try? files.removeItem(at: Paths.skydive) }
+
+    let builds = Builds.find()
+    t.equal(builds.map(\.name), ["VIctory-SebMac-1.0.0-R7", "VIctory-SebMac-1.0.0-R7-before-b", "VIctory-SebMac-1.0.0-R7-before-a"], "the installed one first, then the newest; no folder without a list and no link")
+    t.equal(builds.map(\.installed), [true, false, false], "one is installed")
+    t.equal(builds.map(\.commit), ["0123456789ab", "", "fedcba987654"], "source commits")
+    t.expect(builds.allSatisfy { $0.manifest.count == 12 && !$0.title.isEmpty && !$0.about.isEmpty }, "every build has a number, a name and a text")
+    guard builds.count == 3 else { return }
+    let testBuild = try make(Builds.installedName + "-Polish-20261223-010101", "Local test build", day: 3)
+    t.equal(Builds.read(testBuild)?.title, "Polish-20261223-010101", "a named candidate can be identified in the list")
+    t.expect(builds[1].title != builds[2].title, "older builds have distinct IDs")
+    try files.removeItem(at: testBuild)
+
+    t.equal(await Builds.check(builds[0]), .whole(files: 2), "an untouched build is whole")
+    t.equal(await Builds.verify(builds[0]), true, "and verified")
+    try Data("changed\n".utf8).write(to: installed / "tools/macos/zver-r7.sh")
+    t.equal(await Builds.check(builds[0]), .damaged(["tools/macos/zver-r7.sh"]), "a changed file is found")
+    try files.removeItem(at: older / "PROVENANCE.txt")
+    t.equal(await Builds.check(builds[2]), .damaged(["PROVENANCE.txt"]), "a missing file is found")
+    t.equal(await Builds.verify(builds[2]), false, "and the build is refused")
+    try Data("not a list\n".utf8).write(to: older / "RELEASE.sha256")
+    t.equal(await Builds.check(builds[2]), .unreadable, "a list that cannot be read")
+
+    // Sessions from the disk: newest first, a copied log once, the build's name by its number, the profile by the time of the start.
+    var log = InventedLog(manifest: String(repeating: "0", count: 64))
+    for i in 0..<8 { log.summary(30 + Double(i) * 5, fps: 15, gpu: 60) }
+    var second = InventedLog("2026-12-23 10:00:00 -0800")
+    second.summary(30, fps: 15, gpu: 60)
+    try Data(log.text.utf8).write(to: installed / "runs/20261222_195013_recomendado_r7.log")
+    try Data(log.text.utf8).write(to: older / "runs/20261222_195013_recomendado_r7.log")
+    try Data(second.text.utf8).write(to: older / "runs/20261223_100000_recomendado_r7.log")
+    try Data("x".utf8).write(to: installed / "runs/20261222_195013_recomendado_r7.cpu.txt")
+    try StartRecord(date: log.start.addingTimeInterval(-8), profile: "More frames", build: "x", options: ["Picture: 1024 x 576"]).add()
+    // Twice: the second time from what was kept.
+    for time in ["read", "kept"] {
+        let sessions = await Sessions.recent(40)
+        t.equal(sessions.map { $0.log.lastPathComponent }, ["20261223_100000_recomendado_r7.log", "20261222_195013_recomendado_r7.log"], "newest first, each once, \(time)")
+        t.equal(sessions.map(\.profile), ["", "More frames"], "the profile of a start, \(time)")
+        t.equal(sessions.last?.options, ["Picture: 1024 x 576"], "its settings, \(time)")
+        t.equal(sessions.last?.build, "Build 000000000000", "a build that is gone, \(time)")
+        t.equal(sessions.last?.typical, 15, "its speed, \(time)")
+    }
+    // A log that grew is read again.
+    log.summary(75, fps: 30, gpu: 60)
+    try Data(log.text.utf8).write(to: installed / "runs/20261222_195013_recomendado_r7.log")
+    t.equal(await Sessions.recent(40).last?.points.count, 9, "a log that grew is read again")
+    t.equal(await Sessions.recent(1).count, 1, "no more than asked for")
+
+    // "Last time" is the last session that is over: the one that runs has its log from the first second on.
+    let app = AppModel.shared
+    let (keptSessions, keptState, keptLog) = (app.sessions, app.runner.state, app.runner.log)
+    app.sessions = await Sessions.recent(40)
+    let newest = app.sessions[0], older2 = app.sessions[1]
+    app.runner.state = .idle
+    t.equal(app.lastSession?.id, newest.id, "no game: the newest session")
+    app.runner.log = newest.log
+    for state in [Runner.State.running(since: .now), .stopping] {
+        app.runner.state = state
+        t.expect(app.isRunning(newest) && !app.isRunning(older2), "the running one is known, \(state)")
+        t.equal(app.lastSession?.id, older2.id, "the running one is not the last time, \(state)")
+    }
+    // A failed start keeps the log: that session is over.
+    app.runner.state = .failed("The game crashed.")
+    t.equal(app.lastSession?.id, newest.id, "a game that crashed is over")
+    // Another launcher's game: known by a log that still grows.
+    app.runner.state = .elsewhere
+    app.runner.log = nil
+    t.equal(app.lastSession?.id, older2.id, "somebody else's game runs too")
+    try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -600)], ofItemAtPath: newest.log.path)
+    t.equal(app.lastSession?.id, newest.id, "a log that stopped growing is over")
+    app.sessions = [newest]
+    app.runner.state = .running(since: .now)
+    app.runner.log = newest.log
+    t.equal(app.lastSession?.id, nil, "the first game ever: no last time yet")
+    (app.sessions, app.runner.state, app.runner.log) = (keptSessions, keptState, keptLog)
+}

@@ -21,6 +21,8 @@ const ORDER: Mac = Mac {
     hiz_guard: false,
     hiz_margin: 0,
     lod_mask: false,
+    water_fix: false,
+    narrow_or: false,
     merged_draws: false,
     mesh_pull: false,
     mesh_pull_clip: false,

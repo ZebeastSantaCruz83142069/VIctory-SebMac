@@ -386,7 +386,7 @@ impl Picture {
         s.args(RenderStage::Fragment, heaps, &[0; 4]);
         if pulled {
             let (pipeline, threads, arguments, _, record, ring, stride) = &self.pull;
-            s.pull_args(heaps, arguments, *record, *ring, *pipeline, *stride, *threads, 0, (0, 1));
+            s.pull_args(heaps, arguments, *record, *ring, *pipeline, *stride, *threads, 0, (0, 1), false);
             s.draw_mesh([1, 1, 1], *threads);
             **self.ring.borrow_mut() += crate::metal::pull_merge_tests::need(1);
         } else {

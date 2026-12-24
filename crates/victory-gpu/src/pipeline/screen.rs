@@ -78,6 +78,12 @@ impl Waits {
         if self.late {
             return None;
         }
+        self.window_left(presents, now, budget)
+    }
+
+    /// What is left of the running wait after `presents` presents, which all
+    /// long waits share; the first one starts it.
+    fn window_left(&mut self, presents: u64, now: Instant, budget: Duration) -> Option<Duration> {
         let end = match self.window {
             Some((p, end)) if p == presents => end,
             _ => {
@@ -119,6 +125,13 @@ fn waits() -> std::sync::MutexGuard<'static, Waits> {
 /// `None` when it waits as the other pipelines do.
 pub(super) fn left(presents: u64) -> Option<Duration> {
     waits().left(presents, Instant::now(), budget()?)
+}
+
+/// The same for a dispatch (`super::make`, `VICTORY_DISPATCH_WAIT`): it waits
+/// within the screen passes' time, so that the two together stay under the
+/// watchdog, and also while screen passes are late.
+pub(super) fn left_for_dispatches(presents: u64) -> Option<Duration> {
+    waits().window_left(presents, Instant::now(), budget()?)
 }
 
 /// A screen pass was queued.
@@ -211,6 +224,21 @@ mod tests {
         assert_eq!(w.left(3, t, budget), None);
         assert!(w.made());
         assert_eq!(w.left(4, t, budget), Some(budget));
+    }
+
+    /// Dispatches wait to the same end as the screen passes, and still wait
+    /// when those are late.
+    #[test]
+    fn dispatches_share_the_screen_passes_window() {
+        let (mut w, t, budget) = (new(), Instant::now(), Duration::from_secs(15));
+        let s = Duration::from_secs;
+        assert_eq!(w.left(3, t, budget), Some(s(15)));
+        assert_eq!(w.window_left(3, t + s(10), budget), Some(s(5)));
+        w.open = 1;
+        assert!(w.ran_out());
+        assert_eq!(w.left(4, t + s(20), budget), None);
+        assert_eq!(w.window_left(4, t + s(20), budget), Some(s(15)));
+        assert_eq!(w.window_left(4, t + s(35), budget), None);
     }
 
     /// A pipeline made just as its wait ends leaves nothing late.

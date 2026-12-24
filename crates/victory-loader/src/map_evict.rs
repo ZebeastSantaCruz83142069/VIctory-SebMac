@@ -1,7 +1,7 @@
 //! macOS port: map pieces nobody asks for any more are put out when the
 //! pool of buildings fills up.
 //!
-//! Grand Theft Auto VI 1.0.2.1 (b99f876b...) loads most pieces of map near
+//! The title's 1.0.2.1 build (b99f876b...) loads most pieces of map near
 //! the player by command: a command forces a piece on (its word in the box
 //! streamer's table gets 0x180, +0x23d54e0) and a later one lets go of it
 //! (0x80 is cleared, 0x100 stays, +0x3030f0). A piece let go of stays loaded.

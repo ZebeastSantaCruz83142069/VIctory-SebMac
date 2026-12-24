@@ -83,4 +83,4 @@ grep "metal frame summary" runs/recomendado.log | tail -5
 | Textures full of coloured noise | Don't use `VICTORY_METAL_UPLOAD_BUDGET_MB` or `VICTORY_NMT_PAGES` |
 | Black screen at the start | Normal on the first launch (shaders). Give it a few minutes |
 
-Measured results are in [BENCHMARKS-M2PRO.md](BENCHMARKS-M2PRO.md).
+Measured results are in [BENCHMARKS-M2PRO.md](BENCHMARKS-M2PRO.md) and [BENCHMARKS-M1MAX.md](BENCHMARKS-M1MAX.md).

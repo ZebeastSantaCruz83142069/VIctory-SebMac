@@ -6,7 +6,7 @@
 //! Rosetta and Wine an exception costs the thread tens of microseconds, and
 //! more with several threads taking them at once: Rosetta has one thread
 //! for all of them, on which every guard fault of the process waits too.
-//! In Grand Theft Auto VI's world that was some 970 a frame: 436 `monitorx`
+//! In the title's world that was some 970 a frame: 436 `monitorx`
 //! and 436 `mwaitx` of its fence waits, 55 `clzero` loops and 39 `insertq`.
 //!
 //! [`patch`] looks through the executable sections of the mapped image for

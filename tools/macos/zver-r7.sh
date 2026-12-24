@@ -57,8 +57,10 @@ export VICTORY_DSTORAGE_INFLATE_CACHE=512
 export VICTORY_DSTORAGE_BATCH=1
 # Keep file delivery responsive while the render threads are rebuilding draw lists.
 export VICTORY_THREAD_PRIORITY=ds
+export VICTORY_METAL_BG_NO_WAIT=1  # a frame no longer waits for a look at textures that still runs beside it
+export VICTORY_HEAP_SYNC_PRIORITY=2  # the threads a frame waits for before it is submitted are not kept off the cores while streaming
 export VICTORY_METAL_NULL_GUARD=1
-export VICTORY_METAL_NOBOUNDS=922e1d0ee1e19a85,be6ce5d849d51127,ab5455fc6abb804f,191ecaed66eea3b1
+export VICTORY_METAL_NOBOUNDS=922e1d0ee1e19a85,be6ce5d849d51127,ab5455fc6abb804f,191ecaed66eea3b1,660814153af43185,8bbcbda6008eaa37,f8f50ab85e7b10bb,c4183d3cbee28e8e
 export VICTORY_RCP_FAST=1
 export VICTORY_METAL_BLEND_ONES=1
 export VICTORY_VIEW_SHAPE_PADDING=2
@@ -105,3 +107,53 @@ export VICTORY_LOD_SCALE=1.12
 # Retain smaller objects and vehicle detail longer as the camera moves.
 export VICTORY_SMALL_CULL=0.50
 export VICTORY_VEHICLE_LOD_BIAS=0.35
+
+# Tested together on copied saves (December 2026).
+export VICTORY_RELEASE_TOGETHER=1
+export VICTORY_MIRROR_VIEW_NOLOCK=1
+export VICTORY_PAIR_LATE_NULL=1
+export VICTORY_METAL_PARTIAL_UNMAP=1
+export VICTORY_FOG_FIX=1
+export VICTORY_METAL_BARRIER_AFTER_PIPES=d511f57ab09c0a90
+export VICTORY_METAL_CLEAR_BARRIER=1
+export VICTORY_METAL_INT_CLEARS=1
+export VICTORY_FRAMEGEN_RIM=1
+export VICTORY_FRAMEGEN_EDGES=1
+export VICTORY_LIST_UPLOAD_WARM=640
+export VICTORY_WATER_FIX=1
+export VICTORY_HALVES_EXACT_FIRST=1
+export VICTORY_DISPATCH_WAIT=1
+export VICTORY_LOD_MASK_ALL=1
+export VICTORY_SPEED_DETAIL_PATCH=1
+export VICTORY_METAL_CONSERVATIVE=1
+export VICTORY_METAL_RETINA=1
+export VICTORY_METAL_CPU_PICTURES=1
+export VICTORY_METAL_CONSERVATIVE_GRID=40x23
+export VICTORY_METAL_NARROW_OR=1
+export VICTORY_FRAMEGEN_CAMERA=1
+export VICTORY_FRAMEGEN_PLANE=1
+export VICTORY_FRAMEGEN_LIGHT=1
+# The road the camera's own car hides is remembered: the pictures in between keep it whole behind the car.
+export VICTORY_FRAMEGEN_ROAD=1
+# The picture itself (visual pass, 24 December 2026); each of them is off with =0.
+export VICTORY_FRAMEGEN_DETAIL=1  # generated frames: the fine detail of the real ones
+export VICTORY_FRAMEGEN_SHADE=1  # generated frames: road under trees keeps its spots of light and shade
+export VICTORY_METALFX_WIRES=1  # wires and thin masts reach MetalFX as lines, not as strings of beads
+export VICTORY_METALFX_DITHER=1  # the dots at the edges of shadows are evened out before MetalFX
+export VICTORY_FRAMEGEN_QUEUE=1
+export VICTORY_FRAMEGEN_PACE=seen
+export VICTORY_CRASH_TRAIL=1
+
+# A smaller 3D picture for more frames a second, chosen by the player: this file holds 1152x648, 1024x576 or 960x540.
+# Without it, or with anything else in it, the title renders 1280x720. The output stays 1920x1080. All sides divide by 4:
+# at an odd width (a scale of 0.58, 1113x626) dotted lines stand in window glass. (Last in this file: the lamp grid has a
+# cell for 32x32 pixels and must follow.) Tests set VICTORY_PLAYER_OPTIONS=0 and never read it.
+player="$HOME/Library/Application Support/VIctory-SebMac/1.0.0-R7/render-size"
+if [ "${VICTORY_PLAYER_OPTIONS:-1}" = 1 ] && [ -f "$player" ]; then
+    case "$(head -c 12 "$player" | tr -d ' \r\n')" in
+        1152x648) export VICTORY_RENDER_SIZE=1152x648 VICTORY_METAL_CONSERVATIVE_GRID=36x21 ;;
+        1024x576) export VICTORY_RENDER_SIZE=1024x576 VICTORY_METAL_CONSERVATIVE_GRID=32x18 ;;
+        960x540) export VICTORY_RENDER_SIZE=960x540 VICTORY_METAL_CONSERVATIVE_GRID=30x17 ;;
+    esac
+fi
+unset player

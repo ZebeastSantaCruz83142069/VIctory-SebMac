@@ -48,6 +48,55 @@ pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// A fatal exception as [`on_fatal`]'s function is told of it: the report's
+/// text, the faulting thread's registers by name, and the folder of the
+/// crash log.
+pub struct Fatal<'a> {
+    pub text: &'a str,
+    pub registers: &'a [(&'static str, u64)],
+    pub folder: &'a std::path::Path,
+}
+
+static ON_FATAL: std::sync::OnceLock<fn(&Fatal)> = std::sync::OnceLock::new();
+
+/// Calls `tell` on the faulting thread for each fatal exception, once it has
+/// been reported and before the title sees it. `tell` must not fault; the
+/// first one given stays.
+pub fn on_fatal(tell: fn(&Fatal)) {
+    let _ = ON_FATAL.set(tell);
+}
+
+/// Tells [`on_fatal`]'s function, if there is one and a crash log.
+fn tell_fatal(text: &str, context: &CONTEXT) {
+    let (Some(tell), Some(folder)) = (ON_FATAL.get(), LOG.get().and_then(|log| log.parent())) else {
+        return;
+    };
+    let registers = [
+        ("rip", context.Rip),
+        ("rax", context.Rax),
+        ("rcx", context.Rcx),
+        ("rdx", context.Rdx),
+        ("rbx", context.Rbx),
+        ("rsp", context.Rsp),
+        ("rbp", context.Rbp),
+        ("rsi", context.Rsi),
+        ("rdi", context.Rdi),
+        ("r8", context.R8),
+        ("r9", context.R9),
+        ("r10", context.R10),
+        ("r11", context.R11),
+        ("r12", context.R12),
+        ("r13", context.R13),
+        ("r14", context.R14),
+        ("r15", context.R15),
+    ];
+    tell(&Fatal {
+        text,
+        registers: &registers,
+        folder,
+    });
+}
+
 /// Read before installing the exception handler.
 static LOG_FIRST_CHANCE_BREAKPOINTS: AtomicBool = AtomicBool::new(false);
 
@@ -856,7 +905,9 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         let to_file =
             code == EXCEPTION_BREAKPOINT && LOG_FIRST_CHANCE_BREAKPOINTS.load(Ordering::Relaxed);
         // SAFETY: as above.
-        unsafe { report("first-chance exception", info, to_file) };
+        let text = unsafe { report("first-chance exception", info, to_file) };
+        // SAFETY: the context record is valid for the faulting thread.
+        tell_fatal(&text, unsafe { &*(*info).ContextRecord });
     }
     EXCEPTION_CONTINUE_SEARCH
 }
@@ -929,9 +980,11 @@ unsafe fn thrown(p: &[usize]) -> String {
     }
 }
 
+/// Returns the report's lines.
+///
 /// # Safety
 /// See [`report_unhandled`].
-unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
+unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) -> String {
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
     let code = record.ExceptionCode;
@@ -1007,6 +1060,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             file.display()
         );
     }
+    text
 }
 
 /// Return addresses of the faulting thread's frames, from the faulting

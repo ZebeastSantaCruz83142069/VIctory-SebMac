@@ -659,6 +659,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the exact form of a program in halves asked for before the
+    // approximate one (`VICTORY_HALVES_EXACT_FIRST=1`); off, nothing.
+    let key = if options.halves_exact_first {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves exact first");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And no flush of values that cannot be denormals
     // (`VICTORY_FAST_FLUSH=1`); off, nothing.
     let key = if options.fast_flush {
@@ -774,6 +784,34 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the fog classifier put right (mac, `VICTORY_FOG_FIX=1`); off, nothing.
+    let key = if options.fog_fix {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"fog fix 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And the water's programs put right (mac, `VICTORY_WATER_FIX=1`); off, nothing.
+    let key = if options.water_fix {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"water fixes 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And bits set in pictures of 8 bits a texel (mac, `VICTORY_METAL_NARROW_OR=1`);
+    // off, and in a program that sets none, nothing.
+    let key = if options.narrow_or {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"narrow or 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And a pulled mesh program with clip distances
     // (`VICTORY_METAL_MESH_PULL_MORE=clip`); off, nothing.
     let key = if options.mesh_pull && options.mesh_pull_clip {
@@ -795,11 +833,12 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         key
     };
     // And stores kept inside their buffer views (`VICTORY_METAL_NOBOUNDS`,
-    // the programs it lists); off, nothing.
+    // the programs it lists; 2: their atomics and byte and half stores as
+    // well); off, nothing.
     let key = if options.store_guard {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"store guard");
+        h.update(b"store guard 2");
         *h.finalize().as_bytes()
     } else {
         key
@@ -916,6 +955,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         shader_clean: crate::mac_switches::shader_clean(),
         fast_math: crate::mac_switches::fast_math(),
         halves_fast_first: crate::mac_switches::fast_first(),
+        halves_exact_first: crate::mac_switches::exact_first(),
         fast_flush: crate::mac_switches::fast_flush(),
         // Only for a merged run's variant, which asks for it.
         merged_draws: false,
@@ -943,6 +983,12 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         loop_constants: crate::mac_switches::loop_constants() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::Loops),
         // mac: `VICTORY_POSTFX_*`.
         postfx: crate::mac_switches::postfx(),
+        // Per program (`options_of`, `VICTORY_FOG_FIX`).
+        fog_fix: false,
+        // Per program (`options_of`, `VICTORY_WATER_FIX`).
+        water_fix: false,
+        // Per program (`options_of`, `VICTORY_METAL_NARROW_OR`).
+        narrow_or: false,
     }
 }
 
@@ -998,6 +1044,12 @@ pub(crate) fn host_shader_with(
 /// by its hash.
 fn options_of(container: &[u8], options: victory_shader::emit::Options) -> victory_shader::emit::Options {
     let mut options = options;
+    // The fog classifier alone (mac, `VICTORY_FOG_FIX=1`).
+    options.fog_fix = crate::mac_switches::fog_fix() && victory_shader::emit::fog_fix_for(&blake3::hash(container).to_hex());
+    // Seven of the water's programs (mac, `VICTORY_WATER_FIX=1`).
+    options.water_fix = crate::mac_switches::water_fix() && victory_shader::emit::water_fix_for(&blake3::hash(container).to_hex());
+    // The programs that set bits of 2D pictures (mac, `VICTORY_METAL_NARROW_OR=1`).
+    options.narrow_or = crate::mac_switches::narrow_or() && victory_shader::emit::sets_bits_in_pictures(container);
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
     // The whole-wave switch's LDS part, if a list leaves this program out.
@@ -1887,6 +1939,19 @@ mod tests {
         let fast = victory_shader::emit::Options { fast_math: true, ..off };
         assert_ne!(translation_build(fast), translation_build(victory_shader::emit::Options { halves_fast_first: true, ..fast }));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { halves_fast_first: false, ..off }));
+    }
+
+    /// The exact form asked for before the approximate one
+    /// (`Options::halves_exact_first`) changes translations, so the cache keys
+    /// on it; off, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_halves_exact_first() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { halves_exact_first: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let fast = victory_shader::emit::Options { halves_fast_first: true, ..off };
+        assert_ne!(translation_build(fast), translation_build(victory_shader::emit::Options { halves_exact_first: true, ..fast }));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { halves_exact_first: false, ..off }));
     }
 
     /// No flush of values that cannot be denormals (`Options::fast_flush`)

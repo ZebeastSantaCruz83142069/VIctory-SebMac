@@ -3,11 +3,21 @@
 [![Source checks](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/actions/workflows/ci.yml/badge.svg)](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
-**R7 is in development.** VIctory-SebMac runs a compatible Xbox Series title on Apple Silicon through a Rust compatibility layer, Wine, Rosetta 2 and a native Metal bridge. This repository includes the runtime source, two AppKit launchers, build scripts and tests.
+**VIctory-SebMac v1.00** pairs the R7 Visual source with **VIctory Launcher 1.1.3 (build 7)** for Apple silicon Macs running macOS 26 or later. The experimental R7 runtime uses a Rust compatibility layer, Wine, Rosetta 2 and a native Metal bridge to run a compatible Xbox Series title.
 
 The R7 profile renders at **1280×720** and uses MetalFX temporal upscaling for **1920×1080 output**. Motion-vector frame generation adds an intermediate image between rendered frames. Report rendered and displayed FPS separately.
 
 [Contribute](CONTRIBUTING.md) · [Build for macOS](docs/sebmac-setup.md) · [Track 1.0.0](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/milestone/1) · [Report a bug](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/issues/new/choose)
+
+## v1.00 for Apple silicon
+
+[Download the launcher and source ZIP](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v1.00/VIctory-SebMac-v1.00-macOS-arm64.zip) · [GitHub Releases and SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v1.00) · [Launcher setup](launcher/app/README.md) · [M1 Max results](docs/BENCHMARKS-M1MAX.md)
+
+Choose **VIctory-SebMac-v1.00-macOS-arm64.zip** in GitHub Releases. It contains the compiled SwiftUI app, original artwork, a setup guide, checksums and the matching source with benchmarks, tests and license. GitHub’s automatic source archives contain code only. The app is ad hoc signed and has no Apple notarization.
+
+The app opens without a runtime. Its **GitHub** and optional [**Buy me a coffee**](https://buymeacoffee.com/sebastianletamendi) buttons open the corresponding page in your default browser when clicked. To play, [build R7 locally](docs/sebmac-setup.md) with your own compatible game files, BCPack tables, separate Wine seed prefix, Rosetta 2 and Apple tooling. The ZIP excludes game files and third-party runtime binaries.
+
+The manual M1 Max run averaged **14.56 rendered FPS** and **28.55 displayed FPS** with 2× frame generation. Its best five-second window showed 32.67 displayed FPS at 16.34 rendered FPS. The automated run recorded one GPU error. Endurance testing is still open.
 
 ## Start without a game
 
@@ -38,17 +48,17 @@ The bundle builder refuses to replace an existing output folder. Pass a new dire
 | Stutters | How do long frames compare against R6 on the same route? | [Trial harness](tools/macos/zver-trial.py), [R7 profile](tools/macos/zver-r7.sh) |
 | Packaging | Can a fresh checkout run with isolated saves? | [Launcher sources](launcher), [runtime staging](tools/macos/pack-r7.py) |
 
-The 1.0.0 version string identifies the target release. High-speed streaming, motion artifacts, save behavior and frame pacing still need real-device validation. There is no stable binary release here.
+The v1.00 package keeps the internal R7 version string `1.0.0` for compatibility. High-speed streaming, motion artifacts, save behavior and frame pacing still need real-device validation. The R7 runtime remains experimental.
 
 ## Repository map
 
 - [apps/victory](apps/victory) contains the executable. [crates](crates) contains the loader, HLE, GPU, shader translator, codecs and native bridge support.
 - [tools/macos](tools/macos) contains the cross-compiler wrappers, Wine setup, Metal bridge and R7 configuration.
-- [launcher](launcher) contains VIctory Metal Launcher and the standalone VIctory-SebMac app. Development bundles use their own identifiers.
+- [VIctory Launcher](launcher/app) manages R7 builds, profiles, settings and backups. [launcher](launcher) also contains VIctory Metal Launcher and the standalone VIctory-SebMac app. Development bundles use their own identifiers.
 - [Architecture](docs/architecture.md) and [Metal backend](docs/metal/ARCHITECTURE.md) describe the inherited design. The [ZverDVD notes](ZverDVD.md) and [historical changes](WHATS-NEW.md) include older hardware measurements and switches. Use the [R7 setup](docs/sebmac-setup.md) for this fork.
 
 ## Source and license
 
-This is a source-only project. Bring your own compatible game, local BCPack tables and Apple tooling for play. Never upload game data, third-party runtime binaries, saves, captures or credentials. See the [asset policy](docs/asset-policy.md) and [security policy](SECURITY.md).
+Git contains source only. The macOS launcher binary is a separate release asset. Bring your own compatible game, local BCPack tables and Apple tooling for play. Never upload game data, third-party runtime binaries, saves, captures or credentials. See the [asset policy](docs/asset-policy.md) and [security policy](SECURITY.md).
 
 Distributed under [GPL-3.0-or-later](LICENSE). Built on ZverDVD, ForjaVI and VIctory. See [credits and provenance](NOTICE.md) for upstream contributions. This project is independent of game publishers, Apple and Microsoft.

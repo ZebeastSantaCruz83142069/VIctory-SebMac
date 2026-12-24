@@ -4,7 +4,7 @@
 //! off unless asked for). From avatarmanz 9997d255 ("renderer port 2"): the
 //! site locations and reporting code come from that fork.
 //!
-//! What the title does (Grand Theft Auto VI 1.0.2.1, b99f876b...): each
+//! What the title does (build 1.0.2.1, b99f876b...): each
 //! draw's and each dispatch's descriptor tables are taken from its frame
 //! allocator, whose memory is the placed shader-visible view heap, and
 //! filled by two functions, +0x4d9efd0 (graphics) and +0x4eec8e0 (compute),

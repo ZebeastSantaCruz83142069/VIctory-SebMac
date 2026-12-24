@@ -399,6 +399,58 @@ fn without_the_lds_part_the_lds_stays_as_it_was() {
     assert_eq!(with_lds(&words, true, true, no_lds).expect("raced").dxil, raced);
 }
 
+/// With `Options::halves_exact_first`, the title's programs that raced
+/// between their halves while an exact form was there get that form, and one
+/// that has none is translated as before
+/// (`VICTORY_TEST_CONTAINERS=<dir>`, `<dir>/<2 hex>/<64 hex>.bin`).
+#[test]
+#[ignore = "needs VICTORY_TEST_CONTAINERS, the title's own containers"]
+fn the_exact_form_comes_first_where_there_is_one() {
+    const RACED: [&str; 17] = [
+        "06cf47dbd76827cd", // CS_Emit_Static_Sphere
+        "119ee96f602f1668", // CS_MergeQuads
+        "1c4b3c0547e3e6fa", // CS_Slod_BatchCull
+        "1e39de85388c6540", // CS_GenerateNonPowerOfTwoAlongXMips
+        "369cbe906ea72764", // CS_Visibility
+        "585ecfc8622dffca", // ptfx_CS_FarScatter_NoCloudLights
+        "647443e8b7b68415", // CS_GeneratePowerOfTwoMips
+        "7c4002c5baa28f33", // CS_GenerateNonPowerOfTwoAlongYMips
+        "9662515112a3f961", // CS_Emit_Static_Model
+        "9809b8d965b04935", // CS_MinMax_Float_DualPlane_Parallel
+        "a2f1004f8d6d7aad", // CS_MinMax_Float_SinglePlane_Parallel
+        "b96880482a17f632", // CS_ProjDecalReduceClassification_Vectorized
+        "bdf438d5731d36cc", // CS_MinMax_Int_SinglePlane_Parallel
+        "cd5aaf9ca7c2d8ee", // CS_Emit_Static_Box
+        "cf7a9d328289d2a8", // CS_SkyRadianceCache_Camera_Gather
+        "df3cf10a274e26ca", // CS_Emit_Static_Cylinder
+        "fd46520032208bed", // CS_ComputeLuminanceBilateralGrid
+    ];
+    // CS_AssembleComputeList, CS_TransposeVecMatMulAlignedOperation,
+    // CS_ShadowUnifiedClearRaster.
+    const NO_EXACT_FORM: [&str; 3] = ["b0d5ffa0801b7450", "b22a16a178976e1b", "0c028454b58543f0"];
+    let dir = std::env::var("VICTORY_TEST_CONTAINERS").expect("VICTORY_TEST_CONTAINERS");
+    let made = |hash: &str, options| {
+        let sub = std::path::Path::new(&dir).join(&hash[..2]);
+        let path = std::fs::read_dir(sub).expect("the folder").flatten().map(|f| f.path());
+        let path = path.into_iter().find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(hash)));
+        let bytes = std::fs::read(path.unwrap_or_else(|| panic!("{hash} is not there"))).expect("read");
+        super::translate_with(&bytes, options).map(|h| h.dxil).map_err(|e| e.to_string())
+    };
+    let run = |hash: &str| super::capture_scan_tests::run_options(hash);
+    for hash in RACED {
+        let first = made(hash, super::Options { halves_exact_first: true, ..run(hash) });
+        let strict = made(hash, super::Options { halves_local: false, halves_shared_lds: false, ..run(hash) });
+        assert!(strict.is_ok() && first == strict, "{hash}: not its exact form");
+        assert!(first != made(hash, run(hash)), "{hash} did not race");
+    }
+    for hash in NO_EXACT_FORM {
+        let first = made(hash, super::Options { halves_exact_first: true, ..run(hash) });
+        let strict = made(hash, super::Options { halves_local: false, halves_shared_lds: false, ..run(hash) });
+        assert!(strict.is_err(), "{hash} has an exact form");
+        assert!(first.is_ok() && first == made(hash, run(hash)), "{hash}: changed");
+    }
+}
+
 #[cfg(windows)]
 mod gpu {
     use super::super::host::{Dispatch, Host, Root, Stride, View};

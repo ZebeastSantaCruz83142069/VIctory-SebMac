@@ -132,6 +132,15 @@ pub const VIEW_GAP_BITS: u32 = 0xff;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// Mac (`emit::Options::narrow_or`): set in dword 0 of the view address (`emit`,
+/// "View addresses") of an unordered picture of less than 32 bits a texel; the
+/// dword is zero for any other picture. Its width is in the low
+/// [`NARROW_SIZE_BITS`] bits and its height in as many above them, for a
+/// picture of 8 bits a texel whose every byte the program can reach; both are
+/// zero otherwise, and the program sets no bit in it.
+pub const NARROW_PICTURE: u32 = 1 << 31;
+/// The width of each size in [`NARROW_PICTURE`]'s dword.
+pub const NARROW_SIZE_BITS: u32 = 15;
 /// Where the title-memory page table is bound: `t0` (a raw root SRV) in
 /// this space (see `emit` "Title memory").
 pub const MEMORY_SPACE: u32 = 2;
@@ -309,6 +318,9 @@ pub(crate) struct Shader {
     /// lowered uses.
     pub texture_index: std::collections::HashMap<V, V>,
     pub texture_reads: Vec<V>,
+    /// Mac: the heap index of each handle of an unordered texture view
+    /// (`Lower::byte_or` asks the host what the slot holds).
+    pub picture_index: std::collections::HashMap<V, V>,
     /// Mac (prep115): the read marks left to the host
     /// (`HostShader::host_reads`), each program once.
     pub host_reads: Vec<Vec<u32>>,
@@ -384,6 +396,7 @@ impl Shader {
             view_index: std::collections::HashMap::new(),
             texture_index: std::collections::HashMap::new(),
             texture_reads: Vec::new(),
+            picture_index: std::collections::HashMap::new(),
             host_reads: Default::default(),
             flags: 0,
             nonuniform_handles: 0,
@@ -759,6 +772,10 @@ impl Shader {
         // Texture shader views (kinds 1-9).
         if !sampler && props.0 & 0x1000 == 0 && (1..=9).contains(&kind) {
             self.texture_index.insert(h, index);
+        }
+        // Unordered texture views.
+        if !sampler && props.0 & 0x1000 != 0 && (1..=9).contains(&kind) {
+            self.picture_index.insert(h, index);
         }
         h
     }

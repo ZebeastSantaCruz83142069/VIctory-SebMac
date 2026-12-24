@@ -23,6 +23,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::object::This;
@@ -31,6 +32,33 @@ const NAME: &str = "VICTORY_MASK_COUNT";
 
 /// The mask that keeps every sample.
 pub(crate) const FULL: u64 = u64::MAX;
+
+/// `VICTORY_LOD_MASK_ALL=1` (off by default): every single-sample draw obeys
+/// the mask, not only those whose pixel program `VICTORY_LOD_MASK_PS` names.
+/// A pipeline's variant for such draws is made the first time one needs it
+/// (`crate::pipeline::lod_pipeline`), by threads below the title's; until
+/// then the draw is whole, as before. After WinMac pull request 522.
+pub(crate) fn all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_LOD_MASK_ALL");
+        if on {
+            tracing::info!(
+                "VICTORY_LOD_MASK_ALL=1: every draw under a sample mask obeys it, once its pipeline's variant for that is made"
+            );
+        }
+        on
+    })
+}
+
+/// Draws under a mask that obeyed it, and those drawn whole for want of a
+/// variant, since the last [`log`].
+static UNDER_MASK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A draw under a mask was recorded: with its pipeline's variant or whole.
+pub(crate) fn drawn(obeyed: bool) {
+    UNDER_MASK[usize::from(!obeyed)].fetch_add(1, Ordering::Relaxed);
+}
 
 /// Only the pixel programs observed in LOD transitions get a different
 /// translation. Keep all other pipelines, including screen passes, intact.
@@ -44,15 +72,17 @@ fn pixel_programs() -> &'static std::collections::HashSet<u64> {
 }
 
 pub(crate) fn enabled() -> bool {
-    !pixel_programs().is_empty()
+    all() || !pixel_programs().is_empty()
 }
 
+/// Whether `VICTORY_LOD_MASK_PS` names the pixel program: its pipelines'
+/// variants are made with them.
 pub(crate) fn selected(hash: &str) -> bool {
     u64::from_str_radix(hash, 16).is_ok_and(|h| pixel_programs().contains(&h))
 }
 
 pub(crate) fn covers(container: &[u8]) -> bool {
-    enabled() && pixel_programs().contains(&u64::from_be_bytes(blake3::hash(container).as_bytes()[..8].try_into().unwrap()))
+    all() || enabled() && pixel_programs().contains(&u64::from_be_bytes(blake3::hash(container).as_bytes()[..8].try_into().unwrap()))
 }
 
 /// Only whole-pixel masks on single-sample surfaces. Leave exotic sample
@@ -259,8 +289,13 @@ pub(crate) fn counts() -> [u64; 4] {
 }
 
 /// At the frame line: logs the window's line over `frames` presented frames
-/// and starts the next; nothing while the switch is off.
+/// and starts the next; nothing while the switch is off. With
+/// `VICTORY_LOD_MASK_ALL=1`, how many of the draws under a mask obeyed it.
 pub(crate) fn log(frames: f64) {
+    let [obeyed, whole] = UNDER_MASK.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    if all() && obeyed + whole > 0.0 {
+        tracing::info!("VICTORY_LOD_MASK_ALL: {obeyed:.1} draws/frame obeyed their sample mask, {whole:.1} were drawn whole");
+    }
     if !on() {
         return;
     }

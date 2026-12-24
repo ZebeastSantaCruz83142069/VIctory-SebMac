@@ -1,7 +1,7 @@
 //! macOS port: on a Series S the title's upscaler choice returns its own
 //! upscaler (type 6), not FSR 4.
 //!
-//! Grand Theft Auto VI 1.0.2.1 (b99f876b...) chooses its upscaler by the
+//! The title's 1.0.2.1 build (b99f876b...) chooses its upscaler by the
 //! console it runs on: FSR 4 (its type 7) on a Series S that reports the
 //! FidelityFX capability, and otherwise type 6, its own upscaler, which is
 //! what a Series X runs. Under VIctory FSR 4's passes put nothing on the

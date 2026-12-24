@@ -1,7 +1,7 @@
 //! Hand-assembled programs for the tests of other crates (feature
 //! `test-programs`; in no build of the runtime).
 
-use super::bitcode::{Attr, Term};
+use super::bitcode::{Attr, Bin, Cast, Term};
 use super::container::{self, SigElement};
 use super::shader::Shader;
 use super::{HostShader, Options, emit_with};
@@ -214,6 +214,53 @@ fn read_make_and_store(make: &[u32], options: Options) -> Result<HostShader, Sha
         0x8002_0206, // buffer_store_format_xyzw v[2:5], v6, s[8:11], 0 idxen
         0xBF81_0000, // s_endpgm
     ]);
+    over_two_views(&words, ResourceType::Srv, options)
+}
+
+/// A program of [`read_and_store`]'s user data whose raw view is an unordered
+/// one: thread `t` adds 1 to the dword at byte `at + 4 t` of it, stores the
+/// half 7 at byte `at + 4 t + 2` and the byte 9 at byte `at + 4 t + 1`, and
+/// stores what the dword held before, as a float and four times, as element
+/// `to + t` of the typed view.
+pub fn count_and_store_parts(options: Options) -> Result<HostShader, ShaderError> {
+    let words = [
+        0xBE86_0300u32, // s_mov_b32 s6, s0
+        0xBE87_0380,    // s_mov_b32 s7, 0
+        0xF408_0203,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], 0x0
+        0xBE8C_0301, // s_mov_b32 s12, s1
+        0xBE8D_0380, // s_mov_b32 s13, 0
+        0xF408_0406,
+        0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A02_0202, // v_add_nc_u32 v1, s2, v1
+        0x4A0C_0003, // v_add_nc_u32 v6, s3, v0
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0x7E0E_0287, // v_mov_b32 v7, 7
+        0x7E10_0289, // v_mov_b32 v8, 9
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE0C8_5000,
+        0x8004_0201, // buffer_atomic_add v2, v1, s[16:19], 0 offen glc
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE068_1002,
+        0x8004_0701, // buffer_store_short v7, v1, s[16:19], 0 offen offset:2
+        0xE060_1001,
+        0x8004_0801, // buffer_store_byte v8, v1, s[16:19], 0 offen offset:1
+        0x7E04_0D02, // v_cvt_f32_u32 v2, v2
+        0x7E06_0302, // v_mov_b32 v3, v2
+        0x7E08_0302, // v_mov_b32 v4, v2
+        0x7E0A_0302, // v_mov_b32 v5, v2
+        0xE01C_2000,
+        0x8002_0206, // buffer_store_format_xyzw v[2:5], v6, s[8:11], 0 idxen
+        0xBF81_0000, // s_endpgm
+    ];
+    over_two_views(&words, ResourceType::Uav, options)
+}
+
+/// The compute program of `words`, one group of [`STORE_THREADS`], whose user
+/// data are the table of a typed unordered buffer view, the table of a raw
+/// buffer view of kind `raw`, and two dwords.
+fn over_two_views(words: &[u32], raw: ResourceType, options: Options) -> Result<HostShader, ShaderError> {
     let param = |slot: u8, root| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: slot, slot };
     let view = |slot: u8, kind| UsedResource {
         kind,
@@ -228,10 +275,93 @@ fn read_make_and_store(make: &[u32], options: Options) -> Result<HostShader, Sha
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
-        vgprs: 8,
+        vgprs: 16,
         layout: vec![param(0, RootType::Table), param(1, RootType::Table), param(2, RootType::Constants), param(3, RootType::Constants)],
-        used: vec![view(0, ResourceType::Uav), view(1, ResourceType::Srv)],
+        used: vec![view(0, ResourceType::Uav), view(1, raw)],
         io: StageIo::Cs(ComputeIo { rsrc2: 4 << 1, threads: [STORE_THREADS, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let bytes = crate::dxbc::build(&[]);
+    let c = Container::parse(&bytes)?;
+    let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native)?;
+    emit_with(&c, &native, &p, &st, &io, &res, options)
+}
+
+/// Threads of [`set_volume_bits`] in each dimension.
+pub const VOLUME_THREADS: u32 = 8;
+
+/// A compute program of one group of [`VOLUME_THREADS`] cubed: thread (x, y, z)
+/// sets bit (x + y + z) mod 32 of texel (x, y, z) of a volume
+/// (`image_atomic_or`). Its user data is the table of an unordered 3D view.
+pub fn set_volume_bits(options: Options) -> Result<HostShader, ShaderError> {
+    // One user SGPR; the thread's place in the group in v0 to v2.
+    on_a_picture(options, 1 << 1 | 2 << 11, [VOLUME_THREADS; 3], &[
+        0xBE86_0300, // s_mov_b32 s6, s0
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF40C_0203,
+        0xFA00_0000, // s_load_dwordx8 s[8:15], s[6:7], 0x0
+        0x7E06_0281, // v_mov_b32 v3, 1
+        0x4A08_0300, // v_add_nc_u32 v4, v0, v1
+        0x4A08_0504, // v_add_nc_u32 v4, v4, v2
+        0x3408_0704, // v_lshlrev_b32 v4, v4, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF064_1110,
+        0x0002_0400, // image_atomic_or v4, v[0:2], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_3D unorm
+        0xBF81_0000, // s_endpgm
+    ])
+}
+
+/// Threads of [`set_mask_bits`] along each side of a group.
+pub const MASK_THREADS: u32 = 8;
+
+/// A compute program in groups of [`MASK_THREADS`] squared: the thread at (x, y)
+/// of the dispatch sets bit (x + y) mod 8 of texel (x, y) of a 2D picture
+/// (`image_atomic_or`, as the title's hair and leaves do in their mask of 8 bits
+/// a texel). Its user data is the table of an unordered 2D view.
+pub fn set_mask_bits(options: Options) -> Result<HostShader, ShaderError> {
+    // One user SGPR, then the group's x and y; the thread's place in it in v0 and v1.
+    on_a_picture(options, 1 << 1 | 1 << 7 | 1 << 8 | 1 << 11, [MASK_THREADS, MASK_THREADS, 1], &[
+        0xBE86_0300, // s_mov_b32 s6, s0
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF40C_0203,
+        0xFA00_0000, // s_load_dwordx8 s[8:15], s[6:7], 0x0
+        0x8F01_8301, // s_lshl_b32 s1, s1, 3
+        0x8F02_8302, // s_lshl_b32 s2, s2, 3
+        0x4A00_0001, // v_add_nc_u32 v0, s1, v0
+        0x4A02_0202, // v_add_nc_u32 v1, s2, v1
+        0x4A04_0300, // v_add_nc_u32 v2, v0, v1
+        0x3604_0487, // v_and_b32 v2, 7, v2
+        0x7E06_0281, // v_mov_b32 v3, 1
+        0x3404_0702, // v_lshlrev_b32 v2, v2, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF064_1108,
+        0x0002_0200, // image_atomic_or v2, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+        0xBF81_0000, // s_endpgm
+    ])
+}
+
+/// The compute program of `words` in groups of `threads`, whose one user SGPR
+/// is the table of an unordered texture view.
+fn on_a_picture(options: Options, rsrc2: u32, threads: [u32; 3], words: &[u32]) -> Result<HostShader, ShaderError> {
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2, threads }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let bytes = crate::dxbc::build(&[]);
@@ -356,6 +486,164 @@ pub fn pixel() -> Vec<u8> {
         let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), v];
         s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
     }
+    s.m.terminate(b, Term::Ret);
+    s.finish()
+}
+
+/// The outputs of the vertices [`ring_writer`] copies: a position, an
+/// attribute that is interpolated and two integers that are not.
+fn copied() -> [SigElement; 3] {
+    let flat = SigElement { index: 1, comp: 5, interp: 1, cols: 2, usage: 0b11, ..element("TEXCOORD", 0, 0, 2) };
+    [element("SV_Position", 3, 4, 0), element("TEXCOORD", 0, 2, 1), flat]
+}
+
+/// The bytes of one of those vertices.
+pub const COPIED_STRIDE: u32 = 40;
+
+/// The plain vertex program of a pulled mesh program with those vertices.
+pub fn copied_vertex() -> Vec<u8> {
+    let outputs = copied();
+    assert_eq!(super::lower::mesh::pull_layout(&outputs).1, COPIED_STRIDE);
+    super::lower::mesh::pull_vertex(&outputs)
+}
+
+/// The container of a pixel program for them: its first colour is the
+/// attribute, its second the two integers and the position's depth and w. As
+/// in the title's translated ones, the barycentrics are loaded and not used.
+pub fn copied_pixel() -> Vec<u8> {
+    let mut s = Shader::new(true);
+    s.inputs.extend(copied());
+    s.inputs.push(SigElement { row: None, cols: 3, usage: 0b110, ..element("SV_Barycentrics", 28, 2, 0) });
+    s.flags |= super::shader::flags::BARYCENTRICS;
+    s.outputs.push(element("SV_Target", 16, 0, 0));
+    s.outputs.push(SigElement { index: 1, ..element("SV_Target", 16, 0, 1) });
+    let b = s.entry;
+    let input = |s: &mut Shader, id: u32, col: u8, float: bool| {
+        let (name, ty) = if float { ("loadInput.f32", s.t.f32) } else { ("loadInput.i32", s.t.i32) };
+        let args = [s.m.i32(id), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+        s.op(b, name, Attr::ReadNone, ty, 4, &args)
+    };
+    for col in 1..3 {
+        input(&mut s, 3, col, true);
+    }
+    let mut colours = Vec::new();
+    for col in 0..4 {
+        colours.push(input(&mut s, 1, col, true));
+    }
+    for col in 0..2 {
+        let v = input(&mut s, 2, col, false);
+        colours.push(s.m.cast(b, Cast::UiToFp, v, s.t.f32));
+    }
+    for col in 2..4 {
+        colours.push(input(&mut s, 0, col, true));
+    }
+    for (k, v) in colours.into_iter().enumerate() {
+        let args = [s.m.i32(k as u32 / 4), s.m.i32(0), s.m.i8(k as u8 % 4), v];
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+    }
+    s.m.terminate(b, Term::Ret);
+    s.finish()
+}
+
+/// The outputs of [`cell_vertex`]: a position and a number.
+fn cell() -> [SigElement; 2] {
+    let number = SigElement { comp: 5, interp: 1, cols: 1, usage: 1, ..element("TEXCOORD", 0, 0, 1) };
+    [element("SV_Position", 3, 4, 0), number]
+}
+
+/// The bytes of a vertex [`cell_vertex`] reads: its outputs in turn.
+pub const CELL_STRIDE: u32 = 20;
+
+/// A vertex program that reads its outputs from the raw buffer at root SRV
+/// [`super::PULL_RING`].
+pub fn cell_vertex() -> Vec<u8> {
+    let outputs = cell();
+    assert_eq!(super::lower::mesh::pull_layout(&outputs).1, CELL_STRIDE);
+    super::lower::mesh::pull_vertex(&outputs)
+}
+
+/// The container of a pixel program for it that draws into no target, as the
+/// title's that sort volumes into a grid: it counts itself at its pixel of
+/// board `n`, the number, in the raw buffer at root UAV 0, which has a dword a
+/// pixel and boards of `across` by `down`.
+pub fn cell_pixel(across: u32, down: u32) -> Vec<u8> {
+    let mut s = Shader::new(true);
+    s.inputs.extend(cell());
+    let b = s.entry;
+    let undef = s.m.undef(s.t.i32);
+    let zero = s.m.i32(0);
+    let [x, y] = [0u8, 1].map(|col| {
+        let args = [zero, zero, s.m.i8(col), undef];
+        let v = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+        s.m.cast(b, Cast::FpToUi, v, s.t.i32)
+    });
+    let args = [s.m.i32(1), zero, s.m.i8(0), undef];
+    let number = s.op(b, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &args);
+    let mut at = number;
+    for (times, more) in [(down, y), (across, x)] {
+        let times = s.m.i32(times);
+        let v = s.m.bin(b, Bin::Mul, at, times);
+        at = s.m.bin(b, Bin::Add, v, more);
+    }
+    let four = s.m.i32(4);
+    let at = s.m.bin(b, Bin::Mul, at, four);
+    let marks = s.root_uav_handle(0, false);
+    // (Operation 0 adds.)
+    let args = [marks, zero, at, undef, undef, s.m.i32(1)];
+    s.op(b, "atomicBinOp.i32", Attr::NoUnwind, s.t.i32, 78, &args);
+    s.m.terminate(b, Term::Ret);
+    s.finish()
+}
+
+/// The container of a compute program that stands in for a mesh program's
+/// compute form ([`super::pull_parts`]): slot `t` of its groups of
+/// [`MESH_THREADS`] copies vertex `t` ([`COPIED_STRIDE`] bytes) and the three
+/// indices of primitive `t` to where the draw's record says, from the raw
+/// buffer at root SRV 0, which holds `slots` vertices and then the primitives.
+/// Its root arguments are three addresses: that buffer's, the record's
+/// ([`super::PULL_RECORD`]) and the ring's ([`super::PULL_RING`]).
+pub fn ring_writer(slots: u32) -> Vec<u8> {
+    let mut s = Shader::new(false);
+    s.threads = Some([MESH_THREADS, 1, 1]);
+    let b = s.entry;
+    let (source, record) = (s.root_srv_handle(0), s.root_srv_handle(super::PULL_RECORD));
+    let ring = s.root_uav_handle(super::PULL_RING, false);
+    let (undef, void) = (s.m.undef(s.t.i32), s.t.void);
+    let load = |s: &mut Shader, from: super::bitcode::V, at: super::bitcode::V, dwords: u8| {
+        let args = [from, at, undef, s.m.i8((1 << dwords) - 1), s.m.i32(4)];
+        let ret = s.t.res_ret_i32;
+        let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &args);
+        (0..dwords).map(|c| s.m.extract(b, r, u32::from(c))).collect::<Vec<_>>()
+    };
+    let store = |s: &mut Shader, at: super::bitcode::V, v: &[super::bitcode::V]| {
+        let mut args = vec![ring, at, undef];
+        args.extend(v);
+        args.resize(7, undef);
+        args.extend([s.m.i8((1 << v.len()) - 1), s.m.i32(4)]);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    };
+    let zero = s.m.i32(0);
+    // The record's first three dwords: the vertices' and the indices' places
+    // in bytes, the first vertex.
+    let places = load(&mut s, record, zero, 3);
+    let slot = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+    let place = |s: &mut Shader, base: super::bitcode::V, bytes: u32, more: u32| {
+        let (bytes, more) = (s.m.i32(bytes), s.m.i32(more));
+        let at = s.m.bin(b, Bin::Mul, slot, bytes);
+        let at = s.m.bin(b, Bin::Add, at, more);
+        s.m.bin(b, Bin::Add, at, base)
+    };
+    for (from, dwords) in [(0, 4), (16, 4), (32, 2)] {
+        let at = place(&mut s, zero, COPIED_STRIDE, from);
+        let v = load(&mut s, source, at, dwords);
+        let at = place(&mut s, places[0], COPIED_STRIDE, from);
+        store(&mut s, at, &v);
+    }
+    let at = place(&mut s, zero, super::PULL_INDEX_BYTES, slots * COPIED_STRIDE);
+    let v = load(&mut s, source, at, 3);
+    let v: Vec<_> = v.into_iter().map(|i| s.m.bin(b, Bin::Add, i, places[2])).collect();
+    let at = place(&mut s, places[1], super::PULL_INDEX_BYTES, 0);
+    store(&mut s, at, &v);
     s.m.terminate(b, Term::Ret);
     s.finish()
 }

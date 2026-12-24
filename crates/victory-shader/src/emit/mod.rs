@@ -47,7 +47,7 @@
 //!   use title memory (below) root SRVs and UAVs are title memory instead;
 //!   elsewhere [`HostShader::root_srvs`] and [`HostShader::root_uavs`] now
 //!   hold only the host's own tables (`VIEW_STRIDES`).
-//! * **Vertex fetch** (added 2026-11-23). Grand Theft Auto VI's mesh and
+//! * **Vertex fetch** (added 2026-11-23). The title's mesh and
 //!   vertex programs fetch vertices themselves with typed-format loads
 //!   (`tbuffer_load_format_*`): the format (8_8_8_8 unorm, 16_16 snorm,
 //!   2_10_10_10 unorm, 8_8_8_8 and 16_16_16_16 uint...) is in the
@@ -325,11 +325,17 @@ mod mask_flag_tests;
 #[cfg(test)]
 mod mask_join_tests;
 mod deltas;
+mod coverage;
 mod rect;
+mod touched;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
-pub use rect::{rectangle_gs, right_angle};
-#[cfg(feature = "test-programs")]
+pub use coverage::coverage_ps;
+pub use rect::{Culled, SMALLEST_GRID, conservative_gs, only_flat_inputs, rectangle_gs, right_angle};
+pub use touched::{reads_barycentrics, touched_root, touched_vertex};
+#[cfg(any(test, feature = "test-programs"))]
+pub use touched::reference as touched_reference;
+#[cfg(any(test, feature = "test-programs"))]
 pub mod test_programs;
 #[cfg(all(test, windows))]
 mod memory_tests;
@@ -339,6 +345,8 @@ mod mesh_size;
 // macOS port: screen effects left out before translation (`VICTORY_POSTFX_*`).
 mod postfx;
 pub use postfx::Strips;
+mod fixes;
+pub use fixes::{fog_fix_for, sets_bits_in_pictures, water_fix_for};
 #[cfg(all(test, target_os = "macos"))]
 mod msc_tests;
 mod sampler;
@@ -373,7 +381,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
-    ATOMIC_LOCKS_GAVE_UP_AT, DRAW_SEMANTIC, DRAW_TABLE, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
+    ATOMIC_LOCKS_GAVE_UP_AT, DRAW_SEMANTIC, DRAW_TABLE, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NARROW_PICTURE, NARROW_SIZE_BITS, NULL_BUFFER_VIEW,
     PULL_INDEX_BYTES, PULL_PART, PULL_RECORD, PULL_RECORD_BYTES, PULL_RING, PULL_TABLE_DWORD, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
     VIEW_WRITES, VIEW_WRITES_BYTES,
@@ -796,6 +804,16 @@ pub struct Options {
     /// 32-lane host waves racing on that memory, instead of being refused
     /// (`lower::halves`). A test, not a fix. The shader cache keys on it.
     pub halves_shared_lds: bool,
+    /// With [`Options::halves_local`] or [`Options::halves_shared_lds`]: the
+    /// program is first asked for without either, from the group barriers,
+    /// the hand-overs and the walk the other switches allow, and approximated
+    /// only where that is refused. Off, the approximations are taken without
+    /// asking: seventeen of the title's programs then race between their
+    /// halves with an exact form there (its mip generators, its luminance
+    /// grid, its particle emitters; `examples/halves_audit.rs`). A program of
+    /// more than [`EXACT_FIRST_BYTES`] of code is not asked. The shader cache
+    /// keys on it. Mac.
+    pub halves_exact_first: bool,
     /// A pixel program whose `DB_SHADER_CONTROL` asks for the depth test
     /// before the shader gets DXIL's early depth-stencil flag, so fragments
     /// that fail the test never run it (`lower::mac`). The translation
@@ -1130,9 +1148,10 @@ pub struct Options {
     /// converter builds without bounds checks): a store to a buffer view of
     /// the heap is made only where it lies inside the view (its length from
     /// `getDimensions`; a condition, not a clamped index, which would write
-    /// over the last element). Not guarded: atomics, byte and half stores,
-    /// and stores through root views and title memory. The shader cache
-    /// keys on it.
+    /// over the last element), and so are its atomics, which give 0 past the
+    /// end as the hardware's do. Not guarded: stores through root views,
+    /// which have no length, and through title memory, whose own page table
+    /// checks them. The shader cache keys on it.
     pub store_guard: bool,
     /// Measurement (`VICTORY_LEGACY_MUL=plain`), not exact: a legacy
     /// multiply (`v_mul_legacy_f32`, `v_mac_legacy_f32`, D3D9's
@@ -1234,6 +1253,19 @@ pub struct Options {
     /// `VICTORY_POSTFX_HEAT_HAZE`). None by default, and then every
     /// translation is the one without it. The shader cache keys on it.
     pub postfx: Strips,
+    /// macOS port: the fog classifier's tile lists kept to the visible grid
+    /// ([`fixes`]; `VICTORY_FOG_FIX=1`). Set for that program alone
+    /// ([`fog_fix_for`]); the shader cache keys on it.
+    pub fog_fix: bool,
+    /// macOS port: seven of the water's programs read nothing the host did
+    /// not write ([`fixes`]; `VICTORY_WATER_FIX=1`). Set for those programs
+    /// alone ([`water_fix_for`]); the shader cache keys on it.
+    pub water_fix: bool,
+    /// macOS port: a bit set in one step in an unordered 2D picture of less
+    /// than 32 bits a texel lands in that texel (`VICTORY_METAL_NARROW_OR=1`;
+    /// `lower/mac.rs`, `Lower::byte_or`). Set for the programs that set bits
+    /// so ([`sets_bits_in_pictures`]); the shader cache keys on it.
+    pub narrow_or: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1401,6 +1433,8 @@ fn prepare_for(
     container: &[u8],
     thread_counts: bool,
     postfx: Strips,
+    fog_fix: bool,
+    water_fix: bool,
 ) -> Result<Prepared<'_>, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -1422,6 +1456,7 @@ fn prepare_for(
     // macOS port: the screen effects asked to be left out, in the console
     // code before anything reads it (as vodka-macos's `translate_for_host`).
     postfx::apply(&mut native, postfx);
+    fixes::apply(&mut native, fog_fix, water_fix);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
@@ -1505,7 +1540,7 @@ pub fn is_compute(container: &[u8]) -> bool {
 
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
-    let prep = prepare_for(container, options.thread_counts, options.postfx)?;
+    let prep = prepare_for(container, options.thread_counts, options.postfx, options.fog_fix, options.water_fix)?;
     emit_pruned(
         &EmitInput {
             c: &prep.c,
@@ -1543,7 +1578,7 @@ pub fn translate_linked(
     options: Options,
     merge: u8,
 ) -> Result<(HostShader, Option<HostShader>), ShaderError> {
-    let mp = prepare_for(mesh, false, options.postfx)?;
+    let mp = prepare_for(mesh, false, options.postfx, false, false)?;
     let ms_in = EmitInput {
         c: &mp.c,
         native: &mp.native,
@@ -1570,7 +1605,7 @@ pub fn translate_linked(
     let Some(ps_bytes) = pixel else {
         return Ok((emit_mesh(&lower::KeptOutputs::new())?, None));
     };
-    let pp = prepare_for(ps_bytes, false, options.postfx)?;
+    let pp = prepare_for(ps_bytes, false, options.postfx, false, false)?;
     if pp.native.stage != HwStage::Ps {
         return Err(ShaderError::Malformed(
             "mesh output consumer is not a pixel shader",
@@ -1709,6 +1744,24 @@ fn emit_pruned(
     // And a compute program's constants shared (not those of a mesh program's
     // compute form, whose group memory is the vertices').
     let _loops = shader::LoopConstantsScope::new(options.loop_constants && !options.mesh_pull);
+    // Mac (`Options::halves_exact_first`): the exact form, if there is one.
+    if options.halves_exact_first
+        && (options.halves_local || options.halves_shared_lds)
+        && options.host_wave32
+        && input.native.wave64
+        && input.native.stage == HwStage::Cs
+        && input.native.code.len() <= EXACT_FIRST_BYTES
+    {
+        let strict = Options {
+            halves_exact_first: false,
+            halves_local: false,
+            halves_shared_lds: false,
+            ..options
+        };
+        if let Ok(exact) = emit_pruned(input, strict, keep) {
+            return Ok(exact);
+        }
+    }
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {
@@ -1721,6 +1774,12 @@ fn emit_pruned(
     }
     emit_form(input, options, keep)
 }
+
+/// The largest program [`Options::halves_exact_first`] asks for twice. Those
+/// of the title above it are its tiled shadows and two of its light passes:
+/// none races with an exact form there, and an attempt at the largest shadow
+/// program that ends in a refusal takes half a minute.
+const EXACT_FIRST_BYTES: usize = 64 << 10;
 
 /// [`emit_pruned`] of the program as `input` has it.
 fn emit_form(
@@ -1791,7 +1850,7 @@ fn emit_form_with(
     // primitives) (the code divides by that); the thread count is in PSV0
     // from runtime info version 2 on.
     // shortcut: older containers fall back to the group's lane count, right
-    // when the HLSL group fills its waves (Grand Theft Auto VI's do).
+    // when the HLSL group fills its waves (the title's do).
     let mesh_stride = match &native.io {
         crate::native::StageIo::Ms(ms) => {
             let psv = c.part(FourCC::PSV0).map(|p| p.data);
@@ -1836,6 +1895,8 @@ fn emit_form_with(
             hiz_guard: options.hiz_guard,
             hiz_margin: options.hiz_margin,
             lod_mask: options.lod_mask,
+            water_fix: options.water_fix,
+            narrow_or: options.narrow_or,
             typed_gap: options.typed_gap,
             walk: options.halves_walk,
             across: options.halves_across,

@@ -61,6 +61,8 @@ mod composite;
 #[cfg(windows)]
 mod compute;
 pub mod console;
+// mac: `VICTORY_CRASH_TRAIL=1`, what touched title memory before a crash.
+pub mod crash_trail;
 // mac: `VICTORY_COPY_BACK_RACE_COUNT=1`, a count only; plain std, so its
 // tests run everywhere.
 #[cfg(any(windows, test))]
@@ -74,6 +76,8 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+// mac: `VICTORY_CULL_LOG=1`, log only; its tests run everywhere.
+mod cull_log;
 // mac: `VICTORY_MASK_COUNT=1`, log only.
 mod mask_count;
 // mac: `VICTORY_RENDER_SIZE_LOG=1`, log only; plain std, so its tests run
@@ -317,6 +321,45 @@ pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
     } else {
         None
     }
+}
+
+/// mac: [`metal_memory_unmapping_physical`] for each of `views` (`(at, len)`),
+/// many in one take of the lock they need; the serials in their order.
+#[cfg(windows)]
+pub fn metal_memory_unmapping_physical_all(views: &[(usize, usize)]) -> Vec<Option<u64>> {
+    if metal::on() && !views.is_empty() {
+        metal::memory::unwrap_deferred_all(views)
+    } else {
+        vec![None; views.len()]
+    }
+}
+
+/// mac: a title call that maps (`scatter`: a page an address) or unmaps
+/// `pages` physical pages, for the "building releases" line.
+#[cfg(windows)]
+pub fn metal_title_mapping(scatter: bool, unmaps: bool, pages: usize) {
+    use mirror_cover::Call;
+    mirror_cover::title_call(if scatter { Call::Scatter } else if unmaps { Call::Unmap } else { Call::Map }, pages);
+}
+
+/// mac: a GPU page-mapping copy of `pages` physical pages, for the same line.
+#[cfg(windows)]
+pub fn metal_title_mapping_copy(pages: usize) {
+    mirror_cover::title_call(mirror_cover::Call::GpuCopy, pages);
+}
+
+/// mac: Metal submissions queued and not known to have run, for the crash
+/// trail ([`crash_trail`]).
+#[cfg(windows)]
+pub fn metal_on_their_way() -> u32 {
+    if metal::on() { metal::queue::on_their_way() } else { 0 }
+}
+
+/// mac: whether the views one title call replaces are let go of together
+/// (`VICTORY_RELEASE_TOGETHER=1`).
+#[cfg(windows)]
+pub fn metal_release_together() -> bool {
+    metal::on() && metal::memory::release_together()
 }
 
 /// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).

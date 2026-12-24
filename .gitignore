@@ -98,6 +98,7 @@ HANDOFF.md
 *.dmg
 *.pkg
 *.icns
+/launcher/app/Resources/Causeway.jpg
 *.metallib
 *.profraw
 *.profdata

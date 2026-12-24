@@ -155,9 +155,16 @@ pub(crate) fn advance_finished_tokens() {
             }
         }
     }
-    if advanced != 0 {
-        FINISHED_SEQ.fetch_max(advanced, Ordering::Release);
+    if advanced != 0 && FINISHED_SEQ.fetch_max(advanced, Ordering::Release) < advanced {
+        crate::crash_trail::note(crate::crash_trail::Kind::Finished, advanced, 0, 0, 0);
     }
+}
+
+/// mac: submissions queued and not known to have run (`crate::crash_trail`).
+pub(crate) fn on_their_way() -> u32 {
+    advance_finished_tokens();
+    let ahead = pending_token().saturating_sub(FINISHED_SEQ.load(Ordering::Acquire));
+    u32::try_from(ahead).unwrap_or(u32::MAX)
 }
 
 /// Monotonic token covering every GPU submission enqueued so far (zero locks/stalls).
@@ -290,6 +297,7 @@ fn enqueue_submit(mut job: SubmitJob) {
     match &mut job {
         SubmitJob::Batch { seq, .. } | SubmitJob::Uploads { seq, .. } => {
             *seq = ENQUEUED_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+            crate::crash_trail::note(crate::crash_trail::Kind::Submit, *seq, 0, 0, 0);
         }
         _ => {}
     }
@@ -364,6 +372,7 @@ fn pay(owed: &mut Owed) {
         crate::texback::land_all_metal(&texbacks);
     }
     for (address, what, bytes) in std::mem::take(&mut owed.writes) {
+        crate::crash_trail::note(crate::crash_trail::Kind::BackValue, address, bytes as u64, 0, 0);
         what.write(address as *mut u8, bytes);
     }
     for (fence, value) in std::mem::take(&mut owed.signals) {
@@ -411,6 +420,11 @@ fn pump(s: &mut State) {
                         u.depth.record_twin_sync(to_depth, &mut prelude);
                     }
                 }
+                // mac (`VICTORY_METAL_CPU_PICTURES=1`): and the pictures the title's
+                // processor draws for its programs, as the memory holds them now.
+                if !segment.pictures.is_empty() {
+                    o.staging.extend(super::texture::refresh_for_list(&segment.pictures, &mut prelude));
+                }
                 if !prelude.is_empty() {
                     batch_words.extend_from_slice(prelude.sealed());
                 }
@@ -448,6 +462,10 @@ fn pump(s: &mut State) {
         }
         if super::queue_stats::on() {
             super::queue_stats::command_buffer();
+        }
+        if crate::crash_trail::on() {
+            let token = pending_token() + 1;
+            o.segments.iter().for_each(|s| s.trail_writes(token));
         }
         enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o });
     };
@@ -566,7 +584,9 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     // index them run (as the D3D12 path syncs before each submission).
     let synced = std::time::Instant::now();
     crate::descriptor::sync_heaps();
-    super::waits::add(super::waits::Wait::HeapSync, synced.elapsed());
+    let synced = synced.elapsed();
+    super::waits::add(super::waits::Wait::HeapSync, synced);
+    crate::mirror_cover::heap_synced(synced);
     if let Some(r) = &mut report {
         r.synced();
     }

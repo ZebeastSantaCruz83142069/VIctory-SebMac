@@ -210,6 +210,18 @@ pub fn run(
     ) {
         println!("turn limit     {line}");
     }
+    // The title's cut of texture detail in a fast vehicle taken out
+    // (`VICTORY_SPEED_DETAIL_PATCH=1` or `=2`; off unless asked), after WinMac pull
+    // request 301.
+    #[cfg(windows)]
+    if let Some(line) = victory_loader::speed_detail::at_start(
+        std::env::var(victory_loader::speed_detail::SWITCH).ok().as_deref(),
+        &hash,
+        image.base() as u64,
+        image.info().size_of_image,
+    ) {
+        println!("speed detail   {line}");
+    }
     // The title's output size, render scale and upscaler (`VICTORY_OUTPUT`,
     // `VICTORY_RENDER_SCALE`/`VICTORY_RENDER_SIZE`, `VICTORY_UPSCALER`,
     // `VICTORY_UI_SIZE`; each off without it), ported from
@@ -220,7 +232,7 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
         // The title's LOD and culling settings (`VICTORY_LOD_SCALE`, `VICTORY_SMALL_CULL`,
-        // `VICTORY_VEHICLE_LOD_BIAS`; each off without it), ported from GTA6-Native.
+        // `VICTORY_VEHICLE_LOD_BIAS`; each off without it), ported (credits: `victory_loader::detail`).
         // SAFETY: as above.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
         // macOS port: a DualSense read over HID (`VICTORY_DUALSENSE=1`) gets
@@ -460,7 +472,7 @@ pub fn run(
         );
         println!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
-        // call into one (Grand Theft Auto VI 1.0.2.1 at +0x2237178 during
+        // call into one (the title's 1.0.2.1 build at +0x2237178 during
         // System Init, #930) with nothing saying why. Stubs only if asked for.
         if execute && matches!(unimplemented, Unimplemented::Trap) {
             anyhow::bail!(
@@ -500,6 +512,22 @@ pub fn run(
     }
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // macOS port: what touched the title's memory last, in a file beside
+    // that log (`VICTORY_CRASH_TRAIL`); off unless asked for.
+    if victory_gpu::crash_trail::on() {
+        victory_hle::modules::xmem::start_crash_trail(temp.parent().unwrap_or(&temp).to_owned());
+        victory_loader::on_fatal(|crash| {
+            let (text, registers, folder) = (crash.text, crash.registers, crash.folder);
+            let file = victory_gpu::crash_trail::fatal(&victory_gpu::crash_trail::Fatal {
+                text,
+                registers,
+                folder,
+            });
+            if let Some(file) = file {
+                eprintln!("VIctory: what touched memory last is in {}", file.display());
+            }
+        });
+    }
     victory_hle::runtime::use_console_timers();
     if guard_lookup {
         victory_loader::probe_guard::watch();
@@ -512,6 +540,20 @@ pub fn run(
         match victory_loader::pool_watch::watch(image.base() as u64) {
             Ok(()) => println!("pool watch     on: buildings and objects are logged every 5 s"),
             Err(why) => println!("pool watch     not started: {why}"),
+        }
+    }
+    // macOS port: the lab's pilot asks where the player is (`VICTORY_PILOT`,
+    // victory-hle's gameinput_pilot.rs); off unless asked for.
+    if std::env::var_os("VICTORY_PILOT").is_some_and(|v| !v.is_empty()) {
+        let known = victory_loader::player::image_at(image.base() as u64);
+        println!("pilot          {}", if known { "on: steps of a file, by the player's place" } else { "not started: not the build it was written for" });
+    }
+    // macOS port: when the title asks for the models it has yet to show
+    // (victory_loader::pop_watch); off unless asked for.
+    if victory_loader::pool_watch::watch_wanted(std::env::var(victory_loader::pop_watch::WATCH_SWITCH).ok().as_deref()) {
+        match victory_loader::pop_watch::watch(image.base() as u64) {
+            Ok(()) => println!("pop watch      on: how long models are asked for is logged every 2 s"),
+            Err(why) => println!("pop watch      not started: {why}"),
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -645,7 +687,7 @@ fn watch(base: usize, size: usize) {
 
 /// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main
-/// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
+/// loop has not ticked for a while (the title: 30 s) runs on
 /// through slower frames with its tick flag poked. The address must be
 /// writable title data.
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -697,7 +739,7 @@ fn absent_title_dlls(
 }
 
 /// Title DLLs the title loads itself (`LoadLibrary`) that nothing imports,
-/// e.g. Grand Theft Auto VI's upscaler behind its FidelityFX loader.
+/// e.g. the title's upscaler behind its FidelityFX loader.
 #[cfg(windows)]
 struct LateDlls {
     host: victory_hle::HostPolicy,

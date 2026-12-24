@@ -339,6 +339,24 @@ impl Drop for SharedHold {
     }
 }
 
+/// An exclusive take that waited this long gets a line, so many a window.
+const LONG_WAIT_NS: u64 = 10_000_000;
+const LONG_WAIT_LINES: u64 = 4;
+static LONG_WAITS_SAID: AtomicU64 = AtomicU64::new(0);
+
+/// The calling thread's number, and its priority within the process.
+fn this_thread() -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetThreadPriority};
+        // SAFETY: plain calls on our own thread.
+        let (id, priority) = unsafe { (GetCurrentThreadId(), GetThreadPriority(GetCurrentThread())) };
+        format!("{id} (priority {priority})")
+    }
+    #[cfg(not(windows))]
+    String::new()
+}
+
 /// An exclusive hold of `BUILDING`, timed until dropped.
 pub(crate) struct Writing<'a> {
     why: usize,
@@ -360,6 +378,16 @@ pub(crate) fn write<'a>(lock: &'a RwLock<()>, why: Why) -> Writing<'a> {
     F_X_TAKES[why].fetch_add(1, Relaxed);
     F_X_WAIT_NS[why].fetch_add(ns, Relaxed);
     W_X_WAIT_LONGEST[why].fetch_max(ns, Relaxed);
+    if ns >= LONG_WAIT_NS && LONG_WAITS_SAID.fetch_add(1, Relaxed) < LONG_WAIT_LINES {
+        // Which thread it is and how it is ranked: a waiting take keeps the shared ones out.
+        tracing::info!(
+            waited_ms = format_args!("{:.1}", ns as f64 / 1e6),
+            by = WHY_NAMES[why],
+            frame = crate::frame::current(),
+            thread = %this_thread(),
+            "building long wait"
+        );
+    }
     Writing { why, held, _guard: guard }
 }
 
@@ -501,6 +529,13 @@ fn fold_exclusive(was: u64, shared_ns: Option<[u64; 3]>) {
         window.0.add(&frame);
         window.1 += 1;
     }
+    let heap_sync_ns = F_HEAP_SYNC_NS.swap(0, Relaxed);
+    if crate::metal::memory::mapping_halves()
+        && let Some(lasted) = lasted
+    {
+        let side = usize::from(crate::metal::memory::half_b(was));
+        HALVES.lock().unwrap_or_else(|e| e.into_inner())[side].add(lasted.as_nanos() as u64, heap_sync_ns, &frame);
+    }
     let Some(lasted) = lasted.filter(|&d| d >= SLOW_FRAME) else { return };
     if SLOW_SAID.fetch_add(1, Relaxed) >= SLOW_LINES {
         SLOW_UNSAID.fetch_add(1, Relaxed);
@@ -533,6 +568,124 @@ static W_ENTERED_SHARED: AtomicU64 = AtomicU64::new(0);
 /// A mapped view entered the wraps with no exclusive take of `BUILDING`.
 pub(crate) fn entered_shared() {
     W_ENTERED_SHARED.fetch_add(1, Relaxed);
+}
+
+/// The submitting thread's heap syncs of the frame.
+static F_HEAP_SYNC_NS: AtomicU64 = AtomicU64::new(0);
+
+/// A heap sync before a submission took `spent` (`metal::queue::execute`).
+pub(crate) fn heap_synced(spent: Duration) {
+    F_HEAP_SYNC_NS.fetch_add(spent.as_nanos() as u64, Relaxed);
+}
+
+/// The frames of one half of a run with `VICTORY_METAL_AB=mapping` in the window.
+#[derive(Clone, Copy)]
+struct Half {
+    frames: u64,
+    ns: u64,
+    heap_sync_ns: u64,
+    takes: u64,
+    wait_ns: u64,
+    hold_ns: u64,
+    hist: crate::metal::frame_hist::Hist,
+}
+
+impl Half {
+    const NEW: Half =
+        Half { frames: 0, ns: 0, heap_sync_ns: 0, takes: 0, wait_ns: 0, hold_ns: 0, hist: crate::metal::frame_hist::Hist::NEW };
+
+    fn add(&mut self, ns: u64, heap_sync_ns: u64, excl: &Excl) {
+        self.frames += 1;
+        self.ns += ns;
+        self.heap_sync_ns += heap_sync_ns;
+        self.takes += excl.takes.iter().sum::<u64>();
+        self.wait_ns += excl.wait_ns.iter().sum::<u64>();
+        self.hold_ns += excl.hold_ns.iter().sum::<u64>();
+        self.hist.add(ns);
+    }
+
+    fn text(&self) -> String {
+        let per = |ns: u64| ns as f64 / 1e6 / self.frames.max(1) as f64;
+        format!(
+            "{} frames of {:.2} ms, heap sync {:.2} ms, exclusive takes {:.1}, waited {:.2} ms, held {:.2} ms, by time {}",
+            self.frames,
+            per(self.ns),
+            per(self.heap_sync_ns),
+            self.takes as f64 / self.frames.max(1) as f64,
+            per(self.wait_ns),
+            per(self.hold_ns),
+            self.hist.text()
+        )
+    }
+}
+
+static HALVES: Mutex<[Half; 2]> = Mutex::new([Half::NEW; 2]);
+
+/// Releases in the window that came while the GPU had yet to run work that
+/// may name the memory, and the address ids they took (`VICTORY_PAIR_LATE_NULL`).
+static W_IN_FLIGHT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn released_in_flight(ids: usize) {
+    W_IN_FLIGHT[0].fetch_add(1, Relaxed);
+    W_IN_FLIGHT[1].fetch_add(ids as u64, Relaxed);
+}
+
+/// How the title maps its physical pages: calls and their pages in the
+/// window, by kind. Whether releases can be grouped by call at all shows here.
+#[derive(Clone, Copy)]
+pub(crate) enum Call {
+    Map = 0,
+    Unmap = 1,
+    Scatter = 2,
+    GpuCopy = 3,
+}
+
+static W_CALLS: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+
+/// A title call of `kind` over `pages` pages.
+pub(crate) fn title_call(kind: Call, pages: usize) {
+    let [calls, all, most] = &W_CALLS[kind as usize];
+    calls.fetch_add(1, Relaxed);
+    all.fetch_add(pages as u64, Relaxed);
+    most.fetch_max(pages as u64, Relaxed);
+}
+
+/// The window's lines of the mapping path: views released together, the
+/// spans a release looks through, and the halves of an A/B run.
+fn say_mapping() {
+    LONG_WAITS_SAID.store(0, Relaxed);
+    let (views, takes) = (W_TOGETHER[0].swap(0, Relaxed), W_TOGETHER[1].swap(0, Relaxed));
+    let (spans, longest) = crate::metal::memory::spans();
+    let calls: Vec<String> = ["map", "unmap", "scatter", "gpu copy"]
+        .iter()
+        .zip(&W_CALLS)
+        .map(|(name, c)| format!("{name} {}/{}/{}", c[0].swap(0, Relaxed), c[1].swap(0, Relaxed), c[2].swap(0, Relaxed)))
+        .collect();
+    tracing::info!(
+        "building releases (5 s): {views} views released together in {takes} takes (VICTORY_RELEASE_TOGETHER=1); spans {spans}, \
+         the longest ever {} KiB; released with GPU work on its way {}, with address ids {}; \
+         texture pages kept past their release {} (VICTORY_METAL_PARTIAL_UNMAP=1); \
+         the title's calls/pages/most in one: {}",
+        longest >> 10,
+        W_IN_FLIGHT[0].swap(0, Relaxed),
+        W_IN_FLIGHT[1].swap(0, Relaxed),
+        crate::metal::texture::pages_kept(),
+        calls.join(", ")
+    );
+    if crate::metal::memory::mapping_halves() {
+        let [off, on] = std::mem::replace(&mut *HALVES.lock().unwrap_or_else(|e| e.into_inner()), [Half::NEW; 2]);
+        tracing::info!("mapping halves (VICTORY_METAL_AB=mapping; per frame): off: {}; on: {}", off.text(), on.text());
+    }
+}
+
+/// Views released many in one exclusive take in the window, and those takes
+/// (`metal::memory::unwrap_deferred_all`).
+static W_TOGETHER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `views` views were released in one exclusive take of `BUILDING`.
+pub(crate) fn released_together(views: usize) {
+    W_TOGETHER[0].fetch_add(views as u64, Relaxed);
+    W_TOGETHER[1].fetch_add(1, Relaxed);
 }
 
 /// Times a heap sync let `BUILDING` go between two pieces of a batch in the
@@ -577,6 +730,7 @@ fn say_exclusive() {
     SLOW_SAID.store(0, Relaxed);
     let unsaid = SLOW_UNSAID.swap(0, Relaxed);
     tracing::info!("{}", window_line(&excl, frames, longest, unsaid, W_ENTERED_SHARED.swap(0, Relaxed), W_LET_GO.swap(0, Relaxed)));
+    say_mapping();
 }
 
 /// Per frame: (found, put-off slots, put-off batches, waits by kind in ns).
@@ -779,6 +933,24 @@ mod tests {
         let window = window_line(&excl, 2, ([0, 5_000_000, 0, 0], [0, 0, 700_000, 0], [9_000_000, 4_000_000]), 3, 150, 31);
         assert!(window.starts_with("building holds (5 s, 2 frames; per frame): exclusive takes: wrap of a mapped view 0.0 takes"), "{window}");
         assert!(window.ends_with("longest in the window ms: waited wrap of a mapped view 0.00, wrap 5.00, unwrap 0.00, unwrap of a mapped view 0.00; held wrap of a mapped view 0.00, wrap 0.00, unwrap 0.70, unwrap of a mapped view 0.00; shared hold of heap sync batches 9.00, of submission pieces 4.00; slow frames with no line of their own 3; mapped views entered with no exclusive take (VICTORY_MIRROR_VIEW_NOLOCK=1) 75.0; a heap sync let go between pieces (VICTORY_BUILDING_SHORT=1) 15.5"), "{window}");
+    }
+
+    #[test]
+    fn a_half_gives_its_frames_alone() {
+        let mut excl = Excl::default();
+        excl.takes[Why::UnwrapDeferred as usize] = 6;
+        excl.wait_ns[Why::UnwrapDeferred as usize] = 8_000_000;
+        excl.hold_ns[Why::UnwrapDeferred as usize] = 2_000_000;
+        let mut half = Half::NEW;
+        half.add(60_000_000, 12_000_000, &excl);
+        half.add(100_000_000, 28_000_000, &Excl::default());
+        let text = half.text();
+        assert!(
+            text.starts_with("2 frames of 80.00 ms, heap sync 20.00 ms, exclusive takes 3.0, waited 4.00 ms, held 1.00 ms, by time 20:0,"),
+            "{text}"
+        );
+        assert!(text.contains(",65:1,") && text.contains(",110:1,"), "{text}");
+        assert!(Half::NEW.text().starts_with("0 frames of 0.00 ms"));
     }
 
     #[test]

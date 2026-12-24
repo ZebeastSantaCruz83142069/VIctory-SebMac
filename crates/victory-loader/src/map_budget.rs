@@ -1,6 +1,6 @@
 //! macOS port: the title's time budget for placing map pieces, made larger.
 //!
-//! Grand Theft Auto VI 1.0.2.1 (b99f876b...) lets its streaming engine work
+//! The title's 1.0.2.1 build (b99f876b...) lets its streaming engine work
 //! on map pieces for a set time each frame. The governor at +0x2294750 sets
 //! that time (the dword at the engine's +0x166c8, microseconds) every frame
 //! while bit 1 of its mode word (+0xab44324) is set: its estimate of the
