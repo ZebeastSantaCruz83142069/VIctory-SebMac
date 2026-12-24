@@ -2,7 +2,7 @@
 
 VIctory-SebMac starts from a clean source snapshot of the ZverDVD R6 line at `a78bb465a9a6c2ed79dd3f3dbaf28889ab80f707` with the local R7 Build C work in the GPU, DirectStorage, profile, bridge and tests. Its two Objective-C launchers and macOS packaging tools come from the R7 project. Historical commit IDs in the documentation refer to upstream checkouts. This repository starts a new history to exclude personal data and binary inputs.
 
-The public fork uses local BCPack tables, substitutes exact fingerprints for selected original instruction windows, defaults to private development paths and adds synthetic launcher tests. The upstream fleet workers and scheduled workflows are omitted. The historical notes describe prior versions. Their performance numbers do not establish R7 performance.
+The public fork substitutes exact fingerprints for selected original instruction windows, defaults to private development paths and adds synthetic launcher tests. The upstream fleet workers and scheduled workflows are omitted. The historical notes describe prior versions. Their performance numbers do not establish R7 performance.
 
 ## Upstream work
 
@@ -11,6 +11,7 @@ See the [original ZverDVD credits](ZverDVD.md#credits-and-origins) and [change h
 - [ZverDVD](https://github.com/Animacustoms/ZverDVD_M1_Max), [ForjaVI](https://github.com/devkingsos/ForjaVI), VIctory and ApplePickerVI by halfwave50, Marvis, Pragyaan Gaur, maxdp66 and their contributors.
 - The macOS work includes contributions attributed upstream to [vodka-macos](https://github.com/mathiash98/vodka-macos), [WinMac](https://github.com/sahib453/WinMac), Native-Victory-macOS, notmytempo and other ports named in the source. See [Metal architecture](docs/metal/ARCHITECTURE.md) and [macOS notes](docs/macos.md).
 - The [texture layout implementation](crates/victory-formats/src/texture.rs) retains the AMD address library notice. The XMA implementation credits FFmpeg’s [WMA Pro decoder](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/wmaprodec.c) and [data tables](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/wmaprodata.h). See the [decoder](crates/victory-formats/src/xma.rs) and [tables](crates/victory-formats/src/xma/tables.rs) for the authors and original license.
+- The [BCPack tables](launcher/app/Resources/bcpack-tables.bin) are ZverDVD’s `crates/victory-formats/src/bcpack-tables.bin` unchanged, first added there at `284947741`. They are constants of the console’s texture format. This project’s license does not cover them. See the [asset policy](docs/asset-policy.md#the-one-exception).
 - The optional Wine Bluetooth patch is credited to u4pak, revision `50e629b5`. External tools and libraries retain their respective terms. This repository includes no Wine installation, Apple framework, console SDK or game distribution.
 
 ## R7 integration, December 20, 2026

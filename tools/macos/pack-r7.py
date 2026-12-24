@@ -22,8 +22,10 @@ EXECUTABLES = {
     f"{WINE}/bin/wine", f"{WINE}/bin/wineserver", "target/dxc-d3dmetal",
     "tools/macos/forjavi-play.sh", "tools/macos/play-main-mac.sh", "tools/macos/victory.sh",
 }
+# The tables packed textures are read with, at the same place as in the source tree (zver-r7.sh names them).
+TABLES = "launcher/app/Resources/bcpack-tables.bin"
 FILES = [
-    BINARY, "target/metal-forja/x86_64-windows/victory_metal.dll",
+    BINARY, TABLES, "target/metal-forja/x86_64-windows/victory_metal.dll",
     "target/metal-forja/x86_64-unix/victory_metal.so", "target/dxc-d3dmetal",
     WINE, "tools/macos/forjavi-play.sh", "tools/macos/play-main-mac.sh",
     "tools/macos/victory.sh", "tools/macos/cpu-load.py", "tools/macos/zver-r7.sh",

@@ -44,7 +44,7 @@ if [ "$dry" = 1 ]; then
 fi
 tables="${VICTORY_BCPACK_TABLES:-$HOME/Library/Application Support/VIctory-SebMac/bcpack-tables.bin}"
 case "$tables" in /*) ;; *) stop 'VICTORY_BCPACK_TABLES must be an absolute macOS path.' ;; esac
-[ -f "$tables" ] && [ -r "$tables" ] || stop "Missing local BCPack tables at $tables"
+[ -f "$tables" ] && [ -r "$tables" ] || stop "Missing local BCPack tables at $tables. Builds staged from v1.0.2 on include them."
 [ -f "$game" ] && [ -r "$game" ] && [ -s "$game" ] || stop "The game executable is missing or empty at $game"
 digest=$(/usr/bin/shasum -a 256 "$tables" | cut -c1-64)
 [ "$digest" = 1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b ] || stop 'Incompatible BCPack tables.'

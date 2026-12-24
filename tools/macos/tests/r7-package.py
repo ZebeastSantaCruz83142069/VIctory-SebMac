@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
             p.write_text("synthetic fixture\n")
         if rel in pack["EXECUTABLES"]:
             p.chmod(0o755)
-    for rel in (pack["BINARY"], "target/wine-cx/bin/wineserver",
+    for rel in (pack["BINARY"], pack["TABLES"], "target/wine-cx/bin/wineserver",
                 "target/wine-cx/lib/wine/x86_64-unix/winemac.so",
                 pack["FRAMEWORK"] + "/Resources/libmetalirconverter.dylib"):
         missing = src / rel
@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
     for command in commands:
         output = subprocess.check_output(command, env=env, text=True)
         for marker in ("VICTORY_OUTPUT=1920x1080", "VICTORY_FRAMEGEN=mvfg", "VICTORY_CPU_LOAD=0",
-                       "VICTORY_BCPACK_TABLES=Z:", "verified SHA-256", "game_scarlett_master.exe"):
+                       "VICTORY_BCPACK_TABLES=Z:", r"\launcher\app\Resources\bcpack-tables.bin", "verified SHA-256", "game_scarlett_master.exe"):
             assert marker in output, (marker, output)
     assert not play.parent.exists() and not lock.exists()
     manifest = (runtime / "RELEASE.sha256").rename(home / "manifest")
@@ -95,11 +95,13 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
     server.chmod(0o755)
     for key in ("SEBMAC_RUNTIME", "VICTORY_GAME_DIR", "VICTORY_BCPACK_TABLES"):
         reject(launch, {**env, key: "relative/path"}, f"{key} must be an absolute macOS path")
-    reject(launch, env, "Missing local BCPack tables")
+    # A build brings its tables. The launcher wants exactly those of this repository.
+    assert pack["digest"](ROOT / pack["TABLES"]) in launcher.read_text()
+    tables = runtime / pack["TABLES"]
     support.mkdir(parents=True, exist_ok=True)
-    reject(launch, dict(env, VICTORY_BCPACK_TABLES=str(support)), "Missing local BCPack tables")
-    tables = support / "bcpack-tables.bin"
-    tables.write_text("synthetic tables\n")
+    other = support / "bcpack-tables.bin"
+    for path in (support, other):
+        reject(launch, dict(env, VICTORY_BCPACK_TABLES=str(path)), "Missing local BCPack tables")
     game = home / "Games/VIctory/game-view/game_scarlett_master.exe"
     reject(launch, env, "game executable is missing")
     game.mkdir(parents=True)
@@ -112,8 +114,9 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
     reject(launch, env, "game executable is missing or empty")
     game.write_text("synthetic executable\n")
     reject(launch, env, "Incompatible BCPack tables")
-    tables.write_bytes(bytes(77_982))  # Correct length, wrong digest.
-    reject(launch, env, "Incompatible BCPack tables")
+    other.write_bytes(bytes(77_982))  # Correct length, wrong digest.
+    reject(launch, dict(env, VICTORY_BCPACK_TABLES=str(other)), "Incompatible BCPack tables")
+    other.unlink()
     assert not play.parent.exists() and not lock.parent.exists()
     assert not (home / "WINE_STARTED").exists() and not (home / "PLAYED").exists()
 

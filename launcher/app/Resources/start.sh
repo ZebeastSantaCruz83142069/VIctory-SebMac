@@ -91,14 +91,18 @@ if [ "$dry" = 1 ]; then
 fi
 [ -n "$app" ] && [ -x "$app" ] || stop "The launcher's own program was not found. Put the app back in Applications."
 
-# Locally staged runtimes use external tables. Older private profiles already
-# name their own input, covered by the build manifest above.
+# Packed textures are read with a table file, which comes with the launcher. A build that names one of its own has it in the
+# list of checksums looked at above. Up to 1.1.4 players had to put the file into the support folder themselves.
 if [ -z "${VICTORY_BCPACK_TABLES:-}" ]; then
-    tables="$HOME/Library/Application Support/VIctory-SebMac/bcpack-tables.bin"
-    [ -f "$tables" ] && [ -r "$tables" ] || stop "Missing local BCPack tables at $tables"
-    digest=$(/usr/bin/shasum -a 256 "$tables" | cut -c1-64)
-    [ "$digest" = 1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b ] || stop 'Incompatible BCPack tables.'
-    export VICTORY_BCPACK_TABLES="$tables"
+    for tables in "$own/bcpack-tables.bin" "$HOME/Library/Application Support/VIctory-SebMac/bcpack-tables.bin"; do
+        [ -f "$tables" ] && [ -r "$tables" ] || continue
+        digest=$(/usr/bin/shasum -a 256 "$tables" | cut -c1-64)
+        [ "$digest" = 1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b ] || continue
+        export VICTORY_BCPACK_TABLES="$tables"
+        break
+    done
+    [ -n "${VICTORY_BCPACK_TABLES:-}" ] ||
+        stop "The launcher's table file for textures is missing or damaged. Download the launcher again."
 fi
 
 state 'prepare Checking the saves'
@@ -174,7 +178,7 @@ check_data() {
 apart='FRAMEGEN|FRAMEGEN_[A-Z_]*|WINDOW_[A-Z_]*|RENDER_SIZE|LOD_SCALE|SMALL_CULL|VEHICLE_LOD_BIAS|SPEED_DETAIL_PATCH'
 apart="$apart|METAL_(UPSCALER|UPSCALER_SHARPEN|FULLSCREEN|PRESENT_ASPECT|PRESENT_SHARP|RETINA|DISPLAY_SYNC|FPS_OVERLAY|BUDGET_GB|HIGH_PRIORITY|CONSERVATIVE_GRID)"
 apart="$apart|PAD_[A-Z_]*|STICK_DEADZONE|ONE_PAD|MOUSE|MOUSE_SENS|INPUT_[A-Z_]*|DUALSENSE|DS_[A-Z_]*|PROMPTS|SILENT_AUDIO|DSP_[A-Z_]*"
-apart="$apart|TIME_STEP_MAX|PIPELINE_WAIT_MS|KEPT_MIPS_MB|DSTORAGE_INFLATE_CACHE|THREAD_PRIORITY|QOS|CRASH_TRAIL|CPU_LOAD|NO_HANG_WATCHDOG|KEYS"
+apart="$apart|TIME_STEP_MAX|PIPELINE_WAIT_MS|KEPT_MIPS_MB|BCPACK_TABLES|DSTORAGE_INFLATE_CACHE|THREAD_PRIORITY|QOS|CRASH_TRAIL|CPU_LOAD|NO_HANG_WATCHDOG|KEYS"
 apart="$apart|AMBIENT|AMBIENT_[A-Z_]*|LOD_MASK_ALL|DISPATCH_WAIT|STEP_OVER|CONSOLE"
 #
 # Then Metal makes pipelines of them. The runtime does that while the game loads for those that an earlier start used, and

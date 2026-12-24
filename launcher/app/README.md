@@ -1,19 +1,19 @@
-# VIctory Launcher 1.1.4 (build 8)
+# VIctory Launcher 1.1.5 (build 9)
 
-The [VIctory-SebMac v1.0.1 ZIP](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v1.0.1/VIctory-SebMac-v1.0.1-macOS-arm64.zip) includes this native SwiftUI app for macOS 26 or later on Apple silicon, its artwork, setup guide, checksums and matching source. The app opens on its own and reuses existing R7 build and save locations. Play needs a separate local build of the experimental R7 Visual runtime, Rosetta 2 and the inputs below.
+The [VIctory-SebMac v1.0.2 ZIP](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v1.0.2/VIctory-SebMac-v1.0.2-macOS-arm64.zip) includes this native SwiftUI app for macOS 26 or later on Apple silicon, its artwork, setup guide, checksums and matching source. The app opens on its own and reuses existing R7 build and save locations. Play needs a separate local build of the experimental R7 Visual runtime, Rosetta 2 and the inputs below.
 
 The [M1 Max manual run](../../docs/BENCHMARKS-M1MAX.md) with v1.00 averaged 14.56 rendered and 28.55 displayed FPS with 2× frame generation. The automated drive logged a GPU error.
 
 ## First launch
 
-1. Download **VIctory-SebMac-v1.0.1-macOS-arm64.zip** and its SHA-256 file from [GitHub Releases](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v1.0.1). In the download folder, run `shasum -a 256 -c VIctory-SebMac-v1.0.1-macOS-arm64.zip.sha256`. Once it reports OK, extract the ZIP. Keep a copy of any existing launcher and move **VIctory Launcher.app** into your user Applications folder.
+1. Download **VIctory-SebMac-v1.0.2-macOS-arm64.zip** and its SHA-256 file from [GitHub Releases](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v1.0.2). In the download folder, run `shasum -a 256 -c VIctory-SebMac-v1.0.2-macOS-arm64.zip.sha256`. Once it reports OK, extract the ZIP. Keep a copy of any existing launcher and move **VIctory Launcher.app** into your user Applications folder.
 2. This build is ad hoc signed and has no Apple notarization. If macOS blocks it, you can build the app locally from the reviewed source below.
 3. If you already have a compatible build under `~/Skydive`, open **Builds**, select it and choose **Verify files**. Existing preferences take priority. The original measured build appears as **v1.00 · Visual**. Locally rebuilt runtimes have their own manifest IDs.
-4. For a fresh runtime, follow steps 1 and 2 of [Building R7](../../docs/sebmac-setup.md) in a clean checkout of tag `v1.0.1`. Use your own compatible files, BCPack tables, Apple tooling and separate seed prefix. Then stage a new folder from the checkout root.
+4. For a fresh runtime, follow steps 1 and 2 of [Building R7](../../docs/sebmac-setup.md) in a clean checkout of tag `v1.0.2`. Use your own compatible files, Apple tooling and a separate seed prefix. The BCPack tables come with the launcher and the source. Then stage a new folder from the checkout root.
 
 ```sh
 mkdir -p "$HOME/Skydive"
-python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v1.0.1"
+python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v1.0.2"
 ```
 
 The packer refuses to replace a folder. Keep its output private. Open **Builds → Refresh**, select the new build and verify its files. Use **Launch options** to choose another game folder. The launcher uses the selected build’s own default when no override is set. It keeps its play prefix in `~/Library/Application Support/VIctory-SebMac/1.0.0-R7/wineprefix-play`. Builds in this launcher share that prefix. Back up important saves before switching versions.
@@ -42,7 +42,7 @@ bash launcher/app/tests/start-script.sh "target/launcher/VIctory Launcher.app/Co
 
 The Swift checks use an off-screen window and a temporary home. The shell checks use an empty output folder and a synthetic build. Run them one at a time with Wine idle. Neither suite needs game data. The shell checks also cover the shader step with a stand-in translator: a first and a repeated start, changed settings and game files, an emptied cache, a failed pass, Skip and Cancel. The optional Swift test groups are `catalogue`, `start`, `page`, `session`, `save` and `click`.
 
-## Getting around in 1.1.4
+## Getting around in 1.1.5
 
 - On Play, choose the active profile next to the Play button. Quick settings opens the exact control for output resolution, render resolution or frame generation. Last session opens the corresponding session in the history, even during another run.
 - The 2× setting requests one generated frame per pair. Real FPS measures frames rendered by the game. Displayed FPS includes generated frames that reached the screen. Sessions includes the slowest 30 seconds and a graph of real FPS. The graph leaves gaps where the log has no continuous samples.
