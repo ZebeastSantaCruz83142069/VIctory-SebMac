@@ -203,7 +203,7 @@ final class AppModel {
         case .running, .stopping: runner.log?.lastPathComponent == session.log.lastPathComponent
         // Another launcher's game: the newest log, and the layer writes to it every few seconds.
         case .elsewhere: session.id == sessions.first?.id && session.isBeingWritten
-        case .idle, .starting, .failed: false
+        case .idle, .starting, .preparing, .failed: false
         }
     }
 

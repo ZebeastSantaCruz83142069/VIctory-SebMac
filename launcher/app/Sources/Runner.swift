@@ -12,6 +12,8 @@ final class Runner {
         case idle
         /// Getting ready; the text says with what.
         case starting(String)
+        /// The game's shaders are translated before it starts: how many are done, and how many there are. 0: not known yet.
+        case preparing(done: Int, total: Int)
         case running(since: Date)
         case stopping
         /// The last start did not work; the text says why, in plain words.
@@ -58,6 +60,7 @@ final class Runner {
     @ObservationIgnored private var ended: Int32?
     @ObservationIgnored private var cancelled = false
     @ObservationIgnored private var stopAsked = false
+    @ObservationIgnored private var skipAsked = false
     @ObservationIgnored private var didHide = false
 
     private static var folder: URL { Paths.support / "run" }
@@ -176,6 +179,7 @@ final class Runner {
         problem = nil
         ended = nil
         cancelled = false
+        skipAsked = false
         didHide = false
         let file = open(Runner.output.path, O_EVTONLY)
         if file >= 0 {
@@ -225,6 +229,9 @@ final class Runner {
         case "ended": ended = Int32(rest)
         case "cancelled": cancelled = true
         case "verify", "prepare", "start": if !stopAsked { state = .starting(rest) }
+        case "shaders":
+            let count = rest.split(separator: " ").compactMap { Int($0) }
+            if !stopAsked && !skipAsked && count.count == 2 { state = .preparing(done: min(count[0], count[1]), total: count[1]) }
         default: break
         }
     }
@@ -313,6 +320,15 @@ final class Runner {
         state = .stopping
         // Before the game is up the script itself is asked: it looks at the signal between its steps and gives the lock back.
         if playing { endGame(launch) } else { kill(launch.pid, SIGTERM) }
+    }
+
+    /// Starts the game without the shaders that are left. It translates them while it plays, or the next start does.
+    func skipShaders() {
+        guard let launch, case .preparing = state else { return }
+        skipAsked = true
+        state = .starting("Starting without the rest of the shaders")
+        // The script takes this signal from before its first line about shaders on.
+        kill(launch.pid, SIGUSR1)
     }
 
     private func endGame(_ launch: Launch) {

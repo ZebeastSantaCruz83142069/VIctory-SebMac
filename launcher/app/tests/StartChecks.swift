@@ -259,7 +259,8 @@ private let sample = """
 // MARK: The runner, with a stand-in for a build
 
 /// A build whose "game" waits until its wineserver is asked to stop it, or until `seconds` are over.
-private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: String = "all well") throws -> Build {
+/// With `shaders` it also has a translator, which gets as far as half of them and then waits to be stopped the same way.
+private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: String = "all well", shaders: Bool = false) throws -> Build {
     let files = FileManager.default
     let build = Paths.skydive / name
     try files.createDirectory(at: build / "tools/macos", withIntermediateDirectories: true)
@@ -274,6 +275,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
         export VICTORY_METAL_PRESENT_ASPECT=fit
         export VICTORY_GAME_DIR="$HOME/game"
         export VICTORY_BCPACK_TABLES="$PWD/target/fixture-tables"
+        \(shaders ? "export VICTORY_CACHE_DIR=\"Z:$HOME/Library/Caches/shaders\"" : "")
         \(try String(contentsOf: disk, encoding: .utf8))
 
         """)
@@ -295,6 +297,19 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
         exit 0
 
         """)
+    if shaders {
+        try files.createDirectory(at: build / "target/x86_64-pc-windows-gnullvm/release", withIntermediateDirectories: true)
+        try write("target/x86_64-pc-windows-gnullvm/release/victory.exe", "synthetic")
+        try write("target/wine-cx/bin/wine", """
+            #!/bin/sh
+            trap '' TERM
+            echo 'shaders.rpf: 1200 of 2400 containers (50%), 1 s; all files so far: 0 cached, 1200 translated, 0 refused'
+            n=0; while [ ! -e "$WINEPREFIX/stop" ] && [ $n -lt 100 ]; do sleep 0.2; n=$((n+1)); done
+            rm -f "$WINEPREFIX/stop"
+            exit 1
+
+            """)
+    }
     try Data("synthetic".utf8).write(to: build / "target/fixture-tables")
     let list = Process()
     list.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -329,7 +344,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     let program = t.folder / "program.sh"
     try Data("#!/bin/sh\nprintf '%s\\n' \"$@\" > '\(t.folder.path)/called.txt'\necho 'NOTE A note from the settings.'\n".utf8).write(to: program)
     chmod(program.path, 0o755)
-    let names = (0..<3).map { "VIctory-SebMac-1.0.0-R7-check\($0)" }
+    let names = (0..<4).map { "VIctory-SebMac-1.0.0-R7-check\($0)" }
     defer {
         for name in names { try? files.removeItem(at: Paths.skydive / name) }
         for url in [game, Paths.base, Paths.support, program, t.folder / "called.txt"] { try? files.removeItem(at: url) }
@@ -408,6 +423,33 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     t.equal(q.state, .idle, "no complaint after a stop")
     t.expect(!files.fileExists(atPath: (build.url / "runs/arguments.txt").path) && !files.fileExists(atPath: Paths.lock.path), "nothing started, no lock left")
     t.equal(StartRecord.all().count, starts + 1, "the start is still in the list")
+
+    // The shaders before the game: how far they are, seen by a second launcher too. Then the rest is left out, or the start called off.
+    let translating = try standIn(names[3], shaders: true)
+    for skips in [true, false] {
+        let p = runner()
+        p.skipShaders()
+        t.equal(p.state, .idle, "nothing to skip without a start")
+        p.play(profile, build: translating, preferences: preferences)
+        t.expect(await wait { p.state == .preparing(done: 1200, total: 2400) }, "half of the shaders: \(p.state)")
+        t.expect(p.isBusy, "no second start meanwhile")
+        let later = runner()
+        later.refresh()
+        t.equal(later.state, .preparing(done: 1200, total: 2400), "a launcher opened later knows how far they are")
+        if skips {
+            p.skipShaders()
+            t.equal(p.state, .starting("Starting without the rest of the shaders"), "skipped")
+            t.expect(await wait { if case .running = p.state { true } else { false } }, "the game starts without the rest: \(p.state)")
+            t.expect(p.notes.contains { $0.contains("skipped preparing the shaders") }, "and the player is told: \(p.notes)")
+        }
+        p.stop()
+        t.equal(p.state, .stopping, "stopping")
+        t.expect(await wait { !p.isBusy && !later.isBusy }, "a stop ends it: \(p.state), \(later.state)")
+        t.equal(p.state, .idle, "without a complaint")
+        t.equal((try? files.contentsOfDirectory(atPath: (translating.url / "runs").path).count { $0.hasSuffix("_recomendado_r7.log") }) ?? 0, 1, "one game was started, and none after a stop")
+        t.expect(!files.fileExists(atPath: Paths.lock.path) && !files.fileExists(atPath: (Paths.prefix / "stop").path), "the lock is given back and the translator is gone")
+        t.expect(!files.fileExists(atPath: (Paths.home / "Library/Caches/shaders/prepared.txt").path), "what is not finished is not noted as finished")
+    }
 
     // The script is torn away, as in a power cut: its lock stays, and only the next Play of ours removes it.
     let k = runner()

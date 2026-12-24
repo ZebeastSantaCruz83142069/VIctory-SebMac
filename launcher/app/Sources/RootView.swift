@@ -383,11 +383,18 @@ extension LookWords {
         switch state {
         case .idle: ""
         case .starting(let what): what
+        case .preparing(let done, let total): "Preparing shaders" + (share(done, total).map { ", \($0)" } ?? "")
         case .running(let since): "Running since \(clock(since))"
         case .stopping: "Closing the game"
         case .failed: headline(state)
         case .elsewhere: headline(state)
         }
+    }
+
+    /// How far the shaders are, in whole percent. Never 100 while some are left: the last ones take the longest.
+    static func share(_ done: Int, _ total: Int) -> String? {
+        guard total > 0 else { return nil }
+        return "\(done >= total ? 100 : min(99, done * 100 / total))%"
     }
 }
 
@@ -424,6 +431,15 @@ struct PlayControls: View {
                 }
             case .starting:
                 Button {} label: { label("Starting", "hourglass") }.buttonStyle(PrimaryButton(large: large)).disabled(true)
+                Button("Cancel") { app.runner.stop() }.buttonStyle(QuietButton())
+            case .preparing:
+                Button {} label: { label("Preparing", "hourglass") }.buttonStyle(PrimaryButton(large: large)).disabled(true)
+                if large {
+                    Button("Skip") { app.runner.skipShaders() }
+                        .buttonStyle(QuietButton())
+                        .help("Starts the game now. It may stutter while it builds the rest.")
+                        .accessibilityHint("Starts the game now. It may stutter while it builds the rest.")
+                }
                 Button("Cancel") { app.runner.stop() }.buttonStyle(QuietButton())
             case .running:
                 Button { asking = true } label: { label("Stop the game", "stop.fill") }.buttonStyle(QuietButton())

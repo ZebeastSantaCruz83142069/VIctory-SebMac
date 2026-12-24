@@ -87,6 +87,8 @@ struct PlayPage: View {
                     ProgressView().controlSize(.small).accessibilityHidden(true)
                 } else if case .stopping = state {
                     ProgressView().controlSize(.small).accessibilityHidden(true)
+                } else if case .preparing = state {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
                 } else {
                     Circle().fill(Theme.good).frame(width: 7, height: 7).accessibilityHidden(true)
                 }
@@ -119,6 +121,7 @@ struct PlayPage: View {
                     .frame(maxWidth: Self.words, alignment: .leading)
                     .padding(.top, 7)
             }
+            if case .preparing(let done, let total) = state { shaders(done, total) }
             HStack(spacing: 10) {
                 if missing {
                     Button("Check builds") { app.page = .builds }.buttonStyle(PrimaryButton(large: true))
@@ -130,6 +133,24 @@ struct PlayPage: View {
             .padding(.top, 28)
             if state.isFailed { picker.padding(.top, 12) }
         }
+    }
+
+    /// How far the shaders are. The bar runs without an end until the first count is there.
+    private func shaders(_ done: Int, _ total: Int) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Group {
+                if total > 0 { ProgressView(value: Double(done), total: Double(total)) } else { ProgressView() }
+            }
+            .progressViewStyle(.linear)
+            .tint(Theme.accent)
+            .animation(Theme.motion(reduceMotion), value: done)
+            .accessibilityLabel("Shaders prepared")
+            .accessibilityValue(LookWords.share(done, total) ?? "Not known yet")
+            Text(total > 0 ? "\(done.formatted()) of \(total.formatted()) shaders" : "Reading the game’s files")
+                .font(.system(size: 13)).monospacedDigit().foregroundStyle(Theme.dim)
+        }
+        .frame(maxWidth: Self.words, alignment: .leading)
+        .padding(.top, 18)
     }
 
     private var summary: String {
