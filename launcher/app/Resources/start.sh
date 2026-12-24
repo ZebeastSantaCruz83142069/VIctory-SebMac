@@ -181,10 +181,12 @@ apart="$apart|PAD_[A-Z_]*|STICK_DEADZONE|ONE_PAD|MOUSE|MOUSE_SENS|INPUT_[A-Z_]*|
 apart="$apart|TIME_STEP_MAX|PIPELINE_WAIT_MS|KEPT_MIPS_MB|BCPACK_TABLES|DSTORAGE_INFLATE_CACHE|THREAD_PRIORITY|QOS|CRASH_TRAIL|CPU_LOAD|NO_HANG_WATCHDOG|KEYS"
 apart="$apart|AMBIENT|AMBIENT_[A-Z_]*|LOD_MASK_ALL|DISPATCH_WAIT|STEP_OVER|CONSOLE"
 #
-# Then Metal makes pipelines of them. The runtime does that while the game loads for those that an earlier start used, and
-# keeps a list of them; without one, hundreds are wanted at the same moment in the world and wait for each other. So a first
-# start gets the list that comes with the launcher. A line is a hash of shaders and their state, the same on every Mac; one
-# that does not fit is never asked for. From then on the list is the runtime's own.
+# Then Metal makes pipelines of them, and its compiler takes up to seconds for one. The runtime keeps a list of those that
+# earlier starts used; a first start gets the list that comes with the launcher, the ones a world wants first at its top. A
+# line is a hash of shaders and their state, the same on every Mac; one that does not fit is never asked for. From then on the
+# list is the runtime's own. What is on it is built here too (--pipelines --listed), and the game finds it done: left to the
+# game, a first world stood still for 15 seconds at a time while it waited for one after another. A runtime up to v1.0.2 does
+# not know those words, says so with status 2 at once, and is asked without them; it builds the list while the game loads.
 prepare_shaders() {
     wine="$rt/target/wine-cx/bin/wine" layer=target/x86_64-pc-windows-gnullvm/release/victory.exe
     # The profile names the cache as Wine sees it.
@@ -197,12 +199,16 @@ prepare_shaders() {
         { mkdir -p "$cache/pipelines" && cp "$own/first-pipelines.txt" "$list"; } 2>/dev/null || true
     fi
     # Done before with this translator, these switches and these files of the game: nothing to do, and nothing is started.
+    # What Metal built holds for one version of macOS.
     mark=$({
         grep -F "$layer" RELEASE.sha256 || true
+        /usr/bin/sw_vers -buildVersion 2>/dev/null || true
         env | LC_ALL=C grep '^VICTORY_' | LC_ALL=C grep -vE "^VICTORY_($apart)=" | LC_ALL=C sort
         stat -L -f '%N %z %m' "$game" "$VICTORY_GAME_DIR/shaders.rpf" 2>/dev/null || true
     } | /usr/bin/shasum -a 256 | cut -c1-64)
-    if [ -n "$(ls -A "$cache/shaders" 2>/dev/null)" ] && grep -qxF "$mark" "$cache/prepared.txt" 2>/dev/null; then return 0; fi
+    metal=${VICTORY_METAL_CACHE:-}
+    if [ -n "$(ls -A "$cache/shaders" 2>/dev/null)" ] && { [ -z "$metal" ] || [ -n "$(ls -A "$metal" 2>/dev/null)" ]; } &&
+        grep -qxF "$mark" "$cache/prepared.txt" 2>/dev/null; then return 0; fi
 
     state 'shaders 0 0'
     plan="$cache/prepare-shaders.env" record="$cache/prepare-shaders.log"
@@ -212,6 +218,7 @@ prepare_shaders() {
         note 'The shaders could not be prepared, so the game may stutter while it builds them.'
         return 0
     fi
+    for ahead in '--pipelines --listed' ''; do
     (
         trap - HUP INT TERM USR1 EXIT
         given=0
@@ -228,7 +235,8 @@ prepare_shaders() {
         for file in "$VICTORY_GAME_DIR"/*.exe "$VICTORY_GAME_DIR"/*.dll "$VICTORY_GAME_DIR"/*.rpf; do
             [ ! -f "$file" ] || set -- "$@" "Z:$(printf '%s' "$file" | tr '/' '\\')"
         done
-        exec "$wine" "$rt/$layer" translate --cache "$@"
+        # shellcheck disable=SC2086
+        exec "$wine" "$rt/$layer" translate --cache $ahead "$@"
     ) > "$record" 2>&1 < /dev/null &
     translating=$! shown=
     while kill -0 "$translating" 2>/dev/null; do
@@ -240,14 +248,18 @@ prepare_shaders() {
         fi
         sleep 1
         # "<file>: 13420 of 26503 containers (50%), ...". A file with only a few of them is no measure of the way to go.
-        now=$(tail -c 4096 "$record" | LC_ALL=C tr '\r' '\n' | LC_ALL=C sed -nE 's/^.*: ([0-9]+) of ([0-9]{4,}) containers .*$/\1 \2/p' | tail -1)
-        if [ -n "$now" ] && [ "$now" != "$shown" ]; then shown=$now; state "shaders $now"; fi
+        # Then "<file>: 1200 of 3200 pipelines ...", between a line for every program that Metal has built.
+        now=$(tail -c 65536 "$record" | LC_ALL=C tr '\r' '\n' |
+            LC_ALL=C sed -nE 's/^.*: ([0-9]+) of ([0-9]{4,}) containers .*$/shaders \1 \2/p; s/^.*: ([0-9]+) of ([0-9]+) pipelines .*$/pipelines \1 \2/p' | tail -1)
+        if [ -n "$now" ] && [ "$now" != "$shown" ]; then shown=$now; state "$now"; fi
     done
     # A signal ends a wait early, so it is asked again until the child is gone.
     while :; do
         status=0
         wait "$translating" || status=$?
         kill -0 "$translating" 2>/dev/null || break
+    done
+    [ "$status" = 2 ] && [ "$interrupted$skipped" = 00 ] || break
     done
     # Wine itself takes a moment longer. A signal cuts that short too.
     "$rt/target/wine-cx/bin/wineserver" -w 2>/dev/null &

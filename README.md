@@ -6,7 +6,9 @@ VIctory-SebMac pairs a native macOS launcher with **R7 Visual**, an experimental
 
 **New in v1.0.2:** the launcher includes the BCPack table file that packed textures need. You no longer have to find it yourself, and the error “Missing local BCPack tables” is gone, also with runtimes you built earlier.
 
-**Since v1.0.1,** the launcher prepares the game’s shader cache before the first start instead of while you play, and tells the runtime which Metal pipelines to make while the game loads. A progress bar shows how far it is, and you can skip it. On the M1 Max this cut the freezes in the first two minutes of a first session from 52.5 to 18.9 seconds. One of about 15 seconds is left, when the world loads for the first time. The R7 runtime has not changed since v1.00. [How the first start works](launcher/app/README.md#shaders-before-the-first-start)
+**Since v1.0.1,** the launcher prepares the game’s shaders before the first start instead of while you play. A progress bar shows how far it is, and you can skip it. With a runtime from v1.0.2 or earlier, Metal still builds its pipelines while the game loads, and the first world can stand still for 15 seconds at a time.
+
+**In the source, not in v1.0.2 yet:** the launcher also has Metal build those pipelines before the game starts, which takes about three more minutes on the M1 Max. With every cache empty, the picture then stopped once, for about 2 seconds, where it had stopped four times, for 46.9 seconds in all. You need a runtime built from the current source. [How the first start works](launcher/app/README.md#shaders-before-the-first-start)
 
 ## Measured on M1 Max
 

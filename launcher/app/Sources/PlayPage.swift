@@ -121,7 +121,7 @@ struct PlayPage: View {
                     .frame(maxWidth: Self.words, alignment: .leading)
                     .padding(.top, 7)
             }
-            if case .preparing(let done, let total) = state { shaders(done, total) }
+            if case .preparing(let step, let done, let total) = state { prepared(step, done, total) }
             HStack(spacing: 10) {
                 if missing {
                     Button("Check builds") { app.page = .builds }.buttonStyle(PrimaryButton(large: true))
@@ -135,8 +135,8 @@ struct PlayPage: View {
         }
     }
 
-    /// How far the shaders are. The bar runs without an end until the first count is there.
-    private func shaders(_ done: Int, _ total: Int) -> some View {
+    /// How far the shaders or their pipelines are. The bar runs without an end until the first count is there.
+    private func prepared(_ step: Runner.Step, _ done: Int, _ total: Int) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Group {
                 if total > 0 { ProgressView(value: Double(done), total: Double(total)) } else { ProgressView() }
@@ -144,9 +144,9 @@ struct PlayPage: View {
             .progressViewStyle(.linear)
             .tint(Theme.accent)
             .animation(Theme.motion(reduceMotion), value: done)
-            .accessibilityLabel("Shaders prepared")
+            .accessibilityLabel(step == .shaders ? "Shaders prepared" : "Shaders built for this Mac")
             .accessibilityValue(LookWords.share(done, total) ?? "Not known yet")
-            Text(total > 0 ? "\(done.formatted()) of \(total.formatted()) shaders" : "Reading the game’s files")
+            Text(total > 0 ? "\(done.formatted()) of \(total.formatted()) \(step == .shaders ? "shaders" : "built for this Mac")" : "Reading the game’s files")
                 .font(.system(size: 13)).monospacedDigit().foregroundStyle(Theme.dim)
         }
         .frame(maxWidth: Self.words, alignment: .leading)

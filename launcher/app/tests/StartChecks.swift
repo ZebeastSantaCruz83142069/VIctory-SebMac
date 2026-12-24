@@ -304,7 +304,10 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
             #!/bin/sh
             trap '' TERM
             echo 'shaders.rpf: 1200 of 2400 containers (50%), 1 s; all files so far: 0 cached, 1200 translated, 0 refused'
-            n=0; while [ ! -e "$WINEPREFIX/stop" ] && [ $n -lt 100 ]; do sleep 0.2; n=$((n+1)); done
+            n=0; while [ ! -e "$WINEPREFIX/stop" ] && [ $n -lt 100 ]; do
+                [ ! -e "$HOME/translated" ] || { rm "$HOME/translated"; echo 'shaders.rpf: 300 of 4100 pipelines to make (7%), 1 s; 300 ready'; }
+                sleep 0.2; n=$((n+1))
+            done
             rm -f "$WINEPREFIX/stop"
             exit 1
 
@@ -431,11 +434,13 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
         p.skipShaders()
         t.equal(p.state, .idle, "nothing to skip without a start")
         p.play(profile, build: translating, preferences: preferences)
-        t.expect(await wait { p.state == .preparing(done: 1200, total: 2400) }, "half of the shaders: \(p.state)")
+        t.expect(await wait { p.state == .preparing(.shaders, done: 1200, total: 2400) }, "half of the shaders: \(p.state)")
         t.expect(p.isBusy, "no second start meanwhile")
         let later = runner()
         later.refresh()
-        t.equal(later.state, .preparing(done: 1200, total: 2400), "a launcher opened later knows how far they are")
+        t.equal(later.state, .preparing(.shaders, done: 1200, total: 2400), "a launcher opened later knows how far they are")
+        try Data().write(to: Paths.home / "translated")
+        t.expect(await wait { p.state == .preparing(.pipelines, done: 300, total: 4100) && later.state == p.state }, "then Metal builds them: \(p.state), \(later.state)")
         if skips {
             p.skipShaders()
             t.equal(p.state, .starting("Starting without the rest of the shaders"), "skipped")

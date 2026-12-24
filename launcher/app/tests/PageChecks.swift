@@ -102,12 +102,13 @@ private func contrast(_ a: Color, _ b: Color) -> Double {
             t.equal(LookWords.idle(setting, all) == nil, needs.values.contains(value) && LookWords.idle(other, all) == nil, "\(setting.id) with \(other.id) = \(value)")
         }
     }
-    let states: [Runner.State] = [.idle, .starting("Checking the build"), .preparing(done: 0, total: 0), .preparing(done: 13420, total: 26503), .running(since: Date()), .stopping, .failed("No game."), .elsewhere]
+    let states: [Runner.State] = [.idle, .starting("Checking the build"), .preparing(.shaders, done: 0, total: 0), .preparing(.shaders, done: 13420, total: 26503), .preparing(.pipelines, done: 1200, total: 4100), .running(since: Date()), .stopping, .failed("No game."), .elsewhere]
     for state in states {
         t.expect(!LookWords.headline(state).isEmpty && !LookWords.detail(state, "All as tested.").isEmpty, "words for \(state)")
     }
-    t.equal(LookWords.short(.preparing(done: 0, total: 0)), "Preparing shaders", "no share before the first count")
-    t.equal(LookWords.short(.preparing(done: 13420, total: 26503)), "Preparing shaders, 50%", "the share in the bar")
+    t.equal(LookWords.short(.preparing(.shaders, done: 0, total: 0)), "Preparing shaders", "no share before the first count")
+    t.equal(LookWords.short(.preparing(.shaders, done: 13420, total: 26503)), "Preparing shaders, 50%", "the share in the bar")
+    t.equal(LookWords.short(.preparing(.pipelines, done: 1025, total: 4100)), "Building shaders for this Mac, 25%", "the share of the second step")
     t.equal([LookWords.share(0, 26503), LookWords.share(26502, 26503), LookWords.share(26503, 26503)], ["0%", "99%", "100%"], "never all of them while one is left")
     // The common recovery messages should fit in five lines. Longer errors can grow vertically.
     for what in ["The game stopped while it was loading.", "The game closed with an error while it was loading (code 134).", "Rosetta reported an error while the game was loading."] {

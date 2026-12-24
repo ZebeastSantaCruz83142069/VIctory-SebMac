@@ -425,9 +425,10 @@ pub fn run(
 /// The warm-up (`--cache`): every distinct container found goes through
 /// the shader cache `run` reads (`<cache>/shaders`, decision 0003), by the
 /// same code, so a run finds it translated or refused. With `pipelines`,
-/// then the shader pack's pipelines go into the pipeline library
-/// (`prebuild`).
-pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result<()> {
+/// then the shader pack's pipelines go into the pipeline library, or on
+/// Metal into the bridge's cache (`prebuild`); with `listed` those earlier
+/// runs drew with alone.
+pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool, listed: bool) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let shaders = victory_core::Config::load()?.cache_subdir("shaders")?;
     let Some(dir) = victory_gpu::shader_cache::use_shader_cache(shaders.clone()) else {
@@ -436,7 +437,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let threads = thread_count(jobs);
     // The pre-build's key listing (diagnostics) translates nothing.
     if pipelines && std::env::var_os("VICTORY_PREBUILD_KEYS").is_some() {
-        return crate::prebuild::run(&paths, threads);
+        return crate::prebuild::run(&paths, threads, listed);
     }
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
@@ -529,7 +530,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         started.elapsed().as_secs_f64()
     );
     if pipelines {
-        crate::prebuild::run(&paths, threads)?;
+        crate::prebuild::run(&paths, threads, listed)?;
     }
     Ok(())
 }

@@ -11,6 +11,13 @@
 //! counted by cause and skipped. The library is saved as it grows: an
 //! interrupted pre-build keeps its work, and the next one finds those
 //! pipelines there.
+//!
+//! On Metal (`VICTORY_GPU=metal`) the same records become the Metal pipelines
+//! a run makes of them, and what the bridge keeps of those on disk
+//! (`VICTORY_METAL_CACHE`) is what the run finds. A launcher asks for the
+//! pipelines on the list of earlier runs alone (`--listed`): Metal's compiler
+//! takes up to seconds for one, and a first run that waited for them while it
+//! played stood still for 15 s at a time.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -37,9 +44,16 @@ enum Job {
     Compute(usize),
 }
 
-pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
+/// `listed`: only the pipelines earlier runs drew with, in their list's order.
+pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
     let started = Instant::now();
     pipeline::use_pipeline_cache(victory_core::Config::load()?.cache_subdir("pipelines")?);
+    // Diagnostics, `VICTORY_PREBUILD_KEYS=<file>`: see below. It makes nothing.
+    let keys_only = std::env::var_os("VICTORY_PREBUILD_KEYS");
+    let metal = pipeline::on_metal();
+    if metal && keys_only.is_none() && !pipeline::metal_ready() {
+        anyhow::bail!("no Metal device through the bridge: no pipeline can be made ahead");
+    }
     // The files that hold shaders (or the pack itself).
     let files: Vec<(PathBuf, Vec<u8>)> = paths
         .iter()
@@ -177,7 +191,6 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     // record's key (what a run lists pipelines by) with its shaders and
     // state as a run's `VICTORY_PIPELINE_LOG` has them, or why it is
     // skipped; and the records each source named states for.
-    let keys_only = std::env::var_os("VICTORY_PREBUILD_KEYS");
     if keys_only.is_some() {
         let mut by: BTreeMap<(&str, &str), usize> = BTreeMap::new();
         for g in &graphics {
@@ -198,16 +211,19 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     let skip = |why: String| *lock(&skipped).entry(why).or_default() += 1;
     // First every record's key, which needs no translation: what a
     // pre-build put in the library is skipped, what an earlier run drew
-    // with is made first.
+    // with is made first, in the order of its list.
     let lines: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let todo: Mutex<Vec<(bool, Job)>> = Mutex::new(Vec::new());
-    let listed = AtomicUsize::new(0);
+    let todo: Mutex<Vec<(usize, Job)>> = Mutex::new(Vec::new());
+    let (listed, left) = (AtomicUsize::new(0), AtomicUsize::new(0));
     each(&jobs, threads, |job| match prepare(job) {
         Ok(p) if keys_only.is_some() => {
             lock(&lines).push(format!("{}\t{job:?}\t{}", p.key(), p.describe()))
         }
         Ok(p) if pipeline::prebuilt(&p.key()) => drop(listed.fetch_add(1, Ordering::Relaxed)),
-        Ok(p) => lock(&todo).push((!pipeline::wanted_early(&p.key()), job)),
+        Ok(p) => match pipeline::early_place(&p.key()) {
+            None if listed_only => drop(left.fetch_add(1, Ordering::Relaxed)),
+            place => lock(&todo).push((place.unwrap_or(usize::MAX), job)),
+        },
         Err(why) => {
             if keys_only.is_some() {
                 lock(&lines).push(format!("-\t{job:?}\t{}\t{why}", shaders_of(job)));
@@ -220,12 +236,26 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         std::fs::write(file, lock(&lines).join("\n"))?;
     }
     let mut todo = todo.into_inner().unwrap_or_else(|e| e.into_inner());
-    todo.sort_by_key(|&(later, _)| later);
+    todo.sort_by_key(|&(place, _)| place);
+    // Records with one key are one pipeline.
+    todo.dedup_by(|a, b| a.0 == b.0 && a.0 != usize::MAX);
     let todo: Vec<Job> = todo.into_iter().map(|(_, job)| job).collect();
 
+    // How many there are, before the first of them: a launcher shows it.
+    let (n, what) = (todo.len(), "pipelines to make");
+    let already = started.elapsed().as_secs_f64();
+    eprintln!(
+        "{}: 0 of {n} {what} (0%), {already:.0} s",
+        pack_path.display()
+    );
     let next = AtomicUsize::new(0);
     let (made0, loaded0) = pipeline::pipeline_counts();
+    // Metal's are not in the library: how many it gave, new or from its cache.
+    let given = AtomicUsize::new(0);
     let counts = || {
+        if metal {
+            return (given.load(Ordering::Relaxed) as u64, 0);
+        }
         let (made, loaded) = pipeline::pipeline_counts();
         (made - made0, loaded - loaded0)
     };
@@ -234,27 +264,39 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
             .map(|_| {
                 s.spawn(|| {
                     while let Some(&job) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        if let Err(why) = prepare(job).and_then(|p| p.make()) {
-                            skip(why);
+                        match prepare(job).and_then(Prebuild::make) {
+                            Ok(()) => drop(given.fetch_add(1, Ordering::Relaxed)),
+                            Err(why) => skip(why),
                         }
                     }
                 })
             })
             .collect();
-        let (n, what) = (todo.len(), "pipelines to make");
         crate::translate::report(pack_path, n, what, &next, started, &workers, || {
             let (made, loaded) = counts();
-            format!("; {made} made, {loaded} found in the library")
+            if metal {
+                format!("; {made} ready")
+            } else {
+                format!("; {made} made, {loaded} found in the library")
+            }
         });
     });
     pipeline::save_pipeline_cache();
     let (made, loaded) = counts();
-    println!(
-        "pipelines    {} in the pack, {:.1} s: {made} made, {} already in the library",
-        jobs.len(),
-        started.elapsed().as_secs_f64(),
-        listed + loaded as usize,
-    );
+    let (in_pack, seconds) = (jobs.len(), started.elapsed().as_secs_f64());
+    let result = if metal {
+        format!("{made} of {n} ready for Metal")
+    } else {
+        format!(
+            "{made} made, {} already in the library",
+            listed + loaded as usize
+        )
+    };
+    println!("pipelines    {in_pack} in the pack, {seconds:.1} s: {result}");
+    let left = left.into_inner();
+    if left > 0 {
+        println!("  {left:>7}  left: not on the list of earlier runs");
+    }
     for (why, n) in lock(&skipped).iter() {
         println!("  {n:>7}  skipped: {why}");
     }

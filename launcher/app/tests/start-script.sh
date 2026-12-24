@@ -204,16 +204,25 @@ check_shaders() {
     mkdir -p "$h/Skydive" "$h/game view" "$base"; : > "$h/game view/game_scarlett_master.exe"; echo one > "$h/game view/shaders.rpf"; : > "$o"; : > "$g"
     stand_in_build "$b"; stand_in_prefix "$p"; echo 1.0.0-R7 > "$p/.victory-r7-100-seeded"
     # shellcheck disable=SC2016
-    echo 'export VICTORY_CACHE_DIR="Z:$(printf %s "$HOME/Library/Caches/a cache" | tr / "\\")"' >> "$b/tools/macos/zver-r7.sh"
+    echo 'export VICTORY_CACHE_DIR="Z:$(printf %s "$HOME/Library/Caches/a cache" | tr / "\\")" VICTORY_METAL_CACHE="$HOME/Library/Caches/a Metal cache"' >> "$b/tools/macos/zver-r7.sh"
     mkdir -p "$b/$layer"; echo synthetic > "$b/$layer/victory.exe"
     cat > "$b/target/wine-cx/bin/wine" <<'X'
 #!/bin/sh
 printf '%s|' "$@" >> "$HOME/translations.txt"; echo >> "$HOME/translations.txt"; env | sort > "$HOME/surroundings.txt"
+how=$(cat "$HOME/translator")
+case "$how $*" in 'older '*--listed*) echo "error: unexpected argument '--listed' found" >&2; exit 2 ;; esac
 echo 'Z:\game view\common.rpf: 5 of 9 containers (55%), 1 s; all files so far: 0 cached, 5 translated, 0 refused' >&2
 echo 'Z:\game view\shaders.rpf: 1200 of 2400 containers (50%), 1 s; all files so far: 0 cached, 1200 translated, 0 refused' >&2
-case "$(cat "$HOME/translator")" in slow) echo $$ > "$HOME/translator-pid"; exec sleep 30 ;; fails) exit 3 ;; ends) exit 0 ;; esac
+case "$how" in slow) echo $$ > "$HOME/translator-pid"; exec sleep 30 ;; fails) exit 3 ;; ends) exit 0 ;; esac
 sleep 1.2; mkdir -p "$HOME/Library/Caches/a cache/shaders/0123456789abcdef"
 echo 'containers   2400 in 1.2 s: 0 already cached, 2400 translated, 0 refused'
+case "$*" in *' --pipelines '*) ;; *) exit 0 ;; esac
+case "$how" in builds|breaks)
+    echo 'Z:\game view\shaders.rpf: 700 of 4100 pipelines to make (17%), 1 s; 700 ready' >&2; sleep 1.2
+    [ "$how" = builds ] || { echo 'Error: no Metal device through the bridge' >&2; exit 1; } ;;
+esac
+mkdir -p "$HOME/Library/Caches/a Metal cache/metal-cache-v1-f1007"
+echo 'pipelines    25471 in the pack, 2.4 s: 4100 of 4100 ready for Metal'
 X
     chmod 755 "$b/target/wine-cx/bin/wine"; (cd "$b" && find tools target -type f -exec shasum -a 256 {} + > RELEASE.sha256)
     # play: a start whose game ends at once. The numbers of the shaders are part of the states. Logs are named by the second:
@@ -223,11 +232,12 @@ X
     folder="Z:$(printf %s "$h/game view" | tr / '\\')"; mkdir "$h/game view/data"; echo big > "$h/game view/data/world.rpf"; echo text > "$h/game view/readme.txt"
     without='STATE verify STATE prepare STATE start STATE playing STATE ended '
     with='STATE verify STATE prepare STATE shaders 0 0 STATE shaders 1200 2400 STATE start STATE playing STATE ended '
+    both='STATE verify STATE prepare STATE shaders 0 0 STATE shaders 1200 2400 STATE pipelines 700 4100 STATE start STATE playing STATE ended '
 
     # The first start prepares them, with the surroundings of the game. The next one does not.
     echo works > "$h/translator"; echo 'VICTORY_POSTFX_AIM_VIGNETTE=0' > "$o"
     play; same 'the first start, status' "$code" 0; same 'the first start' "$states" "$with"; hasnt 'the first start' "$t" NOTE
-    same 'what the translator is asked' "$(cat "$h/translations.txt")" "$b/$layer/victory.exe|translate|--cache|$folder\\game_scarlett_master.exe|$folder\\shaders.rpf|"
+    same 'what the translator is asked' "$(cat "$h/translations.txt")" "$b/$layer/victory.exe|translate|--cache|--pipelines|--listed|$folder\\game_scarlett_master.exe|$folder\\shaders.rpf|"
     for x in VICTORY_LOD_SCALE=1.12 VICTORY_POSTFX_AIM_VIGNETTE=0 "WINEPREFIX=$p" VICTORY_PLAYER_OPTIONS=0 'VICTORY_ONLY_HERE=a  b=c\d;'; do has 'surroundings of the translator' "$(cat "$h/surroundings.txt")" "$x"; done
     hasnt 'surroundings of the translator' "$(cat "$h/surroundings.txt")" VL_
     [ ! -e "$cache/prepare-shaders.env" ] && ok || no 'the list of variables was left behind'
@@ -245,13 +255,25 @@ X
 
     mv "$cache/shaders" "$top/shaders-before"; mkdir "$cache/shaders"; play; same 'an emptied folder of shaders' "$states" "$with"; same 'five passes' "$(passes)" 5
 
+    # After the shaders the pipelines Metal makes of them, how far they are included. They are in a cache of their own.
+    mv "$h/Library/Caches/a Metal cache" "$top/metal-before"; echo builds > "$h/translator"; play; same 'an emptied Metal cache' "$states" "$both"; same 'an emptied Metal cache, status' "$code" 0
+    play; same 'the start after it' "$states" "$without"; same 'six passes' "$(passes)" 6
+    # Shaders without their pipelines are not all: the game starts, and the next start tries again.
+    mv "$h/Library/Caches/a Metal cache" "$top/metal-between"; echo breaks > "$h/translator"; play; same 'pipelines that cannot be built, status' "$code" 0
+    has 'pipelines that cannot be built' "$t" 'NOTE Not all shaders could be prepared'; has 'pipelines that cannot be built' "$states" 'STATE pipelines 700 4100 STATE start STATE playing STATE ended '
+    # A runtime of before builds them in the game: it is asked again without the words it does not know, and that is all there is to do.
+    mv "$top/metal-between" "$h/Library/Caches/a Metal cache"; echo older > "$h/translator"; echo 'VICTORY_POSTFX_BLOOM=0' > "$o"
+    play; same 'an older runtime' "$states" "$with"; hasnt 'an older runtime' "$t" NOTE; same 'asked twice' "$(passes)" 9
+    same 'an older runtime is asked again' "$(tail -1 "$h/translations.txt")" "$b/$layer/victory.exe|translate|--cache|$folder\\game_scarlett_master.exe|$folder\\shaders.rpf|"
+    play; same 'an older runtime, the next start' "$states" "$without"; echo works > "$h/translator"
+
     # What goes wrong does not keep the game from starting, and the next start tries again.
     mkdir -p "$cache/prepared.new"; echo 'VICTORY_POSTFX_DOF=0' > "$o"; play; same 'a note that cannot be written, status' "$code" 0; same 'a note that cannot be written' "$states" "$with"; rmdir "$cache/prepared.new"
     : > "$o"; for how in fails ends; do
         echo "$how" > "$h/translator"
         for _ in 1 2; do play; same "it $how, status" "$code" 0; has "it $how" "$states" 'STATE start STATE playing STATE ended '; has "it $how" "$t" 'NOTE Not all shaders could be prepared'; done
     done
-    same 'tried again every time' "$(passes)" 10
+    same 'tried again every time' "$(passes)" 14
     mv "$cache" "$top/cache-between"; : > "$cache"; play; same 'no folder for the cache, status' "$code" 0; has 'no folder for the cache' "$t" 'NOTE The shaders could not be prepared'; has 'no folder for the cache' "$states" 'STATE playing'; rm "$cache"
 
     # Called off in the middle, or only the rest left out.

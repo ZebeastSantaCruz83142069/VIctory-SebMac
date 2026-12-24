@@ -125,6 +125,10 @@ static NSString *ir_cache_dir;
 static NSString *archive_path;
 static NSMutableDictionary<NSString *, NSArray *> *ir_cache;
 static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
+// Builds look only in archives nothing is added to any more (`arc_all`: earlier runs' and this run's finished
+// segments; the lock is for that pointer alone). What they build is added and saved on `archive_save_queue`, one
+// after the other, and no build waits for it. With one lock for all of it, every build waited while a save wrote
+// its segment: 1.45 s for one of 98 MB on an M1 Max, and one first run made 37 saves of up to 84 MB (24 December).
 static id<MTLBinaryArchive> binary_archive;
 static pthread_rwlock_t archive_lock = PTHREAD_RWLOCK_INITIALIZER;
 static dispatch_queue_t archive_save_queue;
@@ -193,6 +197,7 @@ static u64 arc_loaded, arc_size, arc_run_done;
 static int arc_segs, arc_loaded_n, arc_kept, arc_seg_adds;
 static int arc_seg_draws; // whether a render or mesh pipeline was added to this segment
 static NSArray *arc_all;
+static u64 arc_add_ns, arc_save_ns; // spent on the queue
 static NSString *arc_root;
 static NSMutableArray *arc_pending, *arc_seg_list;
 static int arc_new_segment(void);
@@ -231,6 +236,13 @@ static void init_cache(void)
     // ("cannot pack", 15 December) and the next save wrote a small file over the large one.
     NSMutableArray *all = [NSMutableArray new];
     for (NSString *f in [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
+        // A save that was cut off (the launcher's Skip, a crash) left its part, up to 128 MB: gone once its process is.
+        NSRange part = [f rangeOfString:@".metallib.tmp."];
+        if ([f hasPrefix:@"pipelines"] && part.location != NSNotFound) {
+            int pid = [f substringFromIndex:NSMaxRange(part)].intValue;
+            if (pid > 0 && kill(pid, 0) && errno == ESRCH) unlink([root stringByAppendingPathComponent:f].fileSystemRepresentation);
+            continue;
+        }
         if (![f hasPrefix:@"pipelines"] || ![f hasSuffix:@".metallib"]) continue;
         MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
         bd.url = [NSURL fileURLWithPath:[root stringByAppendingPathComponent:f]];
@@ -256,10 +268,18 @@ static void init_cache(void)
 // failed add's NSError, saves and the first failed one's, the file's size; at most every 5 s, at a save, at exit.
 static u64 now_ns(void);
 static _Atomic u64 arc_n[7], arc_said; // hits, misses, added, add failed, saved, save failed, no fragment stage
-static int arc_exiting;
 static char arc_add_err[400], arc_save_err[400];
 static os_unfair_lock arc_err_lock = OS_UNFAIR_LOCK_INIT;
-// A new archive for the adds from here on (under the archive's lock, or at the start), with a file of its own.
+// The archives a build looks in; nil while there are none. Given an empty list, Metal builds the pipeline although it
+// is asked to fail on a miss: it would count as found, and never be added.
+static NSArray *arc_lookup(void)
+{
+    pthread_rwlock_rdlock(&archive_lock);
+    NSArray *all = arc_all;
+    pthread_rwlock_unlock(&archive_lock);
+    return all.count ? all : nil;
+}
+// A new archive for the adds from here on (on the queue, or at the start), with a file of its own.
 static int arc_new_segment(void)
 {
     id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil];
@@ -267,7 +287,6 @@ static int arc_new_segment(void)
     binary_archive = a;
     archive_path = [arc_root stringByAppendingPathComponent:[NSString stringWithFormat:@"pipelines-%llx-%d-%d.metallib",
                     (unsigned long long)time(NULL), (int)getpid(), arc_segs++]];
-    arc_all = [arc_all arrayByAddingObject:a];
     arc_size = 0;
     arc_seg_adds = 0;
     arc_seg_draws = 0;
@@ -281,10 +300,11 @@ static void arc_say(int now)
     if (now) atomic_store(&arc_said, t);
     os_unfair_lock_lock(&arc_err_lock);
     fprintf(stderr, "victory_metal: pipeline archive: loaded %d (%.1f MB), this run's %d; hits %llu, misses %llu; added %llu, add failed %llu (first: %s); "
-            "saves %llu, failed %llu (first: %s), smaller than the file %d; %.1f MB saved in this run's; depth only, not in it %llu\n",
+            "saves %llu, failed %llu (first: %s), smaller than the file %d; %.1f MB saved in this run's; depth only, not in it %llu; "
+            "beside the builds: adds %.1f s, saves %.1f s\n",
             arc_loaded_n, arc_loaded / 1e6, arc_segs, atomic_load(&arc_n[0]), atomic_load(&arc_n[1]), atomic_load(&arc_n[2]), atomic_load(&arc_n[3]),
             arc_add_err[0] ? arc_add_err : "-", atomic_load(&arc_n[4]), atomic_load(&arc_n[5]), arc_save_err[0] ? arc_save_err : "-", arc_kept,
-            (arc_run_done + arc_size) / 1e6, atomic_load(&arc_n[6]));
+            (arc_run_done + arc_size) / 1e6, atomic_load(&arc_n[6]), arc_add_ns / 1e9, arc_save_ns / 1e9);
     os_unfair_lock_unlock(&arc_err_lock);
 }
 static void arc_note(int i, NSError *e)
@@ -299,17 +319,13 @@ static void arc_note(int i, NSError *e)
     if (i < 4) arc_say(0);
 }
 
+// On the queue.
 static void save_archive_now(void)
 {
     if (!binary_archive || !archive_path) return;
     u64 dirty = atomic_exchange(&archive_dirty_count, 0);
     if (!dirty) return;
-    // At exit a thread may hold the lock in a build that will not end: 2 s at most, else nothing is saved.
-    int k = 0;
-    if (!arc_exiting) pthread_rwlock_wrlock(&archive_lock);
-    else while (pthread_rwlock_trywrlock(&archive_lock) && k++ < 200) usleep(10000);
-    if (k > 200) return;
-    // Its own name: a save at exit may run beside one of the queue's.
+    u64 began = now_ns();
     static _Atomic u64 seq;
     NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d.%llu", archive_path, (int)getpid(), atomic_fetch_add(&seq, 1)];
     NSError *err = nil;
@@ -328,14 +344,17 @@ static void save_archive_now(void)
         rename(tmp.UTF8String, archive_path.UTF8String);
         arc_size = size;
         [arc_pending removeAllObjects];
-        // 512 adds (about 120 MB of the game's) or 128 MB a segment: a save stops the builds (the lock) for as
-        // long as it writes the segment. And one save a segment that holds a render or mesh pipeline: one added
+        // 512 adds (about 120 MB of the game's) or 128 MB a segment: a save writes the whole segment again, and builds
+        // look in it only once it is finished. And one save a segment that holds a render or mesh pipeline: one added
         // after a save that shares a program with those saved fails the next save ("missing 'vertex' stage in
         // pipeline no. ...", "expecting 'fragment' stage ..."; tools/metal/bridge-archive, 17 December: 180 of
         // the 347 later saves of a segment in the game's logs failed, none of the 227 first ones). Compute
         // pipelines do not.
         if (arc_seg_draws || arc_seg_adds >= 512 || size >= 128000000ull) {
             arc_run_done += size;
+            pthread_rwlock_wrlock(&archive_lock);
+            arc_all = [arc_all arrayByAddingObject:binary_archive];
+            pthread_rwlock_unlock(&archive_lock);
             arc_new_segment();
         }
     } else {
@@ -365,20 +384,25 @@ static void save_archive_now(void)
             [arc_seg_list addObjectsFromArray:arc_pending];
         }
     }
-    pthread_rwlock_unlock(&archive_lock);
+    arc_save_ns += now_ns() - began;
     arc_note(ok ? 4 : 5, err);
     arc_say(1);
 }
 // At exit: what is not saved yet (an add less than 8 s before, or fewer than 128 since the last save); twice,
-// for the adds a failed save moved to a new segment.
+// for the adds a failed save moved to a new segment. After what the queue has to do; 10 s at most, should Metal
+// not come back from it.
 static void save_archive_at_exit(void)
 {
-    arc_exiting = 1;
-    save_archive_now();
-    save_archive_now();
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(archive_save_queue, ^{
+        save_archive_now();
+        save_archive_now();
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
     arc_say(1);
 }
-// After an add, under the archive's lock (`ok` its result, `e` its error, `d` its descriptor): counted, kept
+// After an add, on the queue (`ok` its result, `e` its error, `d` its descriptor): counted, kept
 // until the next good save, and the archive to be saved.
 static void mark_archive_dirty(void);
 static void arc_added(BOOL ok, NSError *e, id d)
@@ -391,11 +415,25 @@ static void arc_added(BOOL ok, NSError *e, id d)
     arc_seg_draws |= ![d isKindOfClass:[MTLComputePipelineDescriptor class]];
     mark_archive_dirty();
 }
+// The descriptor of a pipeline just built, which nothing changes from here on, for the archive.
+static void arc_add(id d)
+{
+    dispatch_async(archive_save_queue, ^{
+        @autoreleasepool {
+            NSError *e = nil;
+            u64 t = now_ns();
+            BOOL ok = [d isKindOfClass:[MTLComputePipelineDescriptor class]] ? [binary_archive addComputePipelineFunctionsWithDescriptor:d error:&e]
+                    : [d isKindOfClass:[MTLRenderPipelineDescriptor class]] ? [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:&e]
+                    : [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:&e];
+            arc_add_ns += now_ns() - t;
+            arc_added(ok, e, d);
+        }
+    });
+}
 
 static void mark_archive_dirty(void)
 {
     u64 n = atomic_fetch_add(&archive_dirty_count, 1) + 1;
-    if (!archive_save_queue) return;
     // 128 adds since the last save: one now, even while the one 8 s after an add waits (it held 2422 adds back,
     // 538 MB in one save, 15 December); the queue runs them one after the other.
     if (n >= 128 && atomic_exchange(&archive_save_soon, 1) == 0) {
@@ -7237,21 +7275,13 @@ static NTSTATUS make_pipeline(void *p)
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
             if (label) cd.label = label;
-            pthread_rwlock_rdlock(&archive_lock);
-            cd.binaryArchives = arc_all;
-            pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
-            pthread_rwlock_unlock(&archive_lock);
+            cd.binaryArchives = arc_lookup();
+            if (cd.binaryArchives) pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
             arc_note(pipeline ? 0 : 1, nil);
             if (!pipeline) {
                 cd.binaryArchives = nil;
                 pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
-                if (pipeline) {
-                    NSError *ae = nil;
-                    pthread_rwlock_wrlock(&archive_lock);
-                    BOOL added = [binary_archive addComputePipelineFunctionsWithDescriptor:cd error:&ae];
-                    arc_added(added, ae, cd);
-                    pthread_rwlock_unlock(&archive_lock);
-                }
+                if (pipeline) arc_add(cd);
             }
         } else {
             pipeline = [device newComputePipelineStateWithFunction:function error:&error];
@@ -7436,21 +7466,13 @@ static NTSTATUS make_graphics(void *p)
                     d.vertexDescriptor = v;
                 }
                 if (arc_with(fragment)) {
-                    pthread_rwlock_rdlock(&archive_lock);
-                    d.binaryArchives = arc_all;
-                    pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
-                    pthread_rwlock_unlock(&archive_lock);
+                    d.binaryArchives = arc_lookup();
+                    if (d.binaryArchives) pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     arc_note(pipeline ? 0 : 1, nil);
                     if (!pipeline) {
                         d.binaryArchives = nil;
                         pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
-                        if (pipeline) {
-                            NSError *ae = nil;
-                            pthread_rwlock_wrlock(&archive_lock);
-                            BOOL added = [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:&ae];
-                            arc_added(added, ae, d);
-                            pthread_rwlock_unlock(&archive_lock);
-                        }
+                        if (pipeline) arc_add(d);
                     }
                 } else {
                     pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
@@ -7468,21 +7490,13 @@ static NTSTATUS make_graphics(void *p)
                 u64 threads = a->threads[0] * (a->threads[1] ? a->threads[1] : 1) * (a->threads[2] ? a->threads[2] : 1);
                 if (threads) d.maxTotalThreadsPerMeshThreadgroup = threads;
                 if (arc_with(fragment)) {
-                    pthread_rwlock_rdlock(&archive_lock);
-                    d.binaryArchives = arc_all;
-                    pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
-                    pthread_rwlock_unlock(&archive_lock);
+                    d.binaryArchives = arc_lookup();
+                    if (d.binaryArchives) pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     arc_note(pipeline ? 0 : 1, nil);
                     if (!pipeline) {
                         d.binaryArchives = nil;
                         pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-                        if (pipeline) {
-                            NSError *ae = nil;
-                            pthread_rwlock_wrlock(&archive_lock);
-                            BOOL added = [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:&ae];
-                            arc_added(added, ae, d);
-                            pthread_rwlock_unlock(&archive_lock);
-                        }
+                        if (pipeline) arc_add(d);
                     }
                 } else {
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
@@ -7504,21 +7518,13 @@ static NTSTATUS make_graphics(void *p)
                 d.rasterSampleCount = a->samples ? a->samples : 1;
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                 if (arc_with(fragment)) {
-                    pthread_rwlock_rdlock(&archive_lock);
-                    d.binaryArchives = arc_all;
-                    pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
-                    pthread_rwlock_unlock(&archive_lock);
+                    d.binaryArchives = arc_lookup();
+                    if (d.binaryArchives) pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     arc_note(pipeline ? 0 : 1, nil);
                     if (!pipeline) {
                         d.binaryArchives = nil;
                         pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-                        if (pipeline) {
-                            NSError *ae = nil;
-                            pthread_rwlock_wrlock(&archive_lock);
-                            BOOL added = [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:&ae];
-                            arc_added(added, ae, d);
-                            pthread_rwlock_unlock(&archive_lock);
-                        }
+                        if (pipeline) arc_add(d);
                     }
                 } else {
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
