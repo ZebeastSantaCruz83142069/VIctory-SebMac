@@ -32,3 +32,6 @@ sh tools/macos/tests/region-permissions.sh
 sh tools/macos/tests/pull-in-title.sh
 python3 -B tools/macos/tests/frame-pacing.py
 python3 -B tools/macos/tests/startup-compare.py
+if [[ $(uname -s) == Darwin ]]; then
+    zsh tools/macos/tests/controller-build.sh
+fi
