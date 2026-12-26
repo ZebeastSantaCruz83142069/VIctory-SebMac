@@ -3,6 +3,9 @@
 //! device or Wine. The Windows tests also cover the actual COM lifecycle.
 #![cfg(not(windows))]
 
+#[allow(dead_code)]
+#[path = "../src/modules/audio/report.rs"]
+mod report;
 #[path = "../src/modules/audio/steady/queued/reserve.rs"]
 mod reserve;
 #[path = "../src/modules/audio/steady/queued/samples.rs"]

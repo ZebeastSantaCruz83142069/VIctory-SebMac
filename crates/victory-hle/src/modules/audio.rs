@@ -31,6 +31,8 @@ use crate::{HleModule, hle_export};
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod capture;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod report;
 #[cfg(windows)]
 pub(crate) mod silent;
 #[cfg(windows)]
@@ -609,6 +611,17 @@ impl Xma {
         })
     }
 
+    /// mac: how long the shortest output ring of the enabled contexts lasts
+    /// at 48 kHz; none without one.
+    fn shortest_ring(&self) -> Option<std::time::Duration> {
+        self.enabled()
+            .filter_map(|index| self.context(index))
+            .map(|c| c.field(0, 22, 5) as usize * SAMPLES_PER_BLOCK / c.channels())
+            .filter(|frames| *frames != 0)
+            .min()
+            .map(|frames| std::time::Duration::from_secs_f64(frames as f64 / 48_000.0))
+    }
+
     /// Fills every enabled context's output as far as it has room; false
     /// when there was none to fill.
     fn pump(&self) -> bool {
@@ -964,6 +977,26 @@ impl DecoderWorker {
     }
 }
 
+/// What `VICTORY_XMA_FIRST` asks for.
+fn decoder_first(v: Option<&str>) -> bool {
+    v.is_some_and(|v| v.trim() == "1")
+}
+
+/// mac (`VICTORY_XMA_FIRST=1`): the calling thread, the decoder, runs as
+/// high as the title's mixer. The mixer reads its voices every 5.3 ms, and a
+/// voice holds some 20 ms at the most; it also waits for a voice the decoder
+/// has in hand. Below the title's frame threads the decoder is kept off its
+/// core for longer than that when they fill the cores.
+fn level_with_the_mixer() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+        // SAFETY: the pseudo-handle refers to the calling thread.
+        let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } != 0;
+        tracing::info!(ok, "VICTORY_XMA_FIRST=1: the XMA decoder runs level with the title's mixer");
+    }
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 ///
@@ -980,16 +1013,28 @@ fn wake_decoder() {
             .spawn(|| {
                 // mac (`VICTORY_THREAD_PRIORITY=record_feed`): level with the title's recording threads.
                 super::priority::feed_thread("XMA decoder");
+                if decoder_first(std::env::var("VICTORY_XMA_FIRST").ok().as_deref()) {
+                    level_with_the_mixer();
+                }
                 xma::set_fast(std::env::var("VICTORY_XMA_FAST").is_ok_and(|v| v.trim() == "1"));
+                report::start(|line| tracing::info!("{line}"));
+                let mut before = None;
                 loop {
                     // mac (`VICTORY_THREAD_PRIORITY=record_feed`, one load without it): for the line.
                     super::priority::feed_tick();
+                    let from = Instant::now();
                     if xma().pump() {
+                        // mac (`VICTORY_AUDIO_REPORT=1`)
+                        if report::on() {
+                            let away = before.replace(from).map(|b| from.saturating_duration_since(b));
+                            report::COUNTS.decoder(away, xma().shortest_ring());
+                        }
                         // A 256-byte output block lasts 2.7 ms at 48 kHz
                         // mono. Polling also sees what a title writes to
                         // a context without a command.
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
                     } else {
+                        before = None;
                         std::thread::park();
                     }
                 }
@@ -1797,6 +1842,113 @@ mod tests {
         drop(xma);
         ApuFree(input);
         ApuFree(output);
+    }
+
+    /// The decoder's own thread fills voices set up as the title does (mono,
+    /// a ring of four blocks, 10.7 ms), and a time critical mixer takes two
+    /// blocks of each every 256 frames, while more threads than this Mac has
+    /// cores work at the priorities of the title's frame threads, in bursts
+    /// of 40 ms and in longer ones. Counts the blocks a voice could not give
+    /// in time and the longest the mixer stood in the commands. The script
+    /// runs it without `VICTORY_XMA_FIRST=1` as well, which has to fail.
+    #[test]
+    #[ignore = "keeps every core busy for 11 s; tools/macos/tests/sound-load.sh runs it"]
+    fn voices_are_filled_while_every_core_is_busy() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::time::Duration;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, Sleep, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        let _serial = lock(&CONTEXT_TESTS);
+        const VOICES: u32 = 32;
+        const PERIOD: Duration = Duration::from_nanos(5_333_333);
+        const RING: u32 = 4;
+        static BURST_MS: AtomicU64 = AtomicU64::new(0);
+        static OVER: AtomicBool = AtomicBool::new(false);
+        // SAFETY: the pseudo-handle refers to the calling thread.
+        let own = |p: i32| assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), p) }, 0);
+        let mut request = ShapeContexts { counts: [0, 0, 0, 0, VOICES, 0], arrays: [std::ptr::null_mut(); 6], apu: [0; 6] };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        let stream = silent_stream();
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, stream.len() as u32, 0x800, 1), S_OK);
+        assert_eq!(ApuAlloc(&mut output, &mut output_apu, VOICES * RING * BLOCK_BYTES as u32, 0x100, 2), S_OK);
+        // SAFETY: the owned APU allocation has exactly this size.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+        for index in 0..VOICES {
+            let context = xma().context(index).unwrap();
+            context.set(0, 2 | 255 << 12 | 1 << 20 | RING << 22);
+            context.set(1, 1 << 31 | 3 << 27 | 3 << 12);
+            context.set(2, 32);
+            context.set(3, 32);
+            context.set(4, 32);
+            context.set(5, input_apu);
+            context.set(7, output_apu + index * RING * BLOCK_BYTES as u32);
+            xma().enable(index);
+        }
+        let load: Vec<_> = (0..14)
+            .map(|n| {
+                std::thread::spawn(move || {
+                    own(if n % 2 == 0 { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL });
+                    while !OVER.load(Relaxed) {
+                        let (from, burst) = (Instant::now(), Duration::from_millis(BURST_MS.load(Relaxed)));
+                        while from.elapsed() < burst {
+                            std::hint::spin_loop();
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                })
+            })
+            .collect();
+        own(THREAD_PRIORITY_TIME_CRITICAL);
+        std::thread::sleep(Duration::from_millis(100)); // (until every voice is filled for the first time)
+        let mut results = Vec::new();
+        for (what, seconds, burst) in [("quiet", 3, 0u64), ("busy", 4, 40), ("long bursts", 4, 150)] {
+            BURST_MS.store(burst, Relaxed);
+            let (from, mut due) = (Instant::now(), Instant::now());
+            let (mut asked, mut missing, mut stood) = (0u32, 0u32, Duration::ZERO);
+            while from.elapsed() < Duration::from_secs(seconds) {
+                let at = Instant::now();
+                for index in 0..VOICES {
+                    let context = xma().context(index).unwrap();
+                    let (read, write) = (context.field(9, 0, 5), context.field(0, 27, 5));
+                    let ready = if context.field(1, 31, 1) == 0 { RING } else { (write + RING - read) % RING };
+                    asked += 2;
+                    missing += 2 - ready.min(2);
+                    if ready != 0 {
+                        xma().advance_read(index, ready.min(2));
+                    }
+                }
+                stood = stood.max(at.elapsed());
+                // (Not std's sleep: its timer is an object of Wine's server, which gets no core here either. And no catching
+                // up: a mixer that woke late would ask for blocks the decoder had no time to make.)
+                let now = Instant::now();
+                due = if due + 2 * PERIOD < now { now + PERIOD } else { due + PERIOD };
+                // SAFETY: a plain wait.
+                unsafe { Sleep(due.saturating_duration_since(now).as_micros().div_ceil(1000) as u32) };
+            }
+            println!(
+                "sound-load: voices, {what}: {missing} of {asked} blocks not there in time, longest {:.1} ms in the commands",
+                stood.as_secs_f64() * 1000.0
+            );
+            results.push((what, asked, missing, stood));
+        }
+        OVER.store(true, Relaxed);
+        for thread in load {
+            thread.join().unwrap();
+        }
+        for index in 0..VOICES {
+            xma().disable(index);
+        }
+        ApuFree(input);
+        ApuFree(output);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+        // (A mixer that wakes a little late asks twice in a row: up to one block in a thousand is its own doing.)
+        for (what, asked, missing, stood) in results {
+            assert!(missing * 1000 <= asked, "{what}: voices fell silent");
+            assert!(stood < Duration::from_millis(5), "{what}: the mixer stood behind the decoder");
+        }
     }
 
     /// A read block past the end of the ring (6 on a ring of four) is block

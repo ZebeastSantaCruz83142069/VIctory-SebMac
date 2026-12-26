@@ -362,12 +362,17 @@ pub(crate) struct Writing<'a> {
     why: usize,
     held: Instant,
     _guard: std::sync::RwLockWriteGuard<'a, ()>,
+    /// The thread's place among the frame's threads. Fields go in their
+    /// order: it is given up once the lock is let go.
+    _first: Option<crate::metal::Raised>,
 }
 
 /// An exclusive take of `lock` (`BUILDING`) for `why`: its wait and its hold
 /// are counted.
 pub(crate) fn write<'a>(lock: &'a RwLock<()>, why: Why) -> Writing<'a> {
     let why = why as usize;
+    // Before the wait: shared takes queue behind a waiting one, and it goes on only when its thread gets a core.
+    let first = if crate::metal::memory::holder_first() { crate::metal::raised() } else { None };
     let waiting = Instant::now();
     WAITING[why].fetch_add(1, Relaxed);
     let guard = lock.write().unwrap_or_else(|e| e.into_inner());
@@ -388,7 +393,7 @@ pub(crate) fn write<'a>(lock: &'a RwLock<()>, why: Why) -> Writing<'a> {
             "building long wait"
         );
     }
-    Writing { why, held, _guard: guard }
+    Writing { why, held, _guard: guard, _first: first }
 }
 
 impl Drop for Writing<'_> {
@@ -530,7 +535,7 @@ fn fold_exclusive(was: u64, shared_ns: Option<[u64; 3]>) {
         window.1 += 1;
     }
     let heap_sync_ns = F_HEAP_SYNC_NS.swap(0, Relaxed);
-    if crate::metal::memory::mapping_halves()
+    if crate::metal::memory::mapping_halves().is_some()
         && let Some(lasted) = lasted
     {
         let side = usize::from(crate::metal::memory::half_b(was));
@@ -578,7 +583,7 @@ pub(crate) fn heap_synced(spent: Duration) {
     F_HEAP_SYNC_NS.fetch_add(spent.as_nanos() as u64, Relaxed);
 }
 
-/// The frames of one half of a run with `VICTORY_METAL_AB=mapping` in the window.
+/// The frames of one half of a run with `VICTORY_METAL_AB=mapping` or `=holder` in the window.
 #[derive(Clone, Copy)]
 struct Half {
     frames: u64,
@@ -693,9 +698,9 @@ fn say_mapping() {
         crate::metal::texture::pages_kept(),
         calls.join(", ")
     );
-    if crate::metal::memory::mapping_halves() {
+    if let Some(ab) = crate::metal::memory::mapping_halves() {
         let [off, on] = std::mem::replace(&mut *HALVES.lock().unwrap_or_else(|e| e.into_inner()), [Half::NEW; 2]);
-        tracing::info!("mapping halves (VICTORY_METAL_AB=mapping; per frame): off: {}; on: {}", off.text(), on.text());
+        tracing::info!("mapping halves (VICTORY_METAL_AB={ab}; per frame): off: {}; on: {}", off.text(), on.text());
     }
 }
 
@@ -968,6 +973,108 @@ mod tests {
         let window = window_line(&excl, 2, ([0, 5_000_000, 0, 0], [0, 0, 700_000, 0], [9_000_000, 4_000_000]), 3, 150, 31);
         assert!(window.starts_with("building holds (5 s, 2 frames; per frame): exclusive takes: wrap of a mapped view 0.0 takes"), "{window}");
         assert!(window.ends_with("longest in the window ms: waited wrap of a mapped view 0.00, wrap 5.00, unwrap 0.00, unwrap of a mapped view 0.00; held wrap of a mapped view 0.00, wrap 0.00, unwrap 0.70, unwrap of a mapped view 0.00; shared hold of heap sync batches 9.00, of submission pieces 4.00; slow frames with no line of their own 3; mapped views entered with no exclusive take (VICTORY_MIRROR_VIEW_NOLOCK=1) 75.0; a heap sync let go between pieces (VICTORY_BUILDING_SHORT=1) 15.5"), "{window}");
+    }
+
+    /// The measurement behind `VICTORY_BUILDING_HOLDER_FIRST`, without the
+    /// title: a thread below normal takes a lock alone for 150 us of work,
+    /// two at highest take it shared, and more threads than there are cores
+    /// work above normal for 40 of every 60 ms, all at once, as in a frame.
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "loads every core for seconds: tools/macos/tests/lock-holder.sh runs it"]
+    fn a_frame_waits_for_a_holder_kept_off_its_core() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        static LOCK: RwLock<()> = RwLock::new(());
+        const LASTS: Duration = Duration::from_secs(6);
+        fn rank(priority: i32) {
+            // SAFETY: the calling thread's own priority.
+            assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), priority) }, 0);
+        }
+        // Work, not time: a thread off its core takes longer.
+        fn work(rounds: u64) {
+            let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+            for _ in 0..rounds {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+            }
+            std::hint::black_box(x);
+        }
+        assert!(crate::metal::metal().is_some(), "needs the Metal bridge");
+        let first = std::env::var("SEBMAC_HOLDER").is_ok_and(|v| v == "first");
+        crate::metal::memory::HOLDER_FIRST_TEST.store(first, Relaxed);
+        rank(2);
+        let timed = Instant::now();
+        work(2_000_000);
+        let a_us = 2_000_000.0 / (timed.elapsed().as_secs_f64() * 1e6);
+        let us = |us: f64| work((us * a_us) as u64);
+        let (began, done) = (Instant::now(), std::sync::atomic::AtomicBool::new(false));
+        let (holds, waits) = std::thread::scope(|s| {
+            for _ in 0..std::thread::available_parallelism().map_or(10, |n| n.get()) + 4 {
+                s.spawn(|| {
+                    rank(1);
+                    while !done.load(Relaxed) {
+                        match began.elapsed().as_millis() as u64 % 60 {
+                            0..40 => us(50.0),
+                            at => std::thread::sleep(Duration::from_millis(60 - at)),
+                        }
+                    }
+                });
+            }
+            let frame = [(); 2].map(|()| {
+                s.spawn(|| {
+                    rank(2);
+                    let mut waits = Vec::new();
+                    while !done.load(Relaxed) {
+                        let waiting = Instant::now();
+                        let held = LOCK.read().unwrap();
+                        waits.push([waiting, Instant::now()]);
+                        us(60.0);
+                        drop(held);
+                        us(250.0);
+                    }
+                    waits
+                })
+            });
+            let holder = s.spawn(|| {
+                rank(-1);
+                let mut holds = Vec::new();
+                while began.elapsed() < LASTS {
+                    us(700.0);
+                    let asked = Instant::now();
+                    let writing = write(&LOCK, Why::UnwrapDeferred);
+                    let held = Instant::now();
+                    us(150.0);
+                    holds.push([asked, held, Instant::now()]);
+                    drop(writing);
+                }
+                holds
+            });
+            let holds = holder.join().unwrap();
+            done.store(true, Relaxed);
+            (holds, frame.map(|t| t.join().unwrap()).concat())
+        });
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let long = |w: &[Instant; 2]| w[1] - w[0];
+        // How much of a wait the holder had the lock for, or (from 0) stood
+        // before it. The rest is the waiter's own way back to a core.
+        let part = |w: &[Instant; 2], from: usize| -> Duration {
+            let of = |h: &[Instant; 3]| w[1].min(h[from + 1]).saturating_duration_since(w[0].max(h[from]));
+            holds.iter().map(of).sum()
+        };
+        let worst = waits.iter().max_by_key(|w| long(w)).unwrap();
+        println!(
+            "\nlock-holder: first={first} longest wait {:.1} ms (held {:.1}, the holder before it {:.1}), {} of 10 ms or more in {}; \
+             longest wait for a holder {:.1} ms; longest hold {:.1} ms of {}",
+            ms(long(worst)),
+            ms(part(worst, 1)),
+            ms(part(worst, 0)),
+            waits.iter().filter(|w| long(w).as_millis() >= 10).count(),
+            waits.len(),
+            ms(waits.iter().filter(|w| long(w).as_millis() >= 1).map(|w| part(w, 1)).max().unwrap_or_default()),
+            ms(holds.iter().map(|h| h[2] - h[1]).max().unwrap()),
+            holds.len()
+        );
     }
 
     #[test]

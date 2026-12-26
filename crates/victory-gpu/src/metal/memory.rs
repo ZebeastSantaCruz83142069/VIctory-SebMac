@@ -1251,9 +1251,9 @@ fn view_nolock() -> bool {
 }
 
 /// How a switch of the mapping path is set: off, on, or with
-/// `VICTORY_METAL_AB=mapping` on in every other half of [`HALF_FRAMES`]
-/// frames, so that one drive compares both on the same road
-/// (`crate::mirror_cover`'s "mapping halves" line).
+/// `VICTORY_METAL_AB=mapping` (`=holder` for [`holder_first`]) on in every
+/// other half of [`HALF_FRAMES`] frames, so that one drive compares both on
+/// the same road (`crate::mirror_cover`'s "mapping halves" line).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum How {
     Off,
@@ -1261,12 +1261,12 @@ enum How {
     Halves,
 }
 
-/// Frames a half lasts at a time with `VICTORY_METAL_AB=mapping`.
+/// Frames a half lasts at a time with `VICTORY_METAL_AB=mapping` or `=holder`.
 const HALF_FRAMES: u64 = 64;
 
 impl How {
     fn of(switch: &str) -> How {
-        How::rule(crate::switch::on(switch), mapping_halves())
+        How::rule(crate::switch::on(switch), mapping_halves() == Some("mapping"))
     }
 
     fn rule(on: bool, halves: bool) -> How {
@@ -1287,10 +1287,45 @@ pub(crate) fn half_b(frame: u64) -> bool {
     frame / HALF_FRAMES % 2 == 1
 }
 
-/// Whether the halves of this run differ by the mapping path's switches.
-pub(crate) fn mapping_halves() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "mapping"))
+/// What the halves of this run differ by, as `VICTORY_METAL_AB` names it:
+/// the mapping path's switches, or [`holder_first`] alone.
+pub(crate) fn mapping_halves() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<&str>> = std::sync::OnceLock::new();
+    *NAME.get_or_init(|| {
+        let ab = std::env::var("VICTORY_METAL_AB").ok()?;
+        ["mapping", "holder"].into_iter().find(|&name| ab.trim() == name)
+    })
+}
+
+/// mac: `VICTORY_BUILDING_HOLDER_FIRST=1` (off by default): a thread that
+/// takes `BUILDING` alone stands where the frame's threads do
+/// ([`super::raised`]) from before it waits until it has let go.
+///
+/// The title's thread that maps its streamed pages anew runs below normal,
+/// 27 on macOS, under some thirty of the title's and ours at 36 and 40. With
+/// the cores full macOS takes it off its core for tens of milliseconds, and
+/// where that fell inside a hold, every heap sync, submission and recording
+/// thread waited with it. In four runs of 25 December 2026 a release held
+/// `BUILDING` for 0.16 ms on average; three of four five-second windows had
+/// one of 5 ms or more, the longest 101 ms.
+/// `tools/macos/tests/lock-holder.sh` repeats it without the title.
+pub(crate) fn holder_first() -> bool {
+    static HOW: std::sync::OnceLock<How> = std::sync::OnceLock::new();
+    if cfg!(test) && HOLDER_FIRST_TEST.load(Ordering::Relaxed) {
+        return true;
+    }
+    HOW.get_or_init(|| {
+        let how = How::rule(crate::switch::on("VICTORY_BUILDING_HOLDER_FIRST"), mapping_halves() == Some("holder"));
+        if how != How::Off {
+            tracing::info!(
+                ?how,
+                "VICTORY_BUILDING_HOLDER_FIRST=1: a thread that takes BUILDING alone runs as the frame's threads do until it \
+                 lets go (the \"building holds\" line has its longest wait and hold)"
+            );
+        }
+        how
+    })
+    .now()
 }
 
 /// mac: `VICTORY_RELEASE_TOGETHER=1` (off by default): the views one title
@@ -1312,8 +1347,9 @@ pub(crate) fn release_together() -> bool {
     .now()
 }
 
-/// Tests turn the switch on and off for the process.
+/// Tests turn the switches on and off for the process.
 pub(crate) static VIEW_NOLOCK_TEST: AtomicBool = AtomicBool::new(false);
+pub(crate) static HOLDER_FIRST_TEST: AtomicBool = AtomicBool::new(false);
 
 /// Wraps `len` bytes of committed memory at `at` (page-aligned), unless a
 /// wrap already starts there with that length. Ranges overlapping older

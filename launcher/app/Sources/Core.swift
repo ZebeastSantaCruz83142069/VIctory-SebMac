@@ -181,7 +181,7 @@ final class AppModel {
         builds.first { $0.name == preferences.build } ?? builds.first { $0.installed } ?? builds.first
     }
 
-    // The new tag sorts below v1.0.2. Keep an explicit choice or Installed
+    // Tags do not sort by age: v0.1.4 follows v1.0.2. Keep an explicit choice or Installed
     // and make a staged update visible without switching behind the player's back.
     var otherReleaseAvailable: Bool {
         build?.currentRelease == false && builds.contains { $0.currentRelease }

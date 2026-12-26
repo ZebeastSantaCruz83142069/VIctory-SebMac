@@ -165,7 +165,7 @@ pub(crate) extern "system" fn wait(
     let (tick, wait) = next_tick(kind, limit);
     let (hr, sleep) = if wait > limit { (TIMEOUT, limit) } else { (S_OK, wait) };
     let timed = sleeps::on().then(Instant::now);
-    std::thread::sleep(sleep);
+    rest(sleep, direct());
     if let Some(at) = timed {
         sleeps::note(kind, sleep, at.elapsed());
     }
@@ -197,6 +197,42 @@ pub(crate) extern "system" fn wait(
         "frame wait"
     );
     hr
+}
+
+/// mac: `VICTORY_FRAME_WAIT_DIRECT=1` (off by default): whether the waits of
+/// the frame now sleep without Wine's server and keep their core ([`rest`]).
+/// With `VICTORY_METAL_AB=frame_wait` those of every other 64 frames, which
+/// the "ab frames" line compares ([`crate::ab_frames`]).
+fn direct() -> bool {
+    static HOW: std::sync::LazyLock<(bool, bool)> = std::sync::LazyLock::new(|| {
+        let on = crate::switch::on("VICTORY_FRAME_WAIT_DIRECT");
+        let halves = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "frame_wait");
+        if on {
+            tracing::info!(halves, "VICTORY_FRAME_WAIT_DIRECT=1: a frame's waits sleep without Wine's server, and one that is late keeps its core");
+        }
+        (on, halves)
+    });
+    HOW.0 && (!HOW.1 || half_b(current()))
+}
+
+/// Sleeps for a frame wait.
+///
+/// std's sleep makes a timer object, sets it, waits for it and closes it:
+/// four calls to Wine's server, whose one thread runs below the title's
+/// raised ones. With every core busy the frame woke some 30 ms late. And a
+/// sleep of zero, for a tick that has passed, is `Sleep(0)`, which Wine turns
+/// into `sched_yield`: a frame that was late already gave its core away,
+/// twice, and could wait 10 ms for the next one. `direct` does neither.
+fn rest(sleep: Duration, direct: bool) {
+    if !direct {
+        return std::thread::sleep(sleep);
+    }
+    let start = Instant::now();
+    // (It can end early: a token left over, or a wake-up for no reason. Whole
+    // milliseconds, rounded down: the host rounds up, and wakes a little late.)
+    while let Some(left) = sleep.checked_sub(start.elapsed()).filter(|left| !left.is_zero()) {
+        std::thread::park_timeout(Duration::from_millis((left.as_millis() as u64).max(1)));
+    }
 }
 
 /// mac: `VICTORY_FRAME_SLEEP_TIMES=1` (off by default): the wall time of the
@@ -398,6 +434,96 @@ mod tests {
         assert!(late >= flips[3] + 2, "{late} after {}", flips[3]);
         assert_eq!(wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token), S_OK);
         assert_eq!(LAST[2].load(Ordering::Relaxed), late + 1);
+    }
+
+    /// A sleep without Wine's server lasts as long as it should, whatever
+    /// was left over from before, and one of zero is none.
+    #[test]
+    fn a_direct_rest_is_no_shorter_than_asked() {
+        let _timing = timing_tests();
+        for ms in [0, 1, 7] {
+            std::thread::current().unpark();
+            let (asked, from) = (Duration::from_millis(ms), Instant::now());
+            rest(asked, true);
+            assert!(from.elapsed() >= asked, "{:?} of {asked:?}", from.elapsed());
+        }
+    }
+
+    /// How long until the tick a wait for `kind` begun now ends on.
+    #[cfg(windows)]
+    fn due(kind: u32) -> Duration {
+        let c = clock();
+        let c = c.as_ref().expect("an interval was set");
+        let (elapsed, interval) = (c.start.elapsed().as_nanos(), c.interval.as_nanos());
+        let tick = (c.first + (elapsed / interval) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
+        Duration::from_nanos((u128::from(tick - c.first) * interval).saturating_sub(elapsed) as u64)
+    }
+
+    /// The title's loop (an origin poll, its work, a blocking flip wait) on a
+    /// thread as high as its frame thread runs, while more threads than this
+    /// Mac has cores work at the priorities of its others: how long its two
+    /// waits hold up a frame that is late already, and one that is on time.
+    /// tools/macos/tests/frame-wait.sh runs it without and with
+    /// `VICTORY_FRAME_WAIT_DIRECT=1`.
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "keeps every core busy for 8 s; tools/macos/tests/frame-wait.sh runs it"]
+    fn frame_waits_while_every_core_is_busy() {
+        use std::sync::atomic::AtomicBool;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
+        let _timing = timing_tests();
+        const FLIP: u32 = 2;
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        static OVER: AtomicBool = AtomicBool::new(false);
+        // SAFETY: the pseudo-handle refers to the calling thread.
+        let own = |p: i32| assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), p) }, 0);
+        let spin = |d: Duration| {
+            let from = Instant::now();
+            while from.elapsed() < d {
+                std::hint::spin_loop();
+            }
+        };
+        let load: Vec<_> = (0..14)
+            .map(|n| {
+                std::thread::spawn(move || {
+                    own(if n % 2 == 0 { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL });
+                    while !OVER.load(Ordering::Relaxed) {
+                        if BUSY.load(Ordering::Relaxed) {
+                            spin(Duration::from_millis(40));
+                        }
+                        rest(Duration::from_millis(20), true);
+                    }
+                })
+            })
+            .collect();
+        own(THREAD_PRIORITY_HIGHEST);
+        let null = std::ptr::null();
+        for busy in [false, true] {
+            BUSY.store(busy, Ordering::Relaxed);
+            for (what, work) in [("late", 20), ("on time", 5)] {
+                assert_eq!(set_interval(null, null, 16_667, 1, 0), S_OK);
+                let (from, mut token, mut over) = (Instant::now(), 0, Vec::new());
+                while from.elapsed() < Duration::from_secs(if busy { 3 } else { 1 }) {
+                    let at = Instant::now();
+                    let _ = wait(null, 0, 0, std::ptr::null(), TOKEN_ON_TIMEOUT, &mut token);
+                    let polled = at.elapsed();
+                    spin(Duration::from_millis(work));
+                    let (due, at) = (due(FLIP), Instant::now());
+                    assert_eq!(wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token), S_OK);
+                    over.push((polled + at.elapsed().saturating_sub(due)).as_secs_f64() * 1000.0);
+                }
+                over.sort_by(f64::total_cmp);
+                let q = |p: f64| over[((over.len() - 1) as f64 * p) as usize];
+                println!(
+                    "frame-wait: {}, frames {what}: {} frames, held up by their waits: median {:.2}, one in 20 {:.2}, longest {:.2} ms",
+                    if busy { "every core busy" } else { "quiet" }, over.len(), q(0.5), q(0.95), q(1.0)
+                );
+            }
+        }
+        OVER.store(true, Ordering::Relaxed);
+        for thread in load {
+            thread.join().unwrap();
+        }
     }
 
     /// Two waits for one kind that begin together (two threads) take two

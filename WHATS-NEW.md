@@ -1,5 +1,9 @@
 # VIctory-SebMac release history
 
+## V1.05 · R7 Visual and VIctory Launcher 1.1.8
+
+V1.05 revises startup scheduling, frame waits, night lighting and voice decoding. The launcher detects missing Metal segments and retries preparation. [Playtest benchmarks](README.md#benchmarks) · [Changes and limitations](docs/changes-v1.05.md) · [Setup](docs/sebmac-setup.md)
+
 ## v0.1.4 · R7 Visual and VIctory Launcher 1.1.7
 
 This release prepares Metal pipelines before play, revises lighting and interpolation, and adds buffered 48 kHz output for supported audio streams. The launcher can keep an existing runtime selected. Stage v0.1.4 alongside it and switch builds explicitly. Keep any local packed-texture table when upgrading.

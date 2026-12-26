@@ -226,3 +226,109 @@ fn opens_the_host_format_and_recycles_stopped_packets() -> Result<()> {
     }
     Ok(())
 }
+
+/// The real output and its worker, fed silence by a mixer like the title's:
+/// time critical, a millisecond of work a block. Then the same while more
+/// threads than this Mac has cores work at the priorities of the title's
+/// frame threads, in bursts of 40 ms and in bursts longer than the output
+/// lasts. At last the control, a mixer below them all in the longer ones,
+/// which has to run dry, or nothing was tested.
+#[test]
+#[ignore = "plays silence on the real output for 17 s and keeps every core busy; tools/macos/tests/sound-load.sh runs it"]
+fn the_sound_holds_out_while_every_core_is_busy() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use windows::Win32::System::Threading::{
+        CreateEventW, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_TIME_CRITICAL,
+        WaitForSingleObject,
+    };
+    assert!(report::on(), "VICTORY_AUDIO_REPORT=1 counts");
+    static BURST_MS: AtomicU64 = AtomicU64::new(0);
+    static OVER: AtomicBool = AtomicBool::new(false);
+    let own = |p: THREAD_PRIORITY| {
+        // SAFETY: the pseudo-handle refers to the calling thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), p) }.unwrap();
+    };
+    let spin = |d: Duration| {
+        let from = Instant::now();
+        while from.elapsed() < d {
+            std::hint::spin_loop();
+        }
+    };
+    let load: Vec<_> = (0..14)
+        .map(|n| {
+            std::thread::spawn(move || {
+                own(if n % 2 == 0 { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL });
+                while !OVER.load(Relaxed) {
+                    spin(Duration::from_millis(BURST_MS.load(Relaxed)));
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+        })
+        .collect();
+    let mut lines = Vec::new();
+    // SAFETY: the apartment is balanced after every interface is dropped; the event, format and parameters outlive the calls.
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        {
+            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let client: ISpatialAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let raw = client.GetSupportedAudioObjectFormatEnumerator()?.GetFormat(0)?;
+            let event = CreateEventW(None, false, false, None)?;
+            let _owned = OwnedHandle::from_raw_handle(event.0);
+            let kinds = [AudioObjectType_FrontLeft, AudioObjectType_FrontRight];
+            let mut request = SpatialAudioObjectRenderStreamActivationParams {
+                EventHandle: event,
+                ObjectFormat: raw,
+                StaticObjectTypeMask: AudioObjectType(kinds[0].0 | kinds[1].0),
+                ..Default::default()
+            };
+            let mut params = PROPVARIANT::default();
+            let v = &mut *params.Anonymous.Anonymous;
+            v.vt = VT_BLOB;
+            v.Anonymous.blob.cbSize = size_of_val(&request) as u32;
+            v.Anonymous.blob.pBlobData = (&raw mut request).cast();
+            let stream = open(&device, &params, || Ok(0))?.expect("the buffered output");
+            let planes = [stream.ActivateSpatialAudioObject(kinds[0])?, stream.ActivateSpatialAudioObject(kinds[1])?];
+            stream.Start()?;
+            for (what, seconds, burst, priority) in [
+                ("first", 1, 0, THREAD_PRIORITY_TIME_CRITICAL),
+                ("quiet", 3, 0, THREAD_PRIORITY_TIME_CRITICAL),
+                ("busy", 5, 40, THREAD_PRIORITY_TIME_CRITICAL),
+                ("long bursts", 5, 150, THREAD_PRIORITY_TIME_CRITICAL),
+                ("control", 3, 150, THREAD_PRIORITY_LOWEST),
+            ] {
+                BURST_MS.store(burst, Relaxed);
+                own(priority);
+                let from = Instant::now();
+                while from.elapsed() < Duration::from_secs(seconds) {
+                    WaitForSingleObject(event, 50);
+                    let (mut available, mut frames) = (0, 0);
+                    if stream.BeginUpdatingAudioObjects(&mut available, &mut frames).is_err() {
+                        continue;
+                    }
+                    for plane in &planes {
+                        let (mut out, mut length) = (std::ptr::null_mut(), 0);
+                        plane.GetBuffer(&mut out, &mut length)?;
+                        std::ptr::write_bytes(out, 0, length as usize);
+                    }
+                    spin(Duration::from_millis(1));
+                    stream.EndUpdatingAudioObjects()?;
+                }
+                let line = report::COUNTS.take().expect("something played");
+                println!("sound-load: {what}: {line}");
+                lines.push(line);
+            }
+            stream.Stop()?;
+            CoTaskMemFree(Some(raw.cast()));
+        }
+        CoUninitialize();
+    }
+    OVER.store(true, Relaxed);
+    for thread in load {
+        thread.join().unwrap();
+    }
+    assert!(lines[4].dry > 0, "the load kept nothing from its core, so nothing was tested");
+    assert_eq!((lines[1].dry, lines[2].dry, lines[3].dry), (0, 0, 0), "the sound ran dry");
+    Ok(())
+}

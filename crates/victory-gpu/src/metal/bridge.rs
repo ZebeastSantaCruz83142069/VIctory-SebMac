@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 47;
+pub(crate) const ABI: u64 = 48;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +53,8 @@ pub(crate) enum Call {
     SkipTest = 23,
     /// mac (`VICTORY_EXIT_BY_HOST=1`; ABI 47): the process ends in the library, by the system's own call.
     ProcessExit = 24,
+    /// mac (`VICTORY_BUILDING_HOLDER_FIRST=1`; ABI 48): the calling thread's place among the others, without Wine's server.
+    ThreadRank = 25,
 }
 
 /// Tests (`VICTORY_METAL_SKIP_DISPATCH`, the bridge's `skip_has`): `op` 0
@@ -556,6 +558,16 @@ impl Bridge {
         let mut words = [0u64; 3];
         // SAFETY: the entry's struct, three words it writes.
         unsafe { self.call(Call::ThreadCpu, &mut words) };
+        words
+    }
+
+    /// The calling thread's importance on macOS, each word plus 1000
+    /// (`thread_rank` in the library): `[want, 0, 0]` raises it to `want` if
+    /// it stands lower, and gives `[want, had, set]` (`had` 0: left alone);
+    /// `[0, had, set]` gives it `had` back, unless it was set meanwhile.
+    pub(crate) fn thread_rank(&self, mut words: [u64; 3]) -> [u64; 3] {
+        // SAFETY: the entry's struct, three words it reads and writes.
+        unsafe { self.call(Call::ThreadRank, &mut words) };
         words
     }
 

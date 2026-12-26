@@ -36,6 +36,8 @@ pub mod priority;
 pub mod read_stats;
 pub mod rpcrt4;
 pub mod speech;
+#[cfg(windows)]
+mod startup_report;
 pub mod storage;
 pub mod xasync;
 pub mod xg;

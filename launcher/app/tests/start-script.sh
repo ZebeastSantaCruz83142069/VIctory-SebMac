@@ -445,14 +445,28 @@ X
 
     # A current bridge that could not initialize its archive must never
     # use the pre-release fallback, even when older archives survive.
-    echo 'Runtime release v0.1.4' > "$b/PROVENANCE.txt"
-    (cd "$b" && shasum -a 256 PROVENANCE.txt >> RELEASE.sha256)
-    echo 'VICTORY_POSTFX_BLOOM=1' > "$o"
-    echo untagged > "$h/translator"; attempts=$(passes); play
-    has 'missing archive tag, leave preparation pending' "$t" 'NOTE Not all shaders could be prepared'
-    echo works > "$h/translator"; play
-    play; same 'archive tag restored, warm restart' "$states" "$without"
-    same 'missing archive tag, two attempts' "$(passes)" "$((attempts + 2))"
+    local list release n=0; list=$(cat "$b/RELEASE.sha256")
+    for release in v0.1.4 V1.05; do
+        n=$((n + 1)); echo "Runtime release $release" > "$b/PROVENANCE.txt"
+        (echo "$list"; cd "$b" && shasum -a 256 PROVENANCE.txt) > "$b/RELEASE.sha256"
+        echo "VICTORY_POSTFX_BLOOM=$n" > "$o"
+        echo untagged > "$h/translator"; attempts=$(passes); play
+        has "$release, missing archive tag, leave preparation pending" "$t" 'NOTE Not all shaders could be prepared'
+        echo works > "$h/translator"; play
+        play; same "$release, archive tag restored, warm restart" "$states" "$without"
+        same "$release, missing archive tag, two attempts" "$(passes)" "$((attempts + 2))"
+    done
+
+    # Keep the representative file intact. A later save is harmless, but the
+    # next preparation must remember both segments and detect damage to either.
+    local extra="$metal/metal-cache-v1-f1007-ir0123456789abcdef0123456789abcdef/pipelines-a.metallib"
+    echo first > "$extra"; play; same 'additional segment after play' "$states" "$without"
+    echo VICTORY_POSTFX_BLOOM=3 > "$o"; play; same 'both segments recorded' "$states" "$with"
+    play; same 'two segments, warm restart' "$states" "$without"
+    printf x > "$extra"; play; same 'truncated earlier segment' "$states" "$with"
+    play; same 'updated segment, warm restart' "$states" "$without"
+    rm "$extra"; play; same 'missing earlier segment' "$states" "$with"
+    play; same 'remaining segment, warm restart' "$states" "$without"
 }
 
 check_start || exit 1

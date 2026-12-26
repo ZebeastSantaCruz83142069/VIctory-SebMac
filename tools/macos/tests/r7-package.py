@@ -16,6 +16,12 @@ ROOT = Path(__file__).resolve().parents[3]
 pack = runpy.run_path(str(ROOT / "tools/macos/pack-r7.py"))
 launcher = ROOT / "launcher/scripts/ZverR7.sh"
 
+# The launcher and its start script must know the release that the packer writes, and call it the newest.
+app = ROOT / "launcher/app"
+assert f'static let releases = ["{pack["RELEASE"]}", ' in (app / "Sources/Builds.swift").read_text()
+known = re.search(r"grep -Eqx 'Runtime release (\(.*\))'", (app / "Resources/start.sh").read_text())
+assert known and re.fullmatch(known.group(1), pack["RELEASE"]), known
+
 
 def reject(command, env, message):
     result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
@@ -160,7 +166,7 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
         pass
     else:
         raise AssertionError("overwrote an existing runtime")
-    assert "Runtime release v0.1.4" in (runtime / "PROVENANCE.txt").read_text().splitlines()
+    assert f"Runtime release {pack['RELEASE']}" in (runtime / "PROVENANCE.txt").read_text().splitlines()
     assert not list(runtime.rglob("bcpack-tables.bin"))
     commands = [[*launch, "--dry-run"]]
     if len(sys.argv) > 1:
@@ -173,7 +179,7 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
                          "METAL_SEND_REPORT", "METAL_DELIVERY_LOG", "DSTORAGE_STATS"):
             assert f"VICTORY_{profiler}=" not in output, profiler
         for marker in ("VICTORY_INPUT_WATCH=0", "VICTORY_CRASH_TRAIL=0", "VICTORY_OUTPUT=1920x1080", "VICTORY_FRAMEGEN=mvfg", "VICTORY_CPU_LOAD=0",
-                       "VICTORY_BCPACK_TABLES=Z:", "verified SHA-256", "game_scarlett_master.exe"):
+                       "VICTORY_BCPACK_TABLES=Z:", f"R7 {pack['RELEASE']} verified SHA-256", "game_scarlett_master.exe"):
             assert marker in output, (marker, output)
     assert not play.parent.exists() and not lock.exists()
     for value in ("0", "1"):

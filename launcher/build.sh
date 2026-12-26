@@ -2,7 +2,7 @@
 # Stage both development bundles. No game, framework, installed app or prefix required.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-out=${1:-target/launchers}
+out=${1:-target/launchers.noindex}  # a folder that Spotlight does not list
 mkdir -p "$(dirname "$out")"
 mkdir "$out" # Refuse to overwrite any prior bundle.
 for variant in standalone main; do

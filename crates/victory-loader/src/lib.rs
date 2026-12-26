@@ -54,6 +54,8 @@ pub mod upscaler_patch;
 pub mod vehicle_notch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
+#[cfg(any(windows, test))]
+mod standing;
 #[cfg(windows)]
 mod threads;
 #[cfg(windows)]
@@ -88,6 +90,8 @@ pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use stacks::dump_stacks_on_schedule;
+#[cfg(windows)]
+pub use standing::{Standing, look};
 #[cfg(windows)]
 pub use tls::title_tls_index;
 #[cfg(windows)]

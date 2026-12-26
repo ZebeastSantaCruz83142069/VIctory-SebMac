@@ -350,7 +350,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
 /// An upgrade must preserve those values, even if the first preflight fails.
 @MainActor private func upgradeChecks(_ t: Checks, runner: Runner) async throws {
     let files = FileManager.default
-    let oldName = Builds.installedName, newName = oldName + "-v0.1.4"
+    let oldName = Builds.installedName, newName = oldName + "-V1.05"
     let current = Paths.support / "current.json", preferences = Paths.support / "preferences.json"
     let saved = t.folder / "saved-runtime"
     defer {
@@ -410,6 +410,70 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     t.expect(!files.fileExists(atPath: Paths.lock.path), "preflight never takes the Wine lock")
 }
 
+/// The two choices that the failed starts of 25 December did not have: what the window sets, what the file holds, what a
+/// reopened launcher shows and what the game would get, each read on its own.
+@MainActor private func persistenceChecks(_ t: Checks, runner: Runner) async throws {
+    let files = FileManager.default
+    let current = Paths.support / "current.json", name = Builds.installedName + "-persistence"
+    defer {
+        for url in [Paths.skydive / name, current, ProfileStore.folder] { try? files.removeItem(at: url) }
+    }
+    let build = try standIn(name)
+    guard let render = Catalogue.byID[Catalogue.renderID], let textures = Catalogue.byID["performance.textures"] else {
+        return t.expect(false, "the picture size and the texture cache are settings")
+    }
+    func stored() throws -> Values {
+        (try JSONSerialization.jsonObject(with: Data(contentsOf: current)) as? [String: Any])?["values"] as? Values ?? ["": "none"]
+    }
+    func reopened() -> AppModel {
+        let app = AppModel()
+        app.load()
+        return app
+    }
+    /// The size, its grid and the cache as the game would get them. "-": the build's own.
+    func game(_ app: AppModel) async -> [String] {
+        let plan = await runner.dryRun(app.profile, build: build, preferences: Preferences())
+        t.expect(plan.ok, "a dry run: \(plan.text)")
+        let lines = plan.text.components(separatedBy: .newlines)
+        return ["VICTORY_RENDER_SIZE=", "VICTORY_METAL_CONSERVATIVE_GRID=", "VICTORY_KEPT_MIPS_MB="].map { name in
+            lines.last { $0.hasPrefix(name) }.map { String($0.dropFirst(name.count)) } ?? "-"
+        }
+    }
+
+    // All four starts of the comparison, each after closing and opening the launcher.
+    for (size, cache, values, expected) in [
+        ("1152x648", "8192", [render.id: "1152x648", textures.id: "8192"], ["1152x648", "36x21", "8192"]),
+        ("1280x720", "4096", [:], ["-", "-", "4096"]),
+        ("1152x648", "4096", [render.id: "1152x648"], ["1152x648", "36x21", "4096"]),
+        ("1280x720", "8192", [textures.id: "8192"], ["-", "-", "8192"]),
+    ] as [(String, String, Values, [String])] {
+        let app = reopened()
+        app.set(render, size)
+        app.set(textures, cache)
+        t.equal(try stored(), values, "\(size) and \(cache) MB: the file")
+        let next = reopened()
+        t.equal(next.profile.values, values, "\(size) and \(cache) MB: a reopened launcher")
+        t.equal(await game(next), expected, "\(size) and \(cache) MB: what the game gets")
+        t.equal(try stored(), values, "\(size) and \(cache) MB: neither changes the file")
+    }
+
+    // Edits kept under a name survive a visit to a preset; those of a preset last only until another profile is chosen.
+    let app = reopened()
+    app.set(render, "1152x648")
+    app.set(textures, "8192")
+    let mine = Profile(name: "Persistence", values: app.profile.values)
+    try ProfileStore.save(mine)
+    for profile in [Presets.all[1], Presets.all[0]] {
+        app.profile = profile
+        ProfileStore.saveCurrent(profile)
+        t.equal(reopened().profile, profile, "“\(profile.name)” is in use after reopening")
+    }
+    t.equal(await game(reopened()), ["-", "-", "4096"], "Standard brings none of the edits back")
+    guard let kept = reopened().profiles.first(where: { $0.id == mine.id }) else { return t.expect(false, "the named profile is kept") }
+    ProfileStore.saveCurrent(kept)
+    t.equal(await game(reopened()), ["1152x648", "36x21", "8192"], "the named profile has them")
+}
+
 @MainActor private func runnerChecks(_ t: Checks) async throws {
     let files = FileManager.default
     let game = Paths.home / "game"
@@ -445,6 +509,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
         return r
     }
     try await upgradeChecks(t, runner: runner())
+    try await persistenceChecks(t, runner: runner())
     var preferences = Preferences()
     preferences.backupBeforePlay = false
     var profile = Profile(name: "Checks")

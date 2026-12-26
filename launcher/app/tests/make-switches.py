@@ -67,6 +67,7 @@ FRAMEGEN_FIRST | 1;0 | The thread that hands frames to the display goes before a
 FRAMEGEN_LIGHT | 1;0 | Keeps your car's own shadow whole in generated frames. | It needs _CAMERA and _PLANE. Faint outlines remain.
 FRAMEGEN_DETAIL | 1;0 | Generated frames keep the fine detail of the real ones. | It needs _ROAD.
 FRAMEGEN_SHADE | 1;0 | Road under trees keeps its spots of light and shade in generated frames, without torn patches behind your car. | It needs _ROAD.
+FRAMEGEN_LAMP | 1;0 | At night the road in generated frames stays lit where your car's light falls on it, without a dark strip behind the car. | It needs _ROAD.
 FRAMEGEN_CAMERA | 1;0 | Works out how the camera itself moved, so that what stands still stays sharp in generated frames. |
 FRAMEGEN_PLANE | 1;0 | Generated frames are made without the HUD, so that text does not smear. |
 FRAMEGEN_STABLE | 1;0 | Parts of the picture that do not move are taken over as they are. |
@@ -138,6 +139,8 @@ AUDIO_PACING | 1;0 | Uses timed waits for short pauses after audio mixer polls. 
 AUDIO_STEADY | 1;count;0 | A sound buffer that is full for a moment is tried again, so the sound does not stop. count only counts how often that happens. |
 SPATIAL_QUEUE | 1;0 | Buffers 48 kHz static spatial audio to smooth out uneven mixer updates. Adds a short delay. Unsupported streams use the host renderer. |
 XMA_FAST | 1;0 | Prepares lookup tables for the audio decoder to reduce repeated work. |
+XMA_FIRST | 1;0 | Sounds are decoded ahead of other work, so that voices do not fall silent when the game is busy. |
+AUDIO_REPORT | 1;0 | Notes in the log how close the sound came to running dry. |
 DSP_RAMP | 1;0 | Smooths commanded volume changes within blocks of mono convolution effects. |
 DSP_GAIN | number | The loudness of televisions, phone calls and echo (2). |
 DSP_CONVOLVE | 1;0 | Works out echo and the sound of televisions and phone calls. 0 leaves them silent. |
@@ -150,6 +153,8 @@ STEP_OVER | pool;addresses | Steps over a stop the game makes on purpose when on
 CRASH_TRAIL | 1;0 | Keeps about the last minute in memory and writes it to a file if the game crashes. | Measured cost: 0.02 ms a frame.
 CPU_LOAD | 1;0 | Writes a line a minute on how busy the processor is. |
 THREAD_PRIORITY | record_high;ds;title | Which threads go first: those that record the frame's drawing (record_high), those that load files (ds) or the game's own background threads (title). |
+STARTUP_FLOOR | world;always | The game's background threads can run while macOS is busy, until the world is there (world) or in play too (always). | It goes with VICTORY_THREAD_PRIORITY=record_high.
+STARTUP_REPORT | 1;0 | Notes in the log what a start waits for when it stands still before the menu. |
 QOS | 1;app;0 | Starts the game with the system's highest priority. |
 METAL_HIGH_PRIORITY | 0;1;2;submit | The threads that hand work to the GPU go first (1), and those that prepare textures as well (2). submit puts the one that sends the work before all others. |
 METAL_QOS | 1;0 | Threads that hand over or show pictures stay on the fast processor cores. |
@@ -278,6 +283,8 @@ MIRROR_PUT_OFF | 1;0 | Leaves small updates to the next step that needs them. |
 MIRROR_VIEW_NOLOCK | 1;0 | New memory is taken up without stopping other threads. |
 BUILDING_SHORT | 1;0 | Long work is done in pieces, so that others can go between. |
 RELEASE_TOGETHER | 1;0 | Memory the game gives back in one go is taken back in one go. |
+BUILDING_HOLDER_FIRST | 1;0 | A slower thread that the others wait for goes first until it is done. |
+FRAME_WAIT_DIRECT | 1;0 | A frame that is late keeps its processor core, and one that is on time wakes without delay. |
 PAIR_LATE_NULL | 1;0 | Memory is forgotten only when the GPU is done with it. |
 PAID_BEFORE_UNMAP | 1;0 | The game gets memory back only after the last write to it is done. |
 LIST_UPLOAD_WARM | 1 to 768 | Prepares memory in the menus, so that the first minutes are smoother. |

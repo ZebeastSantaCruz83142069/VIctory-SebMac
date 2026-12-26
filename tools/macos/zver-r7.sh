@@ -57,8 +57,14 @@ export VICTORY_DSTORAGE_INFLATE_CACHE=512
 export VICTORY_DSTORAGE_BATCH=1
 # The title's threads that record a frame's draws run first, and file delivery right below them (ds: file delivery alone).
 export VICTORY_THREAD_PRIORITY=record_high
+# The title's idle threads can run while macOS fills the efficiency cores (Spotlight after a restart), until its world is drawn.
+export VICTORY_STARTUP_FLOOR=world
+# A start that stands still before its menu writes down what it waits for (log only).
+export VICTORY_STARTUP_REPORT=1
 export VICTORY_METAL_BG_NO_WAIT=1  # a frame no longer waits for a look at textures that still runs beside it
 export VICTORY_HEAP_SYNC_PRIORITY=2  # the threads a frame waits for before it is submitted are not kept off the cores while streaming
+export VICTORY_BUILDING_HOLDER_FIRST=1  # nor is a slower thread that they wait for because it holds the memory lock alone
+export VICTORY_FRAME_WAIT_DIRECT=1  # a frame that is late keeps its core, and one on time does not wait for Wine's server to wake it
 export VICTORY_METAL_NULL_GUARD=1
 export VICTORY_METAL_NOBOUNDS=922e1d0ee1e19a85,be6ce5d849d51127,ab5455fc6abb804f,191ecaed66eea3b1,660814153af43185,8bbcbda6008eaa37,f8f50ab85e7b10bb,c4183d3cbee28e8e
 export VICTORY_RCP_FAST=1
@@ -137,6 +143,7 @@ export VICTORY_FRAMEGEN_ROAD=1
 # The picture itself (visual pass, 24 December 2026); each of them is off with =0.
 export VICTORY_FRAMEGEN_DETAIL=1  # generated frames: the fine detail of the real ones
 export VICTORY_FRAMEGEN_SHADE=1  # generated frames: road under trees keeps its spots of light and shade
+export VICTORY_FRAMEGEN_LAMP=1  # generated frames: light that stands still on the screen stays where it is at night
 export VICTORY_METALFX_WIRES=1  # wires and thin masts reach MetalFX as lines, not as strings of beads
 export VICTORY_METALFX_DITHER=1  # the dots at the edges of shadows are evened out before MetalFX
 export VICTORY_FRAMEGEN_QUEUE=1
@@ -165,6 +172,8 @@ export VICTORY_AUDIO_STEADY=1  # sound does not stop when its buffer is full for
 export VICTORY_AUDIO_PACING=1  # preserve short mixer waits after a result poll
 export VICTORY_SPATIAL_QUEUE=1  # adaptive 48 kHz output for static spatial streams
 export VICTORY_XMA_FAST=1  # precomputed decode tables, same output samples
+export VICTORY_XMA_FIRST=1  # the decoder of the voices runs level with the mixer that reads them
+export VICTORY_AUDIO_REPORT=1  # log only: every five seconds how close the sound came to running dry
 export VICTORY_EXIT_BY_HOST=1  # the game's process cannot hang at its end
 
 # A smaller 3D picture for more frames a second, chosen by the player: this file holds 1152x648, 1024x576 or 960x540.

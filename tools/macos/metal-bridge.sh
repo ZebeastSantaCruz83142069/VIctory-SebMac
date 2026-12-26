@@ -82,7 +82,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 47
+#define ABI 48
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -2442,6 +2442,14 @@ static int fg_shade(void)
     const char *s = getenv("VICTORY_FRAMEGEN_SHADE");
     return s && strcmp(s, "1") == 0 && fg_road();
 }
+// VICTORY_FRAMEGEN_LAMP=1 (off by default; with VICTORY_FRAMEGEN_ROAD=1): light that stands still on the screen, a pool of it the
+// camera's own car drives in at night, stays where it is. Road that came out of the dark into it was drawn as dark as it was
+// remembered, a black strip behind and beside the car in every generated frame (lamp_at).
+static int fg_lamp(void)
+{
+    const char *s = getenv("VICTORY_FRAMEGEN_LAMP");
+    return s && strcmp(s, "1") == 0 && fg_road();
+}
 #define FG_ROAD_BYTES (4u * (1024u + 768u * 480u + 240u * 81u * 7u)) // MVFG_SOURCE: MEM_HEAD, the road, LIT, LIE, RAW, NEAR
 static id<MTLBuffer> fg_road_mem[2]; // of the pair before and of this one, in turn
 static int fg_road_now, fg_road_slot = -1; // the one written last; the slot of the frame it is of (-1: none)
@@ -2480,6 +2488,9 @@ static const char *MVFG_SOURCE =
     "// beside the thing at the time made.\n"
     "#ifndef SHADE_FG\n"
     "#define SHADE_FG 0\n"
+    "#endif\n"
+    "#ifndef LAMP_FG\n"
+    "#define LAMP_FG 0\n"
     "#endif\n"
     "#ifndef DETAIL_FG\n"
     "#define DETAIL_FG 0\n"
@@ -4822,6 +4833,28 @@ static const char *MVFG_SOURCE =
     "    }\n"
     "    return float2(sum.x / max(sum.y, 1e-4f), sum.y);\n"
     "}\n"
+    "// Light that stands still on the screen: a pool of it the car drives in, a lamp of its own. How much brighter a place is than\n"
+    "// another its road was carried from, as far as both frames have it alike. What lies on the road, paint, a joint or the shadow\n"
+    "// of a bridge, runs along with it and looks the same in both where that ground is; what a lamp lights does not (other_light:\n"
+    "// how much the same ground changed from the one frame to the other; 9 = only one of them shows it).\n"
+    "template <typename M, typename N> static inline float other_light(const K k, const M was, const N now, float2 slope, float2 pa, float2 pb, float2 lim)\n"
+    "{\n"
+    "    if (!LAMP_FG || any(min(pa, pb) < 0.0f) || any(max(pa, pb) >= lim))\n"
+    "        return 9.0f;\n"
+    "    const float2 a = plain_at(was, pa, lim), b = plain_at(now, pb, lim);\n"
+    "    return min(a.y, b.y) < 0.5f ? 9.0f : abs(b.x - a.x - lit_by(k, slope, pb, pa));\n"
+    "}\n"
+    "template <typename M, typename N> static inline float lamp_at(const M was, const N now, float2 old, float2 own, float2 from, float2 lim, float other)\n"
+    "{\n"
+    "    if (!LAMP_FG)\n"
+    "        return 0.0f;\n"
+    "    const float2 a = plain_at(was, from, lim), b = plain_at(now, from, lim);\n"
+    "    const float x = old.x - a.x, y = own.x - b.x, least = min(abs(x), abs(y));\n"
+    "    if (min(min(old.y, own.y), min(a.y, b.y)) < 0.5f || x * y <= 0.0f)\n"
+    "        return 0.0f;\n"
+    "    // (Where they nearly agree the mean of the two: the least alone is always a little too small.)\n"
+    "    return (x < 0.0f ? -1.0f : 1.0f) * (least + 0.5f * min(abs(x - y), 0.3f)) * smoothstep(0.25f, 0.45f, least) * smoothstep(0.2f, 0.5f, other / max(least, 0.01f));\n"
+    "}\n"
     "// Light is what a place shows against the bare road known there. Big letters and arrows were known from far away, drawn out\n"
     "// along the road, and the asphalt between them would pass for a shadow. So where paint is known, but road of just the\n"
     "// brightness this place has lies close to it, and the newer frame shows such road beside it that no shadow lay on, the light\n"
@@ -4969,7 +5002,8 @@ static const char *MVFG_SOURCE =
     "                const float wa = va.y > 0.6f ? 1.0f : 0.0f, wb = vb.y > 0.6f ? 1.0f : 0.0f;\n"
     "                const float2 own = plain_at(now, c, lim), old = plain_at(was, c, lim);\n"
     "                if (wa + wb == 0.0f || own.y < 0.6f) continue;\n"
-    "                const float then = (wa * (va.x + lit_by(k, slope, c, pa)) + wb * (vb.x + lit_by(k, slope, c, pb))) / (wa + wb);\n"
+    "                const float other = other_light(k, was, now, slope, pa, pb, lim), la = lamp_at(was, now, old, own, pa, lim, other), lb = lamp_at(was, now, old, own, pb, lim, other);\n"
+    "                const float then = (wa * (va.x + lit_by(k, slope, c, pa) + la) + wb * (vb.x + lit_by(k, slope, c, pb) + lb)) / (wa + wb);\n"
     "                at[n_] = then; by_b[n_++] = then - own.x;\n"
     "                if (old.y > 0.6f) by_a[m_++] = then - old.x;\n"
     "            }\n"
@@ -5375,7 +5409,10 @@ static const char *MVFG_SOURCE =
     "    bool mine = min(min(a.y, b.y), there.y) > 0.3f && abs(a.x - b.x) < 0.1f && abs(there.x + lit_by(k, slope, c, at) - a.x) > 0.14f;\n"
     "    for (int i = 0; i < 6 && !mine; ++i) {\n"
     "        const int2 n = clamp(q + (i == 0 ? int2(0) : i == 1 ? int2(6, 0) : i == 2 ? int2(-6, 0) : i == 3 ? int2(0, -6) : i == 4 ? int2(4, -4) : int2(-4, -4)), int2(0), int2(k.rszA) - 1);\n"
-    "        mine = (k.flags & F_RESET_A) == 0u && rzA(n) > 1.12f * rz && length(mA(n)) < 0.12f * way + 1.0f;\n"
+    "        // (What the title gave no motion for is not known to keep up with the camera: it read as zero, as the car does.)\n"
+    "        bool measured;\n"
+    "        const float2 own = older_motion(k, mvA, n, measured);\n"
+    "        mine = measured && rzA(n) > 1.12f * rz && length(own) < 0.12f * way + 1.0f;\n"
     "    }\n"
     "    if (!mine)\n"
     "        return false;\n"
@@ -5437,9 +5474,11 @@ static const char *MVFG_SOURCE =
     "    const float3 whole = light_in(la, lb, wa, wb), light = cast_(whole), of_old = cast_all(whole);\n"
     "    float3 more = float3(0.0f), olds = float3(0.0f), lo = float3(1e6f), hi = float3(0.0f);\n"
     "    // (The remembered road is as bright as the frame before showed it to be at this place, or it is not told.)\n"
-    "    const float told = smoothstep(0.1f, 0.3f, max(la.w, lb.w));\n"
+    "    // (Nor in a lamp's light: it was seen in the dark before that, in too few levels.)\n"
+    "    const float told = smoothstep(0.1f, 0.3f, max(la.w, lb.w)) * (LAMP_FG ? 1.0f - smoothstep(0.25f, 0.45f, dot(whole, LUM3)) : 1.0f);\n"
     "    float all_ = 0.0f, old = 0.0f, relit = 0.0f, full = 0.0f; // (sum, all_: what the frames show; olds, old: what is remembered)\n"
     "    const float2 own_a = plain_at(was, c, lim), own_b = plain_at(now, c, lim); // (how bright the two show this very place)\n"
+    "    const float relit_ = other_light(k, was, now, slope, pa * sc, pb * sc, lim);\n"
     "    float guessed = 0.0f;\n"
     "    for (int i = 0; i < 2 && !unlit; ++i) {\n"
     "        const float2 at = (i == 0 ? pa : pb) * sc;\n"
@@ -5457,7 +5496,10 @@ static const char *MVFG_SOURCE =
     "        const float open = ok ? open_part(lie) : 0.0f;\n"
     "        // (Darker there, or close by, than here: made lighter it would show the shadow's colour, its edge and every step\n"
     "        // of its few levels. The other way round nothing is lost.)\n"
-    "        const float dim = ok ? smoothstep(0.12f, 0.35f, dot(light, LUM3) - min(dot(l.rgb, LUM3), other.w < 0.08f ? deep_ : max(deep_, deep_at(i == 0 ? now : was, at, lim)))) : 0.0f;\n"
+    "        // (lamp: what the light of the cells leaves out of a lamp's.)\n"
+    "        const float3 to_here = shade(light - l.rgb);\n"
+    "        const float stands = ok ? lamp_at(was, now, own_a, own_b, at, lim, relit_) : 0.0f, untold = stands - dot(to_here, LUM3), lamp = stands * untold > 0.0f ? untold : 0.0f;\n"
+    "        const float dim = ok ? smoothstep(0.12f, 0.35f, max(lamp, dot(light, LUM3) - min(dot(l.rgb, LUM3), other.w < 0.08f ? deep_ : max(deep_, deep_at(i == 0 ? now : was, at, lim))))) : 0.0f;\n"
     "        const float4 known = dim > 0.0f || open < 1.0f ? mem_sixteen(m, mem_cell_at(m, at, lim, lie.x)) : float4(0.0f);\n"
     "        const float3 seen = ok ? bilinear(k, i == 0 ? frameA : frameB, at).rgb : float3(0.0f);\n"
     "        // (What lies in a shadow there was seen before, without it. Beside what hides the road the one goes over into the other.)\n"
@@ -5467,9 +5509,9 @@ static const char *MVFG_SOURCE =
     "        if (ok) {\n"
     "            lo = min(lo, seen);\n"
     "            hi = max(hi, seen);\n"
-    "            relit = max(relit, abs(dot(light - l.rgb, LUM3)));\n"
+    "            relit = max(relit, abs(dot(light - l.rgb, LUM3)) + abs(lamp));\n"
     "        }\n"
-    "        const float3 was_ = known.rgb * exp(of_old), v = seen * exp(shade(light - l.rgb));\n"
+    "        const float3 was_ = known.rgb * exp(of_old), v = seen * exp(to_here + lamp);\n"
     "        if (all_ + old == 0.0f)\n"
     "            more = changed(now, c, lim, mix(v, was_, kept) * exp(-light)); // (one road: either tells how bright it is)\n"
     "        // (Light that is only guessed there, on road nobody saw before: it counts little unless it comes out as bright as\n"
@@ -5643,7 +5685,9 @@ static const char *MVFG_SOURCE =
     "        if (!faint) {\n"
     "            const float4 la = lit_at(was, c, lim), lb = lit_at(now, c, lim);\n"
     "            const float wa = la.w * (1.0f - passing(la, lb)), wb = lb.w * (1.0f - passing(lb, la));\n"
-    "            light = cast_(light_in(la, lb, wa, wb));\n"
+    "            light = light_in(la, lb, wa, wb);\n"
+    "            quick = !LAMP_FG || dot(light, LUM3) < 0.25f; // (or a lamp's light stands here)\n"
+    "            light = cast_(light);\n"
     "        }\n"
     "        for (int i = 0; i < 2 && quick; ++i) {\n"
     "            const float2 at = (i == 0 ? pa : pb) * sc;\n"
@@ -5654,7 +5698,7 @@ static const char *MVFG_SOURCE =
     "                constant uint *m = i == 0 ? was : now;\n"
     "                const float3 l_ = lit_at(m, at, lim).rgb, l = cast_(l_);\n"
     "                const float deep_ = deep_at(m, at, lim), apart = dot(light - l, LUM3);\n"
-    "                if (min(deep_, dot(l_, LUM3)) < -0.1f || dot(light, LUM3) - min(dot(l, LUM3), deep_) > 0.12f)\n"
+    "                if (min(deep_, dot(l_, LUM3)) < -0.1f || dot(light, LUM3) - min(dot(l, LUM3), deep_) > 0.12f || (LAMP_FG && dot(l_, LUM3) > 0.25f))\n"
     "                    quick = false; // (a shadow lies there: what is remembered counts)\n"
     "                lo = min(lo, v); hi = max(hi, v);\n"
     "                relit = max(relit, abs(apart));\n"
@@ -5897,13 +5941,14 @@ static BOOL fg_pipelines(void)
                                         @"CUT_LOG_FG": @(cut_log), @"RIM_FG": @(fg_rim()), @"EDGE_FG": @(fg_edges()),
                                         @"CAMERA_FG": @(fg_camera()), @"PLANE_FG": @(fg_plane()), @"LIGHT_FG": @(fg_light()),
                                         @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road),
-                                        @"DETAIL_FG": @(fg_detail()), @"SHADE_FG": @(fg_shade())};
+                                        @"DETAIL_FG": @(fg_detail()), @"SHADE_FG": @(fg_shade()), @"LAMP_FG": @(fg_lamp())};
             if (fg_camera()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_CAMERA=1: what stands still in the world follows the camera's own step\n");
             if (fg_plane()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_PLANE=1: with the HUD on its own plane no text is looked for in the frames\n");
             if (fg_light()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_LIGHT=1: the road under the camera's own car keeps the light of its place\n");
             if (road) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_ROAD=1: the road under the camera's own car is the one seen ahead of it before\n");
             if (fg_detail()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_DETAIL=1: generated frames keep the fine detail of the title's\n");
             if (fg_shade()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_SHADE=1: road under trees keeps its spots of light and shade\n");
+            if (fg_lamp()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_LAMP=1: light that stands still on the screen stays where it is at night\n");
             if (fg_edges()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_EDGES=1: uncovered parts settle on the farther surface, still parts blend in\n");
             if (fg_rim()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_RIM=1: a shadow fixed to the camera holds its place at the bottom edge\n");
             if (fg_fill()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_FILL=1: gaps filled from surrounding background, cut fallback below %u%% depth agreement\n", (unsigned)FG_CUT_PCT);
@@ -15239,6 +15284,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     thread_cpu,
     skip_test,
     process_exit,
+    thread_rank,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \

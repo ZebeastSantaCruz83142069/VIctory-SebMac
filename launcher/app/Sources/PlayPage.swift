@@ -40,7 +40,7 @@ struct PlayPage: View {
                         lastStart
                         if app.otherReleaseAvailable, let chosen = app.build {
                             Card {
-                                list(["Your next session will use \(chosen.title). To switch to v0.1.4, select it in Builds and choose Verify files."])
+                                list(["Your next session will use \(chosen.title). To switch to \(Builds.releases[0]), select it in Builds and choose Verify files."])
                             }
                         }
                         if let free, free < Self.enough {

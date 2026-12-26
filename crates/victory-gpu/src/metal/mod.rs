@@ -100,6 +100,27 @@ pub fn thread_mac_priority() -> Option<[u32; 2]> {
     (base != 0 && current != 0).then(|| [base as u32 - 1, current as u32 - 1])
 }
 
+/// mac: the calling thread stands where a frame's threads do, until dropped
+/// ([`raised`]).
+pub(crate) struct Raised([u64; 3]);
+
+/// Raises the calling thread to where Wine puts one at
+/// `THREAD_PRIORITY_HIGHEST` (9 over normal), as the title's recording
+/// threads, the submitting one and a heap sync's workers are in play. Its
+/// Windows priority stays and reads as it was. `None` if it stands as high.
+pub(crate) fn raised() -> Option<Raised> {
+    let words = metal()?.bridge.thread_rank([1009, 0, 0]);
+    (words[1] != 0).then_some(Raised(words))
+}
+
+impl Drop for Raised {
+    fn drop(&mut self) {
+        if let Some(metal) = metal() {
+            metal.bridge.thread_rank([0, self.0[1], self.0[2]]);
+        }
+    }
+}
+
 pub(crate) fn metal() -> Option<&'static Metal> {
     static METAL: OnceLock<Option<Metal>> = OnceLock::new();
     METAL

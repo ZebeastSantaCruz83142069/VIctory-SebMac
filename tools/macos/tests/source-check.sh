@@ -30,3 +30,4 @@ sh tools/macos/tests/residency-keep.sh
 sh tools/macos/tests/gpu-gaps.sh
 sh tools/macos/tests/pull-in-title.sh
 python3 -B tools/macos/tests/frame-pacing.py
+python3 -B tools/macos/tests/startup-compare.py
