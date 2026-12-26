@@ -446,7 +446,7 @@ X
     # A current bridge that could not initialize its archive must never
     # use the pre-release fallback, even when older archives survive.
     local list release n=0; list=$(cat "$b/RELEASE.sha256")
-    for release in v0.1.4 V1.05; do
+    for release in v0.1.4 V1.05 v1.0.6; do
         n=$((n + 1)); echo "Runtime release $release" > "$b/PROVENANCE.txt"
         (echo "$list"; cd "$b" && shasum -a 256 PROVENANCE.txt) > "$b/RELEASE.sha256"
         echo "VICTORY_POSTFX_BLOOM=$n" > "$o"
@@ -461,7 +461,7 @@ X
     # next preparation must remember both segments and detect damage to either.
     local extra="$metal/metal-cache-v1-f1007-ir0123456789abcdef0123456789abcdef/pipelines-a.metallib"
     echo first > "$extra"; play; same 'additional segment after play' "$states" "$without"
-    echo VICTORY_POSTFX_BLOOM=3 > "$o"; play; same 'both segments recorded' "$states" "$with"
+    echo VICTORY_POSTFX_BLOOM=$((n + 1)) > "$o"; play; same 'both segments recorded' "$states" "$with"
     play; same 'two segments, warm restart' "$states" "$without"
     printf x > "$extra"; play; same 'truncated earlier segment' "$states" "$with"
     play; same 'updated segment, warm restart' "$states" "$without"

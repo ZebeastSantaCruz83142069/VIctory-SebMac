@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 # The launcher (Builds.releases) and its start.sh tell a runtime by this name.
-RELEASE = "V1.05"
+RELEASE = "v1.0.6"
 DEFAULT_DEST = Path.home() / "Library/Application Support/VIctory-SebMac/runtime-dev"
 BINARY = "target/x86_64-pc-windows-gnullvm/release/victory.exe"
 BINARIES = (BINARY, "target/metal-forja/x86_64-windows/victory_metal.dll",

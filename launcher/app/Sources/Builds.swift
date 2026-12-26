@@ -28,7 +28,7 @@ enum Builds {
 
     /// The releases whose runtime prepares Metal pipelines, the newest first, by the name the packer writes into
     /// PROVENANCE.txt. pack-r7.py and start.sh know the same ones.
-    static let releases = ["V1.05", "v0.1.4"]
+    static let releases = ["v1.0.6", "V1.05", "v0.1.4"]
 
     /// What is known about the builds of December 2026, by the start of the manifest's SHA-256: the folder's name says only
     /// what was installed after it, and says that wrongly once a folder is copied.
