@@ -102,6 +102,19 @@ pub fn thread_mac_priority() -> Option<[u32; 2]> {
     (base != 0 && current != 0).then(|| [base as u32 - 1, current as u32 - 1])
 }
 
+/// `crate::memory_writable` with Metal on.
+pub(crate) fn memory_writable(at: usize, len: usize) -> Option<bool> {
+    let mut args = bridge::MemoryWritable { at: at as u64, len: len as u64, answer: 2, tag: 0 };
+    // SAFETY: `MemoryWritable` is `struct memory_writable_args`; the entry
+    // only looks at the process's map.
+    let status = unsafe { metal()?.bridge.call(bridge::Call::MemoryWritable, &mut args) };
+    match (status, args.answer) {
+        (0, 1) => Some(true),
+        (0, 0) => Some(false),
+        _ => None,
+    }
+}
+
 /// mac (`VICTORY_THREAD_PRIORITY=record_fixed`): a thread's Mach port, with a
 /// right of ours to it: while this lives its name is not given to another
 /// thread, and after the thread's end macOS refuses what is asked of it.

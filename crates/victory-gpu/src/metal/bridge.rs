@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 49;
+pub(crate) const ABI: u64 = 50;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +57,21 @@ pub(crate) enum Call {
     ThreadRank = 25,
     /// mac (`VICTORY_THREAD_PRIORITY=record_fixed`; ABI 49): [`ThreadLevel`].
     ThreadLevel = 26,
+    /// mac (`VICTORY_DSTORAGE_CHECK`; ABI 50): [`MemoryWritable`].
+    MemoryWritable = 27,
+}
+
+/// `memory_writable` (`VICTORY_DSTORAGE_CHECK`): whether `len` bytes from
+/// `at` can be written, as the kernel has it. `answer` 1: yes; 0: some page
+/// is not mapped or not writable; 2: mapped by something other than Wine
+/// (`tag`), so Wine must be asked.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct MemoryWritable {
+    pub(crate) at: u64,
+    pub(crate) len: u64,
+    pub(crate) answer: u64,
+    pub(crate) tag: u64,
 }
 
 /// `thread_level` (`VICTORY_THREAD_PRIORITY=record_fixed`): `how` 0 gives

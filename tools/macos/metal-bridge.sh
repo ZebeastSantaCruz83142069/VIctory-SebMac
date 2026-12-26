@@ -82,7 +82,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 49
+#define ABI 50
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -15339,6 +15339,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     process_exit,
     thread_rank,
     thread_level,
+    memory_writable,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \

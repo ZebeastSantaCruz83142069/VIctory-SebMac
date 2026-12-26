@@ -491,6 +491,15 @@ pub fn metal_thread_mac_priority() -> Option<[u32; 2]> {
 #[cfg(windows)]
 pub use metal::ThreadPort as MetalThreadPort;
 
+/// mac (`victory_hle`'s `VICTORY_DSTORAGE_CHECK`): whether `len` bytes from
+/// `at` are mapped and writable, asked of the kernel and not of Wine, whose
+/// `VirtualQuery` holds its process-wide memory lock. `None`: no bridge, or
+/// memory Wine did not map; ask Wine.
+#[cfg(windows)]
+pub fn memory_writable(at: usize, len: usize) -> Option<bool> {
+    if metal::on() { metal::memory_writable(at, len) } else { None }
+}
+
 /// mac (`victory_hle`'s `VICTORY_THREAD_PRIORITY=record_fixed`): the calling
 /// thread's Mach port (`None` without the Metal bridge).
 #[cfg(windows)]
