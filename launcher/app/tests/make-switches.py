@@ -176,7 +176,13 @@ METAL_BOUNDS_KEEP | list of programs | These programs keep their memory checks. 
 METAL_SKIP_DISPATCH | list of programs | The programs in this list are not run, because the layer replaces their light with its own. | Requires VICTORY_AMBIENT=estimate, VICTORY_ALPHA_LIGHT=0, no original light mixed in and no ambient probe. Counter clears always run.
 METAL_RECT_VERTEX | 1;0 | Rectangles of light and weather are drawn as plain triangles. The same picture, faster. |
 METAL_COPIES_IN_COMPUTE | 1;0 | Small copies are made between calculations, so that the GPU does not stop for them. |
-METAL_PULL_IN_TITLE | 1;0 | Experimental. Lets a geometry pull use an open concurrent compute encoder when the required barriers and fences allow it. |
+METAL_PULL_IN_TITLE | 1;0 | Reuse the current compute encoder for mesh work when barriers and fences allow it. |
+METAL_PULL_ONCE | 1;0 | Write the geometry for each primitive once during mesh processing. |
+METAL_R8_ATOMICS | 1;0 | Use wider storage for single-channel textures written by atomic operations. |
+TYPED_VIEW_SWEEP | 1200;hold;count | Release unused texture views after the specified number of frames. | The standard delay is 1,200 frames.
+SLOT_NULLS | 1;0;check | Reuse the recorded values for empty resource slots. |
+FAULT_PRIORITY | 1;0;log | Prioritize the thread that handles memory faults under Rosetta. |
+ARGS_PLAN | 1;0;check | Prepare each pipeline’s argument layout once and reuse it when encoding draws. |
 METAL_PULL_ONE_ENC | 1;0 | The preparations for a drawing step are handed to the GPU in one piece. |
 METAL_LIGHT_EVERY | 2 | The estimate of indirect light is made for every second frame. The light is then a frame late half the time. |
 METAL_UNORM_CLEARS | 1;0 | Clears some textures to the exact values the console would. |
@@ -403,7 +409,7 @@ def sentences(text):
     return [s.strip() for s in re.split(r"(?<=[a-z0-9)\"%][.;])\s+(?=[A-Z0-9\"(])", text) if s.strip()]
 
 
-LEAD = re.compile(r"^(Off by default|Unset by default|Not set by default)\b[^.]*[.]\s*")
+LEAD = re.compile(r"^(Off by default|Unset by default|Not set by default)\b.*?[.](?:\s+|$)")
 
 
 def shorten(text, most=300):

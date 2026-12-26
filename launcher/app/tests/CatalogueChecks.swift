@@ -111,6 +111,8 @@ private func layerTakes(_ size: String, _ output: String) -> Bool {
 
     t.equal(options(["effects.letterbox": "0"]), "", "leave cutscene depth writes alone by default")
     t.equal(options(["effects.letterbox": "1"]), "VICTORY_NO_DEPTH_WRITE=edc1cad8ffb79bc9\n", "opt in to the letterbox workaround")
+    t.equal(options(["controls.hidepointer": "0"]), "VICTORY_HIDE_CURSOR=0\n", "allow the pointer for troubleshooting")
+    t.equal(options(["start.skipintro": "1", "controls.hidepointer": "1"]), "", "use the package defaults for the intro and cursor")
     t.equal(options(["start.skipintro": "0"]), "VICTORY_SKIP_INTRO=0\n", "allow the studio intro")
     t.equal(options(["performance.first": "record_fixed"]), "", "the package supplies the standard priority")
     t.equal(options(["performance.first": "record_high"]), "VICTORY_THREAD_PRIORITY=record_high\n", "can request the older scheduler")

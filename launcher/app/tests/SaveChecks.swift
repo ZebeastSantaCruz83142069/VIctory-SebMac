@@ -285,9 +285,20 @@ private func switchChecks(_ t: Checks) throws {
                  "VICTORY_DEPTH_TWIN_GROUPS", "VICTORY_METAL_NIGHT_CONTACT"] {
         t.expect(all.contains { $0.name == name && $0.state == .used && $0.installed == "1" }, "\(name) is on in Standard")
     }
-    t.expect(all.contains {
-        $0.name == "VICTORY_METAL_PULL_IN_TITLE" && $0.state != .used && $0.installed == nil && !$0.isKept
-    }, "mesh pulls in the title encoder are available only by request")
+    // Check the dry-run values, including switches explicitly disabled by R7.
+    let profile = [
+        "VICTORY_HIDE_CURSOR": "1", "VICTORY_SKIP_INTRO": "1", "VICTORY_DSTORAGE_CHECK": "1",
+        "VICTORY_METAL_PULL_IN_TITLE": "1", "VICTORY_METAL_PULL_ONCE": "1", "VICTORY_METAL_R8_ATOMICS": "1",
+        "VICTORY_ARGS_PLAN": "1", "VICTORY_SLOT_NULLS": "1", "VICTORY_TYPED_VIEW_SWEEP": "1200",
+        "VICTORY_HAIR_TABLES": "1", "VICTORY_FAULT_PRIORITY": "1", "VICTORY_EXPOSURE_REALTIME": "1",
+        "VICTORY_THREAD_PRIORITY": "record_fixed", "VICTORY_SHADER_CLEAN": "0",
+        "VICTORY_ROAD_NORMAL_BIAS": "0", "VICTORY_NO_DEPTH_WRITE": "",
+    ]
+    for (name, value) in profile {
+        t.expect(all.contains { $0.name == name && $0.state == .used && $0.installed == value && !$0.isKept },
+                 "\(name) matches the packaged v1.0.6 profile")
+    }
+    t.expect(!all.contains { $0.what.hasPrefix("0.6;") || $0.what.hasPrefix("0.6 (") }, "version numbers stay intact in switch descriptions")
     for setting in Catalogue.all {
         for change in setting.emit(setting.standard, [:]) {
             if case .env(let name, _) = change { t.expect(names.contains(name), "\(name) of “\(setting.title)” is in the list") }
