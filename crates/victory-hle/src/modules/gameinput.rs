@@ -186,6 +186,10 @@ trait Source: Send {
     fn mouse(&mut self) -> PadState {
         PadState::default()
     }
+    /// macOS port: asked in place of [`Source::mouse`] while a pad is
+    /// connected and the title does not read the stand-in: the pointer is
+    /// left where it is, and the mouse starts afresh once the pad is gone.
+    fn leave_mouse(&mut self) {}
 }
 
 fn fallback(keys: &[KeyState], driving: bool) -> PadState {
@@ -443,6 +447,9 @@ struct State {
     mac: mac::Mac,
     /// The mouse's part of the stand-in pad, from the last read.
     mouse: PadState,
+    /// macOS port: a pad was connected at the last poll, so the title does
+    /// not read the stand-in.
+    any_pad: bool,
     /// Driving (W/S as triggers), toggled by [`DRIVE_KEY`]; and whether
     /// that key was down at the last poll.
     driving: bool,
@@ -467,6 +474,10 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// macOS port: the title sees one pad (`VICTORY_ONE_PAD`, gameinput_mac.rs).
     one_pad: bool,
+    /// macOS port: a connected pad leaves the mouse alone
+    /// (`VICTORY_HIDE_CURSOR`, lifecycle.rs); not the one pad's, which has the
+    /// mouse on it.
+    leaves_mouse: bool,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -486,7 +497,7 @@ fn now() -> u64 {
 }
 
 impl Hub {
-    fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
+    fn new(source: Box<dyn Source>, one_pad: bool, hides_cursor: bool) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -495,6 +506,7 @@ impl Hub {
             devices: std::array::from_fn(|index| Device::new(index, one_pad)),
             source: Mutex::new(source),
             one_pad,
+            leaves_mouse: hides_cursor && !one_pad,
             state: Mutex::new(State {
                 slots: Default::default(),
                 seen_input: [false; PADS],
@@ -503,6 +515,7 @@ impl Hub {
                 running: Vec::new(),
                 mac: mac::Mac::default(),
                 mouse: PadState::default(),
+                any_pad: false,
                 driving: false,
                 drive_key: false,
                 trig_since: None,
@@ -523,7 +536,7 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source, mac::one_pad_from_env());
+        let hub = Hub::new(source, mac::one_pad_from_env(), super::lifecycle::hides_cursor());
         hub.state().mac = mac::Mac::from_env();
         hub.poll();
         std::thread::spawn(move || {
@@ -541,12 +554,21 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
+        // macOS port: reading the mouse holds the pointer at the window's
+        // middle, which with a pad connected is only in the way.
+        let leave_mouse = self.leaves_mouse && self.state().any_pad;
         let (pads, keys, scripted, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
             let scripted = source.scripted_keys();
-            (pads, keys, scripted, source.mouse())
+            let mouse = if leave_mouse {
+                source.leave_mouse();
+                PadState::default()
+            } else {
+                source.mouse()
+            };
+            (pads, keys, scripted, mouse)
         };
         let mut state = self.state();
         state.mouse = mouse;
@@ -619,6 +641,7 @@ impl State {
         }
         merge_scripted(&mut pads, scripted);
         let any_pad = pads.iter().any(Option::is_some);
+        self.any_pad = any_pad;
         for (slot, pad) in pads.into_iter().enumerate() {
             let pad = self.mac.latch(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
@@ -1566,6 +1589,11 @@ mod host {
             super::merge_pad(self.mouse.read(), super::pilot::pad())
         }
 
+        fn leave_mouse(&mut self) {
+            WHEEL.store(0, Ordering::Relaxed);
+            self.mouse = Mouse::default();
+        }
+
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.watch.rumble(slot, low, high, now());
             // macOS port: `VICTORY_PAD_RUMBLE=0` drops it; not while
@@ -1875,6 +1903,9 @@ mod tests {
         keys: Vec<KeyState>,
         scripted: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
+        mouse: PadState,
+        /// How often the mouse was read, and how often left alone.
+        mouse_reads: (u32, u32),
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -1892,6 +1923,14 @@ mod tests {
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
         }
+        fn mouse(&mut self) -> PadState {
+            let mut host = self.0.lock().unwrap();
+            host.mouse_reads.0 += 1;
+            host.mouse
+        }
+        fn leave_mouse(&mut self) {
+            self.0.lock().unwrap().mouse_reads.1 += 1;
+        }
     }
 
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
@@ -1900,7 +1939,7 @@ mod tests {
 
     fn fake_with(one_pad: bool) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
         let host = Arc::new(Mutex::new(FakeHost::default()));
-        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
+        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad, true);
         hub.poll();
         (hub, host)
     }
@@ -2544,6 +2583,54 @@ mod tests {
 
         sample(50, 0);
         assert_eq!(read_at(50), 0, "reading the latest state consumed the tap");
+    }
+
+    /// Reading the mouse holds the pointer at the window's middle: with a pad
+    /// connected nobody reads it, until the pad is gone again.
+    #[test]
+    fn a_connected_pad_leaves_the_mouse_alone() {
+        let reads = |host: &Arc<Mutex<FakeHost>>| std::mem::take(&mut host.lock().unwrap().mouse_reads);
+        let look = PadState { right_x: 0.5, ..Default::default() };
+        let (hub, host) = fake();
+        host.lock().unwrap().mouse = look;
+        reads(&host);
+        hub.poll();
+        assert_eq!(reads(&host), (1, 0));
+        let stand_in = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(stand_in), look);
+        release(stand_in);
+
+        // A receiver whose pad is off is no pad: the mouse still plays.
+        host.lock().unwrap().pads[1] = Some(PadState::default());
+        hub.poll();
+        hub.poll();
+        assert_eq!(reads(&host), (2, 0));
+
+        // The pad comes on. The poll that sees it first has read the mouse.
+        host.lock().unwrap().pads[1] = Some(PadState { buttons: A, ..Default::default() });
+        hub.poll();
+        assert_eq!(reads(&host), (1, 0));
+        host.lock().unwrap().pads[1] = Some(PadState::default());
+        hub.poll();
+        hub.poll();
+        assert_eq!(reads(&host), (0, 2), "at rest too, as long as it is connected");
+
+        // It goes, and the mouse is back with the stand-in.
+        host.lock().unwrap().pads[1] = None;
+        hub.poll();
+        hub.poll();
+        assert_eq!(reads(&host), (1, 1));
+        let stand_in = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(stand_in), look);
+        release(stand_in);
+
+        // The one pad has the mouse on it, whatever else is connected.
+        let (hub, host) = fake_with(true);
+        host.lock().unwrap().pads[0] = Some(PadState { buttons: B, ..Default::default() });
+        hub.poll();
+        reads(&host);
+        hub.poll();
+        assert_eq!(reads(&host), (1, 0));
     }
 
     #[test]

@@ -448,6 +448,9 @@ mod host {
         fn mouse(&mut self) -> PadState {
             self.inner.mouse()
         }
+        fn leave_mouse(&mut self) {
+            self.inner.leave_mouse();
+        }
     }
 
     /// Report buffers sized for the device's top-level collection; an output
