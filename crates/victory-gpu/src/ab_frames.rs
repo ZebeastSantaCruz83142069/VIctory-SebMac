@@ -1,5 +1,5 @@
 //! mac: the frames' times by half of a run whose `VICTORY_METAL_AB` names a
-//! switch of the runtime's (`typed`, `frame_wait`, and `victory_hle`'s
+//! switch of the runtime's (`typed`, `frame_wait`, `args_plan`, and `victory_hle`'s
 //! `idle`, `title`, `record` and `yield`): a line
 //! every 5 s with each half's frames, their time from one present to the
 //! next, the frames of over 100 ms and the longest. A mean alone does not
@@ -17,7 +17,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The names whose halves are the runtime's.
-const NAMES: [&str; 6] = ["typed", "idle", "title", "record", "yield", "frame_wait"];
+const NAMES: [&str; 7] = ["typed", "idle", "title", "record", "yield", "frame_wait", "args_plan"];
 
 /// A frame longer than this is a slow one.
 const SLOW: Duration = Duration::from_millis(100);
@@ -31,6 +31,11 @@ fn named(ab: Option<&str>) -> Option<&'static str> {
 fn name() -> Option<&'static str> {
     static NAME: OnceLock<Option<&'static str>> = OnceLock::new();
     *NAME.get_or_init(|| named(std::env::var("VICTORY_METAL_AB").ok().as_deref()))
+}
+
+/// Whether the run's halves are those of `this` switch.
+pub(crate) fn names(this: &str) -> bool {
+    name() == Some(this)
 }
 
 /// A half's frames since the last line.
@@ -113,6 +118,7 @@ mod tests {
         assert_eq!(named(Some("record")), Some("record"));
         assert_eq!(named(Some("yield")), Some("yield"));
         assert_eq!(named(Some("frame_wait")), Some("frame_wait"));
+        assert_eq!(named(Some("args_plan")), Some("args_plan"));
         for other in [None, Some(""), Some("pad"), Some("skip"), Some("idles")] {
             assert_eq!(named(other), None, "{other:?}");
         }

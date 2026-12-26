@@ -734,6 +734,10 @@ impl Metal {
             if let Some(line) = crate::sync_caller::line(frames as f64) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_ARGS_PLAN`): the calls whose arguments were made by their pipeline's plan.
+            if let Some(line) = crate::list::metal::plan::line(frames) {
+                tracing::info!("metal: {line}");
+            }
             // mac (`VICTORY_HEAP_SYNC_CACHE=1`, log only): what the slots written from what was kept did besides.
             if let Some(line) = crate::descriptor::metal::kept_line(frames) {
                 tracing::info!("metal: {line}");
