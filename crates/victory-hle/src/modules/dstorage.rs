@@ -1774,6 +1774,7 @@ enum Destination {
 
 static MISSING_WARNED: AtomicU32 = AtomicU32::new(0);
 static READ_ONLY_WARNED: AtomicU32 = AtomicU32::new(0);
+static PROTECTION_WARNED: AtomicU32 = AtomicU32::new(0);
 
 /// The first few of a kind are logged, the rest counted (in the last line's `seen`).
 fn warn_once(count: &AtomicU32, at: usize, len: usize, what: &'static str) {
@@ -1805,6 +1806,9 @@ fn check_mode() -> u8 {
 }
 
 fn destination_state(at: usize, len: usize) -> Destination {
+    if at == 0 || at.checked_add(len.max(1)).is_none() {
+        return Destination::Missing;
+    }
     static FAST: AtomicU64 = AtomicU64::new(0);
     static ASKED: AtomicU64 = AtomicU64::new(0);
     static DIFFER: AtomicU64 = AtomicU64::new(0);
@@ -1851,6 +1855,9 @@ fn queried_state(at: usize, len: usize) -> Destination {
             return Destination::Missing;
         }
         let region_end = base.saturating_add(size).min(end);
+        if base > cursor || region_end <= cursor {
+            return Destination::Missing;
+        }
         if !writable_protection(info.Protect) {
             closed.push((cursor, region_end - cursor, info.Protect));
         }
@@ -1859,27 +1866,37 @@ fn queried_state(at: usize, len: usize) -> Destination {
     if closed.is_empty() { Destination::Writable } else { Destination::ReadOnly(closed) }
 }
 
-/// Makes `regions` read-write; returns what to put back.
-fn open_for_write(regions: &[(usize, usize, u32)]) -> Vec<(usize, usize, u32)> {
+/// The destination was checked before decoding. A region may have gone away
+/// in the meantime. If one cannot be opened, undo every successful change
+/// and fail just this request, without attempting the copy.
+fn open_for_write(regions: &[(usize, usize, u32)]) -> Result<Vec<(usize, usize, u32)>, HRESULT> {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
-    regions
-        .iter()
-        .map(|&(at, len, protect)| {
-            let mut old = 0;
-            // SAFETY: committed title memory (just queried); its protection is put back after the copy.
-            unsafe { VirtualProtect(at as *const c_void, len, PAGE_READWRITE, &mut old) };
-            (at, len, if old != 0 { old } else { protect })
-        })
-        .collect()
+    let mut restore = Vec::with_capacity(regions.len());
+    for &(at, len, protect) in regions {
+        let mut old = 0;
+        // SAFETY: VirtualProtect validates the address range. The old protection is a local word.
+        if unsafe { VirtualProtect(at as *const c_void, len, PAGE_READWRITE, &mut old) } == 0 {
+            warn_once(&PROTECTION_WARNED, at, len, "dstorage: cannot open a destination for writing");
+            close_after_write(restore)?;
+            return Err(INVALID_DATA);
+        }
+        restore.push((at, len, if old != 0 { old } else { protect }));
+    }
+    Ok(restore)
 }
 
-fn close_after_write(restore: Vec<(usize, usize, u32)>) {
+fn close_after_write(restore: Vec<(usize, usize, u32)>) -> Result<(), HRESULT> {
     use windows_sys::Win32::System::Memory::VirtualProtect;
-    for (at, len, protect) in restore {
+    let mut result = Ok(());
+    for (at, len, protect) in restore.into_iter().rev() {
         let mut old = 0;
-        // SAFETY: as in `open_for_write`.
-        unsafe { VirtualProtect(at as *const c_void, len, protect, &mut old) };
+        // SAFETY: these are the changes successfully made by open_for_write.
+        if unsafe { VirtualProtect(at as *const c_void, len, protect, &mut old) } == 0 {
+            warn_once(&PROTECTION_WARNED, at, len, "dstorage: cannot restore a destination's protection");
+            result = Err(INVALID_DATA);
+        }
     }
+    result
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -1938,15 +1955,21 @@ fn into_destination_with(
             Destination::ReadOnly(regions) => {
                 // The console's DMA writes past CPU protection. A decoder that faults here takes its worker thread
                 // down, and the world stops streaming. Decode aside, open the pages, copy, put them back.
-                warn_once(&READ_ONLY_WARNED, at, len, "dstorage: a destination is read-only; written past its protection");
-                let mut data = vec![0; len];
-                let n = fill(&mut data)?;
-                let restore = open_for_write(&regions);
-                // SAFETY: committed title memory of at least `len` bytes, writable until `restore` runs.
-                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, n) };
-                close_after_write(restore);
-                note(1);
-                return Ok(());
+                let copied = (|| {
+                    let mut data = vec![0; len];
+                    let n = fill(&mut data)?;
+                    if n > data.len() {
+                        return Err(INVALID_DATA);
+                    }
+                    let restore = open_for_write(&regions)?;
+                    // SAFETY: all regions opened and the count fits the decoded buffer and destination.
+                    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, n) };
+                    close_after_write(restore)?;
+                    warn_once(&READ_ONLY_WARNED, at, len, "dstorage: copied into a read-only destination and restored protection");
+                    Ok(())
+                })();
+                note(if copied.is_ok() { 1 } else { 2 });
+                return copied;
             }
         }
         // mac: the pages it goes to are summed when it has ended (lab runs).
@@ -2142,6 +2165,49 @@ mod tests {
             assert_ne!(VirtualFree(at as *mut c_void, 0, MEM_RELEASE), 0);
             assert_ne!(known(at, 8), Some(true), "freed");
         }
+    }
+
+    #[test]
+    fn a_failed_destination_open_rolls_back_and_the_next_copy_works() {
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE, PAGE_READONLY, VirtualFree, VirtualProtect};
+        assert_ne!(check_mode(), 3, "this test needs destination checks enabled");
+        let at = committed(3 * PAGE);
+        let mut old = 0;
+        let last = at + 2 * PAGE;
+        // SAFETY: all three pages belong to this test. Decommit only the last one.
+        unsafe {
+            assert_ne!(VirtualProtect(at as *const c_void, PAGE, PAGE_READONLY, &mut old), 0);
+            assert_ne!(VirtualProtect(last as *const c_void, PAGE, PAGE_READONLY, &mut old), 0);
+        }
+        let req = request(MEMORY_SOURCE, at as *mut c_void, 3 * PAGE, std::ptr::null(), 0, 0);
+        assert!(matches!(queried_state(at, 3 * PAGE), Destination::ReadOnly(r) if r.len() == 2));
+        let result = into_destination(&req, 3 * PAGE, |data| {
+            data.fill(7);
+            // SAFETY: simulate the last page going away while the read is in flight.
+            assert_ne!(unsafe { VirtualFree(last as *mut c_void, PAGE, MEM_DECOMMIT) }, 0);
+            Ok(data.len())
+        });
+        assert_eq!(result, Err(INVALID_DATA));
+        assert!(matches!(queried_state(at, PAGE), Destination::ReadOnly(_)));
+        // SAFETY: the first two pages are still committed and readable.
+        assert_eq!(unsafe { *(at as *const u8) }, 0);
+        let next = into_destination(&req, PAGE, |data| {
+            data[0] = 42;
+            Ok(1)
+        });
+        assert_eq!(next, Ok(()));
+        assert!(matches!(queried_state(at, PAGE), Destination::ReadOnly(_)));
+        // SAFETY: check the first byte before releasing our reservation.
+        unsafe {
+            assert_eq!(*(at as *const u8), 42);
+            assert_ne!(VirtualFree(at as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn a_destination_must_have_a_representable_range() {
+        assert!(matches!(destination_state(0, 1), Destination::Missing));
+        assert!(matches!(destination_state(usize::MAX - 1, 4), Destination::Missing));
     }
 
     /// The time of a check by ten threads at once, of small destinations at the start of a 4 GiB block, as Wine
