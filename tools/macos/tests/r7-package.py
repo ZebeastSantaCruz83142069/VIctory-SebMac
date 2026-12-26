@@ -19,8 +19,13 @@ launcher = ROOT / "launcher/scripts/ZverR7.sh"
 # The launcher and its start script must know the release that the packer writes, and call it the newest.
 app = ROOT / "launcher/app"
 assert f'static let releases = ["{pack["RELEASE"]}", ' in (app / "Sources/Builds.swift").read_text()
-known = re.search(r"grep -Eqx 'Runtime release (\(.*\))'", (app / "Resources/start.sh").read_text())
-assert known and re.fullmatch(known.group(1), pack["RELEASE"]), known
+start_sh = (app / "Resources/start.sh").read_text()
+assert 'elif [ "$archive_tag_required" = 1 ]; then' in start_sh
+known = re.search(
+    r"grep -Fqx ((?:-e 'Runtime release [^']+'\s+)+)\"\$rt/PROVENANCE\.txt\"; then\s+track_segments=1 archive_tag_required=1",
+    start_sh,
+)
+assert known and pack["RELEASE"] in re.findall(r"-e 'Runtime release ([^']+)'", known.group(1)), known
 
 
 def reject(command, env, message):
