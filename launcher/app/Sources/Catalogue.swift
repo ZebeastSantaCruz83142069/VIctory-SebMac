@@ -703,13 +703,14 @@ enum Catalogue {
             id: "performance.first", page: .performance, group: "Task priority", title: "Inside the game",
             help: "Which work gets the processor first when there is too much of it.",
             kind: .choice([
-                Option(value: "record_high", label: "Drawing the picture"),
+                Option(value: "record_fixed", label: "Drawing at fixed priority", note: "Requires v1.0.6 or later."),
+                Option(value: "record_high", label: "Drawing at high priority"),
                 Option(value: "ds", label: "Loading the world"),
                 Option(value: "title_ds", label: "Loading and the game's own work"),
                 Option(value: "title", label: "The game's own work"),
                 Option(value: "off", label: "No order"),
             ]),
-            standard: "record_high", tried: ["ds"], emit: env("VICTORY_THREAD_PRIORITY")),
+            standard: "record_fixed", tried: ["record_high", "ds"], emit: env("VICTORY_THREAD_PRIORITY")),
         Setting(
             id: "performance.picture", page: .performance, group: "Task priority", title: "GPU submission priority",
             help: "Choose how the processor prioritizes sending work to the graphics chip.",

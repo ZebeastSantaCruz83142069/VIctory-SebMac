@@ -154,8 +154,8 @@ PAUSE_WATCH | 1;0 | Notes in the log when the game holds the world still while t
 STEP_OVER | pool;addresses | Steps over a stop the game makes on purpose when one of its lists is full. |
 CRASH_TRAIL | 1;0 | Keeps about the last minute in memory and writes it to a file if the game crashes. | Measured cost: 0.02 ms a frame.
 CPU_LOAD | 1;0 | Writes a line a minute on how busy the processor is. |
-THREAD_PRIORITY | record_high;ds;title | Which threads go first: those that record the frame's drawing (record_high), those that load files (ds) or the game's own background threads (title). |
-STARTUP_FLOOR | world;always | The game's background threads can run while macOS is busy, until the world is there (world) or in play too (always). | It goes with VICTORY_THREAD_PRIORITY=record_high.
+THREAD_PRIORITY | record_fixed;record_high;record_fixed_alone;ds;title | Give priority to drawing at a fixed level (record_fixed), drawing at a high level (record_high), loading files (ds) or background work (title). | Fixed priority requires v1.0.6.
+STARTUP_FLOOR | world;always | The game's background threads can run while macOS is busy, until the world is there (world) or in play too (always). | Use with record_fixed or record_high.
 STARTUP_REPORT | 1;0 | Notes in the log what a start waits for when it stands still before the menu. |
 QOS | 1;app;0 | Starts the game with the system's highest priority. |
 METAL_HIGH_PRIORITY | 0;1;2;submit | The threads that hand work to the GPU go first (1), and those that prepare textures as well (2). submit puts the one that sends the work before all others. |

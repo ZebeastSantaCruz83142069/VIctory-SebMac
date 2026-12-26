@@ -112,6 +112,8 @@ private func layerTakes(_ size: String, _ output: String) -> Bool {
     t.equal(options(["effects.letterbox": "0"]), "", "leave cutscene depth writes alone by default")
     t.equal(options(["effects.letterbox": "1"]), "VICTORY_NO_DEPTH_WRITE=edc1cad8ffb79bc9\n", "opt in to the letterbox workaround")
     t.equal(options(["start.skipintro": "0"]), "VICTORY_SKIP_INTRO=0\n", "allow the studio intro")
+    t.equal(options(["performance.first": "record_fixed"]), "", "the package supplies the standard priority")
+    t.equal(options(["performance.first": "record_high"]), "VICTORY_THREAD_PRIORITY=record_high\n", "can request the older scheduler")
     // What cannot act is not passed on.
     t.equal(options(["frames.light": "0"]), "VICTORY_FRAMEGEN_LIGHT=0\n", "Standard supports car shadow repair")
     t.equal(options(["frames.camera": "0", "frames.light": "0"]), "VICTORY_FRAMEGEN_CAMERA=0\n", "repair requires camera tracking")
