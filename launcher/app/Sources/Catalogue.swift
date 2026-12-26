@@ -586,6 +586,10 @@ enum Catalogue {
             id: "controls.refocus", page: .controls, group: "Mouse and keyboard", title: "Ignore keys held while you switch back",
             help: "Keys that are down when you return to the game wait until you let go of them.",
             kind: .toggle, standard: "1", emit: env("VICTORY_INPUT_REFOCUS")),
+        Setting(
+            id: "controls.hidepointer", page: .controls, group: "Mouse and keyboard", title: "Hide the mouse pointer",
+            help: "No arrow in the middle of the picture while you play. With a controller connected, the game also leaves the mouse alone.",
+            kind: .toggle, standard: "1", emit: env("VICTORY_HIDE_CURSOR")),
 
         Setting(
             id: "controls.playstation", page: .controls, group: "PlayStation controller", title: "Play with a DualSense or DualShock 4",
@@ -760,5 +764,9 @@ enum Catalogue {
             standard: "3",
             // Empty, not taken away: a later script would otherwise set presses at fixed times.
             emit: { value, _ in [.env("VICTORY_KEYS", value == "off" ? "" : "menu:Enter:\(value)")] }),
+        Setting(
+            id: "start.skipintro", page: .start, group: "Startup", title: "Skip the studio intro",
+            help: "Goes straight to the loading screen. Off plays the 15-second film first.",
+            kind: .toggle, standard: "1", emit: env("VICTORY_SKIP_INTRO")),
     ]
 }

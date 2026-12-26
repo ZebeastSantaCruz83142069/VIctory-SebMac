@@ -124,6 +124,8 @@ ONE_PAD | 1;0 | Keyboard, mouse and controller count as one controller, so that 
 HOST_PADS | 0 | 0 leaves controllers out. Only keyboard and mouse then count. |
 INPUT_LATCH | 1;0 | A short press between two frames is not lost. |
 INPUT_REFOCUS | 1;0 | Keys that are held while the game's window comes to the front do not count until you let go. |
+HIDE_CURSOR | 1;0 | Hides the mouse pointer over the game's picture, and leaves the mouse alone while a controller is connected. |
+SKIP_INTRO | 1;0 | Skips the studio's 15-second film before the loading screen. Every other film plays whole. |
 INPUT_WATCH | 1;0 | Writes to the log what the controller reports while something is pressed. |
 PAD_REARM | 1;0 | Wakes a controller whose readings have stopped. |
 PAD_STALE_REST | seconds, from 5 | Lets go of everything on a controller that has reported nothing new for this long. |
