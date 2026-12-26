@@ -60,12 +60,34 @@ def staged_build(src, runtime, env):
     (src / ".gitignore").write_text("/target/\n")
     for item in pack["BRIDGE_SOURCES"]:
         (src / item).write_text("# fixture\n")
+    shutil.copy2(ROOT / pack["WINE_BUILD"], src / pack["WINE_BUILD"])
+    for folder in pack["WINE_SOURCES"][1:]:
+        shutil.copytree(ROOT / folder, src / folder)
+    wine_stamp = src / pack["WINE_STAMP"]
+
+    def wine_id(ble):
+        return subprocess.check_output(
+            ["zsh", "-f", pack["WINE_BUILD"], "--stamp"], cwd=src,
+            env=dict(env, VICTORY_WINE_XBOX_BLE=ble), text=True,
+        )
+
+    regular, optional = wine_id("0"), wine_id("1")
+    assert regular != optional
+    wine_stamp.write_text(regular)
     (src / "Cargo.lock").write_text("# fixture\n")
     git("add", ".gitignore", "tools", "Cargo.lock")
     git("commit", "-qm", "fixture")
     original = git("rev-parse", "HEAD")
     refused("build-manifest.txt")
     stamp(original)
+    wine_stamp.write_text("0" * 64 + "\n")
+    refused("Wine patch set differs")
+    wine_stamp.write_text(regular)
+    changed_patch = src / "tools/macos/patches/ntdll-storage-region.patch"
+    saved = changed_patch.read_bytes()
+    changed_patch.write_bytes(saved + b"changed")
+    refused("uncommitted changes")
+    changed_patch.write_bytes(saved)
     valid = manifest.read_text()
     manifest.write_text(valid.replace("bridge sources: clean", "bridge sources: dirty"))
     refused("clean executable and bridge")
@@ -103,6 +125,13 @@ def staged_build(src, runtime, env):
 
     with patch.dict(pack["stage"].__globals__, freeze=race):
         refused("Binary changed during staging")
+    def replace_wine(folder):
+        pack["freeze"](folder)
+        (folder.parents[1] / "target/wine-cx/lib/wine/x86_64-windows/setupapi.dll").write_text("stale")
+
+    with patch.dict(pack["stage"].__globals__, freeze=replace_wine):
+        refused("Binary changed during staging")
+    wine_stamp.write_text(optional)
     # A bridge-only rebuild may use an older executable with identical sources.
     (src / "tools/macos/metal-bridge.sh").write_text("# revised bridge\n")
     git("commit", "-qam", "bridge only")
@@ -111,6 +140,7 @@ def staged_build(src, runtime, env):
     pack["stage"](src, runtime)
     provenance = (runtime / "PROVENANCE.txt").read_text()
     assert f"Checkout at staging {head} clean" in provenance
+    assert f"Wine patch set {optional.strip()}" in provenance
     for item in pack["BRIDGE_SOURCES"]:
         assert f"{pack['digest'](src / item)} {item}" in provenance.splitlines()
 
@@ -140,8 +170,7 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
             p.write_text("synthetic fixture\n")
         if rel in pack["EXECUTABLES"]:
             p.chmod(0o755)
-    for rel in (pack["BINARY"], "target/wine-cx/bin/wineserver",
-                "target/wine-cx/lib/wine/x86_64-unix/winemac.so",
+    for rel in (pack["BINARY"], *pack["WINE_UPGRADE"],
                 pack["FRAMEWORK"] + "/Resources/libmetalirconverter.dylib"):
         missing = src / rel
         parked = missing.rename(home / "parked")
