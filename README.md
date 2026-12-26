@@ -1,6 +1,8 @@
-# VIctory-SebMac V1.05
+# VIctory-SebMac v0.1.5
 
 [**Download the launcher and source**](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/V1.05/VIctory-SebMac-V1.05-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/V1.05/VIctory-SebMac-V1.05-macOS-arm64.zip.sha256) · [Release notes](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/V1.05)
+
+The launcher, build and archive use the identifier **V1.05**. Choose **V1.05** under **Builds**.
 
 **R7 Visual · VIctory Launcher 1.1.8 (build 12)** · [ZebeastSantaCruz83142069](https://github.com/ZebeastSantaCruz83142069) · Apple silicon · macOS 26 or later
 
@@ -14,7 +16,7 @@ VIctory-SebMac pairs a native Mac launcher with a locally built runtime. Choose 
 
 1280 × 720 internal resolution, MetalFX upscaling, frame generation on, 4 GiB texture cache.
 
-| One V1.05 playtest | Time | Native FPS | Displayed FPS | Display gaps ≥90 ms |
+| One v0.1.5 playtest | Time | Native FPS | Displayed FPS | Display gaps ≥90 ms |
 | :--- | ---: | ---: | ---: | ---: |
 | **Active gameplay estimate** | **135.88 s** | **15.32** | **30.37** | **2** |
 | Longest continuous stretch around the bridge drive | 70.47 s | 14.76 | 29.49 | 1 |
