@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+# The launcher (Builds.releases) and its start.sh tell a runtime by this name.
+RELEASE = "V1.05"
 DEFAULT_DEST = Path.home() / "Library/Application Support/VIctory-SebMac/runtime-dev"
 BINARY = "target/x86_64-pc-windows-gnullvm/release/victory.exe"
 BINARIES = (BINARY, "target/metal-forja/x86_64-windows/victory_metal.dll",
@@ -70,11 +72,11 @@ verdict() {
     /usr/bin/shasum -a 256 -c --status RELEASE.sha256 ||
         { echo "R7 verification failed" >&2; exit 3; }
     warning=
-    header="forjavi-play: VIctory-SebMac R7 v0.1.4 verified SHA-256 $(/usr/bin/shasum -a 256 RELEASE.sha256 | cut -c1-64)
+    header="forjavi-play: VIctory-SebMac R7 RELEASE verified SHA-256 $(/usr/bin/shasum -a 256 RELEASE.sha256 | cut -c1-64)
 "
 }
 
-''')
+'''.replace("R7 RELEASE ", f"R7 {RELEASE} "))
     s = splice(s, '    if [ "${ZV_REBUILD', '    [ "${VICTORY_CPU_LOAD',
                """    verdict
     printf '%s' "$header"
@@ -156,9 +158,9 @@ def copy_runtime(source, dest, commit, expected):
     check_inputs(dest)
     freeze(dest / "tools/macos")
     with (dest / "PROVENANCE.txt").open("x") as f:
-        print("VIctory-SebMac R7 v0.1.4", datetime.datetime.now(datetime.timezone.utc).isoformat(), file=f)
+        print("VIctory-SebMac R7", RELEASE, datetime.datetime.now(datetime.timezone.utc).isoformat(), file=f)
         print("Checkout at staging", commit, "dirty" if dirty else "clean", file=f)
-        print("Runtime release v0.1.4", file=f)
+        print("Runtime release", RELEASE, file=f)
         for name in ["Cargo.lock", "tools/macos/metal-bridge.sh", "tools/macos/zver-r7.sh"]:
             print(digest(source / name), name, file=f)
     # Compare exactly the bytes used for RELEASE.sha256 with the *original*

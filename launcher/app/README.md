@@ -1,39 +1,41 @@
-# VIctory Launcher 1.1.7 (build 11)
+# VIctory Launcher 1.1.8 (build 12)
 
-The [VIctory-SebMac v0.1.4 ZIP](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.4/VIctory-SebMac-v0.1.4-macOS-arm64.zip) contains the SwiftUI launcher for Apple silicon on macOS 26 or later, original artwork, instructions, checksums and matching source. You can open the app and explore profiles without game files.
+**VIctory-SebMac V1.05** · [Release notes](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/V1.05) · [Build the launcher](#build-the-launcher)
+
+The [VIctory-SebMac V1.05 ZIP](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/V1.05/VIctory-SebMac-V1.05-macOS-arm64.zip) contains the SwiftUI launcher for Apple silicon on macOS 26 or later, original artwork, instructions, checksums and matching source. You can open the app and explore profiles without game files.
 
 **Play requires a local R7 Visual runtime.** Build it on your Mac with Rosetta 2 and Apple tooling. You also need your own compatible game files, an authorized local `bcpack-tables.bin` for packed textures and an idle Wine prefix for the first start. Check [which local inputs you need](../../docs/sebmac-setup.md#2-check-local-inputs) before starting a build.
 
 ## First launch
 
-1. Download **VIctory-SebMac-v0.1.4-macOS-arm64.zip** and its [SHA-256 file](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.4/VIctory-SebMac-v0.1.4-macOS-arm64.zip.sha256) from the [v0.1.4 release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.4). In the download folder, run `shasum -a 256 -c VIctory-SebMac-v0.1.4-macOS-arm64.zip.sha256`. Extract the ZIP once the check reports `OK`.
-2. **If you already have a launcher, quit it and rename the new app to VIctory Launcher 1.1.7.app before moving it.** Move the new app into `~/Applications`. Keep both copies. Choosing **Replace** can delete your only [compatible texture tables](#upgrade-an-existing-installation). This build is ad hoc signed and has no Apple notarization. If macOS blocks it, you can [build the app locally](#build-the-launcher) from the reviewed source.
-3. Complete **steps 1 and 2** of [Build R7 for v0.1.4](../../docs/sebmac-setup.md) for the Git checkout, local inputs and one-time seed. The **Setup guide** button on an empty Play or Builds page opens the same instructions. Staging requires a successful `sh tools/macos/build-stamped.sh` in that checkout. Run the following command once, skipping it if you already completed step 3 of the setup guide.
+1. Download **VIctory-SebMac-V1.05-macOS-arm64.zip** and its [SHA-256 file](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/V1.05/VIctory-SebMac-V1.05-macOS-arm64.zip.sha256) from the [V1.05 release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/V1.05). In the download folder, run `shasum -a 256 -c VIctory-SebMac-V1.05-macOS-arm64.zip.sha256`. Extract the ZIP once the check reports `OK`.
+2. **If you already have a launcher, quit it and rename the new app to VIctory Launcher 1.1.8.app before moving it.** Move the new app into `~/Applications`. Keep both copies. Choosing **Replace** can delete your only [compatible texture tables](#upgrade-an-existing-installation). This build is ad hoc signed and has no Apple notarization. If macOS blocks it, you can [build the app locally](#build-the-launcher) from the reviewed source.
+3. Complete **steps 1 and 2** of [Build R7 for V1.05](../../docs/sebmac-setup.md) for the Git checkout, local inputs and one-time seed. The **Setup guide** button on an empty Play or Builds page opens the same instructions. Staging requires a successful `sh tools/macos/build-stamped.sh` in that checkout. Run the following command once, skipping it if you already completed step 3 of the setup guide.
 
 ```sh
-python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v0.1.4"
+python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-V1.05"
 ```
 
-4. Open the new app in Finder. Check **About VIctory Launcher** for version **1.1.7** (build 11). Open **Builds → Refresh**, select **v0.1.4** with its short manifest ID and choose **Verify files**. The folder name keeps `1.0.0-R7` for compatibility. Running the packer without a destination stages a different runtime for the developer apps.
+4. Open the new app in Finder. Check **About VIctory Launcher** for version **1.1.8** (build 12). Open **Builds → Refresh**, select **V1.05** with its short manifest ID and choose **Verify files**. The folder name keeps `1.0.0-R7` for compatibility. Running the packer without a destination stages a different runtime for the developer apps.
 5. In **Launch options**, choose the folder containing `game_scarlett_master.exe` if it differs from the selected build’s default. New R7 builds use `~/Games/VIctory/game-view`. Under **Packed textures**, choose your local file or leave automatic lookup enabled if a [compatible file is already present](../../docs/sebmac-setup.md#packed-textures).
 6. Close other Wine sessions and press **Play**. Leave at least 8 GiB free for caches and allow time for [shader preparation](#shaders-before-the-first-start).
 
 ## Upgrade an existing installation
 
-**v0.1.4 is the release after v1.0.2.** The launcher keeps a saved choice, then prefers the Installed folder, then the most recently packaged build. It does not compare version numbers. If the Play page shows an older selection, choose **Builds → Refresh**, select **v0.1.4** and use **Verify files**.
+**V1.05 is the release after v0.1.4, and v0.1.4 the one after v1.0.2.** The launcher keeps a saved choice, then prefers the Installed folder, then the most recently packaged build. It does not compare version numbers. If the Play page shows an older selection, choose **Builds → Refresh**, select **V1.05** and use **Verify files**.
 
 - **Back up important saves first.** Builds in this app share `~/Library/Application Support/VIctory-SebMac/1.0.0-R7/wineprefix-play`. Keep your existing play prefix, preferences, saves and caches. A working installation does not need a fresh seed.
-- **Keep your compatible texture tables.** The v0.1.4 app, source and packer omit `bcpack-tables.bin`. Automatic lookup checks the older app at `~/Applications/VIctory Launcher.app`, local R7 installations and `~/Library/Application Support/VIctory-SebMac/bcpack-tables.bin`. If your only file is in a renamed app or one under `/Applications`, keep that app and [select the file in place](../../docs/sebmac-setup.md#packed-textures). A manual choice stays active until you select **Use automatic lookup**.
-- **Choose the runtime explicitly.** The launcher remembers the previous build by folder name. If that folder is missing, it falls back to the original **Installed** folder or the newest available build. For the v0.1.4 runtime changes, stage that tag in a fresh folder, select it in **Builds** and check the **Selected** badge. The original measured build is labeled **v1.00 · Visual**. To roll back, select and verify your previous build in the same list.
+- **Keep your compatible texture tables.** The app, source and packer omit `bcpack-tables.bin`. Automatic lookup checks the older app at `~/Applications/VIctory Launcher.app`, local R7 installations and `~/Library/Application Support/VIctory-SebMac/bcpack-tables.bin`. If your only file is in a renamed app or one under `/Applications`, keep that app and [select the file in place](../../docs/sebmac-setup.md#packed-textures). A manual choice stays active until you select **Use automatic lookup**.
+- **Choose the runtime explicitly.** The launcher remembers the previous build by folder name. If that folder is missing, it falls back to the original **Installed** folder or the newest available build. For the V1.05 runtime changes, stage it in a fresh folder, select it in **Builds** and check the **Selected** badge. The original measured build is labeled **v1.00 · Visual**. To roll back, select and verify your previous build in the same list.
 - **Keep your profile edits.** Switching builds leaves your current profile in place. To keep edits when switching profiles, choose **Profiles → Save as new…** first.
 - **Keep staged runtimes private.** They contain local Wine and Apple dependencies. Verification detects accidental file changes relative to the runtime’s own manifest. Use only trusted builds.
 
 ## Shaders before the first start
 
-**Preparing shaders** translates the game’s shaders. **Building shaders for this Mac** asks Metal to compile matching pipelines in advance. The second step needs a v0.1.4 runtime. Older releases that reject `--listed` fall back to shader translation alone. Pipelines that cannot be prepared ahead of time may still cause pauses during loading or play.
+**Preparing shaders** translates the game’s shaders. **Building shaders for this Mac** asks Metal to compile matching pipelines in advance. The second step needs a runtime of v0.1.4 or V1.05. Older releases that reject `--listed` fall back to shader translation alone. Pipelines that cannot be prepared ahead of time may still cause pauses during loading or play.
 
 - **Skip** continues to the game. **Cancel** stops this launch. Completed cache entries remain available. The next start retries unfinished preparation.
-- After an upgrade, expect a preparation pass even with existing caches. Changes to the runtime, Metal bridge, Apple converter, macOS, game files, pipeline list or relevant settings may trigger another pass. A missing cache can also trigger a retry.
+- After an upgrade, expect a preparation pass even with existing caches. Changes to the runtime, Metal bridge, Apple converter, macOS, game files, pipeline list or relevant settings may trigger another pass. With V1.05, a missing or changed Metal segment from an earlier preparation triggers a retry. New segments saved during play do not invalidate the cache.
 - The launcher seeds `pipelines/early-pipelines.txt` from `first-pipelines.txt`, a list of 4,615 hashes. It keeps valid recent entries first when repairing a short or damaged list. The runtime updates the list as you play. Which pipelines can be built depends on the local files.
 - If preparation fails, the launcher warns you and can continue to the game. Check `prepare-shaders.log` beside `prepared.txt` in the build’s translation cache. For a new build the default is `~/Library/Caches/VIctory-SebMac/translated-dev-r7`. A failed or interrupted pass does not receive a completion marker. Missing game inputs, a failed runtime check or an unsafe save location stop the launch.
 
@@ -42,9 +44,9 @@ python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v0.1.4"
 With Command Line Tools and the macOS 26 SDK, run these commands from the repository root. The first command creates an app in a fresh folder. The original illustration is optional and ships in the release app. To include it in a rebuild, set `VICTORY_LAUNCHER_ART` to the path of its `Contents/Resources/Causeway.jpg`.
 
 ```sh
-bash launcher/app/build.sh target/launcher
-bash launcher/app/build.sh test target/launcher
-bash launcher/app/tests/start-script.sh "target/launcher/VIctory Launcher.app/Contents/MacOS/VIctoryLauncher" target/launcher/shell-fixture
+bash launcher/app/build.sh target/launcher.noindex
+bash launcher/app/build.sh test target/launcher.noindex
+bash launcher/app/tests/start-script.sh "target/launcher.noindex/VIctory Launcher.app/Contents/MacOS/VIctoryLauncher" target/launcher.noindex/shell-fixture
 ```
 
 ## Running the checks
@@ -53,7 +55,7 @@ Run the test commands one at a time with Wine idle. The start script looks for o
 
 The Swift checks use an off-screen window and a temporary home. Optional test groups are `catalogue`, `start`, `page`, `session`, `save` and `click`. The shell checks need a fresh output folder. They use a synthetic runtime and translator to exercise first and repeat starts, changed inputs, local table lookup, save isolation, missing caches, incomplete pipeline builds, Skip and Cancel.
 
-## Getting around in 1.1.7
+## Getting around in 1.1.8
 
 - On **Play**, choose the active profile next to the Play button. **Quick settings** opens the exact control for output resolution, render resolution or frame generation. **Last session** opens the corresponding entry in the history, even during another run.
 - The **2×** setting requests one generated frame per pair. **Real FPS** measures frames rendered by the game. **Displayed FPS** includes generated frames delivered to the display. **Sessions** uses medians of qualifying log samples and shows the slowest continuous 30 seconds when enough samples exist. The graph leaves gaps for missing data. These summaries can miss short stalls.

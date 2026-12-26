@@ -438,7 +438,7 @@ int main(void) {
         opts.preprocessorMacros = @{@"STABLE_FG": @1, @"FILL_FG": @1, @"CUT_PCT": @(FG_CUT_PCT),
             @"CAMERA_FG": @(camera), @"PLANE_FG": @(camera), @"HALO_FG": @(halo),
             @"RIM_FG": @(full), @"EDGE_FG": @(full), @"LIGHT_FG": @(full), @"SLOPE_FG": @(full),
-            @"ROAD_FG": @(full), @"LEFT_FG": @(full), @"DETAIL_FG": @(full), @"SHADE_FG": @(full)};
+            @"ROAD_FG": @(full), @"LEFT_FG": @(full), @"DETAIL_FG": @(full), @"SHADE_FG": @(full), @"LAMP_FG": @(full)};
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE]
                                             options:opts error:&err];
@@ -701,12 +701,13 @@ static struct shot take(id<MTLDevice> dev, const struct scene *s, float at) {
     free(p); free(d); free(m); return o;
 }
 struct maker { id<MTLDevice> dev; id<MTLCommandQueue> queue; id<MTLLibrary> lib; id<MTLBuffer> keys, held[2]; int now; BOOL road; __strong id<MTLComputePipelineState> pipe[22]; };
+static BOOL lamp = YES; // (fg-night.sh runs the drive without it as well)
 static BOOL ready(struct maker *m, id<MTLDevice> dev, id<MTLCommandQueue> queue, BOOL road) {
     static NSString *names[22] = { @"mvfg_prep", @"mvfg_keys", @"mvfg_scatter", @"mvfg_tiled", @"mvfg_resolve_sdr", @"mvfg_resolve", @"mvfg_cut", @"mvfg_steps", @"mvfg_keys_a", @"mvfg_scatter_a",
         @"mvfg_light_sdr", @"mvfg_light", @"mvfg_slope", @"mvfg_slope_fill", @"mvfg_ground", @"mvfg_lit", @"mvfg_tones", @"mvfg_calm", @"mvfg_memory", @"mvfg_road", @"mvfg_long", @"mvfg_edges" };
     NSError *err = nil; MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.preprocessorMacros = @{@"STABLE_FG": @1, @"FILL_FG": @1, @"CUT_PCT": @(FG_CUT_PCT), @"CUT_LOG_FG": @0, @"RIM_FG": @1, @"EDGE_FG": @1, @"CAMERA_FG": @1, @"PLANE_FG": @1, @"LIGHT_FG": @1,
-                                @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road), @"DETAIL_FG": @(road), @"SHADE_FG": @(road)};
+                                @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road), @"DETAIL_FG": @(road), @"SHADE_FG": @(road), @"LAMP_FG": @(road && lamp)};
     m->dev = dev; m->queue = queue; m->road = road; m->now = 0; m->lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE] options:opts error:&err];
     if (!m->lib) { NSLog(@"%@", err); return NO; }
     if (!road && [m->lib newFunctionWithName:@"mvfg_road"]) { NSLog(@"the source turns its own switches on: VICTORY_FRAMEGEN_ROAD=0 would not be the generator without them"); return NO; }

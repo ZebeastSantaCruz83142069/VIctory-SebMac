@@ -111,6 +111,20 @@
 //! that promotes it. Give those candidates LOWEST during startup only.
 //! A reader still gets NORMAL and a later title request takes precedence.
 //!
+//! `VICTORY_STARTUP_FLOOR=world` (off by default): that startup floor holds
+//! for every thread the title sets to idle until its world is drawn, not
+//! until the first read is ordered, a menu is drawn or 30 s have passed.
+//! Idle is macOS priority 0, which macOS runs on the efficiency cores alone,
+//! after everything else there. On an M1 Max with its two efficiency cores
+//! full of background work a thread at 0 got no time at all: a piece of work
+//! handed to it began 5.1, 5.2 and 11.2 s later, when that load ended. At
+//! 22 it began within 0.1 ms, as without the load
+//! (`tools/macos/tests/idle-floor.sh`). The two black starts of 25 December
+//! were made 1.9 and 4.0 minutes after a restart, while Spotlight indexed.
+//! The title makes two idle threads as it starts. The one that orders reads
+//! was lifted; the other was back at 0 from the first order on, seconds
+//! before a menu. `=always` never ends the floor, in play too (not measured).
+//!
 //! Nothing here runs streaming below where it was: a slower stream shows as
 //! models and buildings loading late, a loss of quality.
 
@@ -264,6 +278,54 @@ fn value_name(mode: Mode) -> &'static str {
         (true, false, _) => "record_frame",
         (false, true, false) => "record_feed",
         (false, false, _) => "record",
+    }
+}
+
+/// `VICTORY_STARTUP_FLOOR`: how long the title's idle threads keep their
+/// startup priority under `record_high`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Floor {
+    /// Until one of them orders the first read.
+    #[default]
+    Order,
+    /// Until the world is drawn, whatever they order.
+    World,
+    Always,
+}
+
+fn parse_floor(value: Option<&str>) -> Floor {
+    match value.map(str::trim) {
+        Some("world") => Floor::World,
+        Some("always") => Floor::Always,
+        _ => Floor::Order,
+    }
+}
+
+/// The switch, read once.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn floor() -> Floor {
+    static FLOOR: OnceLock<Floor> = OnceLock::new();
+    *FLOOR.get_or_init(|| parse_floor(std::env::var("VICTORY_STARTUP_FLOOR").ok().as_deref()))
+}
+
+/// A frame with this many draws or more shows a start screen (boot frames
+/// draw up to 3, `gameinput_menu`).
+pub(super) const SCREEN_DRAWS: u64 = 6;
+
+/// A frame with this many draws or more shows the world: it has 500 to
+/// thousands, loading pictures and start screens 13 at most.
+const WORLD_DRAWS: u64 = 200;
+
+/// Why the startup window is over, if it is: `elapsed` since the title first
+/// set a priority, `draws` in the last presented frame. `World` has no limit
+/// in time: a start still without its world is one that needs the floor.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn startup_over(floor: Floor, elapsed: std::time::Duration, draws: u64) -> Option<&'static str> {
+    match floor {
+        Floor::Order if draws >= SCREEN_DRAWS => Some("menu drawn"),
+        Floor::Order => (elapsed.as_secs() >= 30).then_some("time"),
+        Floor::World => (draws >= WORLD_DRAWS).then_some("world drawn"),
+        Floor::Always => None,
     }
 }
 
@@ -501,8 +563,8 @@ mod host {
     const SYNCHRONIZE: u32 = 0x0010_0000;
 
     use super::{
-        ABOVE_NORMAL, HIGHEST, Halves, IDLE, LOWEST, Levels, Mode, NORMAL, given_in, half_words, halves, level_words, mac_base, mode, read_back, record_level,
-        normal_from, value_name,
+        ABOVE_NORMAL, Floor, HIGHEST, Halves, IDLE, LOWEST, Levels, Mode, NORMAL, floor, given_in, half_words, halves, level_words, mac_base, mode, read_back,
+        record_level, normal_from, startup_over, value_name,
     };
 
     /// What a thread is listed for.
@@ -625,25 +687,14 @@ mod host {
     static BOOT_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static BOOT_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-    fn startup_expired(elapsed: Duration, draws: u64) -> bool {
-        draws >= 6 || elapsed >= Duration::from_secs(30)
-    }
-
-    #[test]
-    fn startup_window_ends_on_a_menu_or_timeout() {
-        assert!(!startup_expired(Duration::from_secs(1), 1));
-        assert!(!startup_expired(Duration::from_secs(29), 5));
-        assert!(startup_expired(Duration::from_secs(1), 6));
-        assert!(startup_expired(Duration::from_secs(30), 1));
-    }
-
-    fn startup_candidate(mode: Mode, asked: i32, id: u32) -> Option<Lifted> {
+    /// Called with LIFTED held (`list`).
+    fn startup_candidate(list: &mut Vec<Lifted>, mode: Mode, asked: i32, id: u32) -> Option<Lifted> {
         if !mode.high || !mode.feed || BOOT_DONE.load(Ordering::Relaxed) {
             return None;
         }
         let at = BOOT_AT.get_or_init(Instant::now);
-        if startup_expired(at.elapsed(), victory_gpu::queue::last_presented().1) {
-            BOOT_DONE.store(true, Ordering::Relaxed);
+        if let Some(why) = startup_over(floor(), at.elapsed(), victory_gpu::queue::last_presented().1) {
+            finish_startup(list, why);
             return None;
         }
         if asked != IDLE || id == 0 {
@@ -658,7 +709,8 @@ mod host {
 
     /// Called with LIFTED held. A new SetThreadPriority removes the
     /// corresponding entry, so it cannot be undone by this cleanup.
-    fn finish_startup(list: &mut Vec<Lifted>) {
+    fn finish_startup(list: &mut Vec<Lifted>, why: &'static str) {
+        let mut threads = 0;
         list.retain(|t| {
             if t.part != Part::Startup {
                 return true;
@@ -679,9 +731,28 @@ mod host {
             };
             let n = ASKS.fetch_add(1, Ordering::Relaxed) + 1;
             ask_of().insert(t.id, (n, priority));
+            threads += 1;
             false
         });
-        BOOT_DONE.store(true, Ordering::Relaxed);
+        if !BOOT_DONE.swap(true, Ordering::Relaxed) || threads > 0 {
+            tracing::info!(why, threads, "VICTORY_THREAD_PRIORITY: the startup floor ended");
+        }
+    }
+
+    /// The five-second look at whether the startup window is over: `draws`
+    /// in the last presented frame. Also retries a thread that could not be
+    /// set back when it ended.
+    pub(super) fn startup_tick(draws: u64) {
+        let Some(at) = BOOT_AT.get() else { return };
+        let over = startup_over(floor(), at.elapsed(), draws);
+        let mut list = lifted();
+        if BOOT_DONE.load(Ordering::Relaxed) {
+            if list.iter().any(|t| t.part == Part::Startup) {
+                finish_startup(&mut list, "tried again");
+            }
+        } else if let Some(why) = over {
+            finish_startup(&mut list, why);
+        }
     }
 
     /// Upgrade a provisional entry in place. An ordinary listed lift
@@ -698,7 +769,9 @@ mod host {
         t.part = Part::Orderer;
         let n = ASKS.fetch_add(1, Ordering::Relaxed) + 1;
         ask_of().insert(id, (n, NORMAL));
-        finish_startup(&mut list);
+        if floor() == Floor::Order {
+            finish_startup(&mut list, "first order");
+        }
         Some(true)
     }
 
@@ -778,7 +851,7 @@ mod host {
         let n = ASKS.fetch_add(1, Ordering::Relaxed) + 1;
         // SAFETY: the title's own handle, 0 for a handle that is not a thread's.
         let id = unsafe { GetThreadId(thread) };
-        let candidate = startup_candidate(mode, asked, id);
+        let candidate = startup_candidate(&mut list, mode, asked, id);
         let starting = candidate.is_some();
         let given = if starting { LOWEST } else { given_in(mode, asked, lifted_now(asked)) };
         // SAFETY: the title's own handle and value, passed on.
@@ -985,8 +1058,8 @@ mod host {
         }
         list.retain(|t| t.id != id);
         list.push(Lifted { id, asked, handle, part, mac, normal: 31, by_half: Default::default() });
-        if part == Part::Orderer && mode().high {
-            finish_startup(&mut list);
+        if part == Part::Orderer && mode().high && floor() == Floor::Order {
+            finish_startup(&mut list, "first order");
         }
         drop(list);
         report_lift(part, id, asked, to);
@@ -1136,15 +1209,10 @@ mod host {
             let line = || {
                 loop {
                     std::thread::sleep(Duration::from_secs(5));
-                    let mut list = lifted();
                     // Other titles may never use an idle thread for reads.
                     // Reuse this existing tick, never leave the floor on in play.
-                    if let Some(at) = BOOT_AT.get()
-                        && (BOOT_DONE.load(Ordering::Relaxed) || startup_expired(at.elapsed(), victory_gpu::queue::last_presented().1))
-                        && (!BOOT_DONE.load(Ordering::Relaxed) || list.iter().any(|t| t.part == Part::Startup))
-                    {
-                        finish_startup(&mut list);
-                    }
+                    startup_tick(victory_gpu::queue::last_presented().1);
+                    let mut list = lifted();
                     // A thread of `record`'s family that ended goes (its handle is closed with it).
                     // SAFETY: handles of ours, open while listed; a wait of no time.
                     list.retain(|t| t.part == Part::Asked || t.handle == 0 || unsafe { WaitForSingleObject(t.handle as *mut c_void, 0) } != WAIT_OBJECT_0);
@@ -1180,7 +1248,8 @@ mod host {
                 }
             };
             if std::thread::Builder::new().name("victory record priorities".into()).spawn(line).is_err() {
-                finish_startup(&mut lifted());
+                // Nothing would end the floor later.
+                finish_startup(&mut lifted(), "no thread to end it");
                 tracing::warn!("VICTORY_THREAD_PRIORITY=record: its line's thread did not start");
             }
         });
@@ -1434,6 +1503,137 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn the_startup_window_ends_with_what_it_is_for() {
+        let over = |floor, seconds, draws| startup_over(floor, std::time::Duration::from_secs(seconds), draws);
+        assert_eq!([over(Floor::Order, 1, 1), over(Floor::Order, 29, 5)], [None, None]);
+        assert_eq!([over(Floor::Order, 1, 6), over(Floor::Order, 200, 6)], [Some("menu drawn"); 2]);
+        assert_eq!(over(Floor::Order, 30, 1), Some("time"));
+        // Neither a black start, a menu left open nor a loading picture ends it: the second black start stood for 340 s.
+        assert_eq!([over(Floor::World, 340, 1), over(Floor::World, 3600, 13)], [None, None]);
+        assert_eq!(over(Floor::World, 45, 500), Some("world drawn"));
+        assert_eq!(over(Floor::Always, 3600, 2500), None);
+        assert_eq!([parse_floor(None), parse_floor(Some("order")), parse_floor(Some("1"))], [Floor::Order; 3]);
+        assert_eq!([parse_floor(Some(" world ")), parse_floor(Some("always"))], [Floor::World, Floor::Always]);
+    }
+
+    /// Runs `test` alone in a process of its own, with this startup floor;
+    /// true in that process. There is one startup per process, and other
+    /// priority tests can also order a read.
+    #[cfg(windows)]
+    fn in_own_process(test: &str, floor: Option<&str>) -> bool {
+        if std::env::var_os("SEBMAC_READER_TEST_CHILD").is_some() {
+            return true;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([test, "--test-threads=1", "--include-ignored", "--nocapture"])
+            .env("SEBMAC_READER_TEST_CHILD", "1")
+            .env("VICTORY_THREAD_PRIORITY", "record_high")
+            .env_remove("VICTORY_STARTUP_FLOOR")
+            .env_remove("VICTORY_METAL_AB");
+        if let Some(floor) = floor {
+            child.env("VICTORY_STARTUP_FLOOR", floor);
+        }
+        let output = child.output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && said.contains("1 passed;"), "{output:?}");
+        said.lines().filter(|l| l.starts_with("idle-floor:")).for_each(|l| println!("\n{l}"));
+        false
+    }
+
+    /// The order of events in the two black starts of 25 December: the title
+    /// makes two idle threads, one orders the first read, and the other is
+    /// still needed before the menu. With `VICTORY_STARTUP_FLOOR=world` it
+    /// stays schedulable until the world is drawn, then has what the title
+    /// asked.
+    #[test]
+    #[cfg(windows)]
+    fn idle_threads_stay_schedulable_until_the_world() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority as real};
+        if !in_own_process("idle_threads_stay_schedulable_until_the_world", Some("world")) {
+            return;
+        }
+        let high = parse(Some("record_high"));
+        std::thread::spawn(move || {
+            let parked = [(); 3].map(|()| std::thread::spawn(|| std::thread::park_timeout(std::time::Duration::from_secs(15))));
+            // SAFETY: this thread's pseudo-handle, and live handles below.
+            let me = unsafe { GetCurrentThread() };
+            let level = |h| (unsafe { real(h) }, host::get_priority(h));
+            let [peer, revised, late] = parked.each_ref().map(|t| t.as_raw_handle());
+            for handle in [me, peer, revised] {
+                assert_ne!(host::set_priority(high, handle, IDLE), 0);
+                assert_eq!(level(handle), (LOWEST, IDLE));
+            }
+            host::ordering();
+            assert_eq!(level(me), (NORMAL, IDLE));
+            // Here v0.1.4 set the other one back to idle, seconds before a menu.
+            assert_eq!(level(peer), (LOWEST, IDLE));
+            // Boot pictures and menus do not end the floor, and an idle thread made meanwhile has it too.
+            host::startup_tick(3);
+            host::startup_tick(13);
+            assert_ne!(host::set_priority(high, late, IDLE), 0);
+            assert_eq!([level(peer), level(late)], [(LOWEST, IDLE); 2]);
+            // What the title asks later goes before it.
+            assert_ne!(host::set_priority(high, revised, ABOVE_NORMAL), 0);
+            host::startup_tick(2500);
+            assert_eq!([level(peer), level(late)], [(IDLE, IDLE); 2]);
+            assert_eq!([level(me), level(revised)], [(NORMAL, IDLE), (ABOVE_NORMAL, ABOVE_NORMAL)]);
+            // Over once is over: neither a frame with fewer draws nor a new idle ask brings it back.
+            host::startup_tick(3);
+            assert_ne!(host::set_priority(high, late, IDLE), 0);
+            assert_eq!(level(late), (IDLE, IDLE));
+            for thread in parked {
+                thread.thread().unpark();
+                thread.join().unwrap();
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The other idle thread of the title is handed work after the first
+    /// read was ordered, as in a start: how long until it begins.
+    /// `tools/macos/tests/idle-floor.sh` runs this with the efficiency cores
+    /// full and judges what it prints, under the floor of `SEBMAC_FLOOR`.
+    #[test]
+    #[ignore = "a measurement: run tools/macos/tests/idle-floor.sh"]
+    #[cfg(windows)]
+    fn the_other_idle_thread_gets_its_turn() {
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::Threading::GetCurrentThread;
+        let floor = std::env::var("SEBMAC_FLOOR").ok();
+        if !in_own_process("the_other_idle_thread_gets_its_turn", floor.as_deref()) {
+            return;
+        }
+        let high = parse(Some("record_high"));
+        let (work, order) = channel::<Instant>();
+        let (began, wait) = channel::<Duration>();
+        let other = std::thread::spawn(move || order.iter().for_each(|handed| began.send(handed.elapsed()).unwrap()));
+        std::thread::spawn(move || {
+            // SAFETY: this thread's pseudo-handle.
+            let me = unsafe { GetCurrentThread() };
+            for handle in [me, other.as_raw_handle()] {
+                assert_ne!(host::set_priority(high, handle, IDLE), 0);
+            }
+            host::ordering();
+            let (start, mut longest, mut turns) = (Instant::now(), Duration::ZERO, 0);
+            while start.elapsed() < Duration::from_secs(2) {
+                work.send(Instant::now()).unwrap();
+                longest = longest.max(wait.recv().unwrap());
+                turns += 1;
+            }
+            drop(work);
+            other.join().unwrap();
+            println!("\nidle-floor: {turns} turns, the longest wait {:.1} ms", longest.as_secs_f64() * 1e3);
+        })
+        .join()
+        .unwrap();
+    }
+
     /// Reproduce the scheduling gap before an idle thread can reach its
     /// own first DirectStorage call. Check the real and advertised levels
     /// at each transition, including an unrelated thread and a new ask.
@@ -1442,17 +1642,7 @@ mod tests {
     fn startup_reader_is_schedulable_before_its_first_order() {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority as real};
-        // One startup per process. Other priority tests can also order a
-        // read, so they must not share this test's one-shot startup state.
-        if std::env::var_os("SEBMAC_READER_TEST_CHILD").is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["startup_reader_is_schedulable_before_its_first_order", "--test-threads=1"])
-                .env("SEBMAC_READER_TEST_CHILD", "1")
-                .env("VICTORY_THREAD_PRIORITY", "record_high")
-                .env_remove("VICTORY_METAL_AB")
-                .output()
-                .unwrap();
-            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed;"), "{output:?}");
+        if !in_own_process("startup_reader_is_schedulable_before_its_first_order", None) {
             return;
         }
         let high = parse(Some("record_high"));

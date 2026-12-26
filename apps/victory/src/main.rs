@@ -168,6 +168,27 @@ static ALLOC: victory_gpu::CountingAlloc = victory_gpu::CountingAlloc;
 #[global_allocator]
 static ALLOC: victory_alloc::Alloc = victory_alloc::Alloc;
 
+/// A listed Metal build can still have archive writes queued when it prints
+/// its pipeline count. After a partial cache rebuild the process could be
+/// killed during normal teardown. Use the same bounded drain as the game
+/// while the process is still running. The host call may not return, so
+/// propagate translation and cache errors first and flush the launcher log.
+#[cfg(any(windows, test))]
+fn finish_warmup(
+    result: Result<()>,
+    listed_pipelines: bool,
+    exit_by_host: impl FnOnce(u32),
+) -> Result<()> {
+    result?;
+    if listed_pipelines {
+        use std::io::Write;
+        std::io::stdout().flush()?;
+        std::io::stderr().flush()?;
+        exit_by_host(0);
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
@@ -204,7 +225,8 @@ fn main() -> Result<()> {
         } => {
             #[cfg(windows)]
             {
-                translate::warm(paths, jobs.map(NonZeroUsize::get), pipelines, listed)
+                let result = translate::warm(paths, jobs.map(NonZeroUsize::get), pipelines, listed);
+                finish_warmup(result, pipelines && listed, victory_gpu::exit_by_host)
             }
             #[cfg(not(windows))]
             {
@@ -351,6 +373,19 @@ mod tests {
     use std::path::PathBuf;
 
     use super::check_policy;
+
+    #[test]
+    fn only_a_complete_listed_warmup_can_exit_through_the_host() {
+        let mut codes = Vec::new();
+        let incomplete = Err(anyhow::anyhow!("incomplete shader cache"));
+        let err = super::finish_warmup(incomplete, true, |code| codes.push(code)).unwrap_err();
+        assert_eq!(err.to_string(), "incomplete shader cache");
+        super::finish_warmup(Ok(()), false, |code| codes.push(code)).unwrap();
+        assert!(codes.is_empty());
+        // A disabled switch or an absent bridge returns to main normally.
+        super::finish_warmup(Ok(()), true, |code| codes.push(code)).unwrap();
+        assert_eq!(codes, [0]);
+    }
 
     fn outside() -> PathBuf {
         std::env::temp_dir().join("victory-config-test")

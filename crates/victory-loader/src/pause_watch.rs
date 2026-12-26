@@ -745,7 +745,7 @@ fn sample(
 /// (but the unwinder's own). As `stacks::frames_of` (a debugging build's),
 /// which is tested there.
 #[cfg(windows)]
-fn stopped_frames(thread: usize) -> Vec<u64> {
+pub(crate) fn stopped_frames(thread: usize) -> Vec<u64> {
     use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadBasicInformation};
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT_FULL_AMD64, GetThreadContext};
     use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
@@ -801,7 +801,7 @@ fn stopped_frames(thread: usize) -> Vec<u64> {
 /// The process's threads, with a handle to each for its times.
 #[cfg(windows)]
 #[derive(Default)]
-struct Threads {
+pub(crate) struct Threads {
     handles: std::collections::HashMap<u32, usize>,
     /// Handles with the right to stop a thread and read its registers.
     stops: std::collections::HashMap<u32, usize>,
@@ -811,7 +811,7 @@ struct Threads {
 impl Threads {
     /// A handle to stop the thread numbered `thread` by, if that is a
     /// thread of this process the list knows, and not the watch's own.
-    fn to_stop(&mut self, thread: u32) -> Option<usize> {
+    pub(crate) fn to_stop(&mut self, thread: u32) -> Option<usize> {
         use windows_sys::Win32::System::Threading::{
             GetCurrentThreadId, OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
             THREAD_SUSPEND_RESUME,
@@ -833,7 +833,7 @@ impl Threads {
     }
 
     /// Looks for threads not known yet.
-    fn list(&mut self) {
+    pub(crate) fn list(&mut self) {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -871,7 +871,7 @@ impl Threads {
 
     /// Each thread's priority and processor time so far (100 ns); a thread
     /// that has ended is forgotten.
-    fn times(&mut self) -> std::collections::HashMap<u32, (i32, u64)> {
+    pub(crate) fn times(&mut self) -> std::collections::HashMap<u32, (i32, u64)> {
         use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
         use windows_sys::Win32::System::Threading::{GetThreadPriority, GetThreadTimes};
         let mut times = std::collections::HashMap::new();

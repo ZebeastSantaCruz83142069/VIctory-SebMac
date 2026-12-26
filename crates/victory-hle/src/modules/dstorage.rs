@@ -628,6 +628,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::info!(workers = started, "dstorage: workers");
+        super::startup_report::start();
     });
     Some(scheduler)
 }
@@ -635,6 +636,31 @@ fn scheduler() -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Requests finished since the start, failed ones too.
+static FINISHED: AtomicU64 = AtomicU64::new(0);
+
+/// mac (`VICTORY_STARTUP_REPORT`): requests finished since the start.
+pub(super) fn finished() -> u64 {
+    FINISHED.load(Ordering::Relaxed)
+}
+
+/// mac (`VICTORY_STARTUP_REPORT`): what the queues hold, a line each for
+/// those that hold anything. Never waits for the scheduler: whoever keeps it
+/// locked may be what a start waits for.
+pub(super) fn state() -> Vec<String> {
+    if finished() == 0 {
+        return vec!["no request was finished".into()];
+    }
+    let Some(scheduler) = scheduler() else {
+        return vec!["no worker runs".into()];
+    };
+    match scheduler.lanes.try_lock() {
+        Ok(lanes) => lanes.state(),
+        Err(std::sync::TryLockError::Poisoned(lanes)) => lanes.into_inner().state(),
+        Err(std::sync::TryLockError::WouldBlock) => vec!["the scheduler is locked".into()],
     }
 }
 
@@ -677,6 +703,35 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
+    /// See [`state`].
+    fn state(&self) -> Vec<String> {
+        let holds = |l: &Lane| l.unsubmitted.len() + l.held.len() + l.reads.len() + l.running.len() + l.statuses.len() + l.failures.len();
+        let mut rows: Vec<_> = self.lanes.iter().filter(|(_, l)| holds(l) > 0).collect();
+        rows.sort_by_key(|(id, _)| **id);
+        let mut lines = vec![format!(
+            "{} queues, {} with something in them; staging {} of {} KiB{}",
+            self.lanes.len(),
+            rows.len(),
+            self.staged >> 10,
+            self.staging >> 10,
+            if self.starved { ", a read waits for room" } else { "" },
+        )];
+        lines.extend(rows.iter().map(|(id, l)| {
+            format!(
+                "queue {id} class {}: {} not submitted, {} held back, {} reads not started, {} running, {} status entries not written, {} failures not reported{}",
+                l.class,
+                l.unsubmitted.len(),
+                l.held.len(),
+                l.reads.len(),
+                l.running.len(),
+                l.statuses.len(),
+                l.failures.len(),
+                if l.closed { ", closed" } else { "" },
+            )
+        }));
+        lines
+    }
+
     /// Counts a finished request; every 5 s a debug line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         if super::read_stats::on() {
@@ -829,6 +884,7 @@ impl Lanes {
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        FINISHED.fetch_add(1, Ordering::Relaxed);
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
@@ -2248,6 +2304,26 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         lane.unsubmitted.push(Command::Read(r));
+    }
+
+    #[test]
+    fn the_state_names_each_queue_that_holds_something() {
+        let mut l = lanes(STAGING);
+        for id in 0..3 {
+            l.lanes.insert(id, Lane::new(1, 8));
+        }
+        assert_eq!(l.state(), ["3 queues, 0 with something in them; staging 0 of 32768 KiB"]);
+        read(&mut l, 1, 0, 2048);
+        read(&mut l, 1, 0, 2048);
+        l.submit(1);
+        let job = l.start().unwrap();
+        read(&mut l, 1, 0, 16);
+        let queue = "queue 1 class 2: 1 not submitted, 0 held back, 1 reads not started, 1 running, 0 status entries not written, 0 failures not reported";
+        assert_eq!(l.state(), [format!("3 queues, 1 with something in them; staging {} of 32768 KiB", l.staged >> 10), queue.into()]);
+        let before = finished();
+        l.finish(&job, Ok(()));
+        assert!(finished() > before);
+        assert!(l.state()[1].contains("1 reads not started, 0 running"));
     }
 
     #[test]

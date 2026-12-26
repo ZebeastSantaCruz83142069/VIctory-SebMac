@@ -1,11 +1,12 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Build a local application or run the isolated Swift tests. See README.md.
+# Spotlight lists every copy of the app beside the installed one, except in a folder whose name ends in .noindex.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 mode=app
 if [[ ${1:-} == test ]]; then mode=test; shift; fi
-out=${1:-$(cd "$here/../.." && pwd)/target/launcher}
+out=${1:-$(cd "$here/../.." && pwd)/target/launcher.noindex}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 if [[ $# -gt 0 ]]; then shift; fi

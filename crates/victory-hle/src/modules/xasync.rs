@@ -13,8 +13,8 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use super::lock;
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
@@ -126,6 +126,9 @@ struct Port {
     ready: Condvar,
 }
 
+/// Every port in use, for [`unanswered`].
+static PORTS: Mutex<Vec<Weak<Port>>> = Mutex::new(Vec::new());
+
 impl Port {
     fn new(mode: Mode) -> Arc<Port> {
         let port = Arc::new(Port {
@@ -133,6 +136,11 @@ impl Port {
             tasks: Mutex::default(),
             ready: Condvar::new(),
         });
+        {
+            let mut ports = lock(&PORTS);
+            ports.retain(|port| port.strong_count() > 0);
+            ports.push(Arc::downgrade(&port));
+        }
         if mode == Mode::Serialized {
             // The worker ends once it holds the last reference (every queue
             // using the port is closed) and nothing is left to run.
@@ -579,6 +587,7 @@ struct Call {
     /// The status is published.
     done: Mutex<bool>,
     finished: Condvar,
+    begun: Instant,
 }
 
 impl Call {
@@ -601,6 +610,43 @@ impl Call {
 
 /// Calls by block address.
 static CALLS: LazyLock<Mutex<HashMap<usize, Arc<Call>>>> = LazyLock::new(Default::default);
+
+/// mac (`VICTORY_STARTUP_REPORT`): the calls whose status is still pending,
+/// longest first, and the callbacks that wait to be run. `name` says where
+/// an address lies. Never waits for a lock: whoever holds it may be what a
+/// start waits for.
+pub(super) fn unanswered(name: impl Fn(usize) -> String) -> Vec<String> {
+    let mut lines = Vec::new();
+    match CALLS.try_lock() {
+        Ok(calls) => {
+            let mut open: Vec<_> = calls.values().filter(|c| !c.done.try_lock().is_ok_and(|done| *done)).collect();
+            open.sort_by_key(|call| call.begun);
+            lines.push(format!("{} not answered yet, {} answered whose result was not taken", open.len(), calls.len() - open.len()));
+            lines.extend(open.iter().map(|call| {
+                format!("begun {:.1} s ago for {}, served by {}", call.begun.elapsed().as_secs_f64(), name(call.identity), name(call.provider as usize))
+            }));
+        }
+        Err(_) => lines.push("the list of calls is locked".into()),
+    }
+    match POOL.state.try_lock() {
+        Ok(state) => lines.push(format!("thread pool: {} callbacks wait, {} workers are free", state.0.len(), state.1)),
+        Err(_) => lines.push("the thread pool is locked".into()),
+    }
+    match PORTS.try_lock() {
+        Ok(ports) => {
+            // (A thread-pool port keeps no list of its own.)
+            for port in ports.iter().filter_map(Weak::upgrade).filter(|port| port.mode != Mode::ThreadPool) {
+                match port.tasks.try_lock() {
+                    Ok(tasks) if tasks.is_empty() => {}
+                    Ok(tasks) => lines.push(format!("a {:?} port: {} callbacks wait", port.mode, tasks.len())),
+                    Err(_) => lines.push(format!("a {:?} port is locked", port.mode)),
+                }
+            }
+        }
+        Err(_) => lines.push("the list of ports is locked".into()),
+    }
+    lines
+}
 
 fn call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
     lock(&CALLS).get(&(block as usize)).cloned()
@@ -678,6 +724,7 @@ pub fn XAsyncBegin(
         claimed: AtomicBool::new(false),
         done: Mutex::new(false),
         finished: Condvar::new(),
+        begun: Instant::now(),
     });
     lock(&CALLS).insert(block as usize, call.clone());
     // A failed begin fails the call, so the completion routine still runs.
@@ -1256,6 +1303,33 @@ mod tests {
         assert_eq!(RAN.load(Ordering::SeqCst), 5);
         assert!(!slot::<Dispatch>(0x80)(this, q, COMPLETION, 0));
         slot::<Close>(0x88)(this, q);
+    }
+
+    #[test]
+    fn a_pending_call_and_a_waiting_callback_are_listed() {
+        extern "system" fn never(_: u32, _: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+        let queue = Queue::new([Port::new(Mode::Manual), Port::new(Mode::Manual)]);
+        let mut block = AsyncBlock { queue: Arc::as_ptr(&queue), context: std::ptr::null_mut(), callback: None, internal: [0; 4] };
+        let block: *mut AsyncBlock = &mut block;
+        // (Other tests run at the same time: only this one's own lines are looked at.)
+        let begun = |lines: &[String]| lines.iter().filter(|l| l.contains("for 0x5eb7") && l.contains("begun 0.")).count();
+        assert_eq!(XAsyncBegin(block, std::ptr::null_mut(), 0x5eb7 as *const c_void, std::ptr::null(), Some(never)), S_OK);
+        for _ in 0..3 {
+            assert_eq!(queue.submit(COMPLETION, 0, Task::new(std::ptr::null_mut(), count)), S_OK);
+        }
+        // The locks are only tried, and another test may hold one just then.
+        let find = |what: &dyn Fn(&[String]) -> bool| (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            what(&unanswered(|a| format!("{a:#x}")))
+        });
+        assert!(find(&|lines| begun(lines) == 1));
+        assert!(find(&|lines| lines.iter().any(|l| l == "a Manual port: 3 callbacks wait")));
+        assert!(find(&|lines| lines.iter().any(|l| l.starts_with("thread pool: "))));
+        XAsyncComplete(block, S_OK, 0);
+        assert!(find(&|lines| !lines[0].contains("locked") && begun(lines) == 0));
+        assert_eq!(queue.ports[COMPLETION as usize].cancel(&queue.terminated).len(), 3);
     }
 
     /// A provider that schedules its work and returns a u64 result.

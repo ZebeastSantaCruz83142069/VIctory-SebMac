@@ -26,6 +26,10 @@ struct Build: Identifiable, Hashable {
 enum Builds {
     static let installedName = "VIctory-SebMac-1.0.0-R7"
 
+    /// The releases whose runtime prepares Metal pipelines, the newest first, by the name the packer writes into
+    /// PROVENANCE.txt. pack-r7.py and start.sh know the same ones.
+    static let releases = ["V1.05", "v0.1.4"]
+
     /// What is known about the builds of December 2026, by the start of the manifest's SHA-256: the folder's name says only
     /// what was installed after it, and says that wrongly once a folder is copied.
     private static let known: [String: (title: String, about: String)] = [
@@ -85,11 +89,11 @@ enum Builds {
         // Keep known labels tied to the manifest. A folder name alone says nothing about its contents.
         if let notes = known[build.manifest] {
             (build.title, build.about) = notes
-        } else if provenance?.split(separator: "\n").contains("Runtime release v0.1.4") == true {
-            build.currentRelease = true
+        } else if let lines = provenance?.split(separator: "\n"), let release = releases.first(where: { lines.contains("Runtime release \($0)") }) {
+            build.currentRelease = release == releases[0]
             // The packer produces unique manifests for local builds. A renamed folder alone cannot establish a version.
-            build.title = suffix.isEmpty || suffix == "v0.1.4" || suffix.hasPrefix("before-") ? "v0.1.4 · \(identifier)" : suffix
-            build.about = "Built from v0.1.4 source. Prepares Metal pipelines before play."
+            build.title = suffix.isEmpty || suffix == release || suffix.hasPrefix("before-") ? "\(release) · \(identifier)" : suffix
+            build.about = "Built from \(release) source. Prepares Metal pipelines before play."
         } else {
             build.title = suffix.isEmpty || suffix.hasPrefix("before-")
                 ? "Build \(day) · \(identifier)" : suffix

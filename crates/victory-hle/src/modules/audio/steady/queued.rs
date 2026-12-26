@@ -33,6 +33,7 @@ use windows::core::{BOOL, GUID, PCWSTR, Result, implement};
 mod contract;
 mod reserve;
 mod samples;
+use super::super::report;
 use reserve::Reserve;
 use samples::Channel;
 
@@ -345,6 +346,12 @@ fn pump(
     );
     ready.send(Ok(())).map_err(|_| E_FAIL)?;
     *opened = true;
+    // mac (`VICTORY_AUDIO_REPORT=1`; a test takes the counts itself)
+    let told = report::on();
+    if !cfg!(test) {
+        report::start(|line| tracing::info!("{line}"));
+    }
+    let mut handed: Option<Instant> = None;
     let mut waiting = VecDeque::<Packet>::with_capacity(LIMIT);
     let mut running = false;
     let mut playing = false;
@@ -377,6 +384,7 @@ fn pump(
                         Action::Start if running => Err(AUDCLNT_E_NOT_STOPPED.into()),
                         Action::Start => {
                             running = true;
+                            handed = None;
                             next = Instant::now();
                             Ok(())
                         }
@@ -402,6 +410,10 @@ fn pump(
                 let _ = done.send(result);
             }
             Some(Msg::Data(packet)) => {
+                if told && running {
+                    let at = Instant::now();
+                    report::COUNTS.block(handed.replace(at).map(|before| at.saturating_duration_since(before)));
+                }
                 waiting.push_back(packet);
                 peak = peak.max(waiting.len());
             }
@@ -415,12 +427,16 @@ fn pump(
         let mut pad = unsafe { client.GetCurrentPadding()? };
         if playing {
             low_water = low_water.min(pad);
-            if reserve.observe(pad, Instant::now()) {
+            let empty = reserve.observe(pad, Instant::now());
+            if empty {
                 dry += 1;
             }
             // Let the endpoint keep consuming. The existing half-step requests
             // restore the reserve without a Stop/Start cycle on a short gap.
             limit = reserve.limit();
+            if told {
+                report::COUNTS.output(pad, limit, empty);
+            }
         }
         let mut wrote = false;
         while pad + FRAMES <= limit && !waiting.is_empty() {

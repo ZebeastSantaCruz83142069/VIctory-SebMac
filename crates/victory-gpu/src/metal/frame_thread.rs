@@ -351,6 +351,54 @@ mod tests {
         assert!(base(-15) < base(-2) && base(2) < base(15), "idle and time-critical bracket the ordinary priorities");
     }
 
+    /// A thread below normal stands at highest while raised and has its own
+    /// place back after it; one that was given another priority meanwhile
+    /// keeps that; one that stands as high is left alone. Windows reads what
+    /// was set all along.
+    #[cfg(windows)]
+    #[test]
+    fn a_raised_thread_gets_its_own_place_back() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+        if super::super::metal().is_none() {
+            println!("SKIPPED a_raised_thread_gets_its_own_place_back: no Metal bridge");
+            return;
+        }
+        std::thread::spawn(|| {
+            // SAFETY: the calling thread's own priority.
+            let set = |windows| assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), windows) }, 0);
+            // SAFETY: as above.
+            let read = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            let base = || super::super::thread_mac_priority().expect("the bridge's answer")[0];
+            let [normal, below, lowest, highest] = [0, -1, -2, 2].map(|windows| {
+                set(windows);
+                base()
+            });
+            set(-1);
+            for _ in 0..3 {
+                let raised = super::super::raised().expect("it stands lower");
+                assert_eq!((base(), read()), (highest, -1));
+                assert!(super::super::raised().is_none(), "raised already");
+                assert_eq!(base(), highest, "what was not raised gives nothing back");
+                drop(raised);
+                assert_eq!((base(), read()), (below, -1));
+            }
+            let raised = super::super::raised();
+            set(-2);
+            drop(raised);
+            assert_eq!((base(), read()), (lowest, -2), "set meanwhile");
+            for windows in [2, 15] {
+                set(windows);
+                let was = base();
+                assert!(super::super::raised().is_none(), "{windows} stands as high");
+                assert_eq!(base(), was);
+            }
+            set(0);
+            assert_eq!(base(), normal);
+        })
+        .join()
+        .expect("the thread");
+    }
+
     /// A thread's window closes at its first call after the lines, with what
     /// it did since the last.
     #[cfg(windows)]

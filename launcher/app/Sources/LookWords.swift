@@ -24,7 +24,7 @@ final class LookState {
 }
 
 enum LookWords {
-    static let missingBuild = "Follow the setup guide to build the R7 runtime in ~/Skydive/\(Builds.installedName)-v0.1.4, then refresh Builds."
+    static let missingBuild = "Follow the setup guide to build the R7 runtime in ~/Skydive/\(Builds.installedName)-\(Builds.releases[0]), then refresh Builds."
 
     /// A value as the player reads it.
     static func label(_ setting: Setting, _ value: String, _ all: Values) -> String {

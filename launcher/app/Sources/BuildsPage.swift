@@ -3,10 +3,10 @@
 
 import SwiftUI
 
-/// The versioned guide matches this launcher even after the main branch moves on.
+/// Use the guide at this release tag even when main moves on.
 struct RuntimeSetupButton: View {
     @Environment(\.openURL) private var open
-    private static let guide = ProjectLink.github.url.appending(path: "blob/v0.1.4/docs/sebmac-setup.md")
+    private static let guide = ProjectLink.github.url.appending(path: "blob/V1.05/docs/sebmac-setup.md")
 
     var body: some View {
         Button { open(Self.guide) } label: {
@@ -15,7 +15,7 @@ struct RuntimeSetupButton: View {
         .buttonStyle(QuietButton())
         .help(Self.guide.absoluteString)
         .accessibilityLabel("Setup guide")
-        .accessibilityHint("Opens the v0.1.4 runtime instructions on GitHub in your browser")
+        .accessibilityHint("Opens the V1.05 runtime instructions on GitHub in your browser")
     }
 }
 
@@ -63,7 +63,7 @@ struct BuildsPage: View {
                         row(build)
                     }
                 }
-                Text("Builds share your saves. Select your v0.1.4 runtime to prepare Metal pipelines before play. You can choose an older build here at any time.")
+                Text("Builds share your saves. \(Builds.releases.joined(separator: " and ")) prepare Metal pipelines before play. You can choose an older build here at any time.")
                     .font(.system(size: 13)).foregroundStyle(Theme.dim)
             }
         }

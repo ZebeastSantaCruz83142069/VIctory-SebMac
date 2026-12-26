@@ -308,4 +308,28 @@ static NTSTATUS thread_cpu(void *p)
     mach_port_deallocate(mach_task_self(), me);
     return 0;
 }
+
+// 25 (VICTORY_BUILDING_HOLDER_FIRST=1; ABI 48): the calling thread's importance, which is what Wine's server makes of its
+// Windows priority (on a normal thread's base priority: 9 at highest, -4 below normal), changed without that server, which
+// waits for a core as any process does. `want`, plus 1000: it is raised to that if it stands lower, and `had` and `set`
+// say from what to what, each plus 1000 (0: left alone, it stands as high or has a class of macOS's). `want` 0: it gets
+// `had` again, unless what it has is no longer what was `set` (its priority was set meanwhile).
+struct thread_rank_args { u64 want, had, set; };
+static NTSTATUS thread_rank(void *p)
+{
+    struct thread_rank_args *a = p;
+    const mach_port_t me = pthread_mach_thread_np(pthread_self());
+    thread_precedence_policy_data_t at = {0}; mach_msg_type_number_t c = THREAD_PRECEDENCE_POLICY_COUNT; boolean_t standard = FALSE;
+    const int known = !thread_policy_get(me, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&at, &c, &standard);
+    const u64 now = (u64)(at.importance + 1000), want = a->want;
+    const int change = known && (want ? now < want && qos_class_self() <= QOS_CLASS_DEFAULT : a->had && now == a->set);
+    const u64 to = want ? want : a->had;
+    a->had = a->set = 0;
+    if (!change) return 0;
+    at.importance = (integer_t)to - 1000;
+    if (thread_policy_set(me, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&at, THREAD_PRECEDENCE_POLICY_COUNT)) return 0;
+    a->had = now;
+    a->set = to;
+    return 0;
+}
 OBJC

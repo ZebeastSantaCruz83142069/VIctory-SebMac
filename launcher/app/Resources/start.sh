@@ -219,8 +219,8 @@ check_data() {
 # translator does not read may stand here (tests/start-script.sh looks); one that is missing costs a short pass, no more.
 apart='FRAMEGEN|FRAMEGEN_[A-Z_]*|WINDOW_[A-Z_]*|RENDER_SIZE|LOD_SCALE|SMALL_CULL|VEHICLE_LOD_BIAS|SPEED_DETAIL_PATCH'
 apart="$apart|METAL_(UPSCALER|UPSCALER_SHARPEN|FULLSCREEN|PRESENT_ASPECT|PRESENT_SHARP|RETINA|DISPLAY_SYNC|FPS_OVERLAY|BUDGET_GB|HIGH_PRIORITY)"
-apart="$apart|PAD_[A-Z_]*|STICK_DEADZONE|ONE_PAD|MOUSE|MOUSE_SENS|INPUT_[A-Z_]*|DUALSENSE|DS_[A-Z_]*|PROMPTS|SILENT_AUDIO|AUDIO_PACING|SPATIAL_QUEUE|XMA_FAST|AUDIO_STEADY|DSP_[A-Z_]*"
-apart="$apart|TIME_STEP_MAX|PIPELINE_WAIT_MS|KEPT_MIPS_MB|BCPACK_TABLES|DSTORAGE_INFLATE_CACHE|THREAD_PRIORITY|QOS|CRASH_TRAIL|CPU_LOAD|NO_HANG_WATCHDOG|KEYS"
+apart="$apart|PAD_[A-Z_]*|STICK_DEADZONE|ONE_PAD|MOUSE|MOUSE_SENS|INPUT_[A-Z_]*|DUALSENSE|DS_[A-Z_]*|PROMPTS|SILENT_AUDIO|AUDIO_PACING|SPATIAL_QUEUE|XMA_FAST|XMA_FIRST|AUDIO_STEADY|AUDIO_REPORT|DSP_[A-Z_]*"
+apart="$apart|TIME_STEP_MAX|PIPELINE_WAIT_MS|KEPT_MIPS_MB|BCPACK_TABLES|DSTORAGE_INFLATE_CACHE|THREAD_PRIORITY|BUILDING_HOLDER_FIRST|FRAME_WAIT_DIRECT|STARTUP_FLOOR|STARTUP_REPORT|QOS|CRASH_TRAIL|CPU_LOAD|NO_HANG_WATCHDOG|KEYS"
 apart="$apart|AMBIENT|AMBIENT_[A-Z_]*|LOD_MASK_ALL|DISPATCH_WAIT|STEP_OVER|CONSOLE"
 #
 # At preparation time retain the most recent pipelines first, then fill any
@@ -272,6 +272,28 @@ cache_present() {
     esac
 }
 
+# Each Metal save adds an immutable segment. Track the segments that were
+# present at preparation, allowing later gameplay to add more. Compare cheap
+# metadata here so a warm start need not read gigabytes of archive contents.
+segment_ids() (
+    cd "$metal/${1%/*}" || exit 1
+    LC_ALL=C /usr/bin/find . -maxdepth 1 -type f -name 'pipelines*.metallib' -size +0c \
+        -exec /usr/bin/stat -f '%i:%z:%Fm:%N' {} +
+)
+
+segments_present() {
+    [ "$track_segments" = 1 ] && [ "$1" != legacy ] || return 0
+    segment_ids "$1" | LC_ALL=C awk -v mark="$mark" '
+        NR == FNR { if ($1 == mark) expected=$4; next }
+        { now[$0]=1 }
+        END {
+            if (!length(expected)) exit 1
+            n=split(expected,need,",")
+            for (i=1; i<=n; i++) if (!(need[i] in now)) exit 1
+        }
+    ' "$cache/prepared.txt" -
+}
+
 # The older shader-only translator has no pipeline summary. A development
 # runtime supporting --listed may return zero even when it built only part
 # of the requested set or could not save it. Never mark that run complete.
@@ -284,7 +306,7 @@ prepared() {
         if LC_ALL=C grep -Eq 'pipeline archive: .*(add failed|saves [0-9]+, failed) [1-9]' "$record"; then return 1; fi
         tag=$(LC_ALL=C sed -nE 's/^victory_metal: archive directory (metal-cache-v[a-z0-9-]+)[[:space:]]*$/\1/p' "$record" | tail -1)
         if [ -n "$tag" ]; then set -- "$metal/$tag"/pipelines*.metallib
-        elif [ -f "$rt/PROVENANCE.txt" ] && LC_ALL=C grep -Fqx 'Runtime release v0.1.4' "$rt/PROVENANCE.txt"; then
+        elif [ -f "$rt/PROVENANCE.txt" ] && LC_ALL=C grep -Eqx 'Runtime release (V1\.05|v0\.1\.4)' "$rt/PROVENANCE.txt"; then
             # This bridge announces the active directory after initialization.
             # A failed setup must not borrow an archive from an earlier converter.
             return 1
@@ -296,7 +318,14 @@ prepared() {
     fi
     key=$(LC_ALL=C sed -nE 's/^cache +.*shaders[/\\]([0-9a-f]{16}) \([0-9]+ MB\).*/\1/p' "$record" | tail -1)
     key="$key-$(stat -L -f '%i' "$cache/shaders/$key" 2>/dev/null)" || return 1
-    cache_present "$key" "$method"
+    cache_present "$key" "$method" || return 1
+    inventory=
+    if [ "$track_segments" = 1 ] && [ "$method" != legacy ]; then
+        ids=$(segment_ids "$method") || return 1
+        [ -n "$ids" ] || return 1
+        inventory=" $(printf '%s\n' "$ids" | paste -sd, -)"
+    fi
+    return 0
 }
 
 prepare_shaders() {
@@ -319,9 +348,11 @@ prepare_shaders() {
         stat -L -f '%N %i %z %m' "$VICTORY_GAME_DIR"/*.exe "$VICTORY_GAME_DIR"/*.dll "$VICTORY_GAME_DIR"/*.rpf 2>/dev/null || true
     } | /usr/bin/shasum -a 256 | cut -c1-64)
     metal=${VICTORY_METAL_CACHE:-$cache}
-    saved=$(awk -v mark="$mark" '$1 == mark && NF == 3 { last=$2 " " $3 } END { print last }' "$cache/prepared.txt" 2>/dev/null || true)
+    track_segments=0
+    if [ -f "$rt/PROVENANCE.txt" ] && grep -Fqx 'Runtime release V1.05' "$rt/PROVENANCE.txt"; then track_segments=1; fi
+    saved=$(awk -v mark="$mark" '$1 == mark && (NF == 3 || NF == 4) { last=$2 " " $3 } END { print last }' "$cache/prepared.txt" 2>/dev/null || true)
     if [ -n "$saved" ]; then
-        if list_complete && cache_present "${saved%% *}" "${saved#* }"; then return 0; fi
+        if list_complete && cache_present "${saved%% *}" "${saved#* }" && segments_present "${saved#* }"; then return 0; fi
         # Invalidate this entry before a retry. Otherwise a partial run could
         # recreate just one segment and make a stale success look current.
         awk -v mark="$mark" -v stamp="$saved" '$1 != mark && ($2 " " $3) != stamp' "$cache/prepared.txt" > "$cache/prepared.new" &&
@@ -393,7 +424,7 @@ prepare_shaders() {
     if [ "$skipped" != 0 ]; then
         note 'You skipped preparing the shaders, so the game may stutter while it builds the rest. The next start goes on where this one stopped.'
     elif [ "$status" = 0 ] && prepared; then
-        { tail -n 39 "$cache/prepared.txt" 2>/dev/null || true; printf '%s %s %s\n' "$mark" "$key" "$method"; } > "$cache/prepared.new" &&
+        { tail -n 39 "$cache/prepared.txt" 2>/dev/null || true; printf '%s %s %s%s\n' "$mark" "$key" "$method" "$inventory"; } > "$cache/prepared.new" &&
             mv -f "$cache/prepared.new" "$cache/prepared.txt" || true
     else
         note "Not all shaders could be prepared, so the game may stutter while it builds the rest. Details are in $record"
