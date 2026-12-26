@@ -17,7 +17,7 @@ BINARIES = (BINARY, "target/metal-forja/x86_64-windows/victory_metal.dll",
             "target/metal-forja/x86_64-unix/victory_metal.so")
 # Keep in sync with the stamp inputs in build-stamped.sh.
 EXE_SOURCES = ("crates", "apps", "Cargo.toml", "Cargo.lock", ":(exclude,glob)crates/*/examples/**")
-BRIDGE_SOURCES = ("tools/macos/metal-bridge.sh", "tools/macos/gnullvm-cc.sh")
+BRIDGE_SOURCES = ("tools/macos/metal-bridge.sh", "tools/macos/metal-bridge-mach.sh", "tools/macos/gnullvm-cc.sh")
 WINE = "target/wine-cx"
 FRAMEWORK = f"{WINE}/lib/external/D3DMetal.framework/Versions/A"
 WINE_FILES = (
@@ -161,7 +161,7 @@ def copy_runtime(source, dest, commit, expected):
         print("VIctory-SebMac R7", RELEASE, datetime.datetime.now(datetime.timezone.utc).isoformat(), file=f)
         print("Checkout at staging", commit, "dirty" if dirty else "clean", file=f)
         print("Runtime release", RELEASE, file=f)
-        for name in ["Cargo.lock", "tools/macos/metal-bridge.sh", "tools/macos/zver-r7.sh"]:
+        for name in ["Cargo.lock", *BRIDGE_SOURCES, "tools/macos/zver-r7.sh"]:
             print(digest(source / name), name, file=f)
     # Compare exactly the bytes used for RELEASE.sha256 with the *original*
     # build manifest, even if another build finished while Wine was copied.

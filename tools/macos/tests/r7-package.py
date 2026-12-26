@@ -58,7 +58,8 @@ def staged_build(src, runtime, env):
 
     git("init", "-q")
     (src / ".gitignore").write_text("/target/\n")
-    (src / "tools/macos/metal-bridge.sh").write_text("# fixture\n")
+    for item in pack["BRIDGE_SOURCES"]:
+        (src / item).write_text("# fixture\n")
     (src / "Cargo.lock").write_text("# fixture\n")
     git("add", ".gitignore", "tools", "Cargo.lock")
     git("commit", "-qm", "fixture")
@@ -82,6 +83,11 @@ def staged_build(src, runtime, env):
         path.write_bytes(content + b"stale")
         refused(name)
         path.write_bytes(content)
+    # The Mach source is compiled into the same shared library as the main bridge.
+    part = src / "tools/macos/metal-bridge-mach.sh"
+    part.write_text("# changed\n")
+    refused("uncommitted changes")
+    part.write_text("# fixture\n")
     (src / "Cargo.lock").write_text("# changed\n")
     refused("uncommitted changes")
     git("commit", "-qam", "change exe source")
@@ -103,7 +109,10 @@ def staged_build(src, runtime, env):
     head = git("rev-parse", "HEAD")
     stamp(head, revised)
     pack["stage"](src, runtime)
-    assert f"Checkout at staging {head} clean" in (runtime / "PROVENANCE.txt").read_text()
+    provenance = (runtime / "PROVENANCE.txt").read_text()
+    assert f"Checkout at staging {head} clean" in provenance
+    for item in pack["BRIDGE_SOURCES"]:
+        assert f"{pack['digest'](src / item)} {item}" in provenance.splitlines()
 
 
 with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
