@@ -11,7 +11,7 @@ See the [original ZverDVD credits](ZverDVD.md#credits-and-origins) and [change h
 - [ZverDVD](https://github.com/Animacustoms/ZverDVD_M1_Max), [ForjaVI](https://github.com/devkingsos/ForjaVI), VIctory and ApplePickerVI by halfwave50, Marvis, Pragyaan Gaur, maxdp66 and their contributors.
 - The macOS work includes contributions attributed upstream to [vodka-macos](https://github.com/mathiash98/vodka-macos), [WinMac](https://github.com/sahib453/WinMac), Native-Victory-macOS, notmytempo and other ports named in the source. See [Metal architecture](docs/metal/ARCHITECTURE.md) and [macOS notes](docs/macos.md).
 - The [texture layout implementation](crates/victory-formats/src/texture.rs) retains the AMD address library notice. The XMA implementation credits FFmpeg’s [WMA Pro decoder](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/wmaprodec.c) and [data tables](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/wmaprodata.h). See the [decoder](crates/victory-formats/src/xma.rs) and [tables](crates/victory-formats/src/xma/tables.rs) for the authors and original license.
-- The [BCPack tables](launcher/app/Resources/bcpack-tables.bin) are ZverDVD’s `crates/victory-formats/src/bcpack-tables.bin` unchanged, first added there at `284947741`. They are constants of the console’s texture format. This project’s license does not cover them. See the [asset policy](docs/asset-policy.md#the-one-exception).
+- BCPack support requires a compatible table supplied locally by the user. The table is excluded from v0.1.4 and its license. See the [asset policy](docs/asset-policy.md#bcpack).
 - The optional Wine Bluetooth patch is credited to u4pak, revision `50e629b5`. External tools and libraries retain their respective terms. This repository includes no Wine installation, Apple framework, console SDK or game distribution.
 
 ## R7 integration, December 20, 2026
@@ -49,5 +49,94 @@ The grouped page mapping (`VICTORY_RELEASE_TOGETHER`), the probes
 (`VICTORY_POP_WATCH`, `VICTORY_MIP_TIMES`) and the counters are local.
 MacBox (`35064f5`) and ForjaVI (`505815a`) were read as well; nothing of
 theirs was taken in this work.
+
+## Selected changes through ZverDVD 0.4.0
+
+The first two integration groups select 35 and 22 changes from Twister and
+the [ZverDVD contributors](https://github.com/Animacustoms/ZverDVD_M1_Max),
+GPL-3.0-or-later. Of these 57 changes, 55 were already in the history of
+[0.3.3](https://github.com/Animacustoms/ZverDVD_M1_Max/tree/zverdvd-v0.3.3).
+The two later additions were recording thread priority (`32bf1a21`) and typed
+heap cache entries (`4057b0d2`). Further adaptations are credited separately below.
+The reference for [0.4.0](https://github.com/Animacustoms/ZverDVD_M1_Max/releases/tag/zverdvd-v0.4.0)
+is `f9398e67d2641ce0115c552e55bfd079f676d130`.
+See the [macOS notes](docs/macos.md#selected-zverdvd-changes).
+
+| Revision there | What was taken | Here | Taken there from |
+| --- | --- | --- | --- |
+| `477221ad`, `b0e5b281` | Compute programs whose light is replaced anyway are not run | `VICTORY_METAL_SKIP_DISPATCH` with the original 61 entries reduced to 33 below | |
+| `010f2adc`, `eeee538b` | Rectangle lists drawn by their vertex programs | `VICTORY_METAL_RECT_VERTEX` | |
+| `85973c6f` | Compute programs without the converter's bounds checks, their buffer writes guarded | `VICTORY_METAL_NOBOUNDS_ALL` | macbox-gdk #279 |
+| `f8c2a07c`, `cc097cb2` | First reads without a fence, copies inside compute encoders, one encoder for a pass's pulled meshes | `VICTORY_NOFENCE`, `VICTORY_METAL_COPIES_IN_COMPUTE`, `VICTORY_METAL_PULL_ONE_ENC`, `VICTORY_METAL_LIGHT_EVERY` | |
+| `f8c2a07c` | Slots of their own for lockstep branches | `VICTORY_HALVES_SITE_SLOTS` | macbox-gdk `a7b3583` |
+| `5a826da3` and the commits after it | The order in which the title's threads run | `VICTORY_THREAD_PRIORITY=record_high` and its other values | |
+| `4968677b`, `4057b0d2`, `2e6082f4` | View records kept by thread, typed buffer views too, counts added up by thread | `VICTORY_HEAP_SYNC_CACHE=thread2`, `VICTORY_HEAP_SYNC_TYPED`, `VICTORY_SLOT_COUNT_LOCAL` | WinMac `875d165` (the cache by thread) |
+| `5c68168d` | An unmapping waits for our writes still to come to that memory | `VICTORY_PAID_BEFORE_UNMAP` (on by default) | macbox-gdk #268, `cfec6bc` |
+| `638e2d91` | Gathers at a level read no texel outside it | `VICTORY_GATHER_CLAMP` | WinMac `bf755d0` |
+| `7584e777`, `14fb6c7f` | The median of a NaN, and the float-to-unorm patch for compute programs | `VICTORY_MED3_NAN`, `VICTORY_MSC_COMPUTE_UNORM` | macbox-gdk #171, `1cbc567` |
+| `7a5aec12` | Whole numbers cleared into a normalized texture are its channels' bits | `VICTORY_METAL_UNORM_CLEARS` | WinMac #234, `ef69b38` |
+| `4ae21847` | Buffer lookups of aligned addresses have places of their own in a thread's cache | `crates/victory-gpu/src/shadow.rs` | WinMac #328, `fc714a1` |
+| `0c66cde1` | SOFFSET counts in the range check of a load from a table in the code | `crates/victory-shader/src/emit/lower/code_table.rs` | macbox-gdk #367, `808ef1b` |
+| `04cb5796` | Two moves are no longer patched as `vextracti128` | `crates/victory-loader/src/masked.rs` | WinMac #277, `6df1e28` |
+| `553d6ed9` | The release build optimises across crates, in one unit | `Cargo.toml` | WinMac #288 and #224 |
+
+[WinMac](https://github.com/sahib453/WinMac) and
+[macbox-gdk](https://github.com/srt54558/macbox-gdk) are GPL-3.0; their revisions are
+those ZverDVD's commits name.
+
+After those, on December 25, 2026:
+
+| Revision there | What was taken | Here | Taken there from |
+| --- | --- | --- | --- |
+| `9ef83950` | The race in the title's range allocator | `VICTORY_RANGE_ALLOCATOR_FIX`, `crates/victory-loader/src/range_allocator.rs` | larp `d3ef0dae`, Victory-xmem #466 |
+| `dbdf13d9`, `f0c7e28e` and the commits between them | The title's pauses of the world in the log | `VICTORY_PAUSE_WATCH`, `crates/victory-loader/src/pause_watch.rs` | |
+| `078b32fa` | A scratch buffer that grows is held until the GPU is past it | `tools/macos/metal-bridge.sh` | |
+| `6b602c0b`, `0a25d060` (its audio part) | The sound's stream retried on a full buffer | `VICTORY_AUDIO_STEADY`, `crates/victory-hle/src/modules/audio/steady.rs` | WinMac `c7590ae`, by sahib453, adapted there from Farhan Akhtar's `4481306` |
+| `cb19898a` | The process ended by the system's own call | `VICTORY_EXIT_BY_HOST` (here what was built is saved first) | |
+| `a40ef3d2` | The thread that asks for a heap sync makes its shares itself and waits for no helper that has not begun | `VICTORY_HEAP_SYNC_CALLER`, `crates/victory-gpu/src/sync_caller.rs` | |
+| `a0753872` | The hair's colour rows are read as their copy is recorded, so that a later frame's rows do not reach it | `VICTORY_HAIR_TABLES`, `crates/victory-gpu/src/hairtables.rs` | vodka-macos `31c12b6`, `2d2073b`, `67ab19f` |
+
+Changed here: the views one title call releases together
+(`VICTORY_RELEASE_TOGETHER`) also wait for the writes still to come, and the view
+records kept by thread are told of the views a partial unmapping takes away. Where both
+trees had fixed the same thing, stores kept inside their views and the barrier after
+listed programs, this tree's version stays.
+
+## Additional adaptations for VIctory-SebMac v0.1.4
+
+The following changes draw from [ZverDVD 0.5.0](https://github.com/Animacustoms/ZverDVD_M1_Max/releases/tag/zverdvd-v0.5.0)
+(`a55e3017912a4b5745dca0b94076f555b02f5ea5`) and its earlier history. Credit
+to Twister and contributors, GPL-3.0-or-later. SebMac carries a selection of
+source changes and keeps its own launcher, Standard profile and settings.
+
+| Upstream revisions | SebMac implementation |
+| --- | --- |
+| `5b33b5ca`, `ed0264e3` | Keep programs needed by the phone display and counter clears. The profile skips 33 replaced lighting programs. |
+| `bf907a6a`, `2e45be10` | Keep the most recent typed shadow use and invalidate cached descriptor entries when the last view goes away. Serializing refills of one shared buffer is a local change. |
+| `078b32fa` and the 0.4.0 Metal bridge | Retire replaced scaling and frame generation resources after the GPU passes their submission. SebMac orders the retirement queue and resets history on replacement. |
+| `bbe5132d`, `42cc5bea` from WinMac `72c1ccb`, and WinMac `97d37940` above | Optional MetalFX input cleanup. SebMac also handles nonfinite values and shares a pass with wire and dither cleanup when available. |
+| `5d67cb06` | Optional oldest-first DirectStorage batches, with the existing shortest-first setting retained as the Standard default. |
+| vodka-macos `e64c6ae` | Reusable DirectStorage buffers with a local cap on capacity growth. |
+| ZverDVD `3fb99a825c0726f37590f8b3aee799c344aab358` | Optional reuse of a compute encoder for mesh pulls. SebMac retains its own batch and synchronization guards. |
+| ZverDVD `5ff6e3aed5e19916f74fd5b8cf6e289f4aea9136` | Refresh-aware interpolation threshold and hysteresis for MVFG. The existing presentation pacing remains in place. |
+| ZverDVD `0d9d74638b69a52e2448851d6c1ff1b790c46bd1` | XMA decoding tables and arithmetic, with local sample comparisons. See the FFmpeg notices in the decoder. |
+| ZverDVD `938704c5b08f8b4c2027bbd01e8141ed2cb0e301` | Optional refresh of the Metal residency request, with local bounds and worker cleanup. |
+
+The static spatial output queue and buffer policy adapt [WinMac's adaptive buffering](https://github.com/sahib453/WinMac/commit/110083958627cde57f77b89b0f853c8331e246ee)
+and the [speaker position fallback](https://github.com/sahib453/WinMac/commit/ab50fd9fbe82341fd0eb82111e5edb5ecce56cc2).
+Copyright © 2026 goodshepard and WinMac contributors, GPL-3.0-or-later.
+SebMac changes include packet ownership, fallback, levels, end-of-stream handling and testing.
+
+The atomic XMA context updates and ready-block refill adapt
+[froziik’s WinMac XMA changes](https://github.com/sahib453/WinMac/commit/a5e24fc7372af307c44e3f98b95aeef56d490783).
+The mixer wait option adapts [WinMac’s timed wait](https://github.com/sahib453/WinMac/commit/20535cce474f7a78b51b807167ae25ae937fa64a)
+and ZverDVD’s sleep implementation. Cell coverage for small light sources follows
+[WinMac v0.1.18](https://github.com/sahib453/WinMac/tree/v0.1.18/tools/metal/bridge).
+The grouped depth update adapts [bgrishin’s WinMac pull request #652](https://github.com/sahib453/WinMac/pull/652)
+(aa76840395df) to R7’s full barriers and existing depth planes. Tiled shadow translation uses
+[TeamConceptKR’s scalar-copy analysis](https://github.com/sahib453/WinMac/commit/a8574dfc3c3ed42796a02089363032d828773139).
+The optional mono effects ramp follows the
+[WinMac v0.1.6 mixer](https://github.com/sahib453/WinMac/blob/v0.1.6/crates/winmac-hle/src/modules/dsp.rs).
+Copyright © 2026 WinMac contributors, GPL-3.0-or-later.
 
 The project source is distributed under [GPL-3.0-or-later](LICENSE). Please report missing attribution or provenance information to the maintainer.

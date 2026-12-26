@@ -55,8 +55,8 @@ export VICTORY_METAL_TILE16=1
 export VICTORY_DSTORAGE_INFLATE=libdeflate
 export VICTORY_DSTORAGE_INFLATE_CACHE=512
 export VICTORY_DSTORAGE_BATCH=1
-# Keep file delivery responsive while the render threads are rebuilding draw lists.
-export VICTORY_THREAD_PRIORITY=ds
+# The title's threads that record a frame's draws run first, and file delivery right below them (ds: file delivery alone).
+export VICTORY_THREAD_PRIORITY=record_high
 export VICTORY_METAL_BG_NO_WAIT=1  # a frame no longer waits for a look at textures that still runs beside it
 export VICTORY_HEAP_SYNC_PRIORITY=2  # the threads a frame waits for before it is submitted are not kept off the cores while streaming
 export VICTORY_METAL_NULL_GUARD=1
@@ -67,23 +67,18 @@ export VICTORY_VIEW_SHAPE_PADDING=2
 export VICTORY_METAL_INIT_PROBE_RAYS=1
 export VICTORY_CONSERVATIVE_HIZ=1
 export VICTORY_AMBIENT_FLOOR=0.3
-export VICTORY_METAL_AMBIENT_OPT=depth,g84
+export VICTORY_METAL_AMBIENT_OPT=depth,g84,area
+export VICTORY_DEPTH_TWIN_GROUPS=1  # synchronize compute-written lamp maps before bindless reads
+export VICTORY_METAL_NIGHT_CONTACT=1  # stabilize the night ambient floor on nearby surfaces
 export VICTORY_AMBIENT_SKY=0.36,0.05,0.4
-export VICTORY_METAL_CPU_TIMES=1
-export VICTORY_METAL_GPU_TIMES=1
-export VICTORY_METAL_QUEUE_STATS=1
-export VICTORY_METAL_SEND_REPORT=1
-export VICTORY_METAL_DELIVERY_LOG=1
-export VICTORY_DSTORAGE_STATS=1
+# Optional profiling is opt-in. Metal counters attach sample buffers
+# to encoders and resolve them on completion. Keep the normal five-second
+# frame and delivery summaries without collecting per-encoder samples.
 export VICTORY_CPU_LOAD=0
 export VICTORY_METAL_CACHE="$HOME/Library/Caches/VIctory-SebMac/dev-r7"
 # The translation cache is versioned separately from R6 and the player prefix.
 export VICTORY_CACHE_DIR="Z:$(printf '%s' "$HOME/Library/Caches/VIctory-SebMac/translated-dev-r7" | tr '/' '\\')"
 export VICTORY_GAME_DIR="${VICTORY_GAME_DIR:-$HOME/Games/VIctory/game-view}"
-# The tables packed textures are read with. They are in the source tree, and pack-r7.py puts them into every build.
-if [ -z "${VICTORY_BCPACK_TABLES:-}" ] && [ -f "$PWD/launcher/app/Resources/bcpack-tables.bin" ]; then
-    export VICTORY_BCPACK_TABLES="$PWD/launcher/app/Resources/bcpack-tables.bin"
-fi
 export VICTORY_DATA_DIR='C:\vmdata-zver-launcher'
 export VICTORY_EXPOSURE_REALTIME=1
 # No fixed waits at startup. Stop pressing Enter when the world arrives.
@@ -146,7 +141,31 @@ export VICTORY_METALFX_WIRES=1  # wires and thin masts reach MetalFX as lines, n
 export VICTORY_METALFX_DITHER=1  # the dots at the edges of shadows are evened out before MetalFX
 export VICTORY_FRAMEGEN_QUEUE=1
 export VICTORY_FRAMEGEN_PACE=seen
-export VICTORY_CRASH_TRAIL=1
+# Avoid recording controller activity or crash memory during ordinary play.
+export VICTORY_INPUT_WATCH=0
+export VICTORY_CRASH_TRAIL=0
+
+# Speedups from ZverDVD 0.4.0 (NOTICE.md; docs/macos.md has each switch). VICTORY_THREAD_PRIORITY above is one of them.
+# The reduced list from ZverDVD 0.5.0 (5b33b5ca, ed0264e3) preserves
+# the lighting cache used on small surfaces, including the phone display.
+# Skip only when the replacement lighting and alpha settings both match.
+export VICTORY_METAL_SKIP_DISPATCH=0b66319d2ec8ee68,14264103296aa43a,1b6fe0fd2e81c2dc,27eda70a9b51b1b7,2fe078146e7045ff,321cc098721d9ca3,3506a565e0d3a428,3592426e3e9142d8,3a3c2b3f2364d207,4a1a6cda9de2974b,5a51983c7d66607b,5ed77e9e8f084dea,6200a2bc2cf0e9e8,68c2568ad0d4f2eb,715da27a0501263f,75b2d419d73bf6e6,76c35de1c2444e67,7ec32976ba4a1227,81560230fcde2b0a,8463df89f38deca1,93fb87bdc7295d2b,a119712dc08b0171,ad20c49d82b0501b,b2efa9e53e9aa087,ba8d7e9186d13c60,bf59ac28a62312e6,ca7946cd9fb13845,cf7a9d328289d2a8,cfd83392ec9ae408,dd300c5b7ad5fad2,e947e7be26d05c57,f607780aa8e502d0,fb351395fc26d2d8
+export VICTORY_METAL_RECT_VERTEX=1  # rectangles are drawn by their own vertex program, without a mesh program
+export VICTORY_METAL_NOBOUNDS_ALL=1  # compute programs without the converter's bounds checks; their writes stay inside their views
+export VICTORY_NOFENCE=1  # the light in fog: its 32 programs read a texture without a fence until they first write it
+export VICTORY_HALVES_SITE_SLOTS=1  # one barrier fewer in the programs of the sun's shadows
+export VICTORY_METAL_COPIES_IN_COMPUTE=1  # small copies stay in the compute encoder that is open
+export VICTORY_METAL_PULL_ONE_ENC=1  # the work before a pass goes into one encoder
+export VICTORY_HEAP_SYNC_CACHE=thread2  # what a view was made is kept by thread
+export VICTORY_HEAP_SYNC_TYPED=1  # and so are typed buffer views
+export VICTORY_SLOT_COUNT_LOCAL=1  # counters are added up by thread
+# Corrections from there.
+export VICTORY_RANGE_ALLOCATOR_FIX=1  # two of the title's threads no longer get the same piece of memory
+export VICTORY_AUDIO_STEADY=1  # sound does not stop when its buffer is full for a moment
+export VICTORY_AUDIO_PACING=1  # preserve short mixer waits after a result poll
+export VICTORY_SPATIAL_QUEUE=1  # adaptive 48 kHz output for static spatial streams
+export VICTORY_XMA_FAST=1  # precomputed decode tables, same output samples
+export VICTORY_EXIT_BY_HOST=1  # the game's process cannot hang at its end
 
 # A smaller 3D picture for more frames a second, chosen by the player: this file holds 1152x648, 1024x576 or 960x540.
 # Without it, or with anything else in it, the title renders 1280x720. The output stays 1920x1080. All sides divide by 4:

@@ -153,6 +153,13 @@ pub fn on_moved(f: fn()) {
     let _ = ON_MOVED.set(f);
 }
 
+/// Gives the time threads (by id) spent in those patched waits so far, in ns
+/// (`VICTORY_METAL_FRAME_THREAD=1`, log only).
+#[cfg(windows)]
+pub fn waits_by_thread(of: fn(u32) -> u64) {
+    crate::metal::frame_thread::waits_from(of);
+}
+
 /// A value the title may poll was written.
 pub(crate) fn moved() {
     if let Some(f) = ON_MOVED.get() {

@@ -15,6 +15,8 @@ struct Build: Identifiable, Hashable {
     /// When it was packed.
     var date = Date.distantPast
     var installed = false
+    /// Set from the packer's provenance, never by sorting version strings.
+    var currentRelease = false
     /// What it is called in the launcher.
     var title = ""
     /// What this build is, in a few plain words.
@@ -56,7 +58,8 @@ enum Builds {
     /// Every folder in ~/Skydive that is a whole build: the installed one first, then the newest.
     static func find() -> [Build] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: Paths.skydive.path)) ?? []
-        return names.filter { $0.hasPrefix(installedName) }.compactMap { read(Paths.skydive / $0) }
+        return names.filter { $0 == installedName || ($0.hasPrefix(installedName + "-") && $0.count > installedName.count + 1) }
+            .compactMap { read(Paths.skydive / $0) }
             .sorted { $0.installed != $1.installed ? $0.installed : $0.date > $1.date }
     }
 
@@ -71,9 +74,8 @@ enum Builds {
         build.installed = build.name == installedName
         build.manifest = String(hex(SHA256.hash(data: list)).prefix(12))
         build.date = (try? (folder / "RELEASE.sha256").resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-        if let notes = try? String(contentsOf: folder / "PROVENANCE.txt", encoding: .utf8),
-            let found = notes.prefix(4000).firstMatch(of: #/(?:Base commit|Checkout at staging|Source base) ([0-9a-f]{12})/#)
-        {
+        let provenance = (try? String(contentsOf: folder / "PROVENANCE.txt", encoding: .utf8))?.prefix(4000)
+        if let found = provenance?.firstMatch(of: #/(?:Base commit|Checkout at staging|Source base) ([0-9a-f]{12})/#) {
             build.commit = String(found.1)
         }
         let day = build.date.formatted(.dateTime.day().month(.abbreviated))
@@ -83,6 +85,11 @@ enum Builds {
         // Keep known labels tied to the manifest. A folder name alone says nothing about its contents.
         if let notes = known[build.manifest] {
             (build.title, build.about) = notes
+        } else if provenance?.split(separator: "\n").contains("Runtime release v0.1.4") == true {
+            build.currentRelease = true
+            // The packer produces unique manifests for local builds. A renamed folder alone cannot establish a version.
+            build.title = suffix.isEmpty || suffix == "v0.1.4" || suffix.hasPrefix("before-") ? "v0.1.4 · \(identifier)" : suffix
+            build.about = "Built from v0.1.4 source. Prepares Metal pipelines before play."
         } else {
             build.title = suffix.isEmpty || suffix.hasPrefix("before-")
                 ? "Build \(day) · \(identifier)" : suffix
@@ -111,6 +118,19 @@ enum Builds {
         case unreadable
     }
 
+    // Keep the launcher's verification and the preflight in start.sh in step with the R7 packer.
+    static let executables: Set<String> = [
+        "tools/macos/forjavi-play.sh", "tools/macos/play-main-mac.sh", "tools/macos/victory.sh",
+        "target/wine-cx/bin/wine", "target/wine-cx/bin/wineserver", "target/dxc-d3dmetal",
+    ]
+    static let required = executables.union([
+        "tools/macos/zver-r7.sh", "target/x86_64-pc-windows-gnullvm/release/victory.exe",
+        "target/metal-forja/x86_64-unix/victory_metal.so", "target/metal-forja/x86_64-windows/victory_metal.dll",
+        "target/wine-cx/lib/wine/x86_64-unix/ntdll.so", "target/wine-cx/lib/wine/x86_64-unix/winemac.so",
+        "target/wine-cx/lib/wine/x86_64-windows/winemac.drv", "target/wine-cx/lib/external/D3DMetal.framework/Versions/A/D3DMetal",
+        "target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib",
+    ])
+
     /// As `shasum -a 256 -c RELEASE.sha256`, but on several cores. Reads only.
     static func check(_ build: Build) async -> Verdict {
         let folder = build.url
@@ -118,17 +138,23 @@ enum Builds {
             guard let text = try? String(contentsOf: folder / "RELEASE.sha256", encoding: .utf8) else { return .unreadable }
             // A line is 64 digits, a space, a space or a star, and the path.
             let lines = text.split(separator: "\n").map { line -> (String, String)? in
-                guard line.count > 66, line.dropFirst(64).first == " " else { return nil }
-                return (String(line.prefix(64)), String(line.dropFirst(66)))
+                guard let fields = line.wholeMatch(of: #/([0-9a-f]{64}) [ *](.+)/#),
+                    !fields.2.hasPrefix("/"), !fields.2.split(separator: "/").contains("..")
+                else { return nil }
+                return (String(fields.1), String(fields.2))
             }
             guard !lines.isEmpty, !lines.contains(where: { $0 == nil }) else { return .unreadable }
             let files = lines.compactMap { $0 }
+            let paths = Set(files.map { $0.1 })
+            guard paths.count == files.count else { return .unreadable }
+            let missing = required.subtracting(paths)
+            guard missing.isEmpty else { return .damaged(missing.sorted()) }
             let bad = Bad()
             let workers = 6
             DispatchQueue.concurrentPerform(iterations: workers) { worker in
                 for index in stride(from: worker, to: files.count, by: workers) {
                     let (wanted, path) = files[index]
-                    if autoreleasepool(invoking: { digest(folder / path) }) != wanted { bad.add(path) }
+                    if autoreleasepool(invoking: { digest(folder / path, path: path) }) != wanted { bad.add(path) }
                 }
             }
             return bad.paths.isEmpty ? .whole(files: files.count) : .damaged(bad.paths.sorted())
@@ -141,7 +167,13 @@ enum Builds {
         func add(_ path: String) { lock.withLock { paths.append(path) } }
     }
 
-    private static func digest(_ file: URL) -> String? {
+    private static func digest(_ file: URL, path: String) -> String? {
+        if required.contains(path) {
+            guard let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .isExecutableKey]),
+                info.isRegularFile == true, info.isSymbolicLink != true, (info.fileSize ?? 0) > 0,
+                !executables.contains(path) || info.isExecutable == true
+            else { return nil }
+        }
         guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
         var hash = SHA256()

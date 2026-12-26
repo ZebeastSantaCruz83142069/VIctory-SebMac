@@ -100,6 +100,9 @@ mod flicker;
 #[cfg(any(windows, test))]
 mod placed_read;
 pub mod frame;
+/// mac (`VICTORY_HAIR_TABLES=1`, off by default; from vodka-macos 31c12b6).
+#[cfg(windows)]
+mod hairtables;
 mod hold;
 #[cfg(windows)]
 mod host;
@@ -127,12 +130,16 @@ pub mod mips;
 mod fast_keys;
 // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`); plain std.
 mod debug_delay;
+// mac: the frames' times by half for the runtime's own `VICTORY_METAL_AB` names; a line.
+mod ab_frames;
 // mac: slots mirrored while recording and the waits for BUILDING (`VICTORY_MIRROR_COVER=1`); counts only.
 mod mirror_cover;
 // mac: changed slots put off from recording to the heap sync while BUILDING is busy (`VICTORY_MIRROR_PUT_OFF=1`, P1a).
 mod put_off;
 // mac: how many of rayon's workers a heap sync shares its slots among.
 mod sync_workers;
+// mac (`VICTORY_HEAP_SYNC_CALLER=1`, off by default): a heap sync's shares done by the thread that asks, with helpers.
+mod sync_caller;
 // mac: exceptions by kind, thread and place (`VICTORY_EXCEPTION_STATS=1`).
 #[cfg(windows)]
 mod exception_stats;
@@ -283,6 +290,42 @@ pub fn metal_physical_reserved(base: usize, len: usize) {
     watch::metal_physical_reserved(base, len);
 }
 
+/// mac (`VICTORY_EXIT_BY_HOST=1`, off by default; from ZverDVD cb19898a):
+/// ends the process by the system's own call, in the Metal bridge's library,
+/// with `code` as its exit code, once what was built is saved. Comes back
+/// only where it cannot: the switch is not set, the backend is not Metal, or
+/// its library was never loaded; the caller then ends the process as before.
+///
+/// Why: a run there hung at its end. After the Windows side's
+/// `TerminateProcess` a thread of the process waited for Wine's lock of the
+/// address space (the sample: NtTerminateProcess, usr1_handler,
+/// wait_suspend, virtual_locked_server_call), and the process stayed.
+#[cfg(windows)]
+pub fn exit_by_host(code: u32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_EXIT_BY_HOST").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    if metal::on() {
+        metal::process_exit(code);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod exit_by_host_tests {
+    /// Ends the test process: to be run alone, by hand, with
+    /// `VICTORY_EXIT_BY_HOST=1 VICTORY_GPU=metal` and the bridge's variables,
+    /// as `the_process_ends_with_the_code -- --ignored`. It passes if the
+    /// test program ends with exit code 7 (cargo says so) and the bridge's
+    /// line is in its output; it fails here if the call comes back.
+    #[test]
+    #[ignore = "ends the test process: run alone (see its note)"]
+    fn the_process_ends_with_the_code() {
+        super::exit_by_host(7);
+        panic!("the call came back: the switch is not set, or there is no Metal bridge");
+    }
+}
+
 /// Removes the direct-mapped Metal physical-page reservation starting at `base`.
 #[cfg(windows)]
 pub fn metal_physical_released(base: usize) {
@@ -335,17 +378,20 @@ pub fn metal_memory_unmapping_physical_all(views: &[(usize, usize)]) -> Vec<Opti
 }
 
 /// mac: a title call that maps (`scatter`: a page an address) or unmaps
-/// `pages` physical pages, for the "building releases" line.
+/// `pages` physical pages, for the "building releases" line, which gives the
+/// time until what this returns is dropped.
 #[cfg(windows)]
-pub fn metal_title_mapping(scatter: bool, unmaps: bool, pages: usize) {
+#[must_use = "the call is timed until this is dropped"]
+pub fn metal_title_mapping(scatter: bool, unmaps: bool, pages: usize) -> mirror_cover::TitleCall {
     use mirror_cover::Call;
-    mirror_cover::title_call(if scatter { Call::Scatter } else if unmaps { Call::Unmap } else { Call::Map }, pages);
+    mirror_cover::title_call(if scatter { Call::Scatter } else if unmaps { Call::Unmap } else { Call::Map }, pages)
 }
 
 /// mac: a GPU page-mapping copy of `pages` physical pages, for the same line.
 #[cfg(windows)]
-pub fn metal_title_mapping_copy(pages: usize) {
-    mirror_cover::title_call(mirror_cover::Call::GpuCopy, pages);
+#[must_use = "the call is timed until this is dropped"]
+pub fn metal_title_mapping_copy(pages: usize) -> mirror_cover::TitleCall {
+    mirror_cover::title_call(mirror_cover::Call::GpuCopy, pages)
 }
 
 /// mac: Metal submissions queued and not known to have run, for the crash
@@ -360,6 +406,86 @@ pub fn metal_on_their_way() -> u32 {
 #[cfg(windows)]
 pub fn metal_release_together() -> bool {
     metal::on() && metal::memory::release_together()
+}
+
+/// mac: the calling thread's processor time so far in nanoseconds, asked of
+/// macOS through the Metal bridge (`None` without it): under Wine
+/// `GetThreadTimes` gives the whole process's.
+#[cfg(windows)]
+pub fn metal_thread_cpu_ns() -> Option<u64> {
+    if metal::on() { metal::thread_cpu_ns() } else { None }
+}
+
+/// mac: whether the frame now is of half B of `VICTORY_METAL_AB` (every
+/// other 64 frames): for a switch with halves outside this crate
+/// (`victory_hle`'s `VICTORY_THREAD_PRIORITY=idle`).
+pub fn ab_half_b() -> bool {
+    frame::half_b(frame::current())
+}
+
+/// mac: what [`on_title_recording`] was given.
+static TITLE_RECORDING: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// mac: `told` is called on a thread of the title's when it first starts a
+/// command list's recording (with `true`), and at every 64th start after
+/// (with `false`): for a switch outside this crate that goes by the
+/// recording threads (`victory_hle`'s `VICTORY_THREAD_PRIORITY=record`).
+/// Given once; nothing is counted until it is.
+pub fn on_title_recording(told: fn(bool)) {
+    let _ = TITLE_RECORDING.set(told);
+}
+
+/// mac: the calling thread starts a command list's recording
+/// ([`on_title_recording`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn title_recording() {
+    let Some(told) = TITLE_RECORDING.get() else { return };
+    thread_local! {
+        static STARTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let n = STARTS.with(|s| s.replace(s.get().wrapping_add(1)));
+    if n % 64 == 0 {
+        told(n == 0);
+    }
+}
+
+/// mac: what [`on_title_present`] was given.
+static TITLE_PRESENT: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// mac: `told` is called on a thread of the title's when it first presents
+/// (with `true`), and at every 64th present of that thread after (with
+/// `false`): for a switch outside this crate that goes by the frame thread
+/// (`victory_hle`'s `VICTORY_THREAD_PRIORITY=record_frame`). Given once;
+/// nothing is counted until it is.
+pub fn on_title_present(told: fn(bool)) {
+    let _ = TITLE_PRESENT.set(told);
+}
+
+/// mac: the calling thread presents ([`on_title_present`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn title_present() {
+    let Some(told) = TITLE_PRESENT.get() else { return };
+    thread_local! {
+        static PRESENTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let n = PRESENTS.with(|s| s.replace(s.get().wrapping_add(1)));
+    if n % 64 == 0 {
+        told(n == 0);
+    }
+}
+
+/// mac (`victory_hle`'s `VICTORY_THREAD_PRIORITY=record_feed_pool`): runs
+/// `each` once on every thread of rayon's global pool (the heap sync's
+/// slots and the textures' detiling run there), and waits for them.
+pub fn pool_threads(each: impl Fn() + Sync) {
+    rayon::broadcast(|_| each());
+}
+
+/// mac: the calling thread's priority as macOS has it, base and current
+/// (`None` without the Metal bridge).
+#[cfg(windows)]
+pub fn metal_thread_mac_priority() -> Option<[u32; 2]> {
+    if metal::on() { metal::thread_mac_priority() } else { None }
 }
 
 /// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).
@@ -412,6 +538,16 @@ pub use watch::{
 pub(crate) fn under_wine() -> bool {
     static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINE.get_or_init(shader_cache::under_wine)
+}
+
+/// [`shader_cache::runtime_options`], asked once: it asks Wine for its version
+/// twice and every switch, at each translation. Each is read once a run, so
+/// the answer is always the same. Here for the reason [`under_wine`] is.
+/// (After macbox-gdk #262, b32e877, GPL-3.0.)
+#[cfg(windows)]
+pub(crate) fn translation_options() -> victory_shader::emit::Options {
+    static OPTIONS: std::sync::OnceLock<victory_shader::emit::Options> = std::sync::OnceLock::new();
+    *OPTIONS.get_or_init(shader_cache::runtime_options)
 }
 
 /// A whole file, read without asking for its size or other metadata.

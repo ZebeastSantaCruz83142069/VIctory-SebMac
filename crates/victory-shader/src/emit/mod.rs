@@ -1153,6 +1153,10 @@ pub struct Options {
     /// which have no length, and through title memory, whose own page table
     /// checks them. The shader cache keys on it.
     pub store_guard: bool,
+    /// Mac (`VICTORY_METAL_NOBOUNDS_ALL`): `store_guard` asked for because the
+    /// program is a compute one, not because it is listed. The guard is the
+    /// same. The shader cache keys on it.
+    pub store_guard_all: bool,
     /// Measurement (`VICTORY_LEGACY_MUL=plain`), not exact: a legacy
     /// multiply (`v_mul_legacy_f32`, `v_mac_legacy_f32`, D3D9's
     /// `0 × anything = 0`) is the plain product, without its zero tests.
@@ -1231,6 +1235,20 @@ pub struct Options {
     /// Off by default, and then every translation is the one without it.
     /// The shader cache keys on it.
     pub fast_minmax: bool,
+    /// `VICTORY_GATHER_CLAMP=1` (mac): a gather at a level reads no texel
+    /// outside the level (its place is looked at first, and it gives 0, the
+    /// border): Metal leaves what such a read gives undefined, and the
+    /// title's occlusion culling at the screen's edge then changes from
+    /// frame to frame. From WinMac bf755d0 (GPL-3.0). The shader cache keys
+    /// on it.
+    pub gather_clamp: bool,
+    /// `VICTORY_MED3_NAN=1` (mac), with [`Options::fast_minmax`]: the host's
+    /// own median of a NaN is the least of the others, as the console's (a
+    /// title's `clamp(x, 0, 65504)` then makes 0 of a NaN, not the largest
+    /// number), and a result one of the sign-of-zero's readers takes
+    /// (`v_rcp`, `v_rsq`, `v_sqrt`, `v_log`) has the exact form. From
+    /// macbox-gdk #171 (1cbc567, GPL-3.0). The shader cache keys on it.
+    pub med3_nan: bool,
     /// `VICTORY_RCP_FAST=1` (mac): the title's reciprocals (`v_rcp_f32`,
     /// `v_rcp_iflag_f32`, approximate on the console's GPU to one unit in the
     /// last place) are divisions that may be by the host's own reciprocal
@@ -1247,6 +1265,17 @@ pub struct Options {
     /// taken: not for a program built without bounds checks. The shader cache
     /// keys on it.
     pub loop_constants: bool,
+    /// `VICTORY_NOFENCE` (mac): a compute program reads the textures it
+    /// writes through read-only views where nothing was written before
+    /// (`bitcode::own_reads`): the converter then puts no fence before those
+    /// reads. The same values. The shader cache keys on it.
+    pub own_reads: bool,
+    /// `VICTORY_METAL_RECT_VERTEX=1` (mac): a vertex program of rectangle
+    /// lists makes the six vertices of each rectangle's two triangles itself
+    /// (`bitcode::rect_vertices`), for a draw of twice the vertices with no
+    /// geometry program. The same container as without it where the program is
+    /// not for that. The shader cache keys on it.
+    pub rect_vertices: bool,
     /// macOS port: the screen effects left out of the title's programs
     /// before they are translated ([`postfx`]; `VICTORY_POSTFX_VIGNETTE`,
     /// `VICTORY_POSTFX_DARK_EDGES`, `VICTORY_POSTFX_DOF`,
@@ -1266,6 +1295,19 @@ pub struct Options {
     /// `lower/mac.rs`, `Lower::byte_or`). Set for the programs that set bits
     /// so ([`sets_bits_in_pictures`]); the shader cache keys on it.
     pub narrow_or: bool,
+    /// `VICTORY_HALVES_SITE_SLOTS=1` (mac; from the macbox-gdk fork,
+    /// a7b3583, "per-site lockstep slots"): a group-lockstep branch
+    /// (`emit::lockstep`, `emit::walk`'s group skips) hands the group's
+    /// decision over as "store the wave's slot, group barrier, load every
+    /// wave's slot, group barrier"; the second barrier is there because all
+    /// such branches share one set of slots, which the next one stores to.
+    /// With the switch a branch in a block that lies on no cycle takes slots
+    /// of its own (four bytes a host wave of the group, where they fit in
+    /// the group-shared memory), stored once by each thread, and the barrier
+    /// after its loads is left out. A branch on a cycle keeps the shared
+    /// slots and both barriers. The same values. Off by default, and then
+    /// every translation is the one without it. The shader cache keys on it.
+    pub halves_site_slots: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1762,6 +1804,9 @@ fn emit_pruned(
             return Ok(exact);
         }
     }
+    // And its first reads of the textures it writes made read-only.
+    let _reads = shader::OwnReadsScope::new(options.own_reads && !options.mesh_pull);
+    let _rects = shader::RectVerticesScope::new(options.rect_vertices && !options.mesh_pull);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {
@@ -1935,9 +1980,12 @@ fn emit_form_with(
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
             host_daz: options.host_daz,
             fast_minmax: options.fast_minmax,
+            gather_clamp: options.gather_clamp,
+            med3_nan: options.med3_nan,
             // (Not where positions are made: two passes' programs must give the
             // same ones, which only the exact division promises.)
             rcp_fast: options.rcp_fast && matches!(native.stage, HwStage::Cs | HwStage::Ps),
+            site_slots: options.halves_site_slots,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

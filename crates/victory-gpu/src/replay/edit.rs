@@ -1,7 +1,7 @@
 //! Changes to a list's commands: the experiments of a replay, and lists cut
 //! into pieces that are timed one by one.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::wire::{Barrier, Cmd, Loc, NONE};
 
@@ -54,6 +54,9 @@ pub const RESULTS: u32 = u32::MAX - 1;
 /// widest dispatch) and its view of where the clamped arguments go.
 const CONSTANTS: u32 = 0;
 const DEST: u32 = 3;
+const COMMON: i32 = super::states::COMMON as i32;
+const UAV: i32 = super::states::UNORDERED_ACCESS as i32;
+const INDIRECT: i32 = 0x200; // D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
 
 /// Where the host layer's argument clamps of a frame write, from list to
 /// list in the frame's order (a list of clamps alone may come before the
@@ -62,9 +65,7 @@ const DEST: u32 = 3;
 pub struct Clamped {
     /// By buffer and offset a clamp wrote to last: its place in
     /// [`RESULTS`] (several calls may read what one clamp wrote).
-    places: std::collections::HashMap<(u32, u64), u64>,
-    /// The buffers clamps wrote.
-    buffers: HashSet<u32>,
+    places: HashMap<u32, HashMap<u64, u64>>,
     pub next: u64,
 }
 
@@ -78,8 +79,8 @@ fn clamped(
     cmds: &[Cmd],
     clamps: &HashSet<u32>,
     state: &mut Clamped,
-) -> std::collections::HashMap<usize, u64> {
-    let mut out = std::collections::HashMap::new();
+) -> HashMap<usize, u64> {
+    let mut out = HashMap::new();
     let mut bound = NONE;
     // What the compute side has bound: where the pass writes, and how much.
     let mut dest = None;
@@ -102,16 +103,25 @@ fn clamped(
                 param: DEST,
                 va: super::wire::Va::At { res, offset },
             } => dest = Some((*res, *offset)),
+            Cmd::Barriers { all } => {
+                // A new run can reuse the same buffer and offsets for a batch.
+                // Forget the previous run at its next write, never between
+                // the list of clamps and the list of draws.
+                for b in all {
+                    if let Barrier::Transition { res, before: COMMON, after: UAV, .. } = b {
+                        state.places.remove(res);
+                    }
+                }
+            }
             Cmd::Dispatch { .. } if clamps.contains(&bound) => {
-                if let Some(dest) = dest {
-                    state.places.insert(dest, state.next);
-                    state.buffers.insert(dest.0);
+                if let Some((res, at)) = dest {
+                    state.places.entry(res).or_default().insert(at, state.next);
                     out.insert(i, state.next);
                     state.next += bytes.next_multiple_of(16);
                 }
             }
             Cmd::Indirect { args, at, .. } => {
-                if let Some(place) = state.places.get(&(*args, *at)) {
+                if let Some(place) = state.places.get(args).and_then(|places| places.get(at)) {
                     out.insert(i, *place);
                 }
             }
@@ -119,6 +129,21 @@ fn clamped(
         }
     }
     out
+}
+
+/// The retained buffer starts in COMMON. Return it there after each use
+/// in the preparation run, independent of list and submission boundaries.
+/// The captured transitions still refer to the original argument buffer.
+fn results_transition(before: i32, after: i32) -> Cmd {
+    Cmd::Barriers {
+        all: vec![Barrier::Transition {
+            flags: 0,
+            res: RESULTS,
+            sub: super::wire::ALL,
+            before,
+            after,
+        }],
+    }
 }
 
 /// The list with every clamp writing to its place in [`RESULTS`], and the
@@ -134,6 +159,8 @@ pub fn keep_clamped(cmds: Vec<Cmd>, clamps: &HashSet<u32>, state: &mut Clamped) 
             out.push(c);
             continue;
         };
+        let access = if matches!(c, Cmd::Indirect { .. }) { INDIRECT } else { UAV };
+        out.push(results_transition(COMMON, access));
         match c {
             Cmd::Indirect {
                 signature,
@@ -170,12 +197,48 @@ pub fn keep_clamped(cmds: Vec<Cmd>, clamps: &HashSet<u32>, state: &mut Clamped) 
                 out.push(c);
             }
         }
+        out.push(results_transition(access, COMMON));
     }
     out
 }
 
+// Only indirect::bound surrounds an in-place clamp with these exact
+// barrier groups. Hoisted clamps can share a buffer with a batch that
+// stays, including when its draws are in the next list.
+fn in_place_barriers(cmds: &[Cmd], found: &HashMap<usize, u64>) -> HashSet<usize> {
+    let transition = |i: usize, res, before, after| {
+        let Some(Cmd::Barriers { all }) = cmds.get(i) else { return false };
+        let b = match all.as_slice() {
+            [Barrier::Uav { flags: 0, res: NONE }, b] => b,
+            [b] if after == COMMON => b,
+            _ => return false,
+        };
+        *b == Barrier::Transition { flags: 0, res, sub: super::wire::ALL, before, after }
+    };
+    let mut omit = HashSet::new();
+    let (mut first, mut second) = (None, None);
+    for (i, c) in cmds.iter().enumerate() {
+        if matches!(c, Cmd::Barriers { .. }) {
+            (first, second) = (second, Some(i));
+        } else if let Cmd::Indirect { args, .. } = c
+            && let (Some(open), Some(read)) = (first, second)
+            && found.contains_key(&i)
+            && found.contains_key(&(read - 1))
+            && matches!(cmds[read - 1], Cmd::Dispatch { .. })
+            && transition(open, *args, COMMON, UAV)
+            && transition(read, *args, UAV, INDIRECT)
+            && transition(i + 1, *args, INDIRECT, COMMON)
+            && !cmds[open + 1..read - 1].iter().any(Cmd::works)
+            && !cmds[read + 1..i].iter().any(Cmd::works)
+        {
+            omit.extend([open, read, i + 1]);
+        }
+    }
+    omit
+}
+
 /// The list without its argument clamps: the clamp passes (with what binds
-/// them, and the barriers of the buffers they write) are left out, and the
+/// them, and only their private in-place barriers) are left out, and the
 /// calls they served read the arguments kept in [`RESULTS`]. How many
 /// passes and how many barriers were left out. The frame's lists in order,
 /// with one `state`.
@@ -186,7 +249,7 @@ pub fn skip_clamped(
     state: &mut Clamped,
 ) -> (Vec<Cmd>, u32, u32) {
     let found = clamped(&cmds, clamps, state);
-    let buffers = state.buffers.clone();
+    let omit = in_place_barriers(&cmds, &found);
     let (mut passes, mut barriers) = (0, 0);
     let mut out: Vec<Cmd> = Vec::with_capacity(cmds.len());
     // Where the binding of a clamp pass began, if one is being bound.
@@ -198,9 +261,14 @@ pub fn skip_clamped(
                 graphics: false,
                 root,
             } => binding = roots.contains(root).then_some(out.len()),
-            Cmd::Pipeline { pso } => bound = *pso,
-            Cmd::Constants { .. } | Cmd::RootView { .. } | Cmd::Table { .. } => {}
-            Cmd::Dispatch { .. } if clamps.contains(&bound) => {
+            Cmd::Pipeline { pso } => {
+                bound = *pso;
+                if !clamps.contains(pso) {
+                    binding = None;
+                }
+            }
+            Cmd::Constants { graphics: false, .. } | Cmd::RootView { graphics: false, .. } => {}
+            Cmd::Dispatch { .. } if clamps.contains(&bound) && found.contains_key(&i) => {
                 // The pass and what bound it.
                 if let Some(from) = binding.take() {
                     out.truncate(from);
@@ -208,27 +276,10 @@ pub fn skip_clamped(
                 passes += 1;
                 continue;
             }
-            Cmd::Barriers { all } => {
-                // The barriers of a clamp's buffer, and the wait for all
-                // unordered access that came with one.
-                if all.iter().any(
-                    |b| matches!(b, Barrier::Transition { res, .. } if buffers.contains(res)),
-                ) {
-                    let left: Vec<Barrier> = all
-                        .iter()
-                        .filter(|b| match b {
-                            Barrier::Transition { res, .. } => !buffers.contains(res),
-                            Barrier::Uav { res, .. } => *res != NONE,
-                            Barrier::Alias { .. } => true,
-                        })
-                        .cloned()
-                        .collect();
-                    barriers += (all.len() - left.len()) as u32;
-                    if !left.is_empty() {
-                        out.push(Cmd::Barriers { all: left });
-                    }
-                    continue;
-                }
+            Cmd::Barriers { all } if omit.contains(&i) => {
+                binding = None;
+                barriers += all.len() as u32;
+                continue;
             }
             _ => binding = None,
         }
@@ -670,6 +721,10 @@ mod tests {
         expected[10] = view(3, RESULTS, 96);
         expected[15] = call(RESULTS, 96);
         expected[17] = call(RESULTS, 96);
+        for (i, access) in [(17, INDIRECT), (15, INDIRECT), (11, UAV)] {
+            expected.insert(i + 1, results_transition(access, COMMON));
+            expected.insert(i, results_transition(COMMON, access));
+        }
         assert_eq!(kept, expected);
         let mut state = Clamped {
             next: 96,
@@ -692,6 +747,12 @@ mod tests {
                 call(RESULTS, 96),
             ]
         );
+        // A different pass between the transitions must keep its ordering.
+        let mut interleaved = cmds.clone();
+        interleaved.insert(15, draw(3));
+        let (left, passes, barriers) = skip_clamped(interleaved, &clamps, &roots, &mut Clamped::default());
+        assert_eq!((passes, barriers), (1, 0));
+        assert!(left.contains(&draw(3)));
         // A list of clamps alone, and the calls they serve in the next one;
         // a place written twice is read as it was written last.
         let ahead: Vec<Cmd> = [0, 24, 0]
@@ -710,15 +771,104 @@ mod tests {
         let mut state = Clamped::default();
         let first = keep_clamped(ahead.clone(), &clamps, &mut state);
         assert_eq!(first[3], view(3, RESULTS, 0));
-        assert_eq!(first[8], view(3, RESULTS, 32));
-        assert_eq!(first[13], view(3, RESULTS, 64));
+        assert_eq!(first[10], view(3, RESULTS, 32));
+        assert_eq!(first[17], view(3, RESULTS, 64));
         let second = keep_clamped(calls.clone(), &clamps, &mut state);
-        assert_eq!(second, [call(RESULTS, 32), call(RESULTS, 64), call(60, 48)]);
+        assert_eq!(
+            second,
+            [
+                results_transition(COMMON, INDIRECT),
+                call(RESULTS, 32),
+                results_transition(INDIRECT, COMMON),
+                results_transition(COMMON, INDIRECT),
+                call(RESULTS, 64),
+                results_transition(INDIRECT, COMMON),
+                call(60, 48),
+            ]
+        );
         let mut state = Clamped::default();
         let (first, passes, _) = skip_clamped(ahead, &clamps, &roots, &mut state);
         assert_eq!((first.len(), passes), (0, 3));
         let (second, _, _) = skip_clamped(calls, &clamps, &roots, &mut state);
         assert_eq!(second, [call(RESULTS, 32), call(RESULTS, 64), call(60, 48)]);
+    }
+
+    #[test]
+    fn hoisted_batches_keep_their_transitions_and_reused_offsets() {
+        let clamps = HashSet::from([9]);
+        let roots = HashSet::from([8]);
+        let view = |param, res, offset| Cmd::RootView {
+            graphics: false,
+            kind: slot::UAV,
+            param,
+            va: Va::At { res, offset },
+        };
+        let transition = |before, after| Cmd::Barriers {
+            all: vec![Barrier::Transition { flags: 0, res: 50, sub: u32::MAX, before, after }],
+        };
+        let call = |args, at| Cmd::Indirect { signature: 5, most: 1, args, at, count: NONE, count_at: 0 };
+        let dispatch = Cmd::Dispatch { groups: [1, 1, 1] };
+        let batch = [barrier(NONE), root(false, 11), pipeline(12), view(6, 50, 0), dispatch.clone()];
+        let mut kept = Clamped::default();
+        let mut skipped = Clamped::default();
+        // Two batch calls and one standalone call in the same buffer. On
+        // reuse the old standalone offset belongs to the batch instead.
+        for (solo, result) in [(32, 0), (0, 16)] {
+            let mut before = vec![transition(0, 8)];
+            let mut after = vec![transition(8, 0x200)];
+            if solo == 32 {
+                before.extend(batch.clone());
+            } else {
+                after.splice(..0, batch.clone());
+            }
+            before.push(barrier(NONE));
+            let mut setup = vec![
+                root(false, 8),
+                pipeline(9),
+                Cmd::Constants { graphics: false, param: 0, offset: 0, values: vec![1, 16, 1, 0, 0] },
+                view(3, 50, solo),
+            ];
+            let mut list = before.clone();
+            list.extend(setup.clone());
+            list.push(dispatch.clone());
+            list.extend(after.clone());
+            setup[3] = view(3, RESULTS, result);
+            let mut expected = before.clone();
+            expected.extend(setup);
+            expected.extend([results_transition(0, 8), dispatch.clone(), results_transition(8, 0)]);
+            expected.extend(after.clone());
+            assert_eq!(keep_clamped(list.clone(), &clamps, &mut kept), expected);
+            before.extend(after);
+            assert_eq!(skip_clamped(list, &clamps, &roots, &mut skipped), (before, 1, 0));
+
+            let mut calls = vec![call(50, 0), call(50, 16), call(50, 32), transition(0x200, 0)];
+            let saved = keep_clamped(calls.clone(), &clamps, &mut kept);
+            let left = skip_clamped(calls.clone(), &clamps, &roots, &mut skipped);
+            let i = (solo / 16) as usize;
+            calls[i] = call(RESULTS, result);
+            assert_eq!(left, (calls.clone(), 0, 0));
+            calls.insert(i + 1, results_transition(0x200, 0));
+            calls.insert(i, results_transition(0, 0x200));
+            assert_eq!(saved, calls);
+        }
+    }
+
+    #[test]
+    fn skipping_a_dispatch_does_not_truncate_other_bindings_or_barriers() {
+        let mut cmds = vec![
+            root(false, 8),
+            pipeline(9),
+            Cmd::Constants { graphics: false, param: 0, offset: 0, values: vec![1, 16, 1, 0] },
+            Cmd::RootView { graphics: false, kind: slot::UAV, param: 3, va: Va::At { res: 50, offset: 0 } },
+            table(true, 2, 7),
+            Cmd::Barriers {
+                all: vec![Barrier::Uav { flags: 0, res: NONE }, Barrier::Alias { flags: 0, before: 42, after: 55 }],
+            },
+            Cmd::Dispatch { groups: [1, 1, 1] },
+        ];
+        let left = skip_clamped(cmds.clone(), &HashSet::from([9]), &HashSet::from([8]), &mut Clamped::default());
+        cmds.pop();
+        assert_eq!(left, (cmds, 1, 0));
     }
 
     #[test]

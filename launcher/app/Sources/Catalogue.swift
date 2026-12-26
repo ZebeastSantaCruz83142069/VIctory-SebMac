@@ -7,7 +7,7 @@
 //
 // Left out on purpose:
 // - VICTORY_METAL_TEX_MIP_DROP: with streaming on the graphics chip it reaches about 2 % of the textures, the start screens' art.
-// - VICTORY_ALPHA_LIGHT: only the Direct3D path acts on it, not Metal.
+// - VICTORY_ALPHA_LIGHT: an experimental adjustment, available in All switches.
 // - rtDynamicShadows, rtLODLightShadows, treeTessellationEnabled: the layer skips the shadow rays and draws no tessellation.
 // - fsrSharpen, fsrQuality: the layer's own upscaler answers in the place of FidelityFX.
 // - lodScale, smallCullThreshold, vehicleLodBias in settings.xml: the layer's switches win over them.
@@ -61,10 +61,18 @@ enum Catalogue {
         return Double(text) == 0 && text.hasPrefix("-") ? String(text.dropFirst()) : text
     }
 
-    /// Whether a setting acts with these values: what it needs is on, and that in turn acts.
+    /// Resolve the same first blocker for the setting row, the review and the launch options.
+    static func blocker(_ setting: Setting, _ all: Values) -> (parent: Setting, values: Set<String>)? {
+        for case let needs? in [setting.needs, setting.alsoNeeds] {
+            guard let other = byID[needs.id] else { continue }
+            if !needs.values.contains(value(other.id, all)) { return (other, needs.values) }
+            if let blocked = blocker(other, all) { return blocked }
+        }
+        return nil
+    }
+
     static func acts(_ setting: Setting, _ all: Values) -> Bool {
-        guard let needs = setting.needs, let other = byID[needs.id] else { return true }
-        return needs.values.contains(all[other.id] ?? other.standard) && acts(other, all)
+        blocker(setting, all) == nil
     }
 
     // MARK: Picture sizes
@@ -268,7 +276,8 @@ enum Catalogue {
         Setting(
             id: "frames.light", page: .frames, group: "Artifact reduction", title: "Car shadow repair",
             help: "Reduce tearing under the car while driving.",
-            kind: .toggle, standard: "1", note: "Needs the two settings above.", needs: ("frames.camera", ["1"]),
+            kind: .toggle, standard: "1", note: "Requires “Track camera turns” and “Separate map and text”.",
+            needs: ("frames.camera", ["1"]), alsoNeeds: ("frames.plane", ["1"]),
             emit: env("VICTORY_FRAMEGEN_LIGHT")),
         Setting(
             id: "frames.rim", page: .frames, group: "Artifact reduction", title: "Bottom edge shadows",
@@ -484,7 +493,7 @@ enum Catalogue {
     // MARK: Light
 
     /// The light this build puts in the place of the console's traced one.
-    private static let standIn: (id: String, values: Set<String>) = ("light.source", ["estimate", "1"])
+    private static let standIn: (id: String, values: Set<String>) = ("light.source", ["estimate"])
 
     private static let light: [Setting] = [
         Setting(
@@ -503,14 +512,13 @@ enum Catalogue {
             help: "The console traces this light with hardware this Mac does not have, so this build makes its own.",
             kind: .choice([
                 Option(value: "estimate", label: "Worked out from the picture"),
-                Option(value: "1", label: "Even, following the sky", note: "Simpler: the same light in every corner."),
-                Option(value: "0", label: "None", note: "Expect very dark rooms and shade."),
+                Option(value: "0", label: "None", note: "Expect very dark rooms and shade, and fewer frames a second."),
             ]),
             standard: "estimate", emit: env("VICTORY_AMBIENT")),
         Setting(
             id: "light.shade", page: .light, group: "Light in the shade", title: "Least light in the shade",
             help: "Lifts rooms, alleys and the dark side of buildings. 0: none, 1: no shade is darker than an even light.",
-            kind: .slider(0...1, step: 0.05, unit: ""), standard: "0.30", needs: ("light.source", ["estimate"]), emit: env("VICTORY_AMBIENT_FLOOR")),
+            kind: .slider(0...1, step: 0.05, unit: ""), standard: "0.30", needs: standIn, emit: env("VICTORY_AMBIENT_FLOOR")),
         Setting(
             id: "light.night", page: .light, group: "Light in the shade", title: "Light at night",
             help: "How dark it gets where no lamp reaches. Higher is brighter.",
@@ -519,7 +527,7 @@ enum Catalogue {
         Setting(
             id: "light.reflections", page: .light, group: "Light in the shade", title: "Least light in reflections",
             help: "Keeps glass and paint from going black where nothing can be mirrored.",
-            kind: .slider(0...0.5, step: 0.05, unit: ""), standard: "0.15", needs: ("light.source", ["estimate"]), emit: env("VICTORY_AMBIENT_REFLECT_FLOOR")),
+            kind: .slider(0...0.5, step: 0.05, unit: ""), standard: "0.15", needs: standIn, emit: env("VICTORY_AMBIENT_REFLECT_FLOOR")),
         Setting(
             id: "light.tone", page: .light, group: "Light in the shade", title: "Tone of the shade",
             help: "The colour of the light in the shade.",
@@ -660,7 +668,7 @@ enum Catalogue {
         Setting(
             id: "performance.checks", page: .performance, group: "Rendering", title: "Fast path for shadows and smoke",
             help: "Leaves out safety checks while shadows, smoke and marks are drawn, which saved about 2.5 ms a frame in our tests. Turn it off if one of them looks broken.",
-            kind: .toggle, standard: "1", emit: { _, _ in [.unset("VICTORY_METAL_NOBOUNDS")] }),
+            kind: .toggle, standard: "1", emit: { _, _ in [.unset("VICTORY_METAL_NOBOUNDS"), .unset("VICTORY_METAL_NOBOUNDS_ALL")] }),
         Setting(
             id: "performance.textures", page: .performance, group: "Memory", title: "Texture cache",
             help: "What you turn back to is sharp sooner. Less helps when other apps need memory.",
@@ -687,12 +695,13 @@ enum Catalogue {
             id: "performance.first", page: .performance, group: "Task priority", title: "Inside the game",
             help: "Which work gets the processor first when there is too much of it.",
             kind: .choice([
+                Option(value: "record_high", label: "Drawing the picture"),
                 Option(value: "ds", label: "Loading the world"),
                 Option(value: "title_ds", label: "Loading and the game's own work"),
                 Option(value: "title", label: "The game's own work"),
                 Option(value: "off", label: "No order"),
             ]),
-            standard: "ds", emit: env("VICTORY_THREAD_PRIORITY")),
+            standard: "record_high", tried: ["ds"], emit: env("VICTORY_THREAD_PRIORITY")),
         Setting(
             id: "performance.picture", page: .performance, group: "Task priority", title: "GPU submission priority",
             help: "Choose how the processor prioritizes sending work to the graphics chip.",
@@ -719,7 +728,7 @@ enum Catalogue {
         Setting(
             id: "stability.record", page: .stability, group: "If the game crashes", title: "Keep a crash record",
             help: "After a crash, a file shows what the game last loaded and drew, so that the cause can be found. It holds pieces of the game's memory and stays on this Mac.",
-            kind: .toggle, standard: "1", note: "Takes about 35 MB of memory and almost no time.", emit: env("VICTORY_CRASH_TRAIL")),
+            kind: .toggle, standard: "0", note: "Uses about 35 MB of memory. Leave this off unless you need to investigate a crash.", emit: env("VICTORY_CRASH_TRAIL")),
         Setting(
             id: "stability.load", page: .stability, group: "If the game crashes", title: "Log CPU usage",
             help: "Once a minute, a file beside the log says which apps kept the Mac busy.",

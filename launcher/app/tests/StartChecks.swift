@@ -2,6 +2,7 @@
 // The game's settings file and the runner, on files of our own: a made-up settings.xml and a stand-in for a build whose
 // "game" only waits. start-script.sh checks the shell entry point in a separate fixture.
 
+import CryptoKit
 import Foundation
 
 @MainActor func startChecks(_ t: Checks) async throws {
@@ -180,7 +181,7 @@ private let sample = """
     // Lines as they stand in real logs: the graphics chip has next to nothing to do in menus, and at least 30 ms in the world.
     func frames(_ gpu: String) -> String { "2026-12-23T13:18:06.966359Z  INFO victory_gpu::metal: metal frame summary frame=1609 fps=15.22 frame_ms=65.7 gpu_ms=\(gpu) gpu_errors=0 worst_ms=98" }
     let menus = frames("1.4"), world = frames("62.9"), crash = "VIctory: unhandled exception 0x80000003 at victory-image-b99f876b74d4a77f.dll+0x2219650"
-    let crashed = "The game crashed. The session's log and the crash recorder have the details."
+    let crashed = "The game crashed. Check the session log for details. A crash record is available only if you enabled it."
     struct End {
         let name: String, profile: Profile
         var code = 0
@@ -192,7 +193,7 @@ private let sample = """
         End(name: "a crash while loading, two changes", profile: two, log: [menus, crash, "one more line"], says: ["The game stopped while it was loading. 2 settings are changed, and one of them may be", PlayControls.once, "your profile stays"], not: ["95", "crashed"]),
         End(name: "a crash while loading, one change", profile: one, code: 5, log: [menus, crash], says: ["stopped while it was loading. 1 setting is changed, and that may be", PlayControls.once], not: ["settings are", "95"]),
         End(name: "a crash before the first frame", profile: one, log: [crash], says: ["stopped while it was loading. 1 setting is changed"]),
-        End(name: "a crash while loading, as tested", profile: tested, log: [menus, crash], says: ["The game stopped while it was loading. It does that by itself in about 1 of 95 starts, so start it again."], not: ["changed", "tested"]),
+        End(name: "a crash while loading, as tested", profile: tested, log: [menus, crash], says: ["The game stopped while it was loading. Start it again.", "verify the files in Builds"], not: ["changed", "tested", "95"]),
         End(name: "an error while loading, two changes", profile: two, code: 3, log: [menus], says: ["closed with an error while it was loading (code 3). 2 settings are changed", PlayControls.once]),
         End(name: "an error while loading, as tested", profile: tested, code: 3, log: [menus], says: ["closed with an error while it was loading (code 3). Start it again."], not: ["changed", "tested", "95"]),
         End(name: "Rosetta while loading", profile: one, code: 70, log: [menus], says: ["Rosetta reported an error while the game was loading. 1 setting is changed"]),
@@ -241,7 +242,7 @@ private let sample = """
     // A note of an older launcher has no number of changes; a game that it started is still found and followed to its end.
     try Data("STATE playing \(log.path)\nSTATE ended 0\n".utf8).write(to: Paths.support / "run/output.txt")
     try Data((menus + "\n" + crash + "\n").utf8).write(to: log)
-    for (changed, words) in [("", "1 of 95"), (",\"changed\":3", "3\u{A0}settings are changed")] {
+    for (changed, words) in [("", "verify the files in Builds"), (",\"changed\":3", "3\u{A0}settings are changed")] {
         let game = Process()
         game.executableURL = URL(fileURLWithPath: "/bin/sleep")
         game.arguments = ["1"]
@@ -260,7 +261,8 @@ private let sample = """
 
 /// A build whose "game" waits until its wineserver is asked to stop it, or until `seconds` are over.
 /// With `shaders` it also has a translator, which gets as far as half of them and then waits to be stopped the same way.
-private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: String = "all well", shaders: Bool = false) throws -> Build {
+private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: String = "all well",
+                     shaders: Bool = false, tablePath: String? = "target/fixture-tables") throws -> Build {
     let files = FileManager.default
     let build = Paths.skydive / name
     try files.createDirectory(at: build / "tools/macos", withIntermediateDirectories: true)
@@ -270,11 +272,15 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
         chmod((build / path).path, 0o755)
     }
     let disk = URL(fileURLWithPath: #filePath).deletingLastPathComponent() / "stand-in-disk.sh"
+    let tableLine = tablePath.map { "export VICTORY_BCPACK_TABLES=\"$PWD/\($0)\"" } ?? ""
     try write("tools/macos/zver-r7.sh", """
         export VICTORY_LOD_SCALE=1.12
         export VICTORY_METAL_PRESENT_ASPECT=fit
+        export VICTORY_METAL_UPSCALER=metalfx
+        export VICTORY_KEPT_MIPS_MB=4096
+        export VICTORY_DSTORAGE_INFLATE_CACHE=512
         export VICTORY_GAME_DIR="$HOME/game"
-        export VICTORY_BCPACK_TABLES="$PWD/target/fixture-tables"
+        \(tableLine)
         \(shaders ? "export VICTORY_CACHE_DIR=\"Z:$HOME/Library/Caches/shaders\"" : "")
         \(try String(contentsOf: disk, encoding: .utf8))
 
@@ -297,24 +303,34 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
         exit 0
 
         """)
+    for file in Builds.required where !files.fileExists(atPath: (build / file).path) {
+        try files.createDirectory(at: (build / file).deletingLastPathComponent(), withIntermediateDirectories: true)
+        try write(file, "#!/bin/sh\nexit 0\n")
+    }
     if shaders {
-        try files.createDirectory(at: build / "target/x86_64-pc-windows-gnullvm/release", withIntermediateDirectories: true)
-        try write("target/x86_64-pc-windows-gnullvm/release/victory.exe", "synthetic")
         try write("target/wine-cx/bin/wine", """
             #!/bin/sh
             trap '' TERM
             echo 'shaders.rpf: 1200 of 2400 containers (50%), 1 s; all files so far: 0 cached, 1200 translated, 0 refused'
-            n=0; while [ ! -e "$WINEPREFIX/stop" ] && [ $n -lt 100 ]; do sleep 0.2; n=$((n+1)); done
+            n=0; while [ ! -e "$WINEPREFIX/stop" ] && [ $n -lt 100 ]; do
+                [ ! -e "$HOME/translated" ] || { rm "$HOME/translated"; echo 'shaders.rpf: 300 of 4100 pipelines to make (7%), 1 s; 300 ready'; }
+                sleep 0.2; n=$((n+1))
+            done
             rm -f "$WINEPREFIX/stop"
             exit 1
 
             """)
     }
-    try Data("synthetic".utf8).write(to: build / "target/fixture-tables")
+    if let tablePath {
+        let file = build / tablePath
+        try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("synthetic".utf8).write(to: file)
+    }
     let list = Process()
     list.executableURL = URL(fileURLWithPath: "/bin/sh")
     list.currentDirectoryURL = build
-    list.arguments = ["-c", "find tools target -type f -exec shasum -a 256 {} + > RELEASE.sha256"]
+    let inputs = files.fileExists(atPath: (build / "launcher").path) ? "tools target launcher" : "tools target"
+    list.arguments = ["-c", "find \(inputs) -type f -exec shasum -a 256 {} + > RELEASE.sha256"]
     try list.run()
     list.waitUntilExit()
     return Build(url: build)
@@ -330,16 +346,81 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     return true
 }
 
+/// The active profile can still carry the identity of Standard after someone edits it.
+/// An upgrade must preserve those values, even if the first preflight fails.
+@MainActor private func upgradeChecks(_ t: Checks, runner: Runner) async throws {
+    let files = FileManager.default
+    let oldName = Builds.installedName, newName = oldName + "-v0.1.4"
+    let current = Paths.support / "current.json", preferences = Paths.support / "preferences.json"
+    let saved = t.folder / "saved-runtime"
+    defer {
+        for url in [Paths.skydive / oldName, Paths.skydive / newName, saved, current, preferences] {
+            try? files.removeItem(at: url)
+        }
+    }
+    let table = "launcher/app/Resources/bcpack-tables.bin"
+    let old = try standIn(oldName, tablePath: table)
+    var edited = Presets.all[0]
+    edited.values = [
+        "display.sharpen": "0.40", "performance.textures": "8192",
+        "performance.files": "2048", "performance.apps": "1",
+    ]
+    ProfileStore.saveCurrent(edited)
+    let original = try Data(contentsOf: current)
+    // Preferences written before the file chooser existed.
+    try Data(#"{"build":"","keepBackups":20,"backupBeforePlay":false}"#.utf8).write(to: preferences)
+    let app = AppModel()
+    app.load()
+    t.equal(app.build?.name, oldName, "the previous runtime is selected")
+    t.equal(app.profile, edited, "the edited Standard profile loads")
+    let new = try standIn(newName, tablePath: nil)
+    app.builds = Builds.find()
+    t.equal(app.build?.name, oldName, "staging another runtime keeps the selection")
+    app.preferences.build = new.name
+    app.savePreferences()
+
+    let reopened = AppModel()
+    reopened.load()
+    guard let selected = reopened.build, let previous = reopened.builds.first(where: { $0.name == oldName }) else {
+        return t.expect(false, "both builds remain available after reopening")
+    }
+    t.equal(selected.name, newName, "the selected runtime survives reopening")
+    t.expect(previous.manifest != selected.manifest, "the runtime manifest changed")
+    t.equal(reopened.preferences.keepBackups, 20, "the previous backup limit survives")
+    t.expect(!reopened.preferences.backupBeforePlay && reopened.preferences.tablesFile.isEmpty, "legacy preferences use automatic lookup")
+    t.equal(reopened.profile, edited, "a build switch keeps all four edits")
+    let expected = [
+        "VICTORY_METAL_UPSCALER_SHARPEN=0.40", "VICTORY_KEPT_MIPS_MB=8192",
+        "VICTORY_DSTORAGE_INFLATE_CACHE=2048", "VICTORY_QOS=1",
+    ]
+    t.equal(Compose.optionsFile(Compose.run(reopened.profile)), expected.joined(separator: "\n") + "\n", "exact options after upgrade")
+
+    // Temporarily take the sole old copy out of automatic lookup.
+    try files.moveItem(at: old.url, to: saved)
+    let missing = await runner.dryRun(reopened.profile, build: selected, preferences: reopened.preferences)
+    t.expect(!missing.ok && missing.text.contains("Missing or incompatible BCPack tables"), "a clean runtime needs a local table")
+    try files.moveItem(at: saved, to: old.url)
+    t.expect(await Builds.verify(previous), "the older runtime and its local table verify")
+    let recovered = await runner.dryRun(reopened.profile, build: selected, preferences: reopened.preferences)
+    let lines = Set(recovered.text.components(separatedBy: .newlines))
+    t.expect(recovered.ok && lines.contains("VICTORY_BCPACK_TABLES=\((old.url / table).path)"), "automatic lookup finds the existing local table")
+    t.expect(Set(expected).isSubset(of: lines), "the saved edits override the new runtime defaults")
+    t.equal(try Data(contentsOf: current), original, "selection and preflight leave the active profile unchanged")
+    t.expect(!files.fileExists(atPath: (new.url / table).path), "the launcher does not copy the old table into the new runtime")
+    t.expect(!files.fileExists(atPath: Paths.lock.path), "preflight never takes the Wine lock")
+}
+
 @MainActor private func runnerChecks(_ t: Checks) async throws {
     let files = FileManager.default
     let game = Paths.home / "game"
     try files.createDirectory(at: game, withIntermediateDirectories: true)
-    try Data().write(to: game / "game_scarlett_master.exe")
+    try Data("synthetic".utf8).write(to: game / "game_scarlett_master.exe")
     try files.createDirectory(at: Paths.data / "saves", withIntermediateDirectories: true)
     try Data("a save".utf8).write(to: Paths.data / "saves/one")
     try files.createDirectory(at: Paths.gameSettings.deletingLastPathComponent(), withIntermediateDirectories: true)
     try files.createDirectory(at: Paths.prefix / "dosdevices", withIntermediateDirectories: true)
     try files.createSymbolicLink(atPath: (Paths.prefix / "dosdevices/c:").path, withDestinationPath: "../drive_c")
+    try files.createSymbolicLink(atPath: (Paths.prefix / "dosdevices/z:").path, withDestinationPath: "/")
     try Data("1.0.0-R7\n".utf8).write(to: Paths.prefix / ".victory-r7-100-seeded")
     let program = t.folder / "program.sh"
     try Data("#!/bin/sh\nprintf '%s\\n' \"$@\" > '\(t.folder.path)/called.txt'\necho 'NOTE A note from the settings.'\n".utf8).write(to: program)
@@ -349,13 +430,21 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
         for name in names { try? files.removeItem(at: Paths.skydive / name) }
         for url in [game, Paths.base, Paths.support, program, t.folder / "called.txt"] { try? files.removeItem(at: url) }
     }
-    let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent() / "Resources/start.sh"
+    // Only the temporary copy knows the hash of our synthetic tables.
+    let template = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent() / "Resources/start.sh"
+    let script = t.folder / "fixture-start.sh"
+    try files.copyItem(at: template.deletingLastPathComponent() / "first-pipelines.txt", to: t.folder / "first-pipelines.txt")
+    let digest = SHA256.hash(data: Data("synthetic".utf8)).map { String(format: "%02x", $0) }.joined()
+    let content = try String(contentsOf: template, encoding: .utf8).replacingOccurrences(
+        of: #"(?m)^tables_sha256=[a-f0-9]{64}$"#, with: "tables_sha256=\(digest)", options: .regularExpression)
+    try Data(content.utf8).write(to: script)
     func runner() -> Runner {
         let r = Runner()
         r.script = script
         r.program = program
         return r
     }
+    try await upgradeChecks(t, runner: runner())
     var preferences = Preferences()
     preferences.backupBeforePlay = false
     var profile = Profile(name: "Checks")
@@ -369,6 +458,13 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     t.expect(dry.ok && dry.text.contains("VICTORY_PLAYER_OPTIONS=0") && dry.text.contains("series-s"), "dry run: \(dry.text)")
     t.equal(r.state, .idle, "a dry run leaves the state alone")
     t.expect(!files.fileExists(atPath: Paths.lock.path), "and takes no lock")
+    preferences.tablesFile = (t.folder / "user tables.bin").path
+    let missing = await r.dryRun(profile, build: build, preferences: preferences)
+    t.expect(!missing.ok && missing.text.contains("selected BCPack file"), "a missing explicit selection is reported")
+    try Data("synthetic".utf8).write(to: URL(fileURLWithPath: preferences.tablesFile))
+    let configured = await r.dryRun(profile, build: build, preferences: preferences)
+    t.expect(configured.ok && configured.text.contains("VICTORY_BCPACK_TABLES=\(preferences.tablesFile)"), "the chosen file wins")
+    preferences.tablesFile = ""
 
     // Start, find it again from a second launcher, stop.
     var over = 0
@@ -431,11 +527,13 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
         p.skipShaders()
         t.equal(p.state, .idle, "nothing to skip without a start")
         p.play(profile, build: translating, preferences: preferences)
-        t.expect(await wait { p.state == .preparing(done: 1200, total: 2400) }, "half of the shaders: \(p.state)")
+        t.expect(await wait { p.state == .preparing(.shaders, done: 1200, total: 2400) }, "half of the shaders: \(p.state)")
         t.expect(p.isBusy, "no second start meanwhile")
         let later = runner()
         later.refresh()
-        t.equal(later.state, .preparing(done: 1200, total: 2400), "a launcher opened later knows how far they are")
+        t.equal(later.state, .preparing(.shaders, done: 1200, total: 2400), "a launcher opened later knows how far they are")
+        try Data().write(to: Paths.home / "translated")
+        t.expect(await wait { p.state == .preparing(.pipelines, done: 300, total: 4100) && later.state == p.state }, "then Metal builds them: \(p.state), \(later.state)")
         if skips {
             p.skipShaders()
             t.equal(p.state, .starting("Starting without the rest of the shaders"), "skipped")
@@ -479,6 +577,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     // A damaged build, and a lock of somebody else.
     let damaged = try standIn(names[2])
     try Data("other".utf8).write(to: damaged.url / "target/wine-cx/bin/wineserver")
+    chmod((damaged.url / "target/wine-cx/bin/wineserver").path, 0o755)
     let d = runner()
     d.play(profile, build: damaged, preferences: preferences)
     t.expect(await wait { !d.isBusy }, "a damaged build ends")

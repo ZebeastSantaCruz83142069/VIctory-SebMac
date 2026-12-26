@@ -39,7 +39,10 @@ if [ "${ZV_BRIDGE_ONLY:-0}" = 1 ]; then
     echo "build-stamped: victory.exe stays (built from $(g rev-parse --short "$was"); its sources are the same)"
 else
     echo "build-stamped: victory.exe from $(g rev-parse --short HEAD) (sources $st_exe)"
-    FORJAVI_BUILD_ONLY=1 nice -n 10 tools/macos/victory.sh
+    # An inherited dry-run or alternate target must never stamp an older
+    # executable with this checkout's revision.
+    FORJAVI_BUILD_ONLY=1 FORJAVI_DRY_RUN=0 FORJAVI_NO_BUILD=0 CARGO_TARGET_DIR="$R/target" \
+        nice -n 10 tools/macos/victory.sh
     stamp "$exe.stamp" "$head" "$st_exe"
 fi
 

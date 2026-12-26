@@ -2720,6 +2720,14 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     }
 }
 
+/// The place of a question in [`buffer_holding`]'s cache: by the high byte of
+/// the product. Its low byte is the address' alone, the same for every address
+/// of a multiple of 256, which then all shared one place. (From WinMac #328,
+/// fc714a1, GPL-3.0.)
+fn holding_slot(address: u64, len: u64) -> usize {
+    ((address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) ^ len.max(1)) as usize & 255
+}
+
 /// The innermost title buffer `(start, len)` holding `[address, address + len)`.
 pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len.max(1))?;
@@ -2730,7 +2738,7 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
         static HOLD_CACHE: std::cell::RefCell<(u64, [(u64, u64, u64, u64); 256])> =
             const { std::cell::RefCell::new((0, [(0, 0, 0, 0); 256])) };
     }
-    let slot = (address.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ end) as usize & 255;
+    let slot = holding_slot(address, len);
     let cached = HOLD_CACHE.with(|c| {
         let mut g = c.borrow_mut();
         if g.0 != epoch {
@@ -5491,6 +5499,35 @@ void main(uint3 id : SV_DispatchThreadID) {
         // Longer than any buffer: none, without looking.
         assert_eq!(enclosing(&map, span, base, base + span + 1), None);
         assert_eq!(enclosing(&map, 0, base, base + 1), None);
+    }
+
+    /// Addresses a buffer view's, a page's and a large page's step apart
+    /// have places of their own.
+    #[test]
+    fn aligned_addresses_have_places_of_their_own() {
+        let base = 0x58_0000_0000;
+        for step in [256, 4096, 65536] {
+            let places: std::collections::HashSet<usize> = (0..10).map(|i| holding_slot(base + i * step, 1)).collect();
+            assert_eq!(places.len(), 10, "{step} apart");
+        }
+        assert_eq!(holding_slot(base, 0), holding_slot(base, 1));
+    }
+
+    /// An answer is for its whole range, and for the buffers there are now.
+    #[test]
+    fn a_kept_answer_is_for_its_range_and_its_buffers() {
+        let base = 0x7f10_0000_0000;
+        assert_eq!(buffer_holding(base, 1), None);
+        register(1, base, 256);
+        for _ in 0..2 {
+            assert_eq!(buffer_holding(base, 1), Some((base, 256)));
+            assert_eq!(buffer_holding(base, 257), None);
+        }
+        unregister(1, base);
+        register(2, base, 512);
+        assert_eq!(buffer_holding(base, 257), Some((base, 512)));
+        unregister(2, base);
+        assert_eq!(buffer_holding(base, 257), None);
     }
 
     #[test]

@@ -6,8 +6,7 @@
 #   BUILD_DIR           ~/Skydive/VIctory-SebMac-1.0.0-R7, or one of its rollbacks beside it
 #   OPTIONS_FILE        a line NAME=value or -NAME for each switch that differs from the build's profile (Compose.swift)
 #   GAME_SETTINGS_FILE  a line key=value for each value wanted in the game's own settings.xml (GameSettings.swift)
-# From the environment: VL_APP, the launcher's own program, and VL_GAME_DIR, the game's folder if it is not at the usual
-# place. Based on ZverR7.sh of VIctory Metal Launcher 404.1; the order of the checks is the same.
+# From the environment: VL_APP is the launcher. VL_GAME_DIR and VL_BCPACK_TABLES are optional local selections.
 # It says what it does in lines for the launcher: "STATE <word> <text>" (verify, prepare, shaders with how many are done
 # and how many there are, start, playing with the log's path, ended with the exit status, cancelled), "NOTE <sentence>", and
 # "PROBLEM <sentence>" when it stops here. The signal TERM calls the start off, USR1 leaves out the rest of the shaders.
@@ -23,14 +22,14 @@ dry=0
 if [ "${1:-}" = --dry-run ]; then dry=1; shift; fi
 [ "$#" = 3 ] || stop 'The launcher called its start script without a build and its options.'
 rt=$1 options=$2 wanted=$3 own=$(cd "$(dirname "$0")" && pwd)
-app=${VL_APP:-} place=${VL_GAME_DIR:-}
-unset VL_APP VL_GAME_DIR
+app=${VL_APP:-} place=${VL_GAME_DIR:-} chosen_tables=${VL_BCPACK_TABLES:-}
+unset VL_APP VL_GAME_DIR VL_BCPACK_TABLES
 
 # The build: a real folder beside the installed one, never a link to somewhere else.
 name=${rt##*/}
 case "$name" in
     VIctory-SebMac-1.0.0-R7|VIctory-SebMac-1.0.0-R7-?*) ;;
-    *) stop "This is not a build of VIctory-SebMac 1.0.0: $rt" ;;
+    *) stop "This is not a build of VIctory-SebMac R7: $rt" ;;
 esac
 [ "$rt" = "$HOME/Skydive/$name" ] && [ -d "$rt" ] && [ ! -L "$rt" ] || stop "There is no build at $rt"
 [ -f "$rt/RELEASE.sha256" ] && [ -f "$rt/tools/macos/zver-r7.sh" ] || stop "$name is not a complete build."
@@ -52,6 +51,30 @@ fi
 
 state 'verify Checking the build'
 cd "$rt"
+# A checksum alone does not check permissions, and a truncated list must never
+# let an unchecked profile start preparing a prefix or writing settings.
+executables='tools/macos/forjavi-play.sh tools/macos/play-main-mac.sh tools/macos/victory.sh
+target/wine-cx/bin/wine target/wine-cx/bin/wineserver target/dxc-d3dmetal'
+required="$executables tools/macos/zver-r7.sh target/x86_64-pc-windows-gnullvm/release/victory.exe
+target/metal-forja/x86_64-unix/victory_metal.so target/metal-forja/x86_64-windows/victory_metal.dll
+target/wine-cx/lib/wine/x86_64-unix/ntdll.so target/wine-cx/lib/wine/x86_64-unix/winemac.so
+target/wine-cx/lib/wine/x86_64-windows/winemac.drv target/wine-cx/lib/external/D3DMetal.framework/Versions/A/D3DMetal
+target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+REQUIRED_INPUTS="$required" LC_ALL=C awk '
+    BEGIN { n=split(ENVIRON["REQUIRED_INPUTS"], paths, /[[:space:]]+/) }
+    {
+        path=substr($0, 67)
+        if (length < 67 || substr($0, 65, 2) !~ /^ [ *]$/ || substr($0, 1, 64) !~ /^[0-9a-f]+$/ ||
+            path ~ /(^|\/)\.\.(\/|$)|^\// || seen[path]++) exit 1
+    }
+    END { for (i=1; i<=n; i++) if (!seen[paths[i]]) exit 1 }
+' RELEASE.sha256 || stop "The build is incomplete or its file list is damaged. Stage a fresh copy of $name and verify its files."
+for item in $required; do
+    [ -f "$item" ] && [ -s "$item" ] && [ ! -L "$item" ] || stop "The build is incomplete. Check $item in $name."
+done
+for item in $executables; do
+    [ -x "$item" ] || stop "The build cannot run $item. Stage a new copy of $name to restore executable permissions."
+done
 /usr/bin/shasum -a 256 --status -c RELEASE.sha256 ||
     stop "A file of $name is not as it was released, so nothing was started. Choose another build on the page Builds."
 unset RUST_LOG WINE WINEDLLPATH FORJAVI_BRIDGE FORJA_LOG_DIR CARGO_TARGET_DIR VICTORY_SET
@@ -77,33 +100,51 @@ case "${VICTORY_GAME_DIR:-}" in /*) ;; *) stop 'Choose your game folder in Launc
 case "$VICTORY_GAME_DIR" in *\\*|*'
 '*) stop 'The folder of the game has a backslash or a line break in its path, which Wine cannot open.' ;; esac
 game="$VICTORY_GAME_DIR/game_scarlett_master.exe"
-if [ ! -r "$game" ]; then
+if [ ! -f "$game" ] || [ ! -r "$game" ] || [ ! -s "$game" ]; then
     # macOS asks once whether this app may read Downloads. After a "no" the folder looks as if it were missing.
     if LC_ALL=C ls "$VICTORY_GAME_DIR" 2>&1 | grep -q 'Operation not permitted'; then
         stop "macOS does not let the launcher read the game's folder. Allow it in System Settings, Privacy & Security, Files & Folders."
     fi
-    stop "The game was not found: $game"
+    stop "Choose the game folder in Launch options. The game file is missing, empty or unreadable at $game"
+fi
+
+# Local inputs only. A v1.0.2 runtime can still supply this file after the app
+# is upgraded. Never source another build's scripts or copy the table into ours.
+tables_sha256=1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b
+use_tables() {
+    case "$1" in *\\*|*'
+'*) return 1 ;; /*) ;; *) return 1 ;; esac
+    [ -f "$1" ] && [ -r "$1" ] && [ -s "$1" ] || return 1
+    # Bound the work even if a multi-gigabyte game archive was chosen by mistake.
+    [ "$(stat -L -f '%z' "$1")" -le 1048576 ] || return 1
+    digest=$(/usr/bin/shasum -a 256 < "$1") || return 1
+    [ "${digest%% *}" = "$tables_sha256" ] || return 1
+    export VICTORY_BCPACK_TABLES="$1"
+}
+find_tables() {
+    support="$HOME/Library/Application Support/VIctory-SebMac"
+    file=launcher/app/Resources/bcpack-tables.bin
+    for tables in "${VICTORY_BCPACK_TABLES:-}" "$support/bcpack-tables.bin" "$rt/$file" \
+        "$own/bcpack-tables.bin" "$HOME/Applications/VIctory Launcher.app/Contents/Resources/bcpack-tables.bin" \
+        "$support/runtime-dev/$file"; do
+        use_tables "$tables" && return 0
+    done
+    for build in "$HOME/Skydive/VIctory-SebMac-1.0.0-R7" "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-"?*; do
+        [ -f "$build/RELEASE.sha256" ] && [ ! -L "$build" ] && use_tables "$build/$file" && return 0
+    done
+    return 1
+}
+if [ -n "$chosen_tables" ]; then
+    use_tables "$chosen_tables" || stop 'The selected BCPack file is missing or incompatible. In Launch options, choose a compatible bcpack-tables.bin or use automatic lookup.'
+else
+    find_tables || stop 'Missing or incompatible BCPack tables. In Launch options, choose your local bcpack-tables.bin for packed textures.'
 fi
 exe="Z:$(printf '%s' "$game" | tr '/' '\\')"
 if [ "$dry" = 1 ]; then
-    printf 'VIctory-SebMac 1.0.0\nBuild: %s\nProfile: %s/tools/macos/zver-r7.sh\n' "$name" "$PWD"
+    printf 'VIctory-SebMac R7\nBuild: %s\nProfile: %s/tools/macos/zver-r7.sh\n' "$name" "$PWD"
     exec ./tools/macos/forjavi-play.sh recomendado "$exe" "$console"
 fi
 [ -n "$app" ] && [ -x "$app" ] || stop "The launcher's own program was not found. Put the app back in Applications."
-
-# Packed textures are read with a table file, which comes with the launcher. A build that names one of its own has it in the
-# list of checksums looked at above. Up to 1.1.4 players had to put the file into the support folder themselves.
-if [ -z "${VICTORY_BCPACK_TABLES:-}" ]; then
-    for tables in "$own/bcpack-tables.bin" "$HOME/Library/Application Support/VIctory-SebMac/bcpack-tables.bin"; do
-        [ -f "$tables" ] && [ -r "$tables" ] || continue
-        digest=$(/usr/bin/shasum -a 256 "$tables" | cut -c1-64)
-        [ "$digest" = 1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b ] || continue
-        export VICTORY_BCPACK_TABLES="$tables"
-        break
-    done
-    [ -n "${VICTORY_BCPACK_TABLES:-}" ] ||
-        stop "The launcher's table file for textures is missing or damaged. Download the launcher again."
-fi
 
 state 'prepare Checking the saves'
 h="$HOME/Library/Caches/victory-macos/harness"
@@ -165,7 +206,8 @@ check_data() {
         [ -d "$dir" ] && [ ! -L "$dir" ] || stop "A folder is missing or is a link: $dir"
     done
     [ "$root/dosdevices/c:" -ef "$root/drive_c" ] || stop 'The C drive does not point inside its own Wine folder.'
-    links=$(/usr/bin/find "$saves" -type l -print) || stop 'The folder with the saves could not be checked.'
+    [ "$root/dosdevices/z:" -ef / ] || stop 'The Wine Z drive must point to / so it can read the game and runtime.'
+    links=$(/usr/bin/find "$saves" \( -type l -o \( -type f -links +1 \) \) -print) || stop 'The folder with the saves could not be checked.'
     [ -z "$links" ] || stop 'A part of the saves is a link. They could be written somewhere else, so nothing was started.'
 }
 # The game's shaders are translated before it starts, not while it plays: it waits for a shader that is not there, and one
@@ -176,15 +218,87 @@ check_data() {
 # Switches that no translation depends on, so that a change of them is no reason for another pass. Only names that the
 # translator does not read may stand here (tests/start-script.sh looks); one that is missing costs a short pass, no more.
 apart='FRAMEGEN|FRAMEGEN_[A-Z_]*|WINDOW_[A-Z_]*|RENDER_SIZE|LOD_SCALE|SMALL_CULL|VEHICLE_LOD_BIAS|SPEED_DETAIL_PATCH'
-apart="$apart|METAL_(UPSCALER|UPSCALER_SHARPEN|FULLSCREEN|PRESENT_ASPECT|PRESENT_SHARP|RETINA|DISPLAY_SYNC|FPS_OVERLAY|BUDGET_GB|HIGH_PRIORITY|CONSERVATIVE_GRID)"
-apart="$apart|PAD_[A-Z_]*|STICK_DEADZONE|ONE_PAD|MOUSE|MOUSE_SENS|INPUT_[A-Z_]*|DUALSENSE|DS_[A-Z_]*|PROMPTS|SILENT_AUDIO|DSP_[A-Z_]*"
+apart="$apart|METAL_(UPSCALER|UPSCALER_SHARPEN|FULLSCREEN|PRESENT_ASPECT|PRESENT_SHARP|RETINA|DISPLAY_SYNC|FPS_OVERLAY|BUDGET_GB|HIGH_PRIORITY)"
+apart="$apart|PAD_[A-Z_]*|STICK_DEADZONE|ONE_PAD|MOUSE|MOUSE_SENS|INPUT_[A-Z_]*|DUALSENSE|DS_[A-Z_]*|PROMPTS|SILENT_AUDIO|AUDIO_PACING|SPATIAL_QUEUE|XMA_FAST|AUDIO_STEADY|DSP_[A-Z_]*"
 apart="$apart|TIME_STEP_MAX|PIPELINE_WAIT_MS|KEPT_MIPS_MB|BCPACK_TABLES|DSTORAGE_INFLATE_CACHE|THREAD_PRIORITY|QOS|CRASH_TRAIL|CPU_LOAD|NO_HANG_WATCHDOG|KEYS"
 apart="$apart|AMBIENT|AMBIENT_[A-Z_]*|LOD_MASK_ALL|DISPATCH_WAIT|STEP_OVER|CONSOLE"
 #
-# Then Metal makes pipelines of them. The runtime does that while the game loads for those that an earlier start used, and
-# keeps a list of them; without one, hundreds are wanted at the same moment in the world and wait for each other. So a first
-# start gets the list that comes with the launcher. A line is a hash of shaders and their state, the same on every Mac; one
-# that does not fit is never asked for. From then on the list is the runtime's own.
+# At preparation time retain the most recent pipelines first, then fill any
+# gaps from the launcher's list. An older build may have left a short list or
+# one with a partial final line. The game owns the list between preparations.
+list_complete() {
+    [ -s "$list" ] && [ -f "$list" ] && [ ! -L "$list" ] || return 1
+    # At EARLY_MAX the runtime deliberately drops the least recent entries.
+    # Do not keep rebuilding them on every launch of a well-travelled cache.
+    LC_ALL=C awk '
+        NR == FNR { wanted[$0] = 1; next }
+        length != 32 || !/^[a-f0-9]+$/ { bad=1; exit }
+        !seen[$0]++ { count++; delete wanted[$0] }
+        END { if (bad) exit 1; if (count < 8192) for (k in wanted) exit 1 }
+    ' "$own/first-pipelines.txt" "$list" 2>/dev/null
+}
+
+seed_pipelines() {
+    [ -s "$own/first-pipelines.txt" ] && [ ! -L "$list" ] || return 1
+    earlier=/dev/null
+    if [ -e "$list" ]; then
+        [ -f "$list" ] && [ -r "$list" ] || return 1
+        earlier=$list
+    fi
+    mkdir -p "$cache/pipelines" || return 1
+    pending=$(mktemp "$cache/pipelines/.early.XXXXXXXX") || return 1
+    if LC_ALL=C awk '{ sub(/\r$/, "") } length == 32 && /^[a-f0-9]+$/ && !seen[$0]++ { print }' \
+        "$earlier" "$own/first-pipelines.txt" > "$pending" && [ -s "$pending" ]; then
+        if cmp -s "$pending" "$list"; then rm -f "$pending"; return 0; fi
+        mv -f "$pending" "$list" && return 0
+    fi
+    rm -f "$pending"
+    return 1
+}
+
+# Other profiles share the cache. Keep the translator directory's identity and
+# one immutable archive segment from this preparation. If the cache is cleared
+# and a different profile rebuilds first, its files cannot revive our marker.
+cache_present() {
+    shader_key=${1%%-*}
+    case "$shader_key" in ''|*[!0-9a-f]*) return 1 ;; esac
+    [ "${#shader_key}" = 16 ] && [ "$1" = "$shader_key-$(stat -L -f '%i' "$cache/shaders/$shader_key" 2>/dev/null)" ] || return 1
+    [ -n "$(/usr/bin/find "$cache/shaders/$shader_key" -mindepth 2 -type f -name '[0-9a-f]*' -size +0c -print -quit 2>/dev/null)" ] || return 1
+    case "$2" in
+        legacy) return 0 ;;
+        *[!a-z0-9./-]*|*..*) return 1 ;;
+        metal-cache-v*/pipelines*.metallib) [ -f "$metal/$2" ] && [ -s "$metal/$2" ] ;;
+        *) return 1 ;;
+    esac
+}
+
+# The older shader-only translator has no pipeline summary. A development
+# runtime supporting --listed may return zero even when it built only part
+# of the requested set or could not save it. Never mark that run complete.
+prepared() {
+    LC_ALL=C grep -Eq '^containers +[1-9][0-9]* in ' "$record" || return 1
+    if [ "$method" = metal ]; then
+        LC_ALL=C awk '/^pipelines +.*: [0-9]+ of [0-9]+ ready for Metal/ {
+            ok = ($(NF-5) > 0 && $(NF-5) == $(NF-3))
+        } END { exit !ok }' "$record" || return 1
+        if LC_ALL=C grep -Eq 'pipeline archive: .*(add failed|saves [0-9]+, failed) [1-9]' "$record"; then return 1; fi
+        tag=$(LC_ALL=C sed -nE 's/^victory_metal: archive directory (metal-cache-v[a-z0-9-]+)[[:space:]]*$/\1/p' "$record" | tail -1)
+        if [ -n "$tag" ]; then set -- "$metal/$tag"/pipelines*.metallib
+        elif [ -f "$rt/PROVENANCE.txt" ] && LC_ALL=C grep -Fqx 'Runtime release v0.1.4' "$rt/PROVENANCE.txt"; then
+            # This bridge announces the active directory after initialization.
+            # A failed setup must not borrow an archive from an earlier converter.
+            return 1
+        else set -- "$metal"/metal-cache-v*/pipelines*.metallib  # pre-release bridge
+        fi
+        for archive do
+            if [ -f "$archive" ] && [ -s "$archive" ]; then method=${archive#"$metal"/}; fi
+        done
+    fi
+    key=$(LC_ALL=C sed -nE 's/^cache +.*shaders[/\\]([0-9a-f]{16}) \([0-9]+ MB\).*/\1/p' "$record" | tail -1)
+    key="$key-$(stat -L -f '%i' "$cache/shaders/$key" 2>/dev/null)" || return 1
+    cache_present "$key" "$method"
+}
+
 prepare_shaders() {
     wine="$rt/target/wine-cx/bin/wine" layer=target/x86_64-pc-windows-gnullvm/release/victory.exe
     # The profile names the cache as Wine sees it.
@@ -193,25 +307,38 @@ prepare_shaders() {
     case "$cache" in /*) ;; *) return 0 ;; esac
     [ -x "$wine" ] && [ -f "$rt/$layer" ] || return 0
     list="$cache/pipelines/early-pipelines.txt"
-    if [ ! -e "$list" ] && [ -r "$own/first-pipelines.txt" ]; then
-        { mkdir -p "$cache/pipelines" && cp "$own/first-pipelines.txt" "$list"; } 2>/dev/null || true
-    fi
-    # Done before with this translator, these switches and these files of the game: nothing to do, and nothing is started.
+    # Done before with this translator, this Metal bridge, these switches and these files of the game: nothing to do, and
+    # nothing is started. What Metal built holds for one version of macOS.
     mark=$({
-        grep -F "$layer" RELEASE.sha256 || true
+        grep -F -e "$layer" -e target/metal-forja/ -e libmetalirconverter.dylib -e tools/macos/forjavi-play.sh \
+            -e tools/macos/play-main-mac.sh -e tools/macos/victory.sh RELEASE.sha256 || true
+        /usr/bin/shasum -a 256 < "$own/first-pipelines.txt" || true
+        /usr/bin/sw_vers -buildVersion 2>/dev/null || true
         env | LC_ALL=C grep '^VICTORY_' | LC_ALL=C grep -vE "^VICTORY_($apart)=" | LC_ALL=C sort
-        stat -L -f '%N %z %m' "$game" "$VICTORY_GAME_DIR/shaders.rpf" 2>/dev/null || true
+        # Match the complete set passed to the translator, including additional packs and libraries.
+        stat -L -f '%N %i %z %m' "$VICTORY_GAME_DIR"/*.exe "$VICTORY_GAME_DIR"/*.dll "$VICTORY_GAME_DIR"/*.rpf 2>/dev/null || true
     } | /usr/bin/shasum -a 256 | cut -c1-64)
-    if [ -n "$(ls -A "$cache/shaders" 2>/dev/null)" ] && grep -qxF "$mark" "$cache/prepared.txt" 2>/dev/null; then return 0; fi
+    metal=${VICTORY_METAL_CACHE:-$cache}
+    saved=$(awk -v mark="$mark" '$1 == mark && NF == 3 { last=$2 " " $3 } END { print last }' "$cache/prepared.txt" 2>/dev/null || true)
+    if [ -n "$saved" ]; then
+        if list_complete && cache_present "${saved%% *}" "${saved#* }"; then return 0; fi
+        # Invalidate this entry before a retry. Otherwise a partial run could
+        # recreate just one segment and make a stale success look current.
+        awk -v mark="$mark" -v stamp="$saved" '$1 != mark && ($2 " " $3) != stamp' "$cache/prepared.txt" > "$cache/prepared.new" &&
+            mv -f "$cache/prepared.new" "$cache/prepared.txt" || true
+    fi
 
     state 'shaders 0 0'
     plan="$cache/prepare-shaders.env" record="$cache/prepare-shaders.log"
     # A dry run of the build prints every variable the game would get, the defaults of its scripts included.
-    if ! mkdir -p "$cache" 2>/dev/null ||
+    if ! seed_pipelines 2>/dev/null ||
         ! FORJAVI_DRY_RUN=1 ./tools/macos/forjavi-play.sh recomendado "$exe" "$console" 2>/dev/null > "$plan"; then
+        rm -f "$plan" 2>/dev/null || true
         note 'The shaders could not be prepared, so the game may stutter while it builds them.'
         return 0
     fi
+    method=metal
+    for ahead in '--pipelines --listed' ''; do
     (
         trap - HUP INT TERM USR1 EXIT
         given=0
@@ -228,7 +355,8 @@ prepare_shaders() {
         for file in "$VICTORY_GAME_DIR"/*.exe "$VICTORY_GAME_DIR"/*.dll "$VICTORY_GAME_DIR"/*.rpf; do
             [ ! -f "$file" ] || set -- "$@" "Z:$(printf '%s' "$file" | tr '/' '\\')"
         done
-        exec "$wine" "$rt/$layer" translate --cache "$@"
+        # shellcheck disable=SC2086
+        exec "$wine" "$rt/$layer" translate --cache $ahead "$@"
     ) > "$record" 2>&1 < /dev/null &
     translating=$! shown=
     while kill -0 "$translating" 2>/dev/null; do
@@ -240,8 +368,10 @@ prepare_shaders() {
         fi
         sleep 1
         # "<file>: 13420 of 26503 containers (50%), ...". A file with only a few of them is no measure of the way to go.
-        now=$(tail -c 4096 "$record" | LC_ALL=C tr '\r' '\n' | LC_ALL=C sed -nE 's/^.*: ([0-9]+) of ([0-9]{4,}) containers .*$/\1 \2/p' | tail -1)
-        if [ -n "$now" ] && [ "$now" != "$shown" ]; then shown=$now; state "shaders $now"; fi
+        # Then "<file>: 1200 of 3200 pipelines ...", between a line for every program that Metal has built.
+        now=$(tail -c 65536 "$record" | LC_ALL=C tr '\r' '\n' |
+            LC_ALL=C sed -nE 's/^.*: ([0-9]+) of ([0-9]{4,}) containers .*$/shaders \1 \2/p; s/^.*: ([0-9]+) of ([0-9]+) pipelines .*$/pipelines \1 \2/p' | tail -1)
+        if [ -n "$now" ] && [ "$now" != "$shown" ]; then shown=$now; state "$now"; fi
     done
     # A signal ends a wait early, so it is asked again until the child is gone.
     while :; do
@@ -249,17 +379,22 @@ prepare_shaders() {
         wait "$translating" || status=$?
         kill -0 "$translating" 2>/dev/null || break
     done
+    # Only an older runtime rejecting --listed should be retried in shader-only mode.
+    [ "$status" = 2 ] && [ -n "$ahead" ] && [ "$interrupted$skipped" = 00 ] &&
+        LC_ALL=C grep -qE 'unexpected argument .*--listed' "$record" || break
+    method=legacy
+    done
     # Wine itself takes a moment longer. A signal cuts that short too.
     "$rt/target/wine-cx/bin/wineserver" -w 2>/dev/null &
     leaving=$!
     until wait "$leaving" || ! kill -0 "$leaving" 2>/dev/null; do "$rt/target/wine-cx/bin/wineserver" -k 2>/dev/null || true; done
     rm -f "$plan"
     if [ "$interrupted" != 0 ]; then return 0; fi
-    if [ "$status" = 0 ] && grep -q '^containers ' "$record"; then
-        { tail -n 40 "$cache/prepared.txt" 2>/dev/null || true; printf '%s\n' "$mark"; } > "$cache/prepared.new" &&
-            mv -f "$cache/prepared.new" "$cache/prepared.txt" || true
-    elif [ "$skipped" != 0 ]; then
+    if [ "$skipped" != 0 ]; then
         note 'You skipped preparing the shaders, so the game may stutter while it builds the rest. The next start goes on where this one stopped.'
+    elif [ "$status" = 0 ] && prepared; then
+        { tail -n 39 "$cache/prepared.txt" 2>/dev/null || true; printf '%s %s %s\n' "$mark" "$key" "$method"; } > "$cache/prepared.new" &&
+            mv -f "$cache/prepared.new" "$cache/prepared.txt" || true
     else
         note "Not all shaders could be prepared, so the game may stutter while it builds the rest. Details are in $record"
     fi

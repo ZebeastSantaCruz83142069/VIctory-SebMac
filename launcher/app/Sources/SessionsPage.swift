@@ -398,7 +398,7 @@ enum SessionText {
     /// For a message to somebody else: figures, build and settings. No folder names, so no user name.
     static func report(_ session: Session) -> String {
         var lines = [
-            "VIctory-SebMac 1.0.0, session of \(session.start.formatted(.dateTime.day().month(.wide).year().hour().minute())), \(length(session.duration))",
+            "VIctory-SebMac R7, session of \(session.start.formatted(.dateTime.day().month(.wide).year().hour().minute())), \(length(session.duration))",
             "Real frames a second: typical \(rate(session.typical)), slowest half minute \(rate(session.slowest))",
         ]
         if let shown = session.shown { lines.append("Shown with generated frames: \(rate(shown)) a second") }

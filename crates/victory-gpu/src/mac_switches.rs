@@ -320,6 +320,27 @@ pub(crate) fn exact_first() -> bool {
     })
 }
 
+/// From the macbox-gdk fork (a7b3583, "per-site lockstep slots"): the
+/// programs in which a group-lockstep branch in a block on no cycle hands its
+/// decision over through slots of its own, with no group barrier after its
+/// loads (`victory_shader::emit::Options::halves_site_slots`). The same
+/// values. `VICTORY_HALVES_SITE_SLOTS` (off by default; C7 of the 17 December
+/// plan): `1` the two of the sun shadows' gather that cost the most, `all`, or
+/// a list of hashes.
+fn site_slots_programs() -> Option<&'static Programs> {
+    static ASKED: OnceLock<Option<Programs>> = OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            let own = ["922e1d0ee1e19a85", "be6ce5d849d51127"];
+            Programs::read("VICTORY_HALVES_SITE_SLOTS", &own, "in these compute programs a lockstep branch outside a loop has slots of its own and no barrier after its loads")
+        })
+        .as_ref()
+}
+
+pub(crate) fn site_slots() -> bool {
+    site_slots_programs().is_some()
+}
+
 /// Whether the console's flush of 32-bit denormals is left out where the
 /// value cannot be one (`victory_shader::emit::Options::fast_flush`): the
 /// result of a minimum, maximum or median, after an output modifier, a
@@ -408,6 +429,35 @@ pub(crate) fn fast_minmax() -> bool {
     })
 }
 
+/// mac: [`fast_minmax`]'s medians of a NaN, and the zeros a reciprocal, a
+/// root or a logarithm reads, are the console's
+/// (`victory_shader::emit::Options::med3_nan`). Only with
+/// `VICTORY_MED3_NAN=1` (B3 and B5 of the 17 December bundle).
+pub(crate) fn med3_nan() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_MED3_NAN").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_MED3_NAN=1: a median of a NaN is the least of the others, and a zero keeps its sign before a reciprocal (with VICTORY_FAST_MINMAX=1)");
+        }
+        on
+    })
+}
+
+/// mac: a gather at a level gives 0 for a texel outside the level without
+/// reading there (`victory_shader::emit::Options::gather_clamp`). Only with
+/// `VICTORY_GATHER_CLAMP=1` (A2 of the 17 December bundle).
+pub(crate) fn gather_clamp() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_GATHER_CLAMP").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_GATHER_CLAMP=1: gathers at a level read no texel outside it");
+        }
+        on
+    })
+}
+
 /// mac: the programs (the title's hashes) that keep exact reciprocals with
 /// `VICTORY_RCP_FAST=1`: compiled with the host's own they take more spill
 /// memory. Made 17 Dec 2026 on an M1 Max from every compute and pixel program
@@ -421,10 +471,9 @@ const RCP_EXACT: &str = include_str!("metal/rcp_exact.txt");
 /// And two that spill less with them without bounds checks, and more with.
 const RCP_EXACT_CHECKED: [&str; 2] = ["922e1d0ee1e19a85", "be6ce5d849d51127"];
 
-/// Whether the program in `container` keeps exact reciprocals (asked only
-/// with the switch on).
-pub(crate) fn rcp_exact_for(container: &[u8]) -> bool {
-    rcp_fast() && rcp_exact(&blake3::hash(container).to_hex()[..16])
+/// Whether this program keeps exact reciprocals with the switch on.
+pub(crate) fn rcp_exact_for(hash: &str) -> bool {
+    rcp_fast() && rcp_exact(hash)
 }
 
 fn rcp_exact(hash: &str) -> bool {
@@ -470,24 +519,102 @@ pub(crate) fn loop_constants() -> bool {
     loop_constants_list().is_some()
 }
 
-/// Whether the switch takes the program in `container`.
-pub(crate) fn loop_constants_for(container: &[u8]) -> bool {
-    match loop_constants_list() {
-        None => false,
-        Some(l) if l.is_empty() => true,
-        Some(l) => {
-            let hash = blake3::hash(container).to_hex();
-            l.iter().any(|h| **h == hash[..16])
-        }
-    }
-}
-
 /// mac: what compute programs are translated a second time with, for the
 /// halves of one run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Second {
     Rcp = 1,
     Loops = 2,
+    NoFence = 3,
+    Slots = 4,
+    /// Built without bounds checks, its writes guarded ([`nobounds_all`]).
+    Bounds = 5,
+}
+
+impl Second {
+    /// Whether a program `VICTORY_METAL_NOBOUNDS` lists is made the second way
+    /// too (both ways without bounds checks).
+    pub(crate) fn with_nobounds(self) -> bool {
+        matches!(self, Second::NoFence | Second::Slots | Second::Bounds)
+    }
+}
+
+/// The compute programs a switch takes.
+#[derive(Debug, PartialEq, Eq)]
+enum Programs {
+    All,
+    These(Vec<String>),
+}
+
+impl Programs {
+    /// `value` as a switch over programs has it: unset, empty or `0` none
+    /// (`None`), `1` those of `own`, `all` every one, else a list of the
+    /// title's hashes (16 digits, commas); anything else none, as an error.
+    fn of(value: Option<&str>, own: &[&str]) -> Result<Option<Programs>, String> {
+        match value.map(str::trim) {
+            None | Some("" | "0") => Ok(None),
+            Some("1") => Ok(Some(Programs::These(own.iter().map(|h| (*h).to_owned()).collect()))),
+            Some(all) if all.eq_ignore_ascii_case("all") => Ok(Some(Programs::All)),
+            Some(list) => {
+                let hashes: Vec<String> = list.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+                let good = |h: &String| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit());
+                if hashes.iter().all(good) { Ok(Some(Programs::These(hashes))) } else { Err(list.to_owned()) }
+            }
+        }
+    }
+
+    fn take(&self, hash: &str) -> bool {
+        match self {
+            Programs::All => true,
+            Programs::These(l) => l.iter().any(|h| h == hash),
+        }
+    }
+
+    /// The programs of switch `name`, read and said (`what` it does) once.
+    fn read(name: &'static str, own: &[&str], what: &str) -> Option<Programs> {
+        match Programs::of(std::env::var(name).ok().as_deref(), own) {
+            Ok(None) => None,
+            Ok(Some(p)) => {
+                let programs = match &p {
+                    Programs::All => "every one".to_owned(),
+                    Programs::These(l) => l.len().to_string(),
+                };
+                tracing::info!(programs, "{name}: {what}");
+                Some(p)
+            }
+            Err(list) => {
+                tracing::warn!(list, "{name} is neither 0, 1, all nor a list of 16-digit hashes: off");
+                None
+            }
+        }
+    }
+}
+
+/// The programs `VICTORY_NOFENCE=1` takes: the volumetric light's 32 gathers.
+/// Compiled both ways on an M1 Max (17 December) every one of them spills
+/// less, 9744 bytes in all to 4896. Not the 32 of the ray-marched local
+/// lights: they read one of their textures again after they wrote it, so that
+/// a fence stays, and 8 of them spill 16 bytes more. One a line, in order.
+const LIGHT_VOLUME: &str = include_str!("metal/light_volume.txt");
+
+/// mac: `VICTORY_NOFENCE` (off by default; N1 of the 17 December plan): the
+/// compute programs whose reads of a texture they write, before they write
+/// any, go through a read-only view, for which the converter puts no fence
+/// (`victory_shader::emit::Options::own_reads`): `1` those of the volumetric
+/// light ([`LIGHT_VOLUME`]), `all`, or a list of hashes. From the fence-free
+/// programs made by hand on 13 December (the same texels).
+fn nofence_programs() -> Option<&'static Programs> {
+    static ASKED: OnceLock<Option<Programs>> = OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            let own: Vec<&str> = LIGHT_VOLUME.lines().collect();
+            Programs::read("VICTORY_NOFENCE", &own, "these compute programs read the textures they write through read-only views, before they write any")
+        })
+        .as_ref()
+}
+
+pub(crate) fn nofence() -> bool {
+    nofence_programs().is_some()
 }
 
 /// What became of a compute program in a run whose halves differ by a
@@ -509,6 +636,9 @@ pub(crate) fn second_asked(which: Second, hash: &str) -> bool {
     match which {
         Second::Rcp => !rcp_exact(hash),
         Second::Loops => loop_constants_list().as_ref().is_some_and(|l| l.is_empty() || l.iter().any(|h| h == hash)),
+        Second::NoFence => nofence_programs().is_some_and(|p| p.take(hash)),
+        Second::Slots => site_slots_programs().is_some_and(|p| p.take(hash)),
+        Second::Bounds => nobounds_all_takes(hash),
     }
 }
 
@@ -516,17 +646,41 @@ pub(crate) fn second_asked(which: Second, hash: &str) -> bool {
 /// `VICTORY_LOOP_CONSTANTS`: programs are translated without that switch, and
 /// the compute programs it changes a second time with it; the bridge runs
 /// the second pipelines in every other window of the run. (Graphics programs
-/// are without it in both.)
+/// are without it in both.) And so `=nofence` with `VICTORY_NOFENCE`, `=slots`
+/// with `VICTORY_HALVES_SITE_SLOTS`, `=bounds_all` with [`nobounds_all`], in
+/// every other 64 presents.
 pub(crate) fn ab_second() -> Option<Second> {
     static SECOND: OnceLock<Option<Second>> = OnceLock::new();
     *SECOND.get_or_init(|| match std::env::var("VICTORY_METAL_AB").ok().as_deref().map(str::trim) {
         Some("rcp") if rcp_fast() => Some(Second::Rcp),
         Some("loops") if loop_constants() => Some(Second::Loops),
-        Some(ab @ ("rcp" | "loops")) => {
-            tracing::warn!(ab, "VICTORY_METAL_AB does nothing: its switch (VICTORY_RCP_FAST=1, VICTORY_LOOP_CONSTANTS) is off");
+        Some("nofence") if nofence() => Some(Second::NoFence),
+        Some("slots") if site_slots() => Some(Second::Slots),
+        Some("bounds_all") if nobounds_all() => Some(Second::Bounds),
+        Some(ab @ ("rcp" | "loops" | "nofence" | "slots")) => {
+            tracing::warn!(ab, "VICTORY_METAL_AB does nothing: its switch (VICTORY_RCP_FAST=1, VICTORY_LOOP_CONSTANTS, VICTORY_NOFENCE, VICTORY_HALVES_SITE_SLOTS) is off");
             None
         }
         _ => None,
+    })
+}
+
+/// mac: `VICTORY_METAL_RECT_VERTEX=1` (off by default; G1 of the 17 December
+/// plan): rectangle lists whose vertex program allows it (the tiled lighting's
+/// and weathering's) are drawn as triangle lists by a vertex program that
+/// completes each rectangle itself, not through a mesh program behind it. An
+/// indirect mesh draw after compute work costs an M1 Max a gap before its
+/// pass, with or without a rectangle in it (g1bench.m: three passes of 85
+/// draws 3.53 ms, as vertex draws 0.36). With `VICTORY_METAL_AB=rects`, in the
+/// lists recorded in every other 64 frames.
+pub(crate) fn rect_vertex() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_METAL_RECT_VERTEX").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_METAL_RECT_VERTEX=1: rectangle lists are completed by their vertex programs and drawn as triangles");
+        }
+        on
     })
 }
 
@@ -613,6 +767,47 @@ mod fast_minmax_tests {
         }
         assert!(super::rcp_exact("ab5455fc6abb804f"));
         assert!(!super::rcp_exact("8bbcbda6008eaa37") && !super::rcp_exact(""));
+    }
+
+    /// The switches over programs: their own list, every one, a list given.
+    #[test]
+    fn a_switch_over_programs_takes_its_own_all_or_a_list() {
+        use super::Programs::{self, All, These};
+        let own = ["8bbcbda6008eaa37"];
+        for off in [None, Some(""), Some(" 0 ")] {
+            assert_eq!(Programs::of(off, &own), Ok(None), "{off:?}");
+        }
+        assert_eq!(Programs::of(Some("1"), &own), Ok(Some(These(vec!["8bbcbda6008eaa37".into()]))));
+        assert_eq!(Programs::of(Some(" All"), &own), Ok(Some(All)));
+        assert_eq!(Programs::of(Some("776D835da5ffa646,"), &own), Ok(Some(These(vec!["776d835da5ffa646".into()]))));
+        for bad in ["8bbc", "yes", "776d835da5ffa646,x"] {
+            assert_eq!(Programs::of(Some(bad), &own), Err(bad.to_owned()));
+        }
+        assert!(All.take("") && These(vec!["a".into()]).take("a") && !These(vec![]).take("a"));
+        let light: Vec<&str> = super::LIGHT_VOLUME.lines().collect();
+        assert!(light.len() == 32 && light.windows(2).all(|w| w[0] < w[1]) && light.iter().all(|h| h.len() == 16));
+        assert!(light.contains(&"8bbcbda6008eaa37") && light.contains(&"c7feccae4e01e454"));
+    }
+
+    /// Each list takes the same 16-digit prefix as the pipeline's program
+    /// name. Exercise both a hit and a miss without setting process switches.
+    #[test]
+    fn program_lists_agree_on_the_shader_hash() {
+        use super::{Programs, loop_constants_rule, nobounds, uav_size, whole_wave_lds};
+        let given = "AF1349B9F5F9A1A6";
+        let list = Some(given);
+        let selected = Programs::of(list, &[]).unwrap().unwrap();
+        let (all, uav) = uav_size(list);
+        assert!(!all);
+        let filters = [loop_constants_rule(list).unwrap(), whole_wave_lds(list).unwrap(), nobounds(given).unwrap(), uav];
+        for (bytes, expected) in [(b"".as_slice(), true), (b"other".as_slice(), false)] {
+            let digest = blake3::hash(bytes).to_hex();
+            let hash = &digest[..16];
+            assert_eq!(selected.take(hash), expected);
+            for only in &filters {
+                assert_eq!(only.iter().any(|h| h == hash), expected);
+            }
+        }
     }
 
     #[test]
@@ -718,10 +913,10 @@ pub(crate) fn group_skip() -> bool {
 /// `d2b169b82f67ec5b`, `edb8e66237fc38e6`, `049459e0c78e0d50`,
 /// `11276d0c8bbe180a`): runs with the whole part showed a growing GPU cost
 /// in three of five boat runs.
-pub(crate) fn whole_wave_lds_for(container: &[u8]) -> bool {
+pub(crate) fn whole_wave_lds_for(hash: &str) -> bool {
     match whole_wave_lds_rule() {
         None => true,
-        Some(only) => only.contains(&blake3::hash(container).to_hex()[..16].to_owned()),
+        Some(only) => only.iter().any(|h| h == hash),
     }
 }
 
@@ -804,6 +999,205 @@ fn nobounds(value: &str) -> Result<Vec<String>, String> {
     Ok(list)
 }
 
+/// mac: `VICTORY_METAL_UNORM_CLEARS=1` (off by default; E3 of the 17 December
+/// bundle): whole numbers cleared into a normalized texture are its channels'
+/// bits, as in D3D12 (255 into R8 is 1.0), not floats of that size (which all
+/// but 0 fill the channel). `crate::list::metal`'s `uint_clear_words`.
+pub(crate) fn unorm_clears() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_METAL_UNORM_CLEARS").ok().as_deref(), false);
+        if on {
+            tracing::info!("VICTORY_METAL_UNORM_CLEARS=1: whole numbers cleared into a normalized texture are its channels' bits");
+        }
+        on
+    })
+}
+
+// ZverDVD 0.5.0 (5b33b5ca, ed0264e3, WHATS-NEW): the old 61-program list
+// skipped the light cache used by the phone. These two clears reset counters
+// for the entire chain and must run even with a custom list.
+const COUNTER_CLEARS: [&str; 2] = ["b0dacb40e18deaeb", "da2fdff4709c3189"];
+// Keep the profile identities here so a saved override can be recognized
+// without reading launcher files at runtime.
+const LIGHTING_PROFILE: &str = concat!(
+    "0b66319d2ec8ee68,14264103296aa43a,1b6fe0fd2e81c2dc,27eda70a9b51b1b7,",
+    "2fe078146e7045ff,321cc098721d9ca3,3506a565e0d3a428,3592426e3e9142d8,",
+    "3a3c2b3f2364d207,4a1a6cda9de2974b,5a51983c7d66607b,5ed77e9e8f084dea,",
+    "6200a2bc2cf0e9e8,68c2568ad0d4f2eb,715da27a0501263f,75b2d419d73bf6e6,",
+    "76c35de1c2444e67,7ec32976ba4a1227,81560230fcde2b0a,8463df89f38deca1,",
+    "93fb87bdc7295d2b,a119712dc08b0171,ad20c49d82b0501b,b2efa9e53e9aa087,",
+    "ba8d7e9186d13c60,bf59ac28a62312e6,ca7946cd9fb13845,cf7a9d328289d2a8,",
+    "cfd83392ec9ae408,dd300c5b7ad5fad2,e947e7be26d05c57,f607780aa8e502d0,",
+    "fb351395fc26d2d8",
+);
+const RETIRED_LIGHTING: &str = concat!(
+    "00e6aef268b1ef81,0a5d4f9047b3dce4,24da8a76ee9d2bda,2781ba7ca7d68e34,",
+    "29cb081b31c4db70,36f04a4ed0ad1d9b,3ead96ab96fd6411,4fcf26015f70eecf,",
+    "52e4d3db5aca7758,5964b734c70b91eb,5b659025dbf3781d,5ff1c28eb25904c0,",
+    "655606bde02cfb00,7f29f243f0128590,a53a7977fe762268,aab1b3c7248ee5de,",
+    "b58eb3ca6ee46427,b80cd30e37e3fa05,ba4e20a2fd348338,be14e72d86362031,",
+    "c519f7a7946e3702,d1644714f77a1cc1,d2b169b82f67ec5b,e07a678d3f79d4cd,",
+    "e127e3469993ae80,efc24eb5fd16cf7a",
+);
+
+const INTERIM_EXTRA: &str = concat!(
+    "2781ba7ca7d68e34,36f04a4ed0ad1d9b,5964b734c70b91eb,5b659025dbf3781d,",
+    "aab1b3c7248ee5de,b80cd30e37e3fa05,d2b169b82f67ec5b",
+);
+
+fn dispatch_skip_list(value: &str) -> Result<Vec<String>, String> {
+    let mut list = nobounds(value)?;
+    let before = list.len();
+    // Upgrade only a complete copy of the old profile. Preserve other
+    // custom entries, their order, and the caller's stored settings.
+    let inherited = before >= 61
+        && LIGHTING_PROFILE
+            .split(',')
+            .chain(RETIRED_LIGHTING.split(','))
+            .chain(COUNTER_CLEARS)
+            .all(|id| list.iter().any(|entry| entry == id));
+    list.retain(|entry| !COUNTER_CLEARS.contains(&entry.as_str()));
+    // ZverDVD 5b33b5ca skipped 40 programs. ed0264e3 restored seven for glass.
+    // A copy of the older 61 may also have had either or both clears removed.
+    // Recognize exact sets after normalization, preserving other custom lists.
+    let exact = |extra: &str| {
+        let mut known = LIGHTING_PROFILE.split(',').chain(extra.split(','));
+        known.clone().count() == list.len() && known.all(|id| list.iter().any(|entry| entry == id))
+    };
+    if inherited || exact(RETIRED_LIGHTING) || exact(INTERIM_EXTRA) {
+        list.retain(|entry| !RETIRED_LIGHTING.split(',').any(|id| entry == id));
+    }
+    if before != list.len() {
+        tracing::warn!(
+            restored = before - list.len(),
+            "VICTORY_METAL_SKIP_DISPATCH: restored lighting programs from an earlier profile"
+        );
+    }
+    Ok(list)
+}
+
+/// mac: `VICTORY_METAL_SKIP_DISPATCH=<hash,...>` (unset: none; C1 of series
+/// 3): the compute programs, by the title's hashes, whose dispatches the
+/// bridge does not run (nor the clamp of their groups): the ray chain's, which
+/// makes what we replace with our own estimate or leave out
+/// (`crate::ambient_estimate_set::light_replaced`). What they wrote stays as
+/// it last was; a program that reads it reads that. With `VICTORY_METAL_AB=skip` in
+/// every other 64 presents. On for a whole run (no halves) they never write
+/// at all, and their readers see the textures as they began: before it goes
+/// to the base that is to be run so and looked at (the review of 17
+/// December). Not `VICTORY_SKIP_PIPELINES`, which makes no
+/// pipeline at all and cannot turn by halves. An unreadable list is none.
+///
+/// Where our own light does not stand in for theirs (the player's choice of
+/// the light in the shade), all of them run: what they write is then what the
+/// passes after them read.
+#[cfg(any(windows, test))]
+pub(crate) fn skip_dispatch(hash: &str) -> bool {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let value = std::env::var("VICTORY_METAL_SKIP_DISPATCH").unwrap_or_default();
+        let list = dispatch_skip_list(&value).unwrap_or_else(|bad| {
+            tracing::warn!(bad, "VICTORY_METAL_SKIP_DISPATCH: not a list of 16-digit hashes: none");
+            Vec::new()
+        });
+        if list.is_empty() {
+            return list;
+        }
+        if !crate::ambient_estimate_set::light_replaced() {
+            tracing::info!("VICTORY_METAL_SKIP_DISPATCH: none is left out: nothing of ours stands in for their light");
+            return Vec::new();
+        }
+        tracing::info!(programs = list.len(), "VICTORY_METAL_SKIP_DISPATCH: the dispatches of these programs are left out");
+        list
+    });
+    list.iter().any(|h| h == hash)
+}
+
+/// mac: `VICTORY_METAL_NOBOUNDS_ALL=1` (off by default; B1 of the 17 December
+/// bundle, after macbox-gdk #279, GPL-3.0): every compute program of the
+/// title's is built without the converter's bounds checks, but those
+/// `VICTORY_METAL_BOUNDS_KEEP=<hashes>` names; graphics keep theirs. Their
+/// writes to buffer views of the heap stay inside the view
+/// (`victory_shader::emit::Options::store_guard_all`); their reads are not
+/// checked. One pipeline a program, unchecked. With
+/// `VICTORY_METAL_AB=bounds_all` two ([`Second::Bounds`]): in half A (64
+/// presents) each is translated and built as without the switch, with the
+/// checks and no guard (`VICTORY_METAL_NOBOUNDS`'s programs as ever), in B
+/// with the guards and without the checks. Read once; said once.
+pub(crate) fn nobounds_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_METAL_NOBOUNDS_ALL").ok().as_deref(), false);
+        if on {
+            tracing::info!(kept = ?bounds_kept(), "VICTORY_METAL_NOBOUNDS_ALL=1: compute programs are built without bounds checks, their writes kept inside their views");
+        }
+        on
+    })
+}
+
+/// `VICTORY_METAL_BOUNDS_KEEP`'s programs. An unreadable list keeps every
+/// program's checks (`None`): it was to keep some.
+fn bounds_kept() -> Option<&'static [String]> {
+    static LIST: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        nobounds(&std::env::var("VICTORY_METAL_BOUNDS_KEEP").unwrap_or_default())
+            .map_err(|bad| tracing::warn!(bad, "VICTORY_METAL_BOUNDS_KEEP: not a list of 16-digit hashes; every program keeps its bounds checks"))
+            .ok()
+    })
+    .as_deref()
+}
+
+/// Whether [`nobounds_all`] takes the compute program of hash `hash`.
+fn nobounds_all_takes(hash: &str) -> bool {
+    nobounds_all() && bounds_kept().is_some_and(|kept| !kept.iter().any(|h| h == hash))
+}
+
+/// [`nobounds_all_takes`] for a program's first translation and pipeline: in
+/// a run of halves those are as without the switch.
+pub(crate) fn nobounds_all_hash(hash: &str) -> bool {
+    !bounds_all_halves() && nobounds_all_takes(hash)
+}
+
+/// `VICTORY_METAL_AB=bounds_all` with [`nobounds_all`].
+fn bounds_all_halves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "bounds_all");
+        if asked && !nobounds_all() {
+            tracing::warn!("VICTORY_METAL_AB=bounds_all does nothing: its switch (VICTORY_METAL_NOBOUNDS_ALL=1) is off");
+        }
+        asked && nobounds_all()
+    })
+}
+
+/// How compute program `hash` is built for its bounds checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bounds {
+    /// With them.
+    Checked,
+    /// Without them, alone.
+    Unchecked,
+    /// With them, and a second pipeline without.
+    Both,
+}
+
+/// [`Bounds`] of program `hash`, with [`nobounds_all`] or without it (and in
+/// a run of its halves as without it: the other half's is [`Second::Bounds`]).
+pub(crate) fn bounds_of(hash: &str) -> Bounds {
+    bounds_by(nobounds_hash(hash), (nobounds_all() && !bounds_all_halves()).then(|| nobounds_all_hash(hash)))
+}
+
+/// `listed` by `VICTORY_METAL_NOBOUNDS`; `all`: the other switch, where it is
+/// on, and whether it takes the program.
+fn bounds_by(listed: bool, all: Option<bool>) -> Bounds {
+    match all {
+        None if listed => Bounds::Both,
+        None | Some(false) => Bounds::Checked,
+        Some(true) => Bounds::Unchecked,
+    }
+}
+
 /// How many programs `VICTORY_METAL_NOBOUNDS` lists.
 pub(crate) fn nobounds_count() -> usize {
     nobounds_list().len()
@@ -812,11 +1206,6 @@ pub(crate) fn nobounds_count() -> usize {
 /// Whether `VICTORY_METAL_NOBOUNDS` lists the program of hash `hash`.
 pub(crate) fn nobounds_hash(hash: &str) -> bool {
     nobounds_list().iter().any(|h| h == hash)
-}
-
-/// [`nobounds_hash`] of the program in `container`.
-pub(crate) fn nobounds_for(container: &[u8]) -> bool {
-    !nobounds_list().is_empty() && nobounds_hash(&blake3::hash(container).to_hex()[..16])
 }
 
 /// Whether typed buffer views whose start is off Metal's 16-byte grid get
@@ -908,13 +1297,13 @@ fn hashes(raw: &str) -> std::collections::HashSet<String> {
     raw.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()
 }
 
-/// Whether the program in `container` gets the level-0 size query: with
+/// Whether this program gets the level-0 size query: with
 /// `VICTORY_UAV_SIZE_LEVEL0=1`, or when the variable lists its hash (16
 /// digits, as `shader translated` lines print it; several with commas), to
 /// try the change on one program at a time.
-pub(crate) fn uav_size_level0_for(container: &[u8]) -> bool {
+pub(crate) fn uav_size_level0_for(hash: &str) -> bool {
     let (all, only) = uav_size_rule();
-    *all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
+    *all || only.iter().any(|h| h == hash)
 }
 
 fn uav_size_rule() -> &'static (bool, Vec<String>) {
@@ -2866,8 +3255,91 @@ pub(crate) mod tests {
 }
 
 #[cfg(test)]
+mod dispatch_skip_tests {
+    use super::{COUNTER_CLEARS, INTERIM_EXTRA, LIGHTING_PROFILE, RETIRED_LIGHTING, dispatch_skip_list, nobounds};
+
+    #[test]
+    fn the_packaged_lighting_list_is_the_complete_upstream_set() {
+        let mut exports = include_str!("../../../tools/macos/zver-r7.sh")
+            .lines()
+            .filter_map(|s| s.strip_prefix("export VICTORY_METAL_SKIP_DISPATCH="));
+        let profile = exports.next().expect("missing lighting profile");
+        assert!(exports.next().is_none());
+        assert_eq!(profile, LIGHTING_PROFILE);
+        let active = dispatch_skip_list(profile).unwrap();
+        assert_eq!(active.len(), 33);
+        assert_eq!(active.join(","), profile);
+    }
+
+    #[test]
+    fn an_inherited_profile_keeps_only_current_and_custom_skips() {
+        let old = format!("{LIGHTING_PROFILE},{RETIRED_LIGHTING},{}", COUNTER_CLEARS.join(","));
+        let mut programs = nobounds(&old).unwrap();
+        assert_eq!(programs.len(), 61);
+        programs.sort_unstable();
+        let inherited = programs.join(",");
+        assert_eq!(dispatch_skip_list(&inherited).unwrap().join(","), LIGHTING_PROFILE);
+
+        let extra = "1234567890abcdef";
+        let mixed = format!(" {extra} , {}  , {extra} ", inherited.to_ascii_uppercase());
+        assert_eq!(dispatch_skip_list(&mixed).unwrap().join(","), format!("{extra},{LIGHTING_PROFILE}"));
+
+        // The same size with a missing profile entry is a custom list.
+        let custom = inherited.replacen("0b66319d2ec8ee68", extra, 1);
+        let keep = dispatch_skip_list(&custom).unwrap();
+        assert_eq!(keep.len(), 59);
+        assert!(keep.iter().any(|id| id == "00e6aef268b1ef81"));
+    }
+
+    #[test]
+    fn old_profiles_missing_one_or_both_clears_restore_glass_but_leave_custom_sets_alone() {
+        for extra in [INTERIM_EXTRA, RETIRED_LIGHTING] {
+            let old = format!("{LIGHTING_PROFILE},{extra}");
+            let mut entries = nobounds(&old).unwrap();
+            entries.reverse();
+            let reversed = entries.join(",");
+            for clear in ["", COUNTER_CLEARS[0], COUNTER_CLEARS[1]] {
+                let mut input = reversed.clone();
+                if !clear.is_empty() {
+                    input.push(',');
+                    input.push_str(clear);
+                }
+                assert_eq!(dispatch_skip_list(&input).unwrap(), LIGHTING_PROFILE.split(',').rev().collect::<Vec<_>>());
+            }
+            let custom = format!("{reversed},1234567890abcdef");
+            assert_eq!(dispatch_skip_list(&custom).unwrap().len(), entries.len() + 1);
+        }
+    }
+
+    #[test]
+    fn counter_clears_always_run_and_malformed_lists_are_rejected() {
+        let custom = " DA2FDFF4709C3189 , 00E6AEF268B1EF81 , b0dacb40e18deaeb , da2fdff4709c3189  ";
+        assert_eq!(dispatch_skip_list(custom).unwrap(), ["00e6aef268b1ef81"]);
+        assert!(dispatch_skip_list(&COUNTER_CLEARS.join(",")).unwrap().is_empty());
+        assert!(dispatch_skip_list("da2fdff4709c3189,broken").is_err());
+    }
+}
+
+#[cfg(test)]
 mod nobounds_tests {
-    use super::nobounds;
+    use super::{Bounds, bounds_by, nobounds};
+
+    /// Without `VICTORY_METAL_NOBOUNDS_ALL` (and in a run of its halves) a
+    /// listed program has both pipelines, the others their checks; with it the
+    /// programs it takes have the unchecked one alone, one kept its checks.
+    #[test]
+    fn each_program_is_built_for_what_runs_it() {
+        for (listed, all, want) in [
+            (false, None, Bounds::Checked),
+            (true, None, Bounds::Both),
+            (false, Some(true), Bounds::Unchecked),
+            (true, Some(true), Bounds::Unchecked),
+            (false, Some(false), Bounds::Checked),
+            (true, Some(false), Bounds::Checked),
+        ] {
+            assert_eq!(bounds_by(listed, all), want, "listed {listed}, all {all:?}");
+        }
+    }
 
     /// `VICTORY_METAL_NOBOUNDS`: a list of hashes, each once; anything else
     /// in it and nobody is listed.

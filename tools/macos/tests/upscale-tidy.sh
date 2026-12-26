@@ -59,6 +59,20 @@ static void paint(uint32_t n) {
 }
 static void frame(int n, int inverted) {
     paint((uint32_t)up_number + 1);
+    // A missing vector remains a sentinel at the original point. Its neighbors
+    // must still fill gaps with (3,2), never an average involving the sentinel.
+    if (n == 56 && fg_mvfg()) {
+        // Every vector is invalid in just one component, exactly at the sentinel boundary.
+        for (int y = 0; y < 200; ++y) for (int x = 0; x < 460; ++x)
+            if (dz[y][x] == 0.004f) mv[y][x][y&1] = (x&1) ? 5000 : -5000;
+    } else if (n >= 48 && fg_mvfg())
+        for (int y = 0; y < 200; ++y) for (int x = 0; x < 460; ++x)
+            if (dz[y][x] == 0.004f && (x+3*y)%7 == 0) mv[y][x][0] = mv[y][x][1] = -10000;
+    if (upscale_clean_on()) {
+        // Away from the synthetic wires and shadow. Alpha and unaffected channels must survive.
+        px[8][8][0] = -0.25f; px[8][8][1] = NAN; px[8][8][2] = INFINITY;
+        px[8][9][0] = -INFINITY; px[8][9][1] = -0.0f;
+    }
     [color replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px bytesPerRow:W * 8];
     [motion replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:mv bytesPerRow:W * 4];
     static id<MTLCommandQueue> q; if (!q) q = [device newCommandQueue];
@@ -97,8 +111,10 @@ int main(int argc, char **argv) {
         memcpy(words, set, sizeof set);
         for (int i = 0; i < 600 && !(up_state == 2 && (!(wires || dither) || atomic_load(&up_tidy_state) == 2)); i++) { frame(0, 1); usleep(50000); assert(up_state != 3 && atomic_load(&up_tidy_state) != 3); }
         assert(up_state == 2);
-        // Depth the other way round: not touched, and off: not touched
-        frame(0, 0); assert(up_clean == nil || up_scaler.colorTexture == color);
+        // Reversed convention disabled. A requested standalone clamp still applies.
+        frame(0, 0);
+        if (upscale_clean_on()) assert(up_clean && up_scaler.colorTexture == up_clean);
+        else assert(up_clean == nil || up_scaler.colorTexture == color);
         if (!wires && !dither) { frame(1, 1); assert(up_scaler.colorTexture == color && up_clean == nil); printf("off: the title's own picture goes in\n"); return 0; }
         static __fp16 got[H][W][4], gm[H][W][2]; static float gz[H][W];
         float beads = 0, beads0 = 0, weight = 0, weight0 = 0, comb = 0, comb0 = 0; int n = 0, nc = 0, spoiled = 0, copies = 0, filled = 0, gaps = 0;
@@ -106,13 +122,17 @@ int main(int argc, char **argv) {
             frame(i, 1); assert(up_scaler.colorTexture == up_clean);
             if (i < 40) continue; // (the noise's place takes 16 to 32 frames)
             fetch(up_clean, got, W * 8);
+            if (upscale_clean_on()) {
+                memset(px[8][8], 0, 3 * sizeof(__fp16));
+                memset(px[8][9], 0, 2 * sizeof(__fp16));
+            }
             if (gen) { fetch(fg_pdepth, gz, W * 4); fetch(fg_pmotion, gm, W * 4); }
             for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
                 const int same = !memcmp(got[y][x], px[y][x], 8);
                 if (got[y][x][3] != px[y][x][3]) spoiled++;
                 if (!same && !(kind[y][x] == 1 && wires) && !(kind[y][x] >= 2 && dither)) { if (spoiled++ < 12) printf("changed at %d,%d: %g %g\n", x, y, (double)px[y][x][0], (double)got[y][x][0]); }
                 if (gen) { const int zsame = gz[y][x] == dz[y][x] && !memcmp(gm[y][x], mv[y][x], 4);
-                    if (!zsame) { if (kind[y][x] == 1 && wires && dz[y][x] < 0.0036f && fabsf(gz[y][x] / 0.004f - 1) < 0.01f && fabsf((float)gm[y][x][0] - 3) < 0.05f) filled++; else copies++; }
+                    if (!zsame) { if (kind[y][x] == 1 && wires && dz[y][x] < 0.0036f && fabsf(gz[y][x] / 0.004f - 1) < 0.01f && fabsf((float)gm[y][x][0] - 3) < 0.05f && fabsf((float)gm[y][x][1] - 2) < 0.05f) filled++; else copies++; }
                     if (share[y][x] > 0 && dz[y][x] == 0 && x < 440 && y < 190) gaps++; }
                 if (kind[y][x] == 2 && y > 214 && y < 296 && x > 1) { const float a = logf(got[y][x][0]) - 0.5f * (logf(got[y - 1][x][0]) + logf(got[y + 1][x][0])), b = logf(px[y][x][0]) - 0.5f * (logf(px[y - 1][x][0]) + logf(px[y + 1][x][0])); comb += a * a; comb0 += b * b; nc++; }
             }
@@ -126,7 +146,13 @@ int main(int argc, char **argv) {
         assert(spoiled == 0 && copies == 0);
         if (wires) assert(upscale_tidy_place() == PLACE && beads < 0.5f * beads0 && fabsf(weight / weight0 - 1) < 0.12f); else assert(beads == beads0);
         if (dither) assert(comb < 0.25f * comb0); // (squares: half of it) else assert(comb == comb0);
-        if (wires && gen) assert(filled > gaps * 6 / 10);
+        if (wires && gen) {
+            assert(filled > gaps * 6 / 10);
+            // Color may be repaired. Without valid motion, depth and motion must both remain intact.
+            frame(56, 1);
+            fetch(fg_pdepth, gz, W * 4); fetch(fg_pmotion, gm, W * 4);
+            assert(!memcmp(gz, dz, sizeof dz) && !memcmp(gm, mv, sizeof mv));
+        }
         return 0;
     }
 }
@@ -134,9 +160,11 @@ C
 } > "$tmp/t.m"
 sdk=$(sed -n '/| \/usr\/bin\/clang -arch x86_64 -mmacosx-version-min=15.0/,$p' "$src" | grep -oE '\-framework [A-Za-z]+|\-weak_framework [A-Za-z]+|-l[a-z0-9]+' | sort -u | tr '\n' ' ')
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wno-everything "$tmp/t.m" $sdk -o "$tmp/t"
-run() { name=$1; shift; env VICTORY_METAL_CACHE="$tmp" VICTORY_METAL_UPSCALER=metalfx "$@" "$tmp/t" 2>"$tmp/$name.err" || { tail -5 "$tmp/$name.err"; exit 1; }; }
+run() { name=$1; shift; env VICTORY_METALFX_CLEAN_INPUT=0 VICTORY_METAL_CACHE="$tmp" VICTORY_METAL_UPSCALER=metalfx "$@" "$tmp/t" 2>"$tmp/$name.err" || { tail -5 "$tmp/$name.err"; exit 1; }; }
 run off
 run both VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1
 run wires VICTORY_METALFX_WIRES=1
 run dither VICTORY_METALFX_DITHER=1
 run gen VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1 VICTORY_FRAMEGEN=mvfg
+run clean VICTORY_METALFX_CLEAN_INPUT=1 VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1
+run clean-gen VICTORY_METALFX_CLEAN_INPUT=1 VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1 VICTORY_FRAMEGEN=mvfg

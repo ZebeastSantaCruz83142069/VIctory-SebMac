@@ -208,6 +208,7 @@ private func profileChecks(_ t: Checks, put: @escaping (String, URL) throws -> V
     var preferences = Preferences()
     preferences.keepBackups = 5
     preferences.gameFolder = "/somewhere else"
+    preferences.tablesFile = "/local inputs/tables.bin"
     ProfileStore.save(preferences)
     t.equal(ProfileStore.preferences(), preferences, "the preferences come back")
 
@@ -278,6 +279,15 @@ private func switchChecks(_ t: Checks) throws {
     }
     t.expect(OwnLine.kept.allSatisfy { name in all.first { $0.name == name }?.isKept ?? true }, "what the launcher keeps is marked")
     let names = Set(all.map(\.name))
+    // These switches can be used without a dedicated settings page.
+    // An outdated generated file otherwise looks complete to the UI checks.
+    for name in ["VICTORY_METAL_PULL_ONE_ENC", "VICTORY_SPATIAL_QUEUE", "VICTORY_AUDIO_PACING", "VICTORY_XMA_FAST",
+                 "VICTORY_DEPTH_TWIN_GROUPS", "VICTORY_METAL_NIGHT_CONTACT"] {
+        t.expect(all.contains { $0.name == name && $0.state == .used && $0.installed == "1" }, "\(name) is on in Standard")
+    }
+    t.expect(all.contains {
+        $0.name == "VICTORY_METAL_PULL_IN_TITLE" && $0.state != .used && $0.installed == nil && !$0.isKept
+    }, "mesh pulls in the title encoder are available only by request")
     for setting in Catalogue.all {
         for change in setting.emit(setting.standard, [:]) {
             if case .env(let name, _) = change { t.expect(names.contains(name), "\(name) of “\(setting.title)” is in the list") }

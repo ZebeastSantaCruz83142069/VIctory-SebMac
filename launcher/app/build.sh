@@ -32,7 +32,7 @@ if [[ -n ${DEBUG:-} ]]; then optimise=(-Onone); fi
 "${swift[@]}" -file-prefix-map "$here=/launcher/app" "${optimise[@]}" -module-name VIctoryLauncher \
     -o "$new/Contents/MacOS/VIctoryLauncher" "$here"/Sources/*.swift
 cp -X "$here/Resources/Info.plist" "$new/Contents/Info.plist"
-cp -X "$here"/Resources/{start.sh,switches.json,first-pipelines.txt,bcpack-tables.bin} "$new/Contents/Resources/"
+cp -X "$here"/Resources/{start.sh,switches.json,first-pipelines.txt} "$new/Contents/Resources/"
 if [[ -n ${VICTORY_LAUNCHER_ART:-} ]]; then
     cp -X "$VICTORY_LAUNCHER_ART" "$new/Contents/Resources/Causeway.jpg"
 fi

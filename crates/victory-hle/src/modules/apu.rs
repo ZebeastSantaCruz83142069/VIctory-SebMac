@@ -125,13 +125,18 @@ pub struct Connection {
     event: HANDLE,
     options: u32,
     per_stream: u32,
+    // Enqueue is the only producer. Its lock serializes decoding through
+    // publication. Result readers only take the short completion lock.
+    decoder: Mutex<DecodeState>,
     state: Mutex<State>,
 }
 
-struct State {
+struct DecodeState {
     streams: Vec<Option<OpusDecoder>>,
-    /// Process commands run under the connection lock and share one decode buffer.
     pcm: Vec<f32>,
+}
+
+struct State {
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
@@ -204,11 +209,13 @@ pub extern "system" fn XApuConnect(
         event,
         options: input.options,
         per_stream: input.commands_per_stream,
-        state: Mutex::new(State {
+        decoder: Mutex::new(DecodeState {
             streams: (0..streams).map(|_| None).collect(),
             pcm: Vec::new(),
+        }),
+        state: Mutex::new(State {
             queued: vec![0; streams],
-            results: VecDeque::new(),
+            results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
             commands: 0,
             dequeued: 0,
         }),
@@ -249,12 +256,14 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
-    let mut state = lock(connection);
+    let mut decode = connection.decoder.lock().unwrap_or_else(|e| e.into_inner());
     let stream = id.stream as usize;
-    if stream >= state.streams.len() {
+    if stream >= decode.streams.len() {
         return INVALID_STREAM;
     }
-    if state.queued[stream] >= connection.per_stream {
+    // While decode is held only dequeue can change this count, and it can
+    // only make more room. Never hold the result lock through an Opus job.
+    if lock(connection).queued[stream] >= connection.per_stream {
         return QUEUE_FULL;
     }
     let mut result = ApuResult {
@@ -270,7 +279,7 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let State { streams, pcm, .. } = &mut *state;
+    let DecodeState { streams, pcm } = &mut *decode;
     let decoder = &mut streams[stream];
     match id.kind {
         ACTIVATE => {
@@ -308,6 +317,7 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         _ => return INVALID_COMMAND,
     }
+    let mut state = lock(connection);
     state.queued[stream] += 1;
     state.commands = state.commands.wrapping_add(1);
     state.results.push_back(result);
@@ -410,7 +420,10 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
         // SAFETY: optional out parameter.
         unsafe { total.write(state.dequeued) };
     }
-    state.results.len() as u32
+    let count = state.results.len() as u32;
+    drop(state);
+    super::audio_pacing::mixer_polled();
+    count
 }
 
 pub(crate) fn module() -> HleModule {
@@ -440,6 +453,84 @@ mod tests {
             options: 0,
             context: 0x1234,
         }
+    }
+
+    #[test]
+    fn result_poll_arms_two_short_waits_only_when_enabled() {
+        use super::super::audio_pacing::consume_test_poll;
+        let enabled = std::env::var("VICTORY_AUDIO_PACING").as_deref() == Ok("1");
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 2,
+            commands_per_stream: 1,
+            memory: 4096,
+            frames_per_output: 0,
+            options: 1,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        // Drain any previous marker on a reused test thread.
+        let _ = (consume_test_poll(), consume_test_poll());
+        assert_eq!(XApuGetResultCount(std::ptr::null_mut(), std::ptr::null_mut()), 0);
+        assert!(!consume_test_poll());
+        let mut total = 99;
+        assert_eq!(XApuGetResultCount(handle, &mut total), 0);
+        assert_eq!(total, 0);
+        std::thread::spawn(|| assert!(!consume_test_poll())).join().unwrap();
+        assert_eq!(consume_test_poll(), enabled);
+        assert_eq!(consume_test_poll(), enabled);
+        assert!(!consume_test_poll());
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn completed_results_can_be_read_during_a_later_decode() {
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 2,
+            commands_per_stream: 1,
+            memory: 4096,
+            frames_per_output: 0,
+            options: 1,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        let ready = id(NOTIFY, 0);
+        let submit = || XApuEnqueueCommand(handle, &ready, std::ptr::null_mut());
+        assert_eq!(submit(), S_OK);
+        assert_eq!(submit(), QUEUE_FULL);
+        // SAFETY: local live connection. No worker survives the scope.
+        let connection = unsafe { &*handle };
+        let held = connection.decoder.lock().unwrap();
+        let addr = handle as usize;
+        let response = std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            scope.spawn(move || {
+                let handle = addr as *mut Connection;
+                let mut total = 99;
+                let count = XApuGetResultCount(handle, &mut total);
+                let mut out = std::mem::MaybeUninit::<ApuResult>::uninit();
+                let status = XApuDequeueResult(handle, out.as_mut_ptr());
+                let _ = tx.send((count, total, status));
+            });
+            let response = rx.recv_timeout(std::time::Duration::from_secs(2));
+            drop(held);
+            response
+        });
+        assert_eq!(response.unwrap(), (1, 0, S_OK));
+        let mut total = 0;
+        assert_eq!(XApuGetResultCount(handle, &mut total), 0);
+        assert_eq!(total, 1);
+        assert_eq!(submit(), S_OK);
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 
     #[test]

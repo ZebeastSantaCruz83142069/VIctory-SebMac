@@ -222,6 +222,125 @@ pub(super) fn run_options(hash: &str) -> crate::emit::Options {
     }
 }
 
+/// [`run_options`] as the Mac line's launcher sets a run on native Metal
+/// (`tools/macos`, the switches a run's log lists), for
+/// [`site_slots_scan`]. `SITE_SLOTS_SET` (`name=0|1,...`) sets a named
+/// option another way, to match a run whose translations are at hand
+/// without building again.
+fn metal_run_options(hash: &str) -> crate::emit::Options {
+    let mut o = crate::emit::Options {
+        view_marks: false,
+        halves_group_skip: true,
+        halves_fast_first: true,
+        f16_host: true,
+        quad_swap: true,
+        host_daz: true,
+        fast_minmax: true,
+        plain_legacy_mul: true,
+        ..run_options(hash)
+    };
+    for set in std::env::var("SITE_SLOTS_SET").unwrap_or_default().split(',') {
+        let Some((name, value)) = set.split_once('=') else { continue };
+        let on = value.trim() == "1";
+        let field = match name.trim() {
+            "view_marks" => &mut o.view_marks,
+            "atomic_locks" => &mut o.atomic_locks,
+            "atomic_lock_rounds" => &mut o.atomic_lock_rounds,
+            "atomic_umax" => &mut o.atomic_umax,
+            "bias_as_gradients" => &mut o.bias_as_gradients,
+            "narrow_waves" => &mut o.narrow_waves,
+            "early_depth" => &mut o.early_depth,
+            "lds_order" => &mut o.lds_order,
+            "halves_across" => &mut o.halves_across,
+            "wide_loads" => &mut o.wide_loads,
+            "typed_gap" => &mut o.typed_gap,
+            "bvh_miss" => &mut o.bvh_miss,
+            "lds_rounds" => &mut o.lds_rounds,
+            "halves_whole_wave_no_lds" => &mut o.halves_whole_wave_no_lds,
+            "code_table_loads" => &mut o.code_table_loads,
+            "cross_page_reads" => &mut o.cross_page_reads,
+            "memory_quiet" => &mut o.memory_quiet,
+            "memory_reuse" => &mut o.memory_reuse,
+            "memory_guard" => &mut o.memory_guard,
+            "fast_math" => &mut o.fast_math,
+            "fast_flush" => &mut o.fast_flush,
+            "no_read_marks" => &mut o.no_read_marks,
+            "no_write_marks" => &mut o.no_write_marks,
+            "host_read_marks" => &mut o.host_read_marks,
+            "f16_host" => &mut o.f16_host,
+            "quad_swap" => &mut o.quad_swap,
+            "host_daz" => &mut o.host_daz,
+            "fast_minmax" => &mut o.fast_minmax,
+            "plain_legacy_mul" => &mut o.plain_legacy_mul,
+            "halves_group_skip" => &mut o.halves_group_skip,
+            "halves_fast_first" => &mut o.halves_fast_first,
+            other => panic!("SITE_SLOTS_SET: no option {other:?}"),
+        };
+        *field = on;
+    }
+    o
+}
+
+/// Mac (`Options::halves_site_slots`, from macbox-gdk a7b3583): the
+/// programs in `SITE_SLOTS_DIR` (console containers, the first 16
+/// characters of a file's name its hash) translated as a run on Metal
+/// translates them ([`metal_run_options`]) and again with a lockstep
+/// branch's own slots, both written to `SITE_SLOTS_OUT` (outside the
+/// repository: game-derived) as `<hash>.base.dxil` and `<hash>.sited.dxil`,
+/// for a count of their group barriers and a comparison of the first with
+/// the run's own translation. Ignored by default and does nothing without
+/// `SITE_SLOTS_DIR`.
+/// Usage: SITE_SLOTS_DIR=<folder> SITE_SLOTS_OUT=<folder outside git>
+///   cargo test -p victory-shader --lib site_slots_scan -- --ignored --nocapture
+#[test]
+#[ignore]
+fn site_slots_scan() {
+    let Ok(dir) = std::env::var("SITE_SLOTS_DIR") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(std::env::var("SITE_SLOTS_OUT").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).collect();
+    files.sort();
+    // On a thread with the stack `shader_clean_scan` gives its own: the
+    // title's largest programs are among these.
+    std::thread::scope(|sc| {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn_scoped(sc, || site_slots_scan_files(&files, &out))
+            .unwrap();
+    });
+}
+
+fn site_slots_scan_files(files: &[std::path::PathBuf], out: &std::path::Path) {
+    for path in files {
+        let name = path.file_stem().unwrap().to_string_lossy().to_string();
+        let Some(hash) = name.get(..16) else { continue };
+        let bytes = std::fs::read(path).unwrap();
+        let run = metal_run_options(hash);
+        let made = catch_unwind(AssertUnwindSafe(|| {
+            let base = crate::emit::translate_with(&bytes, run);
+            let sited = crate::emit::translate_with(&bytes, crate::emit::Options { halves_site_slots: true, ..run });
+            (base, sited)
+        }));
+        let Ok((base, sited)) = made else {
+            println!("{hash} panicked");
+            continue;
+        };
+        let how = compare(&base, &sited);
+        let size = |r: &Result<crate::emit::HostShader, crate::ShaderError>| match r {
+            Ok(s) => s.dxil.len().to_string(),
+            Err(e) => format!("refused: {e}"),
+        };
+        println!("{hash} base {} sited {} {how}", size(&base), size(&sited));
+        for (label, r) in [("base", &base), ("sited", &sited)] {
+            if let Ok(s) = r {
+                std::fs::write(out.join(format!("{hash}.{label}.dxil")), &s.dxil).unwrap();
+            }
+        }
+    }
+}
+
 /// How a translation with one switch on compares with the run's.
 fn compare(
     base: &Result<crate::emit::HostShader, crate::ShaderError>,

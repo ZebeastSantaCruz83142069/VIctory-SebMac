@@ -13,6 +13,7 @@ pub(crate) mod cpu_pictures;
 pub(crate) mod discards;
 pub(crate) mod format;
 pub(crate) mod frame_hist;
+pub(crate) mod frame_thread;
 pub(crate) mod memory;
 pub(crate) mod mip_keep;
 pub(crate) mod mipcard;
@@ -31,8 +32,9 @@ pub(crate) mod streaming;
 pub(crate) mod texture;
 pub(crate) mod upload_repeats;
 pub(crate) mod upload_stats;
+mod unpaid;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 pub(crate) mod pull_merge_tests;
 #[cfg(test)]
@@ -75,6 +77,29 @@ pub(crate) struct Metal {
 
 /// The Metal backend, made on first use; `None` when the bridge or the
 /// device is missing (said once, with why).
+/// The calling thread's processor time so far in nanoseconds; `None` without
+/// the Metal bridge, which asks macOS for it (Wine's own answer is the
+/// process's).
+pub fn thread_cpu_ns() -> Option<u64> {
+    metal().map(|m| m.bridge.thread_cpu_ns()).filter(|&ns| ns != 0)
+}
+
+/// mac (`VICTORY_EXIT_BY_HOST=1`, `crate::exit_by_host`): the process ends
+/// in the bridge's library; comes back only without the bridge.
+pub(crate) fn process_exit(code: u32) {
+    if let Some(m) = metal() {
+        m.bridge.process_exit(code);
+    }
+}
+
+/// The calling thread's priority as macOS has it, base and current (Wine's
+/// server makes the base one of the Windows priority; the current one is
+/// what the scheduler runs it at); `None` without the Metal bridge.
+pub fn thread_mac_priority() -> Option<[u32; 2]> {
+    let [_, base, current] = metal()?.bridge.thread_cpu();
+    (base != 0 && current != 0).then(|| [base as u32 - 1, current as u32 - 1])
+}
+
 pub(crate) fn metal() -> Option<&'static Metal> {
     static METAL: OnceLock<Option<Metal>> = OnceLock::new();
     METAL
@@ -253,44 +278,59 @@ impl Metal {
     /// the first). `listed`: how many programs the switch lists, for its line,
     /// and `title` this one's hash.
     pub(crate) fn without_bounds(&self, dxil: &[u8], plain: Handle, listed: usize, title: u64) -> Result<(), String> {
-        self.pipeline_of_kind(0x100, dxil, plain, [listed as u64, title]).map(|_| ())
+        self.pipeline_of_kind(0x100, dxil, plain, [listed as u64, title, 0]).map(|_| ())
     }
 
     /// `VICTORY_METAL_AB=rcp` and `=loops`: a pipeline of `dxil`, the program
     /// of `plain` translated with that switch, for the bridge to run in
     /// `plain`'s place in every other window (it owns it, as above).
-    pub(crate) fn second_pipeline(&self, dxil: &[u8], plain: Handle, which: crate::mac_switches::Second, title: u64) -> Result<(), String> {
-        self.pipeline_of_kind(0x400, dxil, plain, [which as u64, title]).map(|_| ())
+    /// `unchecked`: without bounds checks, as the pipeline that runs in the
+    /// other half.
+    pub(crate) fn second_pipeline(&self, dxil: &[u8], plain: Handle, which: crate::mac_switches::Second, title: u64, unchecked: bool) -> Result<(), String> {
+        self.pipeline_of_kind(0x400, dxil, plain, [which as u64, title, u64::from(unchecked)]).map(|_| ())
     }
 
     /// And a program that has none, and why, for the bridge's line.
     pub(crate) fn no_second_pipeline(&self, why: crate::mac_switches::SecondMade) {
-        let _ = self.pipeline_of_kind(0x500, &[], 0, [why as u64, 0]);
+        let _ = self.pipeline_of_kind(0x500, &[], 0, [why as u64, 0, 0]);
+    }
+
+    /// `VICTORY_METAL_SKIP_DISPATCH`: the bridge leaves out every dispatch of
+    /// `pipeline` from now on (in the halves `VICTORY_METAL_AB=skip` gives it).
+    pub(crate) fn skip_dispatches(&self, pipeline: Handle) {
+        let _ = self.pipeline_of_kind(0x600, &[], pipeline, [0; 3]);
     }
 
     /// `VICTORY_METAL_AB=bounds`: compute encoders that begin with `pipeline`
     /// are timed as chain `chain` (0 or 1) by the bridge's "ab bounds" line.
     pub(crate) fn time_chain(&self, pipeline: Handle, chain: u64) {
-        let _ = self.pipeline_of_kind(0x200 + (chain << 8), &[], pipeline, [0; 2]);
+        let _ = self.pipeline_of_kind(0x200 + (chain << 8), &[], pipeline, [0; 3]);
     }
 
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
-        self.pipeline_of_kind(0, dxil, 0, [0; 2])
+        self.pipeline_of_kind(0, dxil, 0, [0; 3])
     }
 
-    /// The bridge's compute pipeline entry: kind 0 makes one; 0x100, 0x200
+    /// [`Metal::compute_pipeline`] without the converter's bounds checks
+    /// (`VICTORY_METAL_NOBOUNDS_ALL`).
+    pub(crate) fn compute_pipeline_unchecked(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+        self.pipeline_of_kind(0, dxil, 0, [1, 0, 0])
+    }
+
+    /// The bridge's compute pipeline entry: kind 0 makes one (without bounds
+    /// checks where the first word of `more` is 1); 0x100, 0x200
     /// and 0x300 are about the one at `plain` ([`Metal::without_bounds`],
     /// [`Metal::time_chain`]), with `more` in the first two thread words.
-    fn pipeline_of_kind(&self, kind: u64, dxil: &[u8], plain: Handle, more: [u64; 2]) -> Result<ComputePipeline, String> {
+    fn pipeline_of_kind(&self, kind: u64, dxil: &[u8], plain: Handle, more: [u64; 3]) -> Result<ComputePipeline, String> {
         let mut a = PipelineArgs {
             kind,
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,
             handle: plain,
-            threads: [more[0], more[1], 0],
+            threads: more,
             convert_us: 0,
             build_us: 0,
             err: [0; 256],
@@ -380,6 +420,13 @@ impl Metal {
     /// (`texture::repoint_promoted`), and no promotion runs between that and
     /// the submission (`texture::PROMOTING`).
     pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
+        self.submit_words_since(words, Default::default())
+    }
+
+    /// [`Metal::submit_words`] of work of the title's: when its submission
+    /// began and when it was queued, where known (log only, the bridge's "gpu
+    /// holes").
+    pub(crate) fn submit_words_since(&self, words: &[u64], since: queue::Since) -> Result<u64, u64> {
         let _promoting = loop {
             if texture::repoints_waiting() {
                 texture::repoint_promoted(self);
@@ -390,6 +437,8 @@ impl Metal {
             }
         };
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
+        let ago = |at: Option<std::time::Instant>| at.map_or(0, |at| (at.elapsed().as_nanos() as u64).max(1));
+        (a.prepared_ago, a.queued_ago) = (ago(since.prepared), ago(since.queued));
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         unsafe { self.bridge.call(Call::Submit, &mut a) };
@@ -660,6 +709,14 @@ impl Metal {
                 waits = %waits,
                 "metal frame summary"
             );
+            // mac (`VICTORY_HEAP_SYNC_CALLER=1`): the shares the asking thread did itself, and its wait at the end.
+            if let Some(line) = crate::sync_caller::line(frames as f64) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_HEAP_SYNC_CACHE=1`, log only): what the slots written from what was kept did besides.
+            if let Some(line) = crate::descriptor::metal::kept_line(frames) {
+                tracing::info!("metal: {line}");
+            }
             if crate::pipeline::mesh_pull() {
                 // (made, compute pipeline refused, render pipeline refused), and the
                 // mesh pipelines without a variant by reason.

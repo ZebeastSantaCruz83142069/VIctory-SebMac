@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 24;
+pub(crate) const ABI: u64 = 47;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -48,6 +48,26 @@ pub(crate) enum Call {
     MachLook = 19,
     MachName = 20,
     MachPoll = 21,
+    ThreadCpu = 22,
+    #[cfg(test)]
+    SkipTest = 23,
+    /// mac (`VICTORY_EXIT_BY_HOST=1`; ABI 47): the process ends in the library, by the system's own call.
+    ProcessExit = 24,
+}
+
+/// Tests (`VICTORY_METAL_SKIP_DISPATCH`, the bridge's `skip_has`): `op` 0
+/// lists `handle` among the pipelines whose dispatches are left out, 1 lets
+/// it go, 2 neither; out, whether the table read without the lock (`fast`)
+/// and the list walked under it (`listed`) hold it, and the list's count.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct SkipTestArgs {
+    pub(crate) op: u64,
+    pub(crate) handle: u64,
+    pub(crate) fast: u64,
+    pub(crate) listed: u64,
+    pub(crate) n: u64,
 }
 
 /// `mach_poll`: for `count` ports at `ports`, each one's Mach run state and
@@ -350,6 +370,10 @@ pub(crate) struct SubmitArgs {
     pub(crate) ok: u64,
     pub(crate) serial: u64,
     pub(crate) bad: u64,
+    /// Nanoseconds before this call the title's submission began and was
+    /// queued for the thread that makes it; 0: not known.
+    pub(crate) prepared_ago: u64,
+    pub(crate) queued_ago: u64,
 }
 
 #[repr(C)]
@@ -517,6 +541,30 @@ impl Bridge {
         // SAFETY: the entry's struct; with a wrong ABI it only writes it.
         unsafe { self.call(Call::Init, &mut init) };
         init.abi
+    }
+
+    /// The calling thread's processor time so far in nanoseconds, as macOS
+    /// counts it. (Under Wine `GetThreadTimes` gives the whole process's for
+    /// the calling thread, and 0 for another.)
+    pub(crate) fn thread_cpu_ns(&self) -> u64 {
+        self.thread_cpu()[0]
+    }
+
+    /// That, and the calling thread's priority as macOS has it: the base one
+    /// and the one it is scheduled at now, each plus 1 (0: not known).
+    pub(crate) fn thread_cpu(&self) -> [u64; 3] {
+        let mut words = [0u64; 3];
+        // SAFETY: the entry's struct, three words it writes.
+        unsafe { self.call(Call::ThreadCpu, &mut words) };
+        words
+    }
+
+    /// mac (`VICTORY_EXIT_BY_HOST=1`): ends the process in the library with
+    /// `code` as its exit code ([`Call::ProcessExit`]). Does not come back.
+    pub(crate) fn process_exit(&self, code: u32) {
+        let mut code = code;
+        // SAFETY: the entry reads one 32-bit word.
+        unsafe { (self.unix_call)(self.handle, Call::ProcessExit as u32, (&raw mut code).cast()) };
     }
 
     /// Runs [`Call::Nop`]: the cost of a call.

@@ -68,7 +68,7 @@ struct Menus: Commands {
             Button("About VIctory Launcher") {
                 NSApp.orderFrontStandardAboutPanel(options: [
                     .credits: NSAttributedString(
-                        string: "VIctory-SebMac v1.0.2 · R7 · GPL-3.0-or-later\nRequires a locally built runtime and your own compatible game files.",
+                        string: "VIctory-SebMac v0.1.4 · R7 · GPL-3.0-or-later\nRequires a locally built runtime and your own compatible game files.",
                         attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]),
                 ])
             }

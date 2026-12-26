@@ -59,7 +59,7 @@ pub(crate) fn on() -> bool {
 pub(crate) mod why {
     /// No barrier in the call (`count` 0 or no list).
     pub(crate) const COUNT_ZERO: u32 = 1 << 0;
-    /// The enhanced call (`Barrier` of barrier groups), recorded as one for no resource.
+    /// The enhanced call (`Barrier` of barrier groups), always a full barrier, possibly with depth synchronization.
     pub(crate) const BARRIER_GROUPS: u32 = 1 << 1;
     /// An aliasing barrier.
     pub(crate) const ALIASING: u32 = 1 << 2;
@@ -73,7 +73,7 @@ pub(crate) mod why {
 const WHYS: usize = 6;
 const WHY_NAMES: [&str; WHYS] = [
     "count 0",
-    "barrier groups unread",
+    "barrier groups",
     "aliasing",
     "unordered access of no resource",
     "transition of no resource",

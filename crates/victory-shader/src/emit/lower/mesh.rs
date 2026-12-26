@@ -754,6 +754,17 @@ fn fitted_order(start: u32, slots: &[Option<Vec<u8>>], free: &[Vec<u8>]) -> Vec<
     order
 }
 
+/// Each thread can export only its own vertex and primitive. A larger
+/// primitive count would rasterise slots no thread even initialises to
+/// zero area. Keep the declared maxima for layout and linking. Return the
+/// primitive count for the guard on the initial index writes.
+fn set_mesh_output_counts(s: &mut Shader, mesh: Mesh, threads: u32) -> V {
+    let v = s.m.i32(mesh.max_vertices.min(threads));
+    let p = s.m.i32(mesh.max_primitives.min(threads));
+    s.op(s.entry, "setMeshOutputCounts", Attr::NoUnwind, s.t.void, 168, &[v, p]);
+    p
+}
+
 impl Lower<'_> {
     /// Pixel: the discard that stands in for the clipper where the pair's
     /// clip distances are an ordinary element ([`soften_clip`]): first
@@ -795,11 +806,8 @@ impl Lower<'_> {
     /// Mesh: the counts and the primitives no lane exports. The console's
     /// counts come from one lane's allocation request, which DXIL cannot
     /// express (one call, dominating every output write).
-    // shortcut: the counts are the declared maxima and each lane first culls
-    // its primitive (all indices 0, zero area), so primitives past the
-    // program's count are culled and vertices past it unused; this costs
-    // the host the unused vertex and primitive slots. Pass the program's own
-    // counts if that shows in frame time.
+    // Each lane first culls its primitive (all indices 0, zero area).
+    // The program only replaces the indices of primitives it exports.
     pub(super) fn mesh_prologue(&mut self, mesh: Mesh) -> Result<(), Why> {
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {
@@ -821,12 +829,7 @@ impl Lower<'_> {
         }
         let e = self.s.entry;
         let void = self.s.t.void;
-        let (v, p) = (
-            self.s.m.i32(mesh.max_vertices),
-            self.s.m.i32(mesh.max_primitives),
-        );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        let p = set_mesh_output_counts(&mut self.s, mesh, threads);
         let flat = self.mesh_thread();
         let guard = (threads > mesh.max_primitives).then(|| self.s.m.cmp(e, pred::IULT, flat, p));
         let at = self.begin_guarded(guard);
@@ -957,6 +960,27 @@ impl Lower<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_output_counts_only_include_slots_the_group_can_write() {
+        // The clip test has a 32-thread group with 128 of each slot.
+        // Multiple waves use the whole group and each smaller limit stands.
+        for (threads, max_vertices, max_primitives, vertices, primitives) in [
+            (32, 128, 128, 32, 32),
+            (64, 128, 37, 64, 37),
+            (96, 17, 128, 17, 96),
+            (128, 128, 128, 128, 128),
+            (128, 256, 256, 128, 128),
+        ] {
+            let mut s = Shader::new(false);
+            let mesh = Mesh { max_vertices, max_primitives, topology: 2 };
+            set_mesh_output_counts(&mut s, mesh, threads);
+            s.m.terminate(s.entry, Term::Ret);
+            let name = "dx.op.setMeshOutputCounts";
+            assert_eq!(s.m.int_call_args(name, 1), [Some(vertices)]);
+            assert_eq!(s.m.int_call_args(name, 2), [Some(primitives)]);
+        }
+    }
 
     fn element(name: &str, index: u32, kind: u8, comp: u8, row: u32, col: u8, cols: u8) -> SigElement {
         SigElement {

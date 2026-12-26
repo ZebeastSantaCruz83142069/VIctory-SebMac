@@ -12,8 +12,9 @@ final class Runner {
         case idle
         /// Getting ready; the text says with what.
         case starting(String)
-        /// The game's shaders are translated before it starts: how many are done, and how many there are. 0: not known yet.
-        case preparing(done: Int, total: Int)
+        /// The game's shaders are translated before it starts, and then Metal builds pipelines of them: how many are done, and
+        /// how many there are. 0: not known yet.
+        case preparing(Step, done: Int, total: Int)
         case running(since: Date)
         case stopping
         /// The last start did not work; the text says why, in plain words.
@@ -21,6 +22,8 @@ final class Runner {
         /// A game runs that this launcher did not start.
         case elsewhere
     }
+
+    enum Step: Equatable { case shaders, pipelines }
 
     var state = State.idle
     /// The log of the game that runs or ran last.
@@ -139,6 +142,7 @@ final class Runner {
             "TMPDIR": own["TMPDIR"] ?? NSTemporaryDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "VL_APP": program.path,
         ]
         if !preferences.gameFolder.isEmpty { e["VL_GAME_DIR"] = preferences.gameFolder }
+        if !preferences.tablesFile.isEmpty { e["VL_BCPACK_TABLES"] = preferences.tablesFile }
         return e
     }
 
@@ -229,9 +233,11 @@ final class Runner {
         case "ended": ended = Int32(rest)
         case "cancelled": cancelled = true
         case "verify", "prepare", "start": if !stopAsked { state = .starting(rest) }
-        case "shaders":
+        case "shaders", "pipelines":
             let count = rest.split(separator: " ").compactMap { Int($0) }
-            if !stopAsked && !skipAsked && count.count == 2 { state = .preparing(done: min(count[0], count[1]), total: count[1]) }
+            if !stopAsked && !skipAsked && count.count == 2 {
+                state = .preparing(parts[0] == "shaders" ? .shaders : .pipelines, done: min(count[0], count[1]), total: count[1])
+            }
         default: break
         }
     }
@@ -273,9 +279,9 @@ final class Runner {
         // before that, so a setting it cannot take ends it there.
         if Sessions.read(log)?.points.isEmpty ?? true {
             let what = crashed ? "The game stopped while it was loading." : status == 70 ? "Rosetta reported an error while the game was loading." : "The game closed with an error while it was loading\(code)."
-            return .failed("\(what) \(changed > 0 ? Runner.suspect(changed) : Runner.again(crashed))")
+            return .failed("\(what) \(changed > 0 ? Runner.suspect(changed) : Runner.again)")
         }
-        if crashed { return .failed("The game crashed. The session's log and the crash recorder have the details.") }
+        if crashed { return .failed("The game crashed. Check the session log for details. A crash record is available only if you enabled it.") }
         return .failed(status == 70 ? "Rosetta reported an error. The session's log has the details." : "The game closed with an error\(code). The session's log has the details.")
     }
 
@@ -286,10 +292,7 @@ final class Runner {
             + " Start once with the tested settings to find out; your profile stays as it is."
     }
 
-    /// The same with nothing changed. About 1 of 95 is what the test starts on this Mac showed; the cause is in the game's own start-up.
-    nonisolated static func again(_ crashed: Bool) -> String {
-        (crashed ? "It does that by itself in about 1 of 95 starts, so start it again." : "Start it again.") + " If that does not help, the session's log has the details."
-    }
+    nonisolated static let again = "Start it again. If it still fails, verify the files in Builds and check the log in Sessions."
 
     private func lastLine() -> String {
         let text = (try? String(contentsOf: Runner.output, encoding: .utf8)) ?? ""

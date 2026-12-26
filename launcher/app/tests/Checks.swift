@@ -25,28 +25,43 @@ final class Checks {
 
 @main
 enum Main {
+    private static func stop(_ message: String) -> Never {
+        FileHandle.standardError.write(Data("FAILED: \(message)\n".utf8))
+        exit(2)
+    }
+
     @MainActor static func main() {
-        // Paths reads the variable once, so it is set before anything else runs.
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("victory-checks-\(getpid())")
-        setenv("VICTORY_LAUNCHER_HOME", folder.appendingPathComponent("home").path, 1)
-        try? FileManager.default.createDirectory(at: folder.appendingPathComponent("home"), withIntermediateDirectories: true)
-        precondition(Paths.home.path.hasPrefix(folder.path), "the checks must never see the player's own files")
-        let t = Checks(folder)
         // `build.sh test OUT_DIR page click` runs these parts alone.
         let chosen = Set(CommandLine.arguments.dropFirst())
         let parts: [(String, @MainActor (Checks) async throws -> Void)] = [
             ("catalogue", catalogueChecks), ("start", startChecks), ("page", pageChecks), ("session", sessionChecks), ("save", saveChecks), ("click", clickChecks),
         ]
+        let unknown = chosen.subtracting(parts.map { $0.0 })
+        guard unknown.isEmpty else { stop("Unknown test group(s) \(unknown.sorted().joined(separator: ", "))") }
+        let selected = parts.filter { chosen.isEmpty || chosen.contains($0.0) }
+        guard !selected.isEmpty else { stop("No test groups selected") }
+        // Paths reads the variable once. Never fall back to an old fixture or the player's files.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("victory-checks-\(UUID())")
+        let home = folder.appendingPathComponent("home")
+        guard setenv("VICTORY_LAUNCHER_HOME", home.path, 1) == 0, Paths.home.path == home.path else {
+            stop("Could not isolate the test home")
+        }
+        do { try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true) }
+        catch { stop("Could not create the test home. \(error)") }
+        let t = Checks(folder)
         // The click checks need a running app; it shows nothing and has no icon in the Dock.
         NSApplication.shared.setActivationPolicy(.accessory)
         Task { @MainActor in
-            for (name, body) in parts where chosen.isEmpty || chosen.contains(name) {
+            for (name, body) in selected {
+                let before = t.passed + t.failed
                 do { try await body(t) } catch { t.expect(false, "\(name) stopped: \(error)") }
+                if t.passed + t.failed == before { t.expect(false, "\(name) ran no checks") }
             }
             try? FileManager.default.removeItem(at: folder)
             print("\(t.passed) passed, \(t.failed) failed")
             exit(t.failed == 0 ? 0 : 1)
         }
         NSApplication.shared.run()
+        stop("The application exited before the checks finished")
     }
 }

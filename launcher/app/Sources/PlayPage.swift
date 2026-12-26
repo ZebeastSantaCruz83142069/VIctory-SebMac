@@ -38,6 +38,11 @@ struct PlayPage: View {
                     }
                     VStack(spacing: 18) {
                         lastStart
+                        if app.otherReleaseAvailable, let chosen = app.build {
+                            Card {
+                                list(["Your next session will use \(chosen.title). To switch to v0.1.4, select it in Builds and choose Verify files."])
+                            }
+                        }
                         if let free, free < Self.enough {
                             Card { list(["Only \(LookWords.size(free)) free. Keep at least 8 GiB available for the shader cache to avoid stuttering."]) }
                         }
@@ -114,17 +119,18 @@ struct PlayPage: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: Self.words, alignment: .leading)
             if state != .idle || missing {
-                Text(LookWords.detail(state, "Place \(Builds.installedName) in your Skydive folder, then open Builds to refresh."))
+                Text(LookWords.detail(state, LookWords.missingBuild))
                     .font(.system(size: 15)).foregroundStyle(Theme.text)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: Self.words, alignment: .leading)
                     .padding(.top, 7)
             }
-            if case .preparing(let done, let total) = state { shaders(done, total) }
+            if case .preparing(let step, let done, let total) = state { prepared(step, done, total) }
             HStack(spacing: 10) {
                 if missing {
                     Button("Check builds") { app.page = .builds }.buttonStyle(PrimaryButton(large: true))
+                    RuntimeSetupButton()
                 } else {
                     PlayControls(large: true)
                     if !app.runner.isBusy && !state.isFailed { picker }
@@ -135,8 +141,8 @@ struct PlayPage: View {
         }
     }
 
-    /// How far the shaders are. The bar runs without an end until the first count is there.
-    private func shaders(_ done: Int, _ total: Int) -> some View {
+    /// How far the shaders or their pipelines are. The bar runs without an end until the first count is there.
+    private func prepared(_ step: Runner.Step, _ done: Int, _ total: Int) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Group {
                 if total > 0 { ProgressView(value: Double(done), total: Double(total)) } else { ProgressView() }
@@ -144,9 +150,9 @@ struct PlayPage: View {
             .progressViewStyle(.linear)
             .tint(Theme.accent)
             .animation(Theme.motion(reduceMotion), value: done)
-            .accessibilityLabel("Shaders prepared")
+            .accessibilityLabel(step == .shaders ? "Shaders prepared" : "Shaders built for this Mac")
             .accessibilityValue(LookWords.share(done, total) ?? "Not known yet")
-            Text(total > 0 ? "\(done.formatted()) of \(total.formatted()) shaders" : "Reading the game’s files")
+            Text(total > 0 ? "\(done.formatted()) of \(total.formatted()) \(step == .shaders ? "shaders" : "built for this Mac")" : "Reading the game’s files")
                 .font(.system(size: 13)).monospacedDigit().foregroundStyle(Theme.dim)
         }
         .frame(maxWidth: Self.words, alignment: .leading)
@@ -397,7 +403,7 @@ struct PlayPage: View {
             Button { app.page = .builds } label: {
                 HStack(spacing: 7) {
                     Image(systemName: Page.builds.symbol)
-                    Text(app.build.map { "SebMac 1.0.0 R7  ·  \($0.title)" } ?? "Choose build").lineLimit(1)
+                    Text(app.build.map { "SebMac R7  ·  \($0.title)" } ?? "Choose build").lineLimit(1)
                     chevron
                 }
             }

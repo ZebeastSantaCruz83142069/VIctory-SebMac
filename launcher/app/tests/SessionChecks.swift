@@ -152,7 +152,13 @@ private struct InventedLog {
         try files.createDirectory(at: folder / "runs", withIntermediateDirectories: true)
         try Data(provenance.utf8).write(to: folder / "PROVENANCE.txt")
         try Data("profile of \(name)\n".utf8).write(to: folder / "tools/macos/zver-r7.sh")
-        let list = try ["PROVENANCE.txt", "tools/macos/zver-r7.sh"].map { path -> String in
+        for path in Builds.required where path != "tools/macos/zver-r7.sh" {
+            let file = folder / path
+            try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("synthetic".utf8).write(to: file)
+            if Builds.executables.contains(path) { chmod(file.path, 0o755) }
+        }
+        let list = try (["PROVENANCE.txt"] + Builds.required.sorted()).map { path -> String in
             SHA256.hash(data: try Data(contentsOf: folder / path)).map { String(format: "%02x", $0) }.joined() + "  \(path)\n"
         }.joined()
         try Data(list.utf8).write(to: folder / "RELEASE.sha256")
@@ -178,8 +184,50 @@ private struct InventedLog {
     t.expect(builds[1].title != builds[2].title, "older builds have distinct IDs")
     try files.removeItem(at: testBuild)
 
-    t.equal(await Builds.check(builds[0]), .whole(files: 2), "an untouched build is whole")
+    // v0.1.4 follows v1.0.2. A refresh respects the saved folder even when a newer package appears.
+    let previous = try make(Builds.installedName + "-v1.0.2", "Previous release\n", day: 3)
+    let selection = AppModel()
+    selection.builds = Builds.find()
+    selection.preferences.build = previous.lastPathComponent
+    t.expect(!selection.otherReleaseAvailable, "no release notice without a staged update")
+    let release = try make(Builds.installedName + "-v0.1.4", "Runtime release v0.1.4\n", day: 4)
+    selection.builds = Builds.find()
+    t.equal(selection.build?.name, previous.lastPathComponent, "staging v0.1.4 keeps the selected v1.0.2")
+    t.expect(selection.otherReleaseAvailable, "show the staged update when the older build stays selected")
+    selection.preferences.build = release.lastPathComponent
+    t.expect(!selection.otherReleaseAvailable, "hide the notice after switching")
+    t.equal(selection.build?.name, release.lastPathComponent, "select v0.1.4 alongside v1.0.2")
+    selection.preferences.build = previous.lastPathComponent
+    t.equal(selection.build?.name, previous.lastPathComponent, "switch back to v1.0.2")
+    selection.preferences.build = Builds.installedName + "-missing"
+    t.equal(selection.build?.name, Builds.installedName, "a missing selection prefers Installed")
+    selection.builds.removeAll { $0.installed }
+    t.equal(selection.build?.name, release.lastPathComponent, "a missing selection falls back by package date")
+    selection.preferences.build = ""
+    t.equal(selection.build?.name, release.lastPathComponent, "without Installed or a choice, v0.1.4 is newer than v1.0.2")
+
+    let rebuilt = try make(Builds.installedName + "-My copy", "Runtime release v0.1.4\n", day: 4)
+    let renamed = try make(Builds.installedName + "-v1.0.3-test1", "Older runtime\n", day: 3)
+    t.expect(Builds.read(release)?.title.hasPrefix("v0.1.4 · ") == true, "release name from the packer")
+    t.equal(Builds.read(rebuilt)?.title, "My copy", "a custom build keeps its name")
+    t.expect(Builds.read(rebuilt)?.about.contains("Metal pipelines") == true, "the description identifies the new runtime")
+    t.expect(Builds.read(renamed)?.about.contains("Metal pipelines") == false, "a folder name alone cannot claim prebuild support")
+    for url in [previous, release, rebuilt, renamed] { try files.removeItem(at: url) }
+
+    t.equal(await Builds.check(builds[0]), .whole(files: Builds.required.count + 1), "an untouched build is whole")
     t.equal(await Builds.verify(builds[0]), true, "and verified")
+    let server = "target/wine-cx/bin/wineserver"
+    chmod((installed / server).path, 0o644)
+    t.equal(await Builds.check(builds[0]), .damaged([server]), "the Wine server must be executable")
+    chmod((installed / server).path, 0o755)
+    let manifest = installed / "RELEASE.sha256"
+    let lines = try String(contentsOf: manifest, encoding: .utf8)
+    let truncated = lines.split(separator: "\n").filter { !$0.hasSuffix(server) }.joined(separator: "\n")
+    try Data(truncated.utf8).write(to: manifest)
+    t.equal(await Builds.check(builds[0]), .damaged([server]), "a missing launch dependency in the manifest")
+    try Data((lines + lines).utf8).write(to: manifest)
+    t.equal(await Builds.check(builds[0]), .unreadable, "duplicate paths are ambiguous")
+    try Data(lines.utf8).write(to: manifest)
     try Data("changed\n".utf8).write(to: installed / "tools/macos/zver-r7.sh")
     t.equal(await Builds.check(builds[0]), .damaged(["tools/macos/zver-r7.sh"]), "a changed file is found")
     try files.removeItem(at: older / "PROVENANCE.txt")

@@ -46,6 +46,20 @@ fn gain() -> f32 {
     })
 }
 
+// WinMac v0.1.6, crates/winmac-hle/src/modules/dsp.rs, GPL-3.0-or-later.
+// Only the existing mono convolver uses this optional command envelope.
+fn ramp_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DSP_RAMP").as_deref() == Ok("1"))
+}
+
+fn scale_mono(output: &mut [f32], start: f32, end: f32) {
+    let step = (end - start) / output.len() as f32;
+    for (i, v) in output.iter_mut().enumerate() {
+        *v *= start + i as f32 * step;
+    }
+}
+
 const CONVOLUTION: u32 = 1;
 /// Option bits that need a stereo stream, and one convolution refuses.
 const STEREO_OPTIONS: u32 = 2 | 8;
@@ -244,7 +258,14 @@ pub extern "system" fn XDspSubmitCommand(
         let (input, output) = unsafe {
             (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
         };
-        convolver.process(input, output, command.gains[0] * gain());
+        let [start, end] = command.gains;
+        if start != end && (end - start).is_finite() && stream.channels == 1 && ramp_on() {
+            convolver.process(input, output, gain());
+            scale_mono(output, start, end);
+        } else {
+            // Preserve the constant gain path and its rounding.
+            convolver.process(input, output, start * gain());
+        }
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
@@ -346,6 +367,74 @@ mod tests {
             XDspActivate(dsp, &transform, &mut status, &mut stream),
             S_OK
         );
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn mono_command_scales_meet_at_block_edges() {
+        let mut rise = [0.5f32; 1024];
+        let mut fall = rise;
+        scale_mono(&mut rise, 0.0, 1.0);
+        scale_mono(&mut fall, 1.0, 0.0);
+        assert_eq!(rise[0], 0.0);
+        assert_eq!(rise[512], 0.25);
+        assert_eq!(fall[0] - rise[1023], 0.5 / 1024.0);
+        assert_eq!(fall[1023], 0.5 / 1024.0);
+        assert!(rise.iter().chain(&fall).all(|&x| (0.0..=0.5).contains(&x)));
+    }
+
+    #[test]
+    fn unequal_gains_go_through_real_mono_commands() {
+        let mut base = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(), base.len() as u32, 1, 1, 1, &mut dsp
+            ),
+            S_OK
+        );
+        let ir = convolve::layout(&[0.0, 0.0, 0.5]);
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: 1024,
+            channels: 1,
+            ir_floats: ir.len() as u32,
+            ir: ir.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        let ramp = std::env::var("VICTORY_DSP_RAMP").as_deref() == Ok("1");
+        let input = [0.25f32; 1024];
+        let mut ticket = 0;
+        // Warm the two-frame delay, then change direction at a block edge.
+        for (n, gains) in [[0.25, 0.25], [0.25, 0.75], [0.75, 0.25], [0.25, 0.25]]
+            .into_iter()
+            .enumerate()
+        {
+            let mut output = [f32::NAN; 1024];
+            let command = Command {
+                gains,
+                input: input.as_ptr(),
+                output: output.as_mut_ptr(),
+                reserved: 0,
+            };
+            assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+            assert_eq!(ticket, n as u32 + 1);
+            // SAFETY: the stream owns its status until deactivation.
+            assert_eq!(unsafe { ((*status).completed, (*status).result) }, (ticket, S_OK));
+            let [a, b] = gains;
+            for (i, &value) in output.iter().enumerate() {
+                let t = if ramp { i as f32 / 1024.0 } else { 0.0 };
+                let expected = if n == 0 && i < 2 {
+                    0.0
+                } else {
+                    0.125 * gain() * ((1.0 - t) * a + t * b)
+                };
+                assert!((value - expected).abs() < 1e-5, "block {n} frame {i}: {value} vs {expected}");
+            }
+        }
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }

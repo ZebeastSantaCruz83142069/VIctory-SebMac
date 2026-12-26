@@ -14,25 +14,28 @@ struct Causeway: View {
         return NSImage(contentsOf: file)
     }()
 
+    /// Keep the full title and status readable even on a light background at minimum window width.
+    static let shade = Color(hex: 0x120A1C)
+    static let shading: [(at: CGFloat, strength: Double)] = [(0, 0.92), (0.46, 0.84), (0.57, 0.36), (0.70, 0)]
+
     var body: some View {
         GeometryReader { space in
-            if let art = Self.illustration {
-                let width = min(space.size.width * 0.64, space.size.height * 2.1)
+            if let art = Self.illustration, art.size.height > 0 {
+                // The picture always keeps its full height. A narrow panel cuts its left edge, a wide one lets it fade into the card.
+                let width = min(space.size.width, space.size.height * art.size.width / art.size.height)
                 Image(nsImage: art)
                     .resizable()
+                    .interpolation(.high)
                     .scaledToFill()
                     .frame(width: width, height: space.size.height, alignment: .trailing)
                     .clipped()
-                    .saturation(0.25)
-                    .opacity(0.64)
                     .mask {
-                        LinearGradient(stops: [
-                            .init(color: .clear, location: 0),
-                            .init(color: .black.opacity(0.18), location: 0.25),
-                            .init(color: .black, location: 0.62),
-                        ], startPoint: .leading, endPoint: .trailing)
+                        LinearGradient(colors: [width < space.size.width ? .clear : .black, .black], startPoint: .leading, endPoint: UnitPoint(x: 0.24, y: 0.5))
                     }
                     .frame(width: space.size.width, alignment: .trailing)
+                    .overlay {
+                        LinearGradient(stops: Self.shading.map { .init(color: Self.shade.opacity($0.strength), location: $0.at) }, startPoint: .leading, endPoint: .trailing)
+                    }
             }
         }
         .accessibilityHidden(true)

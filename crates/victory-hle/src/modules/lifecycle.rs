@@ -685,6 +685,10 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+    // mac (`VICTORY_EXIT_BY_HOST=1`): ended by the system's own call in the
+    // Metal bridge's library; it comes back only where it cannot do that.
+    #[cfg(windows)]
+    victory_gpu::exit_by_host(0);
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

@@ -5,7 +5,9 @@
 //! Reads the title's memory and changes nothing. Offsets are the ones of
 //! [`crate::pool_watch`], checked there against the build's bytes.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
 
 #[cfg(windows)]
 use crate::pool_watch::{FOCUS, POSITION, Reader, known, place_of};

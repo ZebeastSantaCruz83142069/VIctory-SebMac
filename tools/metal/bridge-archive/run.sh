@@ -71,4 +71,10 @@ again "a vertex program shared" $(render 1 1) + $(render 1 2)
 again "a mesh program shared" $(mesh 1 1) + $(mesh 1 2)
 again "compute among them" $(compute 1) $(compute 2) $(render 1 1) + $(compute 3) $(render 2 1)
 again "three saves" $(render 1 1) $(mesh 1 1) + $(render 2 2) $(compute 1) + $(render 3 1) $(mesh 3 1)
+# What a save that was cut off left goes at the next start, unless its process still runs. No process has the number 999999.
+part=$(echo "$OUT"/cache/*/)pipelines-1-1-0.metallib.tmp
+: > "$part.999999.0"; : > "$part.$$.0"
+"$OUT/archive_test" "$OUT/bridge/x86_64-unix/victory_metal.so" "$abi" $(compute 1) >/dev/null 2>&1
+if [ ! -e "$part.999999.0" ] && [ -e "$part.$$.0" ]; then echo "ok a save that was cut off"; else echo "WRONG a save that was cut off"; bad=1; fi
+rm -f "$part.$$.0"
 exit $bad

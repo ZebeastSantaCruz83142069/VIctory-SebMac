@@ -42,7 +42,7 @@ struct cam { float m[12]; };
 static void carry(const struct cam *c, float x, float y, float iz, float out[3]) {
     for (int i = 0; i < 3; ++i) out[i] = c->m[4*i]*x + c->m[4*i+1]*y + c->m[4*i+2] + c->m[4*i+3]*iz;
 }
-static BOOL camera_step(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+static BOOL camera_step(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib, BOOL reset_a) {
     const float lens = 1.2f, turn = 12.0f * (float)M_PI / 180.0f, ahead = 0.4f; // half a width = lens of the distance
     // (x, y, 1, 1/z) of B in half widths to (x, y, 1) z'/z of A.
     const float C = cosf(turn), S = sinf(turn);
@@ -65,6 +65,9 @@ static BOOL camera_step(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibr
     id<MTLComputePipelineState> pipe = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mvfg_steps"] error:&err];
     if (!pipe) { NSLog(@"%@", err); return NO; }
     struct fg_k k = { .rsz={CW,CH}, .rsz_a={CW,CH}, .osz={2*CW,2*CH}, .vscale={1,1}, .vscale_a={1,1}, .t=0.5f, .flags=1, .nearp=nearp, .farp=farp };
+    // The first pair after a reset keeps B's full turn, even with the same
+    // coherent but stale step in A. A cannot describe the preceding scene.
+    if (reset_a) k.flags |= 1024u;
     const int at = 4*CW*CH + 4;
     id<MTLBuffer> keys = [dev newBufferWithLength:(at+64)*sizeof(uint32_t) options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -79,7 +82,7 @@ static BOOL camera_step(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibr
     const uint32_t *w = (const uint32_t *)keys.contents + at;
     const struct cam *found = (const void *)w, *half = (const void *)(w + 40);
     const float seen = ((const float *)w)[37];
-    if (w[36] != 2 || w[38] != 1 || fabsf(seen - turn) > 0.002f) { NSLog(@"camera step: good %u and %u, turn %g instead of %g", w[36], w[38], seen, turn); return NO; }
+    if (w[36] != 2 || w[38] != (uint32_t)!reset_a || fabsf(seen - turn) > 0.002f) { NSLog(@"camera step: good %u and %u, turn %g instead of %g", w[36], w[38], seen, turn); return NO; }
     for (int i = 0; i < 200; ++i) {
         const float x = -0.95f + 0.1f*(i%20), y = -0.5f + 0.1f*(i/20), iz = 1.0f/(2.0f + 6.0f*(i%10));
         float a[3], b[3], h[3], t[3];
@@ -90,44 +93,465 @@ static BOOL camera_step(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibr
     }
     return YES;
 }
+// The dilated vector points to foreground, but both of its color taps land on a wall.
+// Probe the wall's true midpoint. A and B are identical green at the center in case 1,
+// so an endpoint or a screen-space crossfade cannot return the required 85 there.
+static BOOL moving_wall(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePipelineState> sdr,
+                        id<MTLComputePipelineState> plain) {
+    enum { COUNT = 4*R*R+4+64+8*32*18+W*W/4 };
+    id<MTLBuffer> keys = [dev newBufferWithLength:COUNT*4 options:MTLResourceStorageModeShared];
+    assert(keys);
+    // Case 11 repeats 6 with an A reset. A's old motion cannot justify its lone wall tap.
+    // Case 12 repeats 1 with that reset. Both taps still confirm B's measured pan.
+    // A nearby wall survives the broad A depth test (13). Keep reset A (14),
+    // fine detail (15), text (16), occlusions (17/18), and similar depths (19) distinct.
+    const int expected[] = {85,85,0,255,0,170,85,85,0,0,0,0,85, 85,0,255,170,85,85,0,255};
+    for (int s = 0; s < 2; ++s) for (int vert = 0; vert < 2; ++vert)
+    for (unsigned i = 0; i < sizeof expected/sizeof expected[0]; ++i) @autoreleasepool {
+        const int side = s ? W : 3*R/2, x = vert ? side/4 : side/2, y = side/4;
+        int dx = vert ? 0 : 8, dy = vert ? 8 : 0, hx = dx*side/(2*R), hy = dy*side/(2*R);
+        const int center = y*side+x, a_tap = center+hy*side+hx, b_tap = center-hy*side-hx;
+        const int pan = i ? -1 : 0;
+        uint32_t a[W*W], b[W*W];
+        for (int n = 0; n < side*side; ++n) a[n] = b[n] = 0xff00ff00u;
+        a[a_tap] = 0xffffffffu;
+        if (i == 0) a[center] = b[center] = 0xff55ff55u; // still wall
+        else a[b_tap] = b[a_tap] = 0xff55ff55u; // moving wall
+        if (i == 3 || i == 15 || i == 20) b[b_tap] = a[a_tap]; // agreeing detail without its own depth
+        if (i == 4) a[b_tap] = 0xff00ff00u; // conflicting background colors
+        if (i == 5 || i == 16) a[center] = b[center] = 0xffaaffaau; // stationary text
+        const float wall = i == 19 ? 0.0255f : i >= 13 ? 0.0225f : 0.003f;
+        id<MTLTexture> zA = field(dev,R,R,wall,0,0), zB = field(dev,R,R,wall,0,0);
+        float near_[4] = {0.03f,0,0,1};
+        if (i == 6 || i == 8 || i == 9 || i == 11 || i == 17) [zB replaceRegion:MTLRegionMake2D((x+hx)*R/side,(y+hy)*R/side,1,1)
+            mipmapLevel:0 withBytes:near_ bytesPerRow:16];
+        if (i == 7 || i == 8 || i == 18) [zA replaceRegion:MTLRegionMake2D((x-hx)*R/side,(y-hy)*R/side,1,1)
+            mipmapLevel:0 withBytes:near_ bytesPerRow:16];
+        struct fg_k k = { .rsz={R,R}, .rsz_a={R,R}, .osz={side,side}, .vscale={1,1},
+            .vscale_a={1,1}, .t=0.5f, .flags=i==10 ? 0x80000201u : i==11 || i==12 || i==14 ? 1537u : 1u, .nearp=0.15f, .farp=10000 };
+        id<MTLTexture> out = texture(dev,side,side,MTLPixelFormatRGBA8Unorm,NULL,4);
+        id<MTLTexture> bound[] = {
+            texture(dev,side,side,MTLPixelFormatRGBA8Unorm,a,4),texture(dev,side,side,MTLPixelFormatRGBA8Unorm,b,4),
+            zB,field(dev,R,R,i==2 ? -10000 : dx*pan,dy*pan,0),
+            zA,field(dev,R,R,i==9 ? dx : dx*pan,i==9 ? dy : dy*pan,0)
+        };
+        uint32_t *words = keys.contents;
+        memset(words,0,COUNT*4);
+        for (int n = 0; n < R*R; ++n) words[n] = 1;
+        // A bright detail with matching raw taps must also survive the lighting pass.
+        if (i == 20) {
+            const float gain = 0.5f;
+            for (int j = 0; j < 32*18; ++j)
+                memcpy(words + 4*R*R+4+64 + 8*j + (vert ? 6 : 5), &gain, sizeof gain);
+        }
+        words[2*R*R] = words[2*R*R+2] = 100;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+        [c setComputePipelineState:(i == 5 || (i >= 10 && i <= 12) || i == 14 || i == 16) ? plain : sdr];
+        [c setBytes:&k length:sizeof k atIndex:0];
+        const uint32_t from = 0;
+        [c setBytes:&from length:4 atIndex:4]; [c setBuffer:keys offset:0 atIndex:1];
+        for (int n = 0; n < 6; ++n) [c setTexture:bound[n] atIndex:n];
+        [c setTexture:field(dev,R,R,dx,dy,0.03f) atIndex:7]; [c setTexture:out atIndex:8];
+        [c dispatchThreadgroups:MTLSizeMake(side/8,side/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+        [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); return NO; }
+        uint8_t p[4];
+        [out getBytes:p bytesPerRow:4 fromRegion:MTLRegionMake2D(x,y,1,1) mipmapLevel:0];
+        if (abs(p[0]-expected[i]) > 1 || p[1] != 255 || abs(p[2]-expected[i]) > 1 || p[3] != 255) {
+            NSLog(@"moving wall case %u side %d vertical %d expected %d got %d %d %d %d",
+                  i,side,vert,expected[i],p[0],p[1],p[2],p[3]);
+            return NO;
+        }
+    }
+    return YES;
+}
+// The left or top strip of a pan has left through B's edge. The white stroke in A
+// lands at the queried midpoint. Missing A motion is different from a valid stop.
+static BOOL pan_edge(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePipelineState> plain) {
+    enum { COUNT = 4*R*R+4+64+8*32*18+W*W/4 };
+    id<MTLBuffer> keys = [dev newBufferWithLength:COUNT*4 options:MTLResourceStorageModeShared];
+    assert(keys);
+    // Reset A, missing A, measured zero, HUD, normal pan, reversing B, occluder, cut.
+    const int expected[] = {255,255,0,85,255,0,0,0};
+    for (int scale = 3; scale <= 4; ++scale) for (int vert = 0; vert < 2; ++vert)
+    for (unsigned i = 0; i < sizeof expected/sizeof expected[0]; ++i) @autoreleasepool {
+        const int side = scale*R/2, x = vert ? side/4 : 4, y = vert ? 4 : side/4;
+        const int dx = vert ? 0 : 16, dy = vert ? 16 : 0;
+        const int rx = x*R/side, ry = y*R/side;
+        struct fg_k k = { .rsz={R,R}, .rsz_a={R,R}, .osz={side,side}, .vscale={1,1},
+            .vscale_a={1,1}, .t=0.5f, .flags=i==3 ? 1025u : i==1 || i==2 || i==4 ? 513u : 1537u,
+            .nearp=0.15f, .farp=10000 };
+        uint32_t a[W*W], b[W*W];
+        for (int j = 0; j < side*side; ++j) a[j] = b[j] = 0xff00ff00u;
+        a[(y+dy*scale/4)*side+x+dx*scale/4] = 0xffffffffu;
+        if (i==3) a[y*side+x] = b[y*side+x] = 0xff55ff55u;
+        id<MTLTexture> z = field(dev,R,R,0.03f,0,0), mv = field(dev,R,R,dx,dy,0);
+        float other[4] = {i==5 ? -dx : 0.05f, i==5 ? -dy : 0, 0, 1};
+        if (i==5 || i==6) [(i==5 ? mv : z) replaceRegion:MTLRegionMake2D(rx,ry,1,1)
+            mipmapLevel:0 withBytes:other bytesPerRow:16];
+        id<MTLTexture> bound[] = {
+            texture(dev,side,side,MTLPixelFormatRGBA8Unorm,a,4), texture(dev,side,side,MTLPixelFormatRGBA8Unorm,b,4),
+            z, mv, field(dev,R,R,0.03f,0,0), field(dev,R,R,i==1 ? -10000 : i==2 ? 0 : dx, i==2 ? 0 : dy,0)
+        };
+        id<MTLTexture> out = texture(dev,side,side,MTLPixelFormatRGBA8Unorm,NULL,4);
+        uint32_t *words = keys.contents;
+        memset(words,0,COUNT*4);
+        for (int j = 0; j < R*R; ++j) words[j] = (vert ? j/R : j%R) >= 8;
+        words[2*R*R] = 100;
+        words[2*R*R+2] = i==7 ? 0 : 80;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+        [c setComputePipelineState:plain];
+        [c setBytes:&k length:sizeof k atIndex:0]; [c setBuffer:keys offset:0 atIndex:1];
+        const uint32_t from = 0;
+        [c setBytes:&from length:4 atIndex:4];
+        for (int j = 0; j < 6; ++j) [c setTexture:bound[j] atIndex:j];
+        [c setTexture:field(dev,R,R,dx,dy,0.03f) atIndex:7]; [c setTexture:out atIndex:8];
+        [c dispatchThreadgroups:MTLSizeMake(side/8,side/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+        [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); return NO; }
+        uint8_t p[4];
+        [out getBytes:p bytesPerRow:4 fromRegion:MTLRegionMake2D(x,y,1,1) mipmapLevel:0];
+        if (abs(p[0]-expected[i]) > 1 || p[1] != 255 || abs(p[2]-expected[i]) > 1 || p[3] != 255) {
+            NSLog(@"pan edge case %u side %d vertical %d expected %d got %d %d %d %d",
+                  i,side,vert,expected[i],p[0],p[1],p[2],p[3]);
+            return NO;
+        }
+    }
+    return YES;
+}
+// A fast foreground limb and a slower torso cross at the same pixel. Compare the actual
+// stable scatter winner, before the color resolve can hide a wrong motion field.
+static BOOL crossing(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    enum { N = 32, X = 16, Y = 8, COUNT = 4*N*N + 4 + 64 };
+    NSError *err = nil;
+    id<MTLComputePipelineState> key = [dev newComputePipelineStateWithFunction:
+        [lib newFunctionWithName:@"mvfg_keys"] error:&err];
+    id<MTLComputePipelineState> scatter = [dev newComputePipelineStateWithFunction:
+        [lib newFunctionWithName:@"mvfg_scatter"] error:&err];
+    if (!key || !scatter) { NSLog(@"%@", err); return NO; }
+    id<MTLBuffer> keys = [dev newBufferWithLength:COUNT*4 options:MTLResourceStorageModeShared];
+    assert(keys);
+    uint32_t *words = keys.contents;
+    // A has the first vector and depth 0.030. B has the second vector and the given depth.
+    const struct { int a, b; float depth; int winner; } cases[] = {
+        {8,-4,0.026f,8}, {-8,4,0.026f,-8}, {8,0,0.026f,8}, {8,-8,0.026f,8},
+        {8,-4,0.030f,-4}, {8,-4,0.035f,-4}, {8,0,0.030f,0}
+    };
+    for (unsigned i = 0; i < sizeof cases/sizeof cases[0]; ++i) {
+        float v[N*N][4] = {{0}};
+        const int a = Y*N + X - cases[i].a/2, b = Y*N + X - cases[i].b/2;
+        v[a][0] = cases[i].a; v[a][2] = 0.030f; v[a][3] = 1;
+        v[b][0] = cases[i].b; v[b][2] = cases[i].depth; v[b][3] = 1;
+        id<MTLTexture> dil = texture(dev,N,N,MTLPixelFormatRGBA32Float,v,16);
+        struct fg_k k = { .rsz={N,N}, .rsz_a={N,N}, .osz={2*N,2*N}, .vscale={1,1},
+            .vscale_a={1,1}, .t=0.5f, .flags=1, .nearp=0.15f, .farp=10000 };
+        memset(words, 0, COUNT*4);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+        [c setBytes:&k length:sizeof k atIndex:0];
+        [c setBuffer:keys offset:0 atIndex:1]; [c setTexture:dil atIndex:6];
+        [c setComputePipelineState:key];
+        [c dispatchThreadgroups:MTLSizeMake(N/8,N/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+        [c memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [c setComputePipelineState:scatter];
+        [c dispatchThreadgroups:MTLSizeMake(N/8,N/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+        [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return NO; }
+        const uint32_t got = words[N*N + Y*N + X] & 0x0fffffffu;
+        if (got != (uint32_t)(Y*N + X - cases[i].winner/2)) {
+            NSLog(@"crossing %u expected motion %d, got source %u", i, cases[i].winner, got);
+            return NO;
+        }
+    }
+    return YES;
+}
+// Older groups must not write B's per-tile notes when the grids differ.
+// Pad with a sentinel so the old code fails the assertion safely. With no
+// camera fit even empty groups write their two zero flags on identical grids.
+static BOOL tile_notes(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    NSError *err = nil;
+    id<MTLComputePipelineState> pipe = [dev newComputePipelineStateWithFunction:
+        [lib newFunctionWithName:@"mvfg_keys_a"] error:&err];
+    if (!pipe) { NSLog(@"%@", err); return NO; }
+    enum { N = 16, O = 24, TILE = 4*N*N + 4 + 64 + 8*32*18 + O*(O/2)/4, PAD = 8*4*4 };
+    const uint32_t mark = 0x51474d56u;
+    id<MTLBuffer> keys = [dev newBufferWithLength:(TILE + PAD)*4 options:MTLResourceStorageModeShared];
+    assert(keys);
+    uint32_t *words = keys.contents;
+    const int sizes[][2] = {{N,N}, {2*N,N}, {N,2*N}, {N+1,N+1}, {N/2,N}, {N,N/2}};
+    for (unsigned i = 0; i < sizeof sizes/sizeof sizes[0]; ++i) {
+        const int aw = sizes[i][0], ah = sizes[i][1];
+        struct fg_k k = { .rsz={N,N}, .rsz_a={aw,ah}, .osz={O,O}, .vscale={1,1},
+            .vscale_a={1,1}, .t=0.5f, .flags=1, .nearp=0.1f, .farp=100 };
+        memset(words, 0, TILE*4);
+        for (int j = 0; j < PAD; ++j) words[TILE+j] = mark;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+        [c setComputePipelineState:pipe];
+        [c setBytes:&k length:sizeof k atIndex:0];
+        [c setBuffer:keys offset:0 atIndex:1];
+        [c setTexture:field(dev,N,N,0.003f,0,0) atIndex:2];
+        [c setTexture:field(dev,aw,ah,0.03f,0,0) atIndex:4];
+        [c setTexture:field(dev,aw,ah,4,0,0) atIndex:5];
+        [c dispatchThreadgroups:MTLSizeMake((aw+7)/8,(ah+7)/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+        [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return NO; }
+        for (int j = 0; j < PAD; ++j) {
+            const BOOL note = aw == N && ah == N && j < 8*4 && (j%8 == 4 || j%8 == 5);
+            if (words[TILE+j] != (note ? 0u : mark)) {
+                NSLog(@"tile note %d for A %dx%d B %dx%d changed unexpectedly", j, aw, ah, N, N);
+                return NO;
+            }
+        }
+    }
+    // A stationary camera is compatible with a measured zero. It cannot verify
+    // a point whose motion is absent. Only the valid field should fill B's gaps.
+    id<MTLComputePipelineState> cut = [dev newComputePipelineStateWithFunction:
+        [lib newFunctionWithName:@"mvfg_cut"] error:&err];
+    if (!cut) { NSLog(@"%@", err); return NO; }
+    id<MTLTexture> flat = field(dev,N,N,0.03f,0,0), color = field(dev,O,O,0.5f,0.5f,0.5f);
+    const float raw[][2] = {{0,0}, {-10000,0}, {0,5000}, {NAN,0}, {0,INFINITY}, {8,0}};
+    enum { CAM = 4*N*N+4, AKEY = 2*N*N+4 };
+    for (unsigned i = 0; i < sizeof raw/sizeof raw[0]; ++i) {
+        struct fg_k k = { .rsz={N,N}, .rsz_a={N,N}, .osz={O,O}, .vscale={1,1},
+            .vscale_a={1,1}, .t=0.5f, .flags=1, .nearp=0.15f, .farp=10000 };
+        memset(words,0,TILE*4);
+        // Identity transforms A to B, A to the preceding frame, and A to the midpoint.
+        const struct cam same = {{1,0,0,0, 0,1,0,0, 0,0,1,0}};
+        memcpy(words+CAM+12,&same,sizeof same);
+        memcpy(words+CAM+24,&same,sizeof same);
+        memcpy(words+CAM+52,&same,sizeof same);
+        words[CAM+36]=2; words[CAM+38]=1;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+        [c setComputePipelineState:pipe];
+        [c setBytes:&k length:sizeof k atIndex:0];
+        [c setBuffer:keys offset:0 atIndex:1];
+        [c setTexture:field(dev,N,N,0.003f,0,0) atIndex:2];
+        [c setTexture:field(dev,N,N,0.03f,0,0) atIndex:4];
+        [c setTexture:field(dev,N,N,raw[i][0],raw[i][1],0) atIndex:5];
+        [c dispatchThreadgroups:MTLSizeMake(N/8,N/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+        [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return NO; }
+        for (int j = 0; j < N*N; ++j) if ((words[AKEY+j] != 0u) != (i == 0)) {
+            NSLog(@"A carried unexpected motion, case %u pixel %d",i,j);
+            return NO;
+        }
+        // Same depths and flat colors. Only measured in-frame motion can vote for a match.
+        cb = [queue commandBuffer];
+        c = [cb computeCommandEncoder];
+        [c setComputePipelineState:cut];
+        [c setBytes:&k length:sizeof k atIndex:0];
+        [c setBuffer:keys offset:0 atIndex:1];
+        [c setTexture:color atIndex:0]; [c setTexture:color atIndex:1];
+        [c setTexture:flat atIndex:2]; [c setTexture:flat atIndex:4];
+        [c setTexture:field(dev,N,N,raw[i][0],raw[i][1],0) atIndex:3];
+        [c dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+        [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return NO; }
+        const uint32_t *tally = words + 2*N*N;
+        const uint32_t matches = i == 0 ? 4 : i == 5 ? 2 : 0;
+        if (tally[0] != 4 || tally[2] != matches) {
+            NSLog(@"B motion case %u gave %u of %u matches, expected %u of 4",i,tally[2],tally[0],matches);
+            return NO;
+        }
+    }
+    return YES;
+}
+// Probe the preparation pass at a joint and a silhouette. A faster adjacent
+// part must keep its own motion and still cover the first background texel.
+static BOOL moving_edge(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    enum { S = 8 };
+    struct fg_k k = { .rsz={S,S}, .rsz_a={S,S}, .osz={S,S}, .vscale={1,1},
+        .vscale_a={1,1}, .t=0.5f, .flags=1, .nearp=0.1f, .farp=100 };
+    float depth[S*S], mv[S*S][2] = {{0}};
+    for (int y = 0; y < S; ++y) for (int x = 0; x < S; ++x) {
+        const BOOL back = y >= 4 && x >= 5;
+        depth[y*S+x] = back ? 0.003f : 0.03f;
+        mv[y*S+x][0] = back ? 0 : 4;
+    }
+    // The center and its first equal-depth neighbor are both missing. The two
+    // opposite flanks agree at (2,1) and (0,4). At (2,2) the other axis conflicts.
+    // The zero at (2,3) is real.
+    mv[0*S+1][0] = -10000;
+    mv[1*S+1][1] = 5000;
+    mv[1*S+2][1] = INFINITY;
+    mv[2*S+2][0] = NAN;
+    mv[3*S+2][0] = 0;
+    mv[3*S+0][0] = -10000;
+    mv[4*S+0][0] = -10000;
+    mv[0*S+2][0] = 8;   // Same depth, different motion above and left of (3,1).
+    mv[3*S+4][0] = 0;   // Camera follows a still point two texels above the moving arm.
+    mv[4*S+5][0] = -8;  // The backdrop pans behind it.
+    mv[5*S+4][0] = 16;  // A swinging arm beside the slower torso at (3,5).
+    depth[4*S+3] = 0.028f;  // The arm in front still covers the first deeper sample.
+    depth[6*S+3] = 0.0297f; // A slight slope of the same joint keeps its motion.
+    mv[6*S+4][0] = 9999; // Invalid motion still borrows the arm's vector.
+    mv[0*S+5][0] = 6;
+    mv[1*S+6][0] = 9999; // At equal depth, use the valid neighbor above and left.
+    mv[1*S+7][0] = 0;    // A real zero keeps its place.
+    mv[7*S+4][0] = 9999;
+    mv[7*S+5][0] = 12;   // A sentinel mapped to zero would win against this moving background.
+    NSError *err = nil;
+    id<MTLComputePipelineState> prep = [dev newComputePipelineStateWithFunction:
+        [lib newFunctionWithName:@"mvfg_prep"] error:&err];
+    if (!prep) { NSLog(@"%@", err); return NO; }
+    id<MTLTexture> dil = texture(dev,S,S,MTLPixelFormatRGBA32Float,NULL,16);
+    id<MTLBuffer> keys = [dev newBufferWithLength:(2*S*S+4)*sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+    [c setComputePipelineState:prep];
+    [c setBytes:&k length:sizeof k atIndex:0];
+    [c setBuffer:keys offset:0 atIndex:1];
+    [c setTexture:texture(dev,S,S,MTLPixelFormatR32Float,depth,4) atIndex:2];
+    [c setTexture:texture(dev,S,S,MTLPixelFormatRG32Float,mv,8) atIndex:3];
+    [c setTexture:dil atIndex:6];
+    [c dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(S,S,1)];
+    [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return NO; }
+    const int cases[][3] = {{3,1,4}, {3,5,4}, {4,5,16}, {5,5,16}, {4,6,16},
+                            {6,1,6}, {7,1,0}, {4,7,4}, {3,4,16}, {3,6,4}, {4,3,0},
+                            {2,1,4}, {2,2,0}, {2,3,0}, {0,4,4}};
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        float v[4];
+        const int x = cases[i][0], y = cases[i][1];
+        [dil getBytes:v bytesPerRow:sizeof v fromRegion:MTLRegionMake2D(x,y,1,1) mipmapLevel:0];
+        if (v[0] != cases[i][2] || v[1] != 0 || v[2] != 0.03f || v[3] != 1) {
+            NSLog(@"moving edge at %d,%d expected %d,0,0.03,1 got %g,%g,%g,%g",
+                  x,y,cases[i][2],v[0],v[1],v[2],v[3]);
+            return NO;
+        }
+    }
+    return YES;
+}
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         assert(queue);
-        // The passes as they were, and with the camera's step and the HUD's own plane.
-        for (int camera = 0; camera <= 1; ++camera) {
+        // Exercise base, camera, camera with moving edges, and the R7 resolve with road lighting.
+        for (int variant = 0; variant < 4; ++variant) {
+        const int camera = variant != 0, halo = variant >= 2, full = variant == 3;
         MTLCompileOptions *opts = [MTLCompileOptions new];
-        opts.preprocessorMacros = @{@"STABLE_FG": @1, @"FILL_FG": @1, @"CUT_PCT": @(FG_CUT_PCT), @"CAMERA_FG": @(camera), @"PLANE_FG": @(camera)};
+        opts.preprocessorMacros = @{@"STABLE_FG": @1, @"FILL_FG": @1, @"CUT_PCT": @(FG_CUT_PCT),
+            @"CAMERA_FG": @(camera), @"PLANE_FG": @(camera), @"HALO_FG": @(halo),
+            @"RIM_FG": @(full), @"EDGE_FG": @(full), @"LIGHT_FG": @(full), @"SLOPE_FG": @(full),
+            @"ROAD_FG": @(full), @"LEFT_FG": @(full), @"DETAIL_FG": @(full), @"SHADE_FG": @(full)};
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE]
                                             options:opts error:&err];
         if (!lib) { NSLog(@"%@", err); return 1; }
+        if (!camera && !moving_edge(dev, queue, lib)) return 1;
+        if (halo && !crossing(dev, queue, lib)) return 1;
+        if (camera && !full && !tile_notes(dev, queue, lib)) return 1;
         id<MTLComputePipelineState> pipe = [dev newComputePipelineStateWithFunction:
             [lib newFunctionWithName:@"mvfg_resolve_sdr"] error:&err];
         if (!pipe) { NSLog(@"%@", err); return 1; }
+        id<MTLComputePipelineState> plain = halo ? [dev newComputePipelineStateWithFunction:
+            [lib newFunctionWithName:@"mvfg_resolve"] error:&err] : nil;
+        if (halo && !plain) { NSLog(@"%@", err); return 1; }
+        if (halo && !moving_wall(dev, queue, pipe, plain)) return 1;
+        if (halo && !pan_edge(dev, queue, plain)) return 1;
+        for (int standard = 0; standard <= 1; ++standard)
+        for (int edge = 0; edge <= 22*halo; ++edge)
         for (int vertical = 0; vertical <= 1; ++vertical)
+        // When both endpoints see the moving part, vary the estimated light
+        // in each direction. Keep flat, letter and equal-depth controls.
+        for (int shine = 0; shine <= (full && edge >= 10 && edge <= 14 ? 4 : 0); ++shine)
+        // A still background, with or without a static glyph, can hide a moving detail.
+        // Try a reset A, a missing A vector, and a reset with contradictory B motion.
+        for (int history = 0; history <= (full && (edge == 10 || edge == 11) && (shine == 0 || shine == 4) ? 3 : 0); ++history)
         for (int doubled = 0; doubled <= 1; ++doubled) {
+            // Eight render pixels travel 12 output pixels at Standard and 16 at 2x.
+            const int side = standard ? 3*R/2 : W;
             int aw = doubled && !vertical ? W : R, ah = doubled && vertical ? W : R;
-            int x = vertical ? 40 : 80, y = vertical ? 80 : 40;
-            int dx = vertical ? 0 : 8, dy = vertical ? 8 : 0;
-            // Same 16 output pixels of motion on both grids. Only A's width or height changes.
-            struct fg_k k = { .rsz={R,R}, .rsz_a={aw,ah}, .osz={W,W}, .vscale={1,1},
+            const BOOL lone = edge >= 15, glyph = edge >= 21, road = edge >= 12 && !lone;
+            int x = vertical ? side/4 : side/2, y = vertical ? side/2 : side/4;
+            if (road) { y = 3*side/4; if (vertical) x = side/8; }
+            // At four render pixels the confidence tolerance accepts a zero vector.
+            const int speed = edge >= 3 && edge <= 5 ? 4 : road ? 12 : glyph ? -16 : lone ? 16 : 8;
+            const BOOL backdrop = glyph || edge == 6 || edge == 7 || (edge >= 10 && !lone); // Same stationary color in A and B.
+            const BOOL wall = edge >= 10 && !lone, letter = edge == 7 || edge == 11 || edge == 14;
+            int dx = vertical ? 0 : speed, dy = vertical ? speed : 0;
+            const int hx = dx*side/(2*R), hy = dy*side/(2*R);
+            struct fg_k k = { .rsz={R,R}, .rsz_a={aw,ah}, .osz={side,side}, .vscale={1,1},
                 .vscale_a={1,1}, .t=0.5f, .flags=1, .nearp=0.1f, .farp=100 };
             uint32_t a[W*W], b[W*W];
-            for (int i = 0; i < W*W; ++i) { a[i] = 0xff000000u; b[i] = 0xff00ff00u; }
-            a[(y+dy)*W+x+dx] = 0xffffffffu; // white only at the correct half-step
-            id<MTLTexture> out = texture(dev,W,W,MTLPixelFormatRGBA8Unorm,NULL,4);
+            for (int i = 0; i < side*side; ++i) { a[i] = 0xff000000u; b[i] = 0xff00ff00u; }
+            if (backdrop) {
+                memcpy(a, b, side*side*sizeof *a);
+                if (wall) b[(y-hy)*side+x-hx] = 0xffffffffu; // also visible in B
+                if (letter) a[y*side+x] = b[y*side+x] = 0xff55ff55u; // static lettering
+                if (glyph) {
+                    // Opposing motion on a distant wall under a fixed white or black
+                    // mark. A change eight pixels out defeats the broad stillness test.
+                    a[y*side+x] = b[y*side+x] = edge == 21 ? 0xffffffffu : 0xff000000u;
+                    a[(y+8)*side+x+8] = 0xff0000ffu;
+                }
+            }
+            a[(y+hy)*side+x+hx] = 0xffffffffu; // white only at the correct half-step
+            id<MTLTexture> out = texture(dev,side,side,MTLPixelFormatRGBA8Unorm,NULL,4);
+            const float surface = edge == 13 ? 0.012f : edge ? 0.03f : 0.5f;
+            const float depth0 = wall ? 0.012f : edge >= 6 ? 0.003f : surface;
+            const float speedA = edge == 2 ? 3 : edge == 4 ? 0 : edge == 5 ? -0.0625f : 1;
             id<MTLTexture> inputs[] = {
-                texture(dev,W,W,MTLPixelFormatRGBA8Unorm,a,4), texture(dev,W,W,MTLPixelFormatRGBA8Unorm,b,4),
-                field(dev,R,R,0.5f,0,0), field(dev,R,R,dx,dy,0),
-                field(dev,aw,ah,0.5f,0,0), field(dev,aw,ah,dx*aw/R,dy*ah/R,0)
+                texture(dev,side,side,MTLPixelFormatRGBA8Unorm,a,4), texture(dev,side,side,MTLPixelFormatRGBA8Unorm,b,4),
+                field(dev,R,R,depth0,0,0), field(dev,R,R,dx,dy,0),
+                field(dev,aw,ah,depth0,0,0), field(dev,aw,ah,edge == 3 ? 9999 : speedA*dx*aw/R,speedA*dy*ah/R,0)
             };
-            id<MTLTexture> level = field(dev,R,R,dx,dy,0.5f);
-            id<MTLBuffer> keys = [dev newBufferWithLength:(4*R*R+4+64)*sizeof(uint32_t) options:MTLResourceStorageModeShared];
+            if (edge) {
+                // In the wall cases both frames show the part. In the others only A does.
+                const int bx = (2*(x-hx)+1)*R/(2*side), by = (2*(y-hy)+1)*R/(2*side);
+                if (edge >= 6) {
+                    const int ax = (2*(x+hx)+1)*aw/(2*side), ay = (2*(y+hy)+1)*ah/(2*side);
+                    float near_[4] = {surface,0,0,1};
+                    if (edge != 8) [inputs[4] replaceRegion:MTLRegionMake2D(ax,ay,1,1) mipmapLevel:0 withBytes:near_ bytesPerRow:16];
+                    if (lone) {
+                        // The only adjacent near sample must move with the selected part.
+                        // The velocity carried from two texels away can belong to another limb.
+                        const int ux = vertical ? 0 : doubled ? -1 : 1, uy = vertical ? (doubled ? -1 : 1) : 0;
+                        const float amount[] = {1,0.75f,-0.5f,0,0,0,-0.5f,-0.5f};
+                        float m[4] = {dx*amount[edge-15],dy*amount[edge-15],0,1};
+                        if (edge == 19) m[0] = -10000;
+                        if (edge == 20) { m[0] = -dy/2; m[1] = dx/2; }
+                        for (int step = 1; step <= 2; ++step)
+                            [inputs[2] replaceRegion:MTLRegionMake2D(bx+ux*step,by+uy*step,1,1) mipmapLevel:0 withBytes:near_ bytesPerRow:16];
+                        [inputs[3] replaceRegion:MTLRegionMake2D(bx+ux,by+uy,1,1) mipmapLevel:0 withBytes:m bytesPerRow:16];
+                    } else if (edge != 9) [inputs[2] replaceRegion:MTLRegionMake2D(bx+1,by,1,1) mipmapLevel:0 withBytes:near_ bytesPerRow:16];
+                }
+                float landed[4] = {wall ? surface : 0.003f,0,0,1};
+                [inputs[2] replaceRegion:MTLRegionMake2D(bx,by,1,1) mipmapLevel:0
+                               withBytes:landed bytesPerRow:sizeof landed];
+            }
+            if (history) {
+                if (history == 2) inputs[5] = field(dev,aw,ah,-10000,0,0);
+                else k.flags |= 1024u;
+                if (history == 3) inputs[3] = field(dev,R,R,-dx,-dy,0);
+            }
+            if (road) {
+                // Smooth ground under a passing wheel. Its half-step stays clear of both +/-4 samples.
+                int rx = x*R/side, ry = y*R/side;
+                float up[4] = {0.96f*depth0,0,0,1}, down[4] = {1.04f*depth0,0,0,1};
+                [inputs[2] replaceRegion:MTLRegionMake2D(rx,ry-4,1,1) mipmapLevel:0 withBytes:up bytesPerRow:16];
+                [inputs[2] replaceRegion:MTLRegionMake2D(rx,ry+4,1,1) mipmapLevel:0 withBytes:down bytesPerRow:16];
+            }
+            id<MTLTexture> level = field(dev,R,R,dx,dy,surface);
+            // Slope occupies 32x18 eight-word slots, followed by the lower-half road mask.
+            enum { slopeBase = 4*R*R+4+64, cells = 32*18 };
+            const size_t count = slopeBase + 8*cells + (side*(side-side/2)+3)/4;
+            id<MTLBuffer> keys = [dev newBufferWithLength:count*sizeof(uint32_t) options:MTLResourceStorageModeShared];
             assert(keys);
             uint32_t *words = keys.contents;
-            for (int hole = 0; hole <= 1; ++hole)
+            memset(words, 0, count*sizeof *words);
+            if (full && backdrop && (!wall || shine)) {
+                // Opposite gains can make identical unlit white taps disagree by 13–85 codes.
+                const float slope = !shine ? -0.1f : (shine & 1 ? -1.0f : 1.0f) * (shine <= 2 ? 0.1f : 0.5f);
+                for (int i = 0; i < cells; ++i)
+                    memcpy(&words[slopeBase + 8*i + (vertical ? 6 : 5)], &slope, sizeof slope);
+            }
+            for (int hole = 0; hole <= !edge; ++hole)
             for (int cut = 0; cut <= 1; ++cut) {
                 for (int i = 0; i < R*R; ++i) words[i] = !hole;
                 // Inject counts at and just below the strict cut boundary.
@@ -135,28 +559,36 @@ int main(void) {
                 words[2*R*R+2] = FG_CUT_PCT - cut;
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
-                [c setComputePipelineState:pipe];
+                [c setComputePipelineState:backdrop && !road ? plain : pipe];
                 [c setBytes:&k length:sizeof k atIndex:0]; { const uint32_t from = 0; [c setBytes:&from length:4 atIndex:4]; }
                 [c setBuffer:keys offset:0 atIndex:1];
                 for (int i = 0; i < 6; ++i) [c setTexture:inputs[i] atIndex:i];
                 [c setTexture:level atIndex:7]; [c setTexture:out atIndex:8];
-                [c dispatchThreadgroups:MTLSizeMake(W/8,W/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+                [c dispatchThreadgroups:MTLSizeMake(side/8,side/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
                 [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
                 if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return 1; }
                 uint8_t p[4];
                 [out getBytes:p bytesPerRow:4 fromRegion:MTLRegionMake2D(x,y,1,1) mipmapLevel:0];
-                // Cut copies green B. A hole takes white A. Otherwise both have equal weight.
-                int expected = cut ? 0 : hole ? 255 : 128;
+                // A cut or contradictory A motion takes B. A hole or a confirmed moving edge takes A.
+                // Missing, stationary and slightly opposing motion keep the usual blend.
+                // -0.25 against +4 gives softA=0.875, so A contributes 7/15, or 119 codes.
+                // A flat background must not erase a moving part. A static letter must stay.
+                // Stale depth at A (8) takes B. Without a foreground neighbor in B (9), blend normally.
+                // Over a road with a separate HUD, keep the moving part (12), protect the ground
+                // at matching depth (13), and preserve a distinct static marking (14).
+                int expected = glyph ? (edge == 21 ? 255 : 0) : letter ? 85 : cut || edge == 2 || edge == 8 || edge == 13 ? 0 : hole || edge == 1 || backdrop || edge == 15 || edge == 16 ? 255
+                    : edge == 5 ? 119 : 128;
+                if (history == 3 && !letter) expected = 0;
                 int tolerance = cut ? 0 : 1;
-                if (abs(p[0]-expected) > tolerance || p[1] != 255 ||
+                if (abs(p[0]-expected) > tolerance || p[1] != (glyph ? expected : 255) ||
                     abs(p[2]-expected) > tolerance || p[3] != 255) {
-                    NSLog(@"A %dx%d vertical %d hole %d cut %d camera %d got %d %d %d %d",
-                        aw,ah,vertical,hole,cut,camera,p[0],p[1],p[2],p[3]);
+                    NSLog(@"A %dx%d output %d vertical %d hole %d cut %d variant %d edge %d light %d history %d got %d %d %d %d",
+                        aw,ah,side,vertical,hole,cut,variant,edge,shine,history,p[0],p[1],p[2],p[3]);
                     return 1;
                 }
             }
         }
-        if (camera && !camera_step(dev, queue, lib)) return 1;
+        if (camera && !full && (!camera_step(dev, queue, lib, NO) || !camera_step(dev, queue, lib, YES))) return 1;
         }
     }
     return 0;
@@ -335,7 +767,30 @@ static BOOL post_at(const struct scene *s, float at, int x, int y) { // a post c
     float c[3], z; const int own = look(s, at, (x + 0.5f - 0.5f*OW)/(0.5f*OW), (y + 0.5f - 0.5f*OH)/(0.5f*OW), c, &z);
     return !own && z < 6 && c[0] == 0.16f;
 }
+// Is the moving post really between A and B? Compare against the exact CPU raster
+// at a sparse grid. Where the target lies outside the range of both endpoints,
+// neither repeating a picture nor a screen-space blend can pass.
+static int post_red(const struct scene *s, float at, int x, int y) {
+    float red = 0;
+    for (int i = 0; i < 9; ++i) {
+        float c[3], z;
+        look(s, at, (x+(i%3+0.5f)/3-0.5f*OW)/(0.5f*OW), (y+(i/3+0.5f)/3-0.5f*OH)/(0.5f*OW), c, &z);
+        red += c[0]/9;
+    }
+    return (int)(255*fminf(red*s->light,1)+0.5f);
+}
+static void score_midpoint(const struct scene *s, int n, const uint8_t *p, const uint8_t *want, int *eligible, int *hit) {
+    for (int y = 8; y < 860; y += 16) for (int x = 8; x < OW; x += 16) {
+        if (!post_at(s,(n+0.5f)*STEP,x,y)) continue;
+        const int a = post_red(s,n*STEP,x,y), b = post_red(s,(n+1)*STEP,x,y);
+        const int i = 4*(y*OW+x), target = want[i];
+        if (a < target+40 || b < target+40) continue;
+        ++*eligible;
+        if (abs(p[i]-target) <= 16) ++*hit;
+    }
+}
 static BOOL drive(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
+    int eligible = 0, hit = 0;
     static const struct scene plain = { {0.42f, 0.40f, 0.37f}, 100, 1, 2.1f, 6, 0, 0 }, text = { {0.42f, 0.40f, 0.37f}, 100, 1, 2.1f, 6, 0, 1 },
                               other = { {0.16f, 0.17f, 0.20f}, 731, 0.8f, 0.9f, 2.9f, 2.9f, 0 }, bridge = { {0.42f, 0.40f, 0.37f}, 100, 1, 2.1f, 6, 0, 0, 100 + 15.5f*STEP + 4 };
     enum { PAIRS = 22, SCORED = 5 }; // (a band, a dash and a post come by in one of five)
@@ -349,6 +804,7 @@ static BOOL drive(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
         for (int road = 0; road <= 1; ++road) {
             uint8_t *p = make(&m[road], a, b, 513); if (!p) return NO;
             if (scored) {
+                if (road) score_midpoint(&plain, n, p, want, &eligible, &hit);
                 strip[road] += off_by(p, want, 768, 885, 1152, 1075, NULL)/SCORED; // behind the bumper: paint and bands
                 side[road] += (off_by(p, want, 480, 885, 720, 1075, NULL) + off_by(p, want, 1200, 885, 1440, 1075, NULL))/2/SCORED; // beside it: the bands go on there
                 post[road] += off_by(p, want, 0, 0, OW, 860, ^BOOL(int x, int y) { return post_at(&plain, at, x, y); })/SCORED; // the posts nearest to the camera
@@ -379,7 +835,27 @@ static BOOL drive(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
     struct shot b = take(dev, &other, 0), c = take(dev, &other, STEP), e = take(dev, &text, 0), f = take(dev, &text, STEP);
     uint8_t *newer = paint(&other, 0), *want = paint(&text, 0.5f*STEP);
     for (int road = 0; road <= 1; ++road) {
-        uint8_t *at_cut = make(&m[road], a, b, 513), *after = make(&m[road], b, c, 513), *first = make(&fresh[road], e, b, 513), *alone = make(&fresh[road], b, c, 513);
+        // Poison the old light history. A later pair may otherwise re-use the peak
+        // and the shade counters even though the cut itself displayed B exactly.
+        enum { SUNNY = 1022, CELLS = 240*81, RAW = 1024 + 768*480 + 3*CELLS };
+        if (road) {
+            uint32_t *old = m[road].held[m[road].now].contents;
+            if (!old[0]) { NSLog(@"no prior ground for cut test"); return NO; }
+            const float peak = 5.5f;
+            memcpy(old + SUNNY,&peak,sizeof peak);
+            for (int j = 0; j < CELLS; ++j) old[RAW+3*j] |= 15u << 8;
+        }
+        uint8_t *at_cut = make(&m[road], a, b, 513);
+        if (road && at_cut) {
+            const uint32_t *now = m[road].held[m[road].now].contents;
+            unsigned stale = 0;
+            for (int j = 0; j < CELLS; ++j) stale += (now[RAW+3*j] & 0xf00u) != 0;
+            if (now[1] || now[SUNNY] || stale) {
+                NSLog(@"road cut kept age %u, peak bits %x, shade in %u cells",now[1],now[SUNNY],stale);
+                ok = NO;
+            }
+        }
+        uint8_t *after = make(&m[road], b, c, 513), *first = make(&fresh[road], e, b, 513), *alone = make(&fresh[road], b, c, 513);
         if (!at_cut || !after || !first || !alone) return NO;
         if (off_by(at_cut, newer, 0, 0, OW, OH, NULL) != 0) { NSLog(@"road %d: at a cut something else than the newer frame is shown", road); ok = NO; }
         if (memcmp(after, alone, OW*OH*4)) { NSLog(@"road %d: something from before a cut is left after it", road); ok = NO; }
@@ -390,6 +866,8 @@ static BOOL drive(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
         free(q);
     }
     free(newer); free(want);
+    NSLog(@"Moving post within 16 levels of midpoint at %d of %d samples where both endpoints miss by at least 40",hit,eligible);
+    if (eligible < 100 || 2*hit < eligible) { NSLog(@"Missing intermediate post positions"); ok = NO; }
     NSLog(@"drive, mean levels off without the road's memory and with it: behind the bumper %.1f, %.1f; with the shadow of a bridge across it %.1f, %.1f; beside it %.1f, %.1f; near posts %.1f, %.1f; the wall they uncover %.1f, %.1f; text %.1f, %.1f",
           strip[0], strip[1], under[0], under[1], side[0], side[1], post[0], post[1], open_[0], open_[1], words[0], words[1]);
     if (!(strip[0] > 12 && strip[1] < 11 && side[0] > 5.8 && side[1] < 5.3)) { NSLog(@"the road the car hides is not better with its memory than without"); ok = NO; }

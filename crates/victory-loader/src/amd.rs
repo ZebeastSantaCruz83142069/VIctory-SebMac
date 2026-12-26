@@ -189,6 +189,54 @@ pub fn take_waits() -> (u64, u64, u64) {
     )
 }
 
+/// With `VICTORY_METAL_FRAME_THREAD=1` (log only), the nanoseconds in fence
+/// waits by thread: a thread's id (0: free) and its time, found by the id from
+/// its place on; threads past the table's end are not counted.
+#[cfg(windows)]
+static WAITED_BY: [(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU64); 256] =
+    [const { (std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU64::new(0)) }; 256];
+
+#[cfg(windows)]
+fn waited_by(id: u32, take: bool) -> Option<&'static std::sync::atomic::AtomicU64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    // (Windows' thread ids are multiples of 4.)
+    let first = (id >> 2) as usize;
+    for k in 0..WAITED_BY.len() {
+        let (owner, ns) = &WAITED_BY[(first + k) % WAITED_BY.len()];
+        match owner.load(Relaxed) {
+            o if o == id => return Some(ns),
+            0 if !take => return None,
+            0 => match owner.compare_exchange(0, id, Relaxed, Relaxed) {
+                Ok(_) => return Some(ns),
+                Err(o) if o == id => return Some(ns),
+                Err(_) => {}
+            },
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The nanoseconds thread `id` has spent in the title's patched fence waits so
+/// far (0 without `VICTORY_METAL_FRAME_THREAD=1`).
+#[cfg(windows)]
+pub fn thread_waits(id: u32) -> u64 {
+    waited_by(id, false).map_or(0, |ns| ns.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Counts a wait of the calling thread's.
+#[cfg(windows)]
+fn count_wait(took: std::time::Duration) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("VICTORY_METAL_FRAME_THREAD").is_ok_and(|v| v.trim() == "1")) {
+        // SAFETY: no arguments, no failure.
+        let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        if let Some(ns) = waited_by(id, true) {
+            ns.fetch_add(took.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// What a `mwaitx` of the title's fence waits does instead: yields until
 /// the value at `line` (the fence's, which the loop tests) is no longer
 /// what it is now, or `VICTORY_MWAITX_US` microseconds (50; 0: one yield)
@@ -248,6 +296,7 @@ extern "system" fn wait(line: *const u64) {
     }
     WAITED[0].fetch_add(1, Relaxed);
     WAITED[1].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    count_wait(started.elapsed());
     WAITED[2].fetch_add(woken, Relaxed);
 }
 
@@ -358,6 +407,7 @@ fn wake_wait(line: *const u64, target: u64) {
     FENCE_WAITERS.fetch_sub(1, SeqCst);
     WAITED[0].fetch_add(1, Relaxed);
     WAITED[1].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    count_wait(started.elapsed());
     WAITED[2].fetch_add(woken, Relaxed);
 }
 
@@ -1045,6 +1095,19 @@ mod tests {
             });
             let (n, ns, woken) = take_waits();
             assert!(n >= 2 && ns > 0 && woken <= n, "{n} {ns} {woken}");
+        }
+
+        /// `VICTORY_METAL_FRAME_THREAD`: each thread's time in a place of its own,
+        /// also where two ids begin at one, and none for a thread not seen.
+        #[test]
+        fn waits_are_counted_by_thread() {
+            let ids = [0xFFF0_0004u32, 0xFFF0_0404, 0xFFF0_0804];
+            for (k, id) in ids.iter().enumerate() {
+                waited_by(*id, true).expect("a place").fetch_add(k as u64 + 1, Relaxed);
+                waited_by(*id, true).expect("its place").fetch_add(10, Relaxed);
+            }
+            assert_eq!(ids.map(thread_waits), [11, 12, 13]);
+            assert_eq!(thread_waits(0xFFF0_0C04), 0);
         }
 
         #[test]

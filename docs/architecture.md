@@ -28,7 +28,12 @@ only a warm-up: it fills the same cache, under the same key. With
 `--pipelines` it also makes the host pipelines of the title's shader pack
 into the pipeline library, from the creation streams the engine would pass
 (`victory-game` builds them, `victory-gpu` reads them as it reads the
-title's), so a run finds them under the names it gives them itself.
+title's), so a run finds them under the names it gives them itself. On Metal
+(`VICTORY_GPU=metal`) they are the Metal pipelines a run would make, and what
+stays is what the bridge keeps of them on disk (`VICTORY_METAL_CACHE`). With
+`--listed` only the pipelines earlier runs drew with are made, in the order of
+their list (`<cache>/pipelines/early-pipelines.txt`); the launcher asks for
+those before a first start.
 
 ## Crates
 

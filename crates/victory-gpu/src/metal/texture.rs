@@ -306,30 +306,34 @@ fn texture_shard(memory: usize) -> &'static RwLock<Option<TextureMap>> {
 /// alive until overwritten or finished, and `Drop` defers Metal handle release
 /// via `memory::bury`.
 pub(crate) fn forget_at(memory: u64) {
-    let keys = {
-        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-        by.as_mut().and_then(|m| m.remove(&(memory as usize)))
-    };
-    let Some(keys) = keys else {
-        return;
-    };
-    let mut kept = Vec::new();
-    let mut evicted = Vec::new();
+    let memory = memory as usize;
+    // Cheap negative lookup. Never wait for the shard with BY_MEMORY held.
     {
-        let mut map = texture_shard(memory as usize).write().unwrap_or_else(|e| e.into_inner());
-        if let Some(m) = map.as_mut() {
-            for k in keys {
-                if m.get(&k).is_some_and(|t| t.target) {
-                    kept.push(k);
-                } else if let Some(t) = m.remove(&k) {
-                    evicted.push(t);
-                }
-            }
+        let by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        if !by.as_ref().is_some_and(|m| m.contains_key(&memory)) {
+            return;
         }
     }
-    if !kept.is_empty() {
+    let mut evicted = Vec::new();
+    {
+        // Match texture_of's lock order. Removing the index and then
+        // waiting for the shard could evict a replacement under the same key.
+        let mut map = texture_shard(memory).write().unwrap_or_else(|e| e.into_inner());
         let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-        by.get_or_insert_with(HashMap::new).entry(memory as usize).or_default().extend(kept);
+        let (Some(m), Some(bm)) = (map.as_mut(), by.as_mut()) else { return };
+        let Some(keys) = bm.get_mut(&memory) else { return };
+        keys.retain(|k| {
+            if m.get(k).is_some_and(|t| t.target) {
+                return true;
+            }
+            if let Some(t) = m.remove(k) {
+                evicted.push(t);
+            }
+            false
+        });
+        if keys.is_empty() {
+            bm.remove(&memory);
+        }
     }
     drop(evicted);
 }
@@ -421,7 +425,6 @@ pub(crate) fn evict_unused(frame: u64) {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
         let mut evicted = Vec::new();
-        let mut by_remove: Vec<(usize, (MemoryKey, u64))> = Vec::new();
         // In the order of their last use, each under the lock of its memory's map.
         for (_, k, mem, sz) in cands {
             if rem_unused <= unused_low && live_b + rem_unused <= total_high {
@@ -439,21 +442,18 @@ pub(crate) fn evict_unused(frame: u64) {
                     super::evict_watch::evicted(k, t.gpu_written.load(Ordering::Relaxed), t.watch_info(frame));
                 }
                 rem_unused = rem_unused.saturating_sub(sz);
-                by_remove.push((mem, k));
-                evicted.push(t);
-            }
-        }
-        if !by_remove.is_empty() {
-            let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(bm) = by.as_mut() {
-                for (mem, k) in by_remove {
-                    if let Some(v) = bm.get_mut(&mem) {
-                        v.retain(|x| *x != k);
-                        if v.is_empty() {
-                            bm.remove(&mem);
-                        }
+                // Still holding the shard. Once it is unlocked another
+                // thread may insert this exact key into both tables.
+                let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(bm) = by.as_mut()
+                    && let Some(v) = bm.get_mut(&mem)
+                {
+                    v.retain(|x| *x != k);
+                    if v.is_empty() {
+                        bm.remove(&mem);
                     }
                 }
+                evicted.push(t);
             }
         }
         drop(evicted);
@@ -623,8 +623,8 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
         // read, and one newly viewed waits for the next look in `NEW_VIEWED`.
         let later = super::streaming::on(super::streaming::Switch::UploadQueue);
         if !(later && t.listed.load(Ordering::Relaxed)) && !t.listed.swap(true, Ordering::Relaxed) {
-            // mac: how long after its view was made (`super::upload_stats`, log only).
-            if !t.tried.load(Ordering::Relaxed) && !t.gpu_written.load(Ordering::Relaxed) {
+            // Match the opt-in at create_srv. The texture itself is always listed.
+            if crate::delivery_log::on() && !t.tried.load(Ordering::Relaxed) && !t.gpu_written.load(Ordering::Relaxed) {
                 super::upload_stats::first_bound(t.memory);
             }
             if later {
@@ -1914,6 +1914,12 @@ static TEST_UPLOADS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static TEST_DETILE_FAILS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    // Refuse one view on the recording thread without submitting an invalid Metal call.
+    pub(crate) static REFUSE_DEPTH_VIEW: std::cell::Cell<Option<(Handle, u32)>> = const { std::cell::Cell::new(None) };
+}
+
 /// The Metal pixel format a texture of `desc` is made in: its host format's,
 /// with a depth target's typeless family as Metal's depth format.
 fn pixel(desc: &ResourceDesc) -> u64 {
@@ -1927,6 +1933,18 @@ fn pixel(desc: &ResourceDesc) -> u64 {
         };
     }
     format::pixel(host)
+}
+
+/// An existing depth target that has a writable side or permits one. The
+/// consumer list can be recorded before the producer creates its first UAV.
+/// Never create or promote either texture just to inspect a barrier.
+pub(crate) fn existing_group_depth(resource: This) -> Option<Arc<MetalTexture>> {
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    if !format::has_depth(pixel(&desc)) {
+        return None;
+    }
+    let t = made_of(memory as usize, &desc)??;
+    (format::has_depth(t.format) && (desc.flags & UNORDERED != 0 || t.twin_newer().is_some())).then_some(t)
 }
 
 /// The Metal texture for title texture `resource`, made on first use.
@@ -3274,6 +3292,11 @@ impl MetalTexture {
     /// with optional channel `swizzle` (0: identity); the texture itself when
     /// that is all of it in its own format with identity swizzle.
     pub(crate) fn view(&self, key: ViewKey) -> Option<Object> {
+        #[cfg(test)]
+        if REFUSE_DEPTH_VIEW.get() == Some((self.handle, key.4)) {
+            REFUSE_DEPTH_VIEW.set(None);
+            return None;
+        }
         let title_key = key;
         // mac: a promoted texture's views are its successor's.
         if let Some(n) = self.successor.get() {
@@ -3461,7 +3484,10 @@ impl MetalTexture {
             (false, false) => 3,
         };
         let twin_fmt = if twin.is_u16 { mtl::R16_UINT } else { mtl::R32_UINT };
-        let mut any = false;
+        // A single missing view leaves the copy incomplete even when
+        // another layer was recorded. Keep the source authoritative.
+        let stencil = twin.planes.len() > 1 && format::has_stencil(self.format);
+        let mut recorded = 0u64;
         for slice in 0..layers {
             for level in 0..mips {
                 let w = (self.width >> level).max(1);
@@ -3472,10 +3498,10 @@ impl MetalTexture {
                 ) {
                     let (src, dst) = if to_depth { (tv.handle, dv.handle) } else { (dv.handle, tv.handle) };
                     stream.sync_depth(depth_mode, src, dst, w, h);
-                    any = true;
+                    recorded += 1;
                 }
-                if let Some(st_plane) = twin.planes.get(1)
-                    && format::has_stencil(self.format)
+                if stencil
+                    && let Some(st_plane) = twin.planes.get(1)
                     && let (Some(tv), Some(sv)) = (
                         st_plane.view((mtl::R8_UINT, kind::TWO, level, 1, slice, 1, 0)),
                         self.view((mtl::X32_STENCIL8, kind::TWO, level, 1, slice, 1, 0)),
@@ -3483,11 +3509,11 @@ impl MetalTexture {
                 {
                     let (src, dst) = if to_depth { (tv.handle, sv.handle) } else { (sv.handle, tv.handle) };
                     stream.sync_depth(if to_depth { 4 } else { 5 }, src, dst, w, h);
-                    any = true;
+                    recorded += 1;
                 }
             }
         }
-        any
+        recorded == u64::from(layers) * u64::from(mips) * (1 + u64::from(stencil))
     }
 
     /// Attaches a write-watch tracker for this texture if eligible (`tracked_state == 0`).

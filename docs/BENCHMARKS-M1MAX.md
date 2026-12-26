@@ -5,7 +5,7 @@ On the manual run, the system rendered **14.56 FPS** and displayed **28.55 FPS**
 ## Test setup
 
 - 16-inch MacBook Pro (2021) with an Apple M1 Max, 10 CPU cores, 24 GPU cores and 64 GB of unified memory. macOS 26.6.2.
-- R7 Visual, 24 December 2026. Both logs identify the same local runtime by the first 12 characters of its manifest digest, `4e4afd688304`. The public [R7 profile](../tools/macos/zver-r7.sh) uses portable paths for local inputs and caches.
+- R7 Visual, 24 December 2026. Both logs identify the same local runtime by the first 12 characters of its manifest digest, `4e4afd688304`. The public [R7 profile](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v1.00/tools/macos/zver-r7.sh) uses portable paths for local inputs and caches.
 - Native Metal, Series S profile, 1280×720 render resolution, MetalFX to 1920×1080, 2× motion-vector frame generation and warm shader caches.
 
 ## Five-second windows

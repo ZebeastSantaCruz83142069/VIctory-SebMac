@@ -422,12 +422,54 @@ pub fn run(
     Ok(())
 }
 
+// Negative cache entries save work too, but never count them as a usable
+// shader. Only print fixed categories, never text taken from a cache file.
+#[derive(Default)]
+struct WarmCounts {
+    hits: AtomicUsize,
+    new: AtomicUsize,
+    refused: AtomicUsize,
+    known: AtomicUsize,
+    causes: Mutex<BTreeMap<&'static str, usize>>,
+}
+
+impl WarmCounts {
+    fn record(&self, cached: bool, error: Option<&str>) {
+        let counter = if let Some(why) = error {
+            if cached {
+                self.known.fetch_add(1, Ordering::Relaxed);
+            }
+            let reason = if why.contains("without a vertex, pixel, compute or mesh program") {
+                "no supported stage"
+            } else if why.contains("a lane-mask join of an untracked mask") {
+                "untracked lane-mask join"
+            } else if why.contains("the flag of a lane-mask operation read as data") {
+                "lane-mask flag read as data"
+            } else {
+                "other translation error"
+            };
+            *lock(&self.causes).entry(reason).or_default() += 1;
+            &self.refused
+        } else if cached {
+            &self.hits
+        } else {
+            &self.new
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn totals(&self) -> [usize; 3] {
+        [&self.hits, &self.new, &self.refused].map(|n| n.load(Ordering::Relaxed))
+    }
+}
+
 /// The warm-up (`--cache`): every distinct container found goes through
 /// the shader cache `run` reads (`<cache>/shaders`, decision 0003), by the
 /// same code, so a run finds it translated or refused. With `pipelines`,
-/// then the shader pack's pipelines go into the pipeline library
-/// (`prebuild`).
-pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result<()> {
+/// then the shader pack's pipelines go into the pipeline library, or on
+/// Metal into the bridge's cache (`prebuild`); with `listed` those earlier
+/// runs drew with alone.
+pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool, listed: bool) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let shaders = victory_core::Config::load()?.cache_subdir("shaders")?;
     let Some(dir) = victory_gpu::shader_cache::use_shader_cache(shaders.clone()) else {
@@ -436,12 +478,12 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let threads = thread_count(jobs);
     // The pre-build's key listing (diagnostics) translates nothing.
     if pipelines && std::env::var_os("VICTORY_PREBUILD_KEYS").is_some() {
-        return crate::prebuild::run(&paths, threads);
+        return crate::prebuild::run(&paths, threads, listed);
     }
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
-    // Containers already cached, translated now, refused now.
-    let counts = [const { AtomicUsize::new(0) }; 3];
+    let counts = WarmCounts::default();
+    let not_stored = victory_gpu::shader_cache::not_stored();
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -474,14 +516,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                 let one = std::time::Instant::now();
                                 let (done, cached) =
                                     victory_gpu::shader_cache::host_shader(container);
-                                let k = if cached {
-                                    0
-                                } else if done.is_ok() {
-                                    1
-                                } else {
-                                    2
-                                };
-                                counts[k].fetch_add(1, Ordering::Relaxed);
+                                counts.record(cached, done.as_ref().err().map(String::as_str));
                                 tracing::debug!(
                                     hash = %&hash.to_hex()[..16],
                                     ms = one.elapsed().as_millis() as u64,
@@ -493,7 +528,6 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                         })
                     })
                     .collect();
-                let [c, t, r] = &counts;
                 report(
                     entry.path(),
                     jobs.len(),
@@ -502,19 +536,14 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                     started,
                     &workers,
                     || {
-                        let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
-                        format!(
-                            "; all files so far: {} cached, {} translated, {} refused",
-                            n(c),
-                            n(t),
-                            n(r)
-                        )
+                        let [c, t, r] = counts.totals();
+                        format!("; all files so far: {c} cached, {t} translated, {r} refused")
                     },
                 );
             });
         }
     }
-    let [cached, translated, refused] = counts.map(AtomicUsize::into_inner);
+    let [cached, translated, refused] = counts.totals();
     let bytes: u64 = walkdir::WalkDir::new(&dir)
         .into_iter()
         .filter_map(Result::ok)
@@ -528,9 +557,19 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         cached + translated + refused,
         started.elapsed().as_secs_f64()
     );
-    if pipelines {
-        crate::prebuild::run(&paths, threads)?;
+    if refused != 0 {
+        println!("  {} refusals already cached", counts.known.into_inner());
+        for (why, n) in lock(&counts.causes).iter() {
+            println!("  {n:>7}  refused: {why}");
+        }
     }
+    if pipelines {
+        crate::prebuild::run(&paths, threads, listed)?;
+    }
+    let missing = victory_gpu::shader_cache::not_stored() - not_stored;
+    // Do not let the launcher mark a partial disk cache as complete. Known
+    // unsupported programs do have durable entries and need no such retry.
+    anyhow::ensure!(missing == 0, "{missing} shader cache entries could not be saved");
     Ok(())
 }
 
@@ -1009,6 +1048,22 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn warm_counts_separate_cached_refusals_from_hits() {
+        let counts = super::WarmCounts::default();
+        counts.record(true, None);
+        counts.record(false, None);
+        counts.record(true, Some("a lane-mask join of an untracked mask"));
+        counts.record(false, Some("the flag of a lane-mask operation read as data"));
+        counts.record(true, Some("a container without a vertex, pixel, compute or mesh program"));
+        counts.record(false, Some("unknown cached error"));
+        assert_eq!(counts.totals(), [1, 1, 4]);
+        assert_eq!(counts.known.into_inner(), 2);
+        let causes = counts.causes.into_inner().unwrap();
+        assert_eq!(causes.len(), 4);
+        assert_eq!(causes["other translation error"], 1);
+    }
+
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
     fn emit_dump_inside_repo_is_refused() {

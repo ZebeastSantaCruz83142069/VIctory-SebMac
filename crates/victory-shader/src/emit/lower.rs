@@ -10628,8 +10628,10 @@ impl<'a> Lower<'a> {
             .op(c, "getDimensions", Attr::ReadOnly, dims_t, 72, &[h, level]);
         let offset = (a.len() == 4).then(|| a[0]);
         let mut first = [zero; 2];
+        let mut sizes = [zero; 2];
         for (k, at) in [(0, 26), (1, 18)] {
             let size = self.s.m.extract(c, d, k as u32);
+            sizes[k] = size;
             first[k] = self.gather_first(a[a.len() - 3 + k], size);
             if let Some(o) = offset {
                 // Bits at..at+5 of the offset word sign-extended.
@@ -10656,6 +10658,12 @@ impl<'a> Lower<'a> {
         .into_iter()
         .enumerate()
         {
+            // (Mac::gather_clamp. Unsigned: a place below 0 is outside too.)
+            let inside = self.x.mac.gather_clamp.then(|| {
+                let [w, t] = [(x, sizes[0]), (y, sizes[1])].map(|(at, size)| self.s.m.cmp(c, pred::IULT, at, size));
+                self.s.m.bin(c, Bin::And, w, t)
+            });
+            let [x, y] = [x, y].map(|at| inside.map_or(at, |i| self.s.m.select(c, i, at, zero)));
             let args = [h, level, x, y, iu, iu, iu, iu];
             let r = self.s.op(
                 c,
@@ -10667,6 +10675,7 @@ impl<'a> Lower<'a> {
             );
             let v = self.s.m.extract(c, r, dmask.trailing_zeros());
             let v = self.as_int(v);
+            let v = inside.map_or(v, |i| self.s.m.select(c, i, v, zero));
             self.write(inst, Reg::V(reg + k as u8), v, guard);
         }
         Ok(())
@@ -11277,7 +11286,7 @@ impl<'a> Lower<'a> {
                             ));
                         }
                         let stay = self
-                            .lockstep_stay(gb)
+                            .lockstep_stay(b, gb)
                             .map_err(|w| unsupported(offset, w))?;
                         (stay, gb.stay, gb.exit)
                     } else {

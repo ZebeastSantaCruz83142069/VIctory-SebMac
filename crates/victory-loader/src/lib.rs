@@ -29,11 +29,15 @@ pub mod map_budget;
 pub mod map_evict;
 pub mod aim_vignette;
 pub mod masked;
+/// mac (`VICTORY_PAUSE_WATCH=1`, off by default; log only): the title's
+/// pauses of the world, one line each.
+pub mod pause_watch;
 pub mod player;
 pub mod pool_watch;
 pub mod pop_watch;
 pub mod probe_guard;
 pub mod ps5_rumble;
+pub mod range_allocator;
 pub mod speed_detail;
 pub mod srl_slice;
 pub mod time_step;

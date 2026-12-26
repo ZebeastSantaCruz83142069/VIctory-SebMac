@@ -565,9 +565,6 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     S_OK
 }
 /// The queue's later work waits until the fence reaches `value`.
-///
-/// shortcut: the fence is not kept alive while the queue waits for it;
-/// the title makes no queue wait for a fence.
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
@@ -581,7 +578,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if crate::host::host().is_some() && crate::fence::value(fence) < value {
         let _inside = crate::flights::threads::Inside::enter();
         let mut held = held();
-        held.push(this as usize, Item::FenceWait(fence as usize, value));
+        held.push(this as usize, Item::FenceWait(crate::hold::HeldFence::keep(fence), value));
         pump(&mut held, Why::Wait);
     }
     #[cfg(not(windows))]
@@ -821,8 +818,13 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(windows)]
     let _inside = crate::flights::threads::Inside::enter();
+    // mac: this thread's time here (`VICTORY_METAL_FRAME_THREAD=1`, log only).
+    #[cfg(windows)]
+    let _time = crate::metal::frame_thread::presenting();
     // mac (`VICTORY_METAL_DELIVERY_LOG=1`): the frame's thread, for the write faults' waits.
     crate::delivery_log::role(crate::delivery_log::Role::Presents);
+    // mac (`VICTORY_THREAD_PRIORITY=record_frame`): the frame's thread is told of; nothing without the switch.
+    crate::title_present();
     // What may run before the frame is shown does.
     // shortcut: PresentX does not wait behind work the queue still holds (it
     // shows the frame as far as it ran); the frame line names such work.
@@ -1285,10 +1287,21 @@ mod tests {
         );
         let signal = slot::<extern "system" fn(This, This, u64) -> HRESULT>(q, signal_slot(q));
         assert_eq!(signal(q, fence, 7), S_OK);
+        #[cfg(windows)]
+        if crate::metal::on() {
+            // Metal always submits asynchronously. The fence can be behind
+            // another test's outstanding GPU writes on the shared FIFO.
+            crate::metal::queue::flush_submits();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while crate::fence::value(fence) != 7 && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
         assert_eq!(
             slot::<extern "system" fn(This) -> u64>(fence, 0x40)(fence),
             7
         );
+        crate::fence::let_go(fence);
         assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
     }
 

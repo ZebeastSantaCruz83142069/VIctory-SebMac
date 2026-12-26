@@ -259,9 +259,10 @@ impl<S> Held<S> {
                         }
                         Some((Item::Signal(..), ..)) => Decision::Signal,
                         Some((Item::FenceWait(fence, value), _, fresh)) => {
-                            if (w.fence)(*fence) >= *value {
+                            let fence = fence.address();
+                            if (w.fence)(fence) >= *value {
                                 Decision::FenceWait { by_piece: false }
-                            } else if piece.signals.iter().any(|&(f, v)| f == *fence && v >= *value) {
+                            } else if piece.signals.iter().any(|&(f, v)| f == fence && v >= *value) {
                                 Decision::FenceWait { by_piece: true }
                             } else {
                                 *fresh = false;
@@ -587,13 +588,16 @@ mod tests {
     fn a_signal_behind_the_piece_meets_a_fence_wait() {
         let fake = RefCell::new(Fake::default());
         let mut held = Held::default();
+        let owner = crate::hold::HeldFence::for_test();
+        let f = owner.address() as crate::object::This;
         held.push(1, Item::Segment("work", vec![]));
-        held.push(1, Item::Signal(5, 3));
+        held.push(1, Item::Signal(owner.address(), 3));
         held.push(1, Item::Segment("more", vec![]));
-        held.push(2, Item::FenceWait(5, 3));
+        held.push(2, Item::FenceWait(crate::hold::HeldFence::keep(f), 3));
         held.push(2, Item::Segment("consumer", vec![]));
         let p = pump(&mut held, &fake, 64);
-        assert_eq!(fake.borrow().log, ["q*: work more |consumer", "signal 5 3"]);
+        assert_eq!(fake.borrow().log, ["q*: work more |consumer".to_owned(), format!("signal {} 3", owner.address())]);
+        assert_eq!(crate::object::refs(f), 1, "the joined wait released its reference");
         assert_eq!((p.pieces, p.fences_by_piece), (1, 1));
         // A Signal with nothing gathered goes at once.
         held.push(3, Item::Signal(6, 1));

@@ -94,6 +94,11 @@ enum Command {
         /// driver; a second time only what is not there yet).
         #[arg(long)]
         pipelines: bool,
+        /// With `--cache --pipelines`: only the pipelines earlier runs drew
+        /// with (`pipelines/early-pipelines.txt` in the cache folder), in the
+        /// order of that list.
+        #[arg(long, requires_all = ["cache", "pipelines"])]
+        listed: bool,
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
@@ -193,16 +198,17 @@ fn main() -> Result<()> {
             paths,
             jobs,
             pipelines,
+            listed,
             cache: true,
             ..
         } => {
             #[cfg(windows)]
             {
-                translate::warm(paths, jobs.map(NonZeroUsize::get), pipelines)
+                translate::warm(paths, jobs.map(NonZeroUsize::get), pipelines, listed)
             }
             #[cfg(not(windows))]
             {
-                let _ = (paths, jobs, pipelines);
+                let _ = (paths, jobs, pipelines, listed);
                 anyhow::bail!("translate needs a Windows host for now")
             }
         }
@@ -214,6 +220,7 @@ fn main() -> Result<()> {
             jobs,
             cache: false,
             wave32,
+            ..
         } => {
             #[cfg(windows)]
             {

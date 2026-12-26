@@ -77,8 +77,9 @@ fn a_depth_only_draw_leaves_depth_where_its_mask_keeps_a_pixel() {
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    wait("the pipeline", &|| make::ready_metal(&p).is_some());
-    let whole = make::ready_metal(&p).unwrap();
+    make::begin(&p);
+    wait("the pipeline", &|| make::state(&p).is_some());
+    let whole = make::ready_metal(&p).expect("Metal refused the depth pipeline. Check VICTORY_MSC_LIB and the bridge log");
     assert_eq!(whole.stages.len(), 1, "depth alone");
     assert!(depth_after(m, whole, None).iter().all(|&d| d == Z), "the draw covers the target");
     assert!(p.lod.get().is_none(), "made only when a draw asks");

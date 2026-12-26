@@ -349,6 +349,13 @@ static WRAP_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// resolved addresses or root-view spans could change).
 static MOVE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
+/// mac (log only): [`MOVE_EPOCH`] and [`UNMAP_EPOCH`] now, for who counts
+/// their steps a frame (`crate::descriptor::metal`'s line of the heap sync
+/// cache: how often a cache stamped with them would be emptied).
+pub(crate) fn epochs() -> [u64; 2] {
+    [MOVE_EPOCH.load(Ordering::Acquire), UNMAP_EPOCH.load(Ordering::Acquire)]
+}
+
 /// Incremented each time a new wrap is added.
 pub(crate) fn wrap_epoch() -> u64 {
     WRAP_EPOCH.load(Ordering::Acquire)
@@ -678,6 +685,22 @@ static SPAN_MAX: AtomicU64 = AtomicU64::new(0);
 /// lock held: a span made since is counted in [`SPAN_MAX`] before it is in).
 fn lowest_span(at: usize) -> usize {
     at.saturating_sub(SPAN_MAX.load(Ordering::Relaxed) as usize)
+}
+
+/// mac (`VICTORY_HEAP_SYNC_CACHE_CHECK=1`): the GPU address by which wrap or
+/// span `wrap_id` names the `len` bytes at `va`; `None` once it is gone, or
+/// where it does not hold them all.
+pub(crate) fn named_by(wrap_id: u64, va: usize, len: usize) -> Option<u64> {
+    let end = va.checked_add(len)?;
+    let names = |start: usize, w: &Wrap| {
+        (w.wrap_id == wrap_id && start <= va && end <= start + w.len).then(|| w.gpu + (va - start) as u64)
+    };
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(gpu) = map.range(..=va).next_back().and_then(|(&start, w)| names(start, w)) {
+        return Some(gpu);
+    }
+    let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+    spans.range((lowest_span(va), 0)..=(va, usize::MAX)).find_map(|(&(start, _), w)| names(start, w))
 }
 
 /// Spans now and the longest one's bytes (`crate::mirror_cover`, log only).
@@ -1479,6 +1502,12 @@ pub(crate) struct Pins {
 }
 
 impl Pins {
+    /// Tests: whether the wrap or span `handle` is pinned here.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, handle: super::Handle) -> bool {
+        self.handles.contains(&handle)
+    }
+
     /// Merges pins already acquired in `other` into `self`, releasing
     /// duplicate pin counts.
     pub(crate) fn extend_from(&mut self, mut other: Pins) {
@@ -1574,7 +1603,7 @@ fn note_miss() {
     });
 }
 
-fn collect(handle: super::Handle) {
+fn collect(handle: super::Handle) -> bool {
     SINK.with(|s| {
         if let Some(pins) = s.borrow_mut().as_mut()
             && pins.handles.insert(handle)
@@ -1582,8 +1611,20 @@ fn collect(handle: super::Handle) {
             let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
             let state = state.get_or_insert_with(PinState::default);
             *state.counts.entry(handle).or_default() += 1;
+            return true;
         }
-    });
+        false
+    })
+}
+
+/// mac (`VICTORY_HEAP_SYNC_CACHE`, `crate::descriptor::metal`'s `made`):
+/// pins the wrap or span `handle` for what this thread records or resolves
+/// now, as a lookup that finds it does ([`translate`]); for a slot written
+/// from what was kept of an earlier lookup, which asks no lookup. The
+/// caller holds `BUILDING`'s read lock and knows the wrap is there. Whether
+/// it was not pinned already (nothing where nothing is being collected).
+pub(crate) fn pin(handle: super::Handle) -> bool {
+    collect(handle)
 }
 
 /// Each present's frame and the serial submitted by then, oldest first.
@@ -1675,6 +1716,25 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     }
 }
 
+/// Releases the objects [`bury`] holds back, at once: for the pre-build, where
+/// no list is recorded and no frame ends.
+pub(crate) fn release_buried() {
+    let Some(m) = super::metal() else { return };
+    let mut gone = Vec::new();
+    let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
+    grave.retain(|(_, g)| match g {
+        Gone::Object(handle) => {
+            gone.push(*handle);
+            false
+        }
+        Gone::Memory(_) => true,
+    });
+    drop(grave);
+    for handle in gone {
+        m.release(handle);
+    }
+}
+
 /// Waits for the GPU to finish the work submitted so far, however long it
 /// takes: the title reuses unmapped pages for its own data, so work still
 /// to run there would write over it. Stops early only once the GPU has failed
@@ -1694,33 +1754,72 @@ pub(crate) fn wait_for_serial(token: u64) {
         super::queue::advance_finished_tokens();
         return;
     }
-    let (started, errors) = (std::time::Instant::now(), m.errors());
-    while m.completed() < serial {
-        if m.errors() > 0 {
-            // Once Metal enters an error state, encodeSignalEvent does not fire
-            // on ignored command buffers even though completion handlers still
-            // advance `m.completed()`. Avoid stalling 2 s per unmap.
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            if m.errors() != errors || started.elapsed() > std::time::Duration::from_millis(200) {
-                break;
-            }
-            continue;
-        }
-        if m.wait(serial, std::time::Duration::from_secs(2)) >= serial {
-            break;
-        }
-        if m.errors() != errors {
-            break;
-        }
-    }
+    let started = std::time::Instant::now();
+    let ended = wait_until(serial, || m.completed(), || m.errors(), |timeout| m.wait(serial, timeout), GIVE_UP);
     super::queue::advance_finished_tokens();
     let waited = started.elapsed();
-    if waited > std::time::Duration::from_secs(2) {
+    if ended == Ended::GaveUp {
+        static GAVE_UP: AtomicU64 = AtomicU64::new(0);
+        if GAVE_UP.fetch_add(1, Ordering::Relaxed) < 10 {
+            tracing::warn!(
+                ms = waited.as_secs_f64() * 1e3,
+                serial,
+                completed = m.completed(),
+                "metal: an unmapping gave up waiting for the GPU, which has failed a command buffer before and does not finish this one"
+            );
+        }
+    } else if waited > std::time::Duration::from_secs(2) {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 10 {
             tracing::warn!(ms = waited.as_secs_f64() * 1e3, "metal: an unmapping waited over 2 s for the GPU");
         }
     }
+}
+
+/// The longest [`wait_until`] polls a queue that failed a command buffer before
+/// the wait began.
+const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How [`wait_until`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    Finished,
+    /// A command buffer failed while it waited: the queue may not move.
+    Failed,
+    /// After an earlier failure, nothing finished for `give_up`.
+    GaveUp,
+}
+
+/// Waits until `completed` reaches `serial`. A queue that failed a command
+/// buffer at some time before (`errors`, a count for the whole run) is polled
+/// every millisecond: after a failure the event `wait` sleeps on may not come,
+/// though the count of what is finished still moves. The wait is left only
+/// for a failure since it began, or after `give_up` of such polling. (It used
+/// to be left after 200 ms once any command buffer of the run had failed:
+/// work the GPU was still to do in the memory unmapped. From the review of 17
+/// December.)
+fn wait_until(
+    serial: u64,
+    completed: impl Fn() -> u64,
+    errors: impl Fn() -> u64,
+    wait: impl Fn(std::time::Duration) -> u64,
+    give_up: std::time::Duration,
+) -> Ended {
+    let (started, before) = (std::time::Instant::now(), errors());
+    while completed() < serial {
+        if errors() != before {
+            return Ended::Failed;
+        }
+        if before > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            if started.elapsed() > give_up {
+                return Ended::GaveUp;
+            }
+        } else if wait(std::time::Duration::from_secs(2)) >= serial {
+            break;
+        }
+    }
+    Ended::Finished
 }
 
 #[derive(Default)]
@@ -1758,21 +1857,41 @@ fn finish_removed(removed: Removed) {
     }
 }
 
+/// The bytes of one kind from `at` on, for an unmapping that names no length of
+/// memory no wrap begins at.
+fn region_len(at: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data, and a query of our own address space into it.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let known = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+    if known { (info.BaseAddress as usize + info.RegionSize).saturating_sub(at).max(1) } else { 1 }
+}
+
 pub(crate) fn unwrap(at: usize, len: usize) {
     if super::metal().is_none() {
         return;
     }
-    let removed = {
+    let (removed, unpaid) = {
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::Unwrap);
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
-        remove_in(&mut map, at, len)
+        let wrapped = if len == 0 { map.get(&at).map(|w| w.len) } else { Some(len) };
+        let len = wrapped.unwrap_or(1);
+        // mac (`VICTORY_PAID_BEFORE_UNMAP`): looked at while no submission is
+        // between its addresses and its list of writes.
+        let looked = if wrapped.is_none() && super::queue::any_unpaid() { region_len(at) } else { len };
+        let unpaid = super::queue::unpaid_to(at, at.saturating_add(looked));
+        (remove_in(&mut map, at, len), unpaid)
     };
     if !removed.is_empty() {
         // The title gives the pages to other data once its unmapping returns:
         // remove first so no newly submitted work can resolve them, then drain
         // everything already submitted before returning.
         finish_removed(removed);
+    }
+    // And what is still to be stored there once the GPU has run it.
+    if let Some(unpaid) = unpaid {
+        unpaid.wait();
     }
 }
 
@@ -1783,12 +1902,19 @@ pub(crate) fn unwrap(at: usize, len: usize) {
 /// waits only if that serial is still running.
 pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     super::metal()?;
-    let removed = {
+    let (removed, unpaid) = {
         let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::UnwrapDeferred);
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
-        remove_in(&mut map, at, len)
+        // mac (`VICTORY_PAID_BEFORE_UNMAP`): as in `unwrap`.
+        let unpaid = super::queue::unpaid_to(at, at.saturating_add(len));
+        (remove_in(&mut map, at, len), unpaid)
     };
+    // Our writes by this address, still to come, before another page is there;
+    // the GPU itself is not waited for, as ever.
+    if let Some(unpaid) = unpaid {
+        unpaid.wait();
+    }
     settle_deferred(removed)
 }
 
@@ -1813,18 +1939,26 @@ pub(crate) fn unwrap_deferred_all(views: &[(usize, usize)]) -> Vec<Option<u64>> 
     }
     let mut out = Vec::with_capacity(views.len());
     for some in views.chunks(RELEASES_A_HOLD) {
-        let removed: Vec<Removed> = {
+        let removed: Vec<(Removed, Option<super::queue::Unpaid>)> = {
             let _building = crate::mirror_cover::write(&BUILDING, crate::mirror_cover::Why::UnwrapDeferred);
             let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
             some.iter()
                 .map(|&(at, len)| {
                     let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
-                    remove_in(&mut map, at, len)
+                    // mac (`VICTORY_PAID_BEFORE_UNMAP`): as in `unwrap`.
+                    let unpaid = super::queue::unpaid_to(at, at.saturating_add(len));
+                    (remove_in(&mut map, at, len), unpaid)
                 })
                 .collect()
         };
         crate::mirror_cover::released_together(some.len());
-        out.extend(removed.into_iter().map(settle_deferred));
+        // (Waited for with no lock of ours, as in `unwrap_deferred`.)
+        out.extend(removed.into_iter().map(|(removed, unpaid)| {
+            if let Some(unpaid) = unpaid {
+                unpaid.wait();
+            }
+            settle_deferred(removed)
+        }));
     }
     out
 }
@@ -2029,6 +2163,44 @@ mod tests {
     /// mac (`VICTORY_METAL_DIRECT_READ=1`, from macbox-gdk 68188b2): the bytes
     /// of a range that wraps hold are runs cut to the range, wraps that touch
     /// joined, a gap between wraps left out, and none where no wrap is.
+    /// An unmapping's wait for the GPU: with a command buffer failed long
+    /// before, it still waits for the work to finish, however long past the
+    /// 200 ms it used to give up after; it is left for a failure that comes
+    /// while it waits, and after its limit if nothing finishes.
+    #[test]
+    fn a_wait_for_the_gpu_is_not_left_for_an_old_failure() {
+        use std::time::{Duration, Instant};
+        let started = Instant::now();
+        let done_after = |ms: u64| move || if started.elapsed() >= Duration::from_millis(ms) { 7 } else { 6 };
+        let never = |_: Duration| -> u64 { panic!("the event is not waited for after a failure") };
+        // One failure, before the wait: polled until the work is done.
+        assert_eq!(wait_until(7, done_after(350), || 1, never, Duration::from_secs(2)), Ended::Finished);
+        assert!(started.elapsed() >= Duration::from_millis(350));
+        // The baseline and first poll see the old failure. Check that
+        // the next poll stops the wait without timing the scheduler.
+        let polls = std::cell::Cell::new(0u32);
+        let failing = || {
+            let n = polls.get() + 1;
+            polls.set(n);
+            if n <= 2 { 1 } else { 2 }
+        };
+        assert_eq!(wait_until(9, || 6, failing, never, Duration::from_secs(2)), Ended::Failed);
+        assert_eq!(polls.get(), 3);
+        // Nothing finishes: the limit.
+        let from = Instant::now();
+        assert_eq!(wait_until(9, || 6, || 1, never, Duration::from_millis(60)), Ended::GaveUp);
+        assert!(from.elapsed() >= Duration::from_millis(60));
+        // No failure ever: by the event, as long as it takes.
+        let waits = std::cell::Cell::new(0);
+        let by_event = |_: Duration| {
+            waits.set(waits.get() + 1);
+            if waits.get() == 3 { 9 } else { 6 }
+        };
+        assert_eq!(wait_until(9, || 6, || 0, by_event, Duration::ZERO), Ended::Finished);
+        assert_eq!(waits.get(), 3);
+        assert_eq!(wait_until(5, || 6, || 3, never, Duration::ZERO), Ended::Finished, "done already");
+    }
+
     #[test]
     fn the_wrapped_spans_of_a_range_are_its_wraps_joined_and_cut_to_it() {
         const P: usize = 0x1_0000;

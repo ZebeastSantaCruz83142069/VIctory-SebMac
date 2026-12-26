@@ -36,6 +36,11 @@
 //! * a median with a NaN among its operands: one of the other two, not
 //!   always the lesser.
 //!
+//! With [`Mac::med3_nan`] (from macbox-gdk #171, 1cbc567, GPL-3.0) neither
+//! is left where it was seen to matter: the median is the console's for a
+//! NaN (a clamp to 0 and 65504 gave the largest number, a white spark), and
+//! a value that [`reads_zeros_sign`] has the exact form.
+//!
 //! Nothing else reads such a result's bits. A phi that takes it, or an
 //! instruction that takes it as anything but a float operand (a store, a
 //! bit operation, a move, an export), keeps the exact form: the result is
@@ -104,7 +109,8 @@ impl Readers {
 
     /// Whether `val` is read as a float operand by some instruction, and
     /// its bits by none (the module notes).
-    fn float_only(&self, p: &Program, val: Value) -> bool {
+    /// With `signs`, nor one that tells the zeros apart.
+    fn float_only(&self, p: &Program, val: Value, signs: bool) -> bool {
         if self.phis.contains(&val) {
             return false;
         }
@@ -113,7 +119,9 @@ impl Readers {
         };
         let mut float = false;
         for &(b, i, reg) in sites {
-            match read_kind(&p.blocks[b].insts[i], reg) {
+            let inst = &p.blocks[b].insts[i];
+            match read_kind(inst, reg) {
+                Read::Float if signs && reads_zeros_sign(inst.name()) => return false,
                 Read::Float => float = true,
                 Read::Kept => {}
                 Read::Bits => return false,
@@ -173,6 +181,12 @@ pub(crate) fn float_op(name: &str) -> bool {
             | "v_cvt_flr_i32_f32"
             | "v_cvt_rpi_i32_f32"
     )
+}
+
+/// Those of [`float_op`] that make another result of -0 than of +0, one no
+/// later sum hides: an infinity of either sign, or a NaN.
+fn reads_zeros_sign(name: &str) -> bool {
+    matches!(name, "v_rcp_f32" | "v_rcp_iflag_f32" | "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32")
 }
 
 /// VALU instructions whose destination is an operand too: the multiply-adds
@@ -258,6 +272,33 @@ impl Lower<'_> {
                 let t = mm(self, false, a, b);
                 mm(self, false, t, third)
             }
+            _ if self.x.mac.med3_nan => {
+                // Two numbers first, if two are known to be: the third, held
+                // between them, is the lesser where it is a NaN (the host's
+                // maximum of a NaN and a number is the number).
+                let number = [a, b, third].map(|v| self.s.m.known_number(v));
+                let (p, q, x, two) = match number {
+                    [true, true, _] => (a, b, third, true),
+                    [true, _, true] => (a, third, b, true),
+                    [_, true, true] => (b, third, a, true),
+                    _ => (a, b, third, false),
+                };
+                let lo = mm(self, false, p, q);
+                let hi = mm(self, true, p, q);
+                let held = mm(self, true, x, lo);
+                let median = mm(self, false, held, hi);
+                if two {
+                    median
+                } else {
+                    // Any of them may be one: then the least of the numbers.
+                    let least = mm(self, false, lo, x);
+                    let c = self.cur;
+                    let pq = self.s.m.cmp(c, pred::UNO, p, q);
+                    let nan = self.s.m.cmp(c, pred::UNO, x, x);
+                    let nan = self.s.m.bin(c, Bin::Or, pq, nan);
+                    self.s.m.select(c, nan, least, median)
+                }
+            }
             _ => {
                 let lo = mm(self, false, a, b);
                 let hi = mm(self, true, a, b);
@@ -332,7 +373,7 @@ impl Lower<'_> {
         }
         let p = self.x.p;
         let readers = self.known.readers.get_or_insert_with(|| Readers::build(p));
-        readers.float_only(p, val).then_some(val)
+        readers.float_only(p, val, self.x.mac.med3_nan).then_some(val)
     }
 
     /// The exact form's bits of a value made the host's way

@@ -517,9 +517,34 @@ mod metal_sync_tests {
     }
 }
 
+/// mac (`VICTORY_HEAP_SYNC_CALLER=1`): the shares of `slots` slots of
+/// `ranges` for `crate::sync_caller`: about
+/// `crate::sync_caller::SHARE_SLOTS` slots each, in the ranges' order, every
+/// slot in one share.
+#[cfg(any(windows, test))]
+fn caller_shares(ranges: &[(u32, u32)], slots: u64) -> Vec<Vec<(u32, u32)>> {
+    let least = crate::sync_caller::SHARE_SLOTS;
+    slot_shares_of(ranges, slots, (slots / least).max(1) as usize, least)
+}
+
 #[cfg(test)]
 mod sync_par_tests {
-    use super::{slot_shares_of, sync_par};
+    use super::{caller_shares, slot_shares_of, sync_par};
+
+    /// The caller's shares hold every slot once, in order, about 1,024 each.
+    #[test]
+    fn the_callers_shares_hold_every_slot_once() {
+        let ranges = [(0u32, 3000u32), (5000, 5010), (9000, 20_000)];
+        let slots: u64 = ranges.iter().map(|&(a, b)| u64::from(b - a)).sum();
+        let shares = caller_shares(&ranges, slots);
+        assert_eq!(shares.len(), (slots / 1024) as usize);
+        let all: Vec<u32> = shares.iter().flatten().flat_map(|&(a, b)| a..b).collect();
+        let want: Vec<u32> = ranges.iter().flat_map(|&(a, b)| a..b).collect();
+        assert_eq!(all, want);
+        assert!(shares.iter().all(|s| (1024..2048).contains(&s.iter().map(|&(a, b)| u64::from(b - a)).sum::<u64>())));
+        // Fewer than two shares' worth: one share.
+        assert_eq!(caller_shares(&[(0, 1500)], 1500).len(), 1);
+    }
 
     #[test]
     fn the_bound_is_4096_unless_set_within_256_and_4096() {
@@ -633,12 +658,22 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                         let workers = crate::sync_workers::workers();
                         // mac: from `VICTORY_HEAP_SYNC_PAR_MIN` slots on (4,096 without it).
                         let (par_min, least) = sync_par_now();
+                        // mac (`VICTORY_HEAP_SYNC_CALLER=1`; one load without it): small shares that this
+                        // thread does itself, with the workers taking what is left
+                        // (`crate::sync_caller`): it is not put to sleep till every share found a worker.
+                        let by_caller = crate::sync_caller::on();
                         let parts = if slots_n >= par_min && workers > 1 {
-                            slot_shares_of(&ranges, slots_n, workers, least)
+                            if by_caller {
+                                caller_shares(&ranges, slots_n)
+                            } else {
+                                slot_shares_of(&ranges, slots_n, workers, least)
+                            }
                         } else {
                             Vec::new()
                         };
-                        if parts.len() > 1 {
+                        if parts.len() > 1 && by_caller {
+                            crate::sync_caller::run(parts.len(), workers - 1, |share| twin.sync_ranges(&parts[share], start, step));
+                        } else if parts.len() > 1 {
                             crate::sync_workers::share(&parts, |slice| twin.sync_ranges(slice, start, step));
                         } else if !ranges.is_empty() {
                             twin.sync_ranges(&ranges, start, step);
@@ -682,7 +717,12 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                     }
                     // mac: at most `crate::sync_workers::MOST` workers; with one, on this thread alone.
                     let workers = crate::sync_workers::workers();
-                    if ranges.len() >= 4 && workers > 1 {
+                    // mac (`VICTORY_HEAP_SYNC_CALLER=1`; one load without it): as the told slots above.
+                    let slots_n: u64 = ranges.iter().map(|&(first, last)| u64::from(last - first)).sum();
+                    if crate::sync_caller::on() && workers > 1 && slots_n >= 2 * crate::sync_caller::SHARE_SLOTS {
+                        let parts = caller_shares(&ranges, slots_n);
+                        crate::sync_caller::run(parts.len(), workers - 1, |share| twin.sync_ranges(&parts[share], start, step));
+                    } else if ranges.len() >= 4 && workers > 1 {
                         let chunk = ranges.len().div_ceil(workers);
                         let parts: Vec<&[(u32, u32)]> = ranges.chunks(chunk).collect();
                         crate::sync_workers::share(&parts, |slice| twin.sync_ranges(slice, start, step));
@@ -1820,9 +1860,9 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
-    // mac: when a texture's view was made, against its first slot in a heap
-    // (`crate::metal::upload_stats`, the frame line's "metal upload split"; log only).
+    // Resolve the texture for the first-bind statistics only when requested.
     if crate::metal::on()
+        && crate::delivery_log::on()
         && let Some((memory, _)) = crate::resource::texture_memory(resource)
     {
         crate::metal::upload_stats::view_made(memory as usize);

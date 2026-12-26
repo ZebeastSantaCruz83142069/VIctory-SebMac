@@ -81,6 +81,10 @@ pub(crate) enum Indirect<'a> {
     Dispatch { pipeline: Handle, threads: [u64; 3], heaps: (Handle, Handle), arguments: &'a [u8] },
     Mesh { threads: [u64; 3] },
     Geometry { sizes: GeometrySizes, indices: Option<GeometryIndices> },
+    /// Rectangle lists of three vertices each, for a vertex program that makes
+    /// six of them (`VICTORY_METAL_RECT_VERTEX`): the library doubles the
+    /// records' counts.
+    Rectangles,
 }
 
 /// A render pass attachment: texture, mip level, array slice, load (0 load,
@@ -359,6 +363,7 @@ impl Stream {
     ) {
         let (kind, rest) = match what {
             Indirect::Draw { primitive } => (0, [primitive, 0, 0, 0, 0, 0, 0, 0]),
+            Indirect::Rectangles => (0, [3, 1, 0, 0, 0, 0, 0, 0]),
             Indirect::Indexed { primitive, wide, index } => (1, [primitive, u64::from(wide), index.0, index.1, 0, 0, 0, 0]),
             Indirect::Dispatch { pipeline, threads, heaps, arguments } => {
                 let keep = self.keep(arguments);
@@ -828,6 +833,22 @@ impl Stream {
             let w = self.words[at];
             out.push(w & 0xffff);
             at += ((w >> 16) & 0xffff).max(1) as usize;
+        }
+        out
+    }
+
+    /// Tests: the operands of each command of `kind`, in order.
+    #[cfg(test)]
+    pub(crate) fn operands(&self, kind: Kind) -> Vec<Vec<u64>> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < self.words.len() {
+            let w = self.words[at];
+            let len = ((w >> 16) & 0xffff).max(1) as usize;
+            if w & 0xffff == kind as u64 {
+                out.push(self.words[at + 1..at + len].to_vec());
+            }
+            at += len;
         }
         out
     }

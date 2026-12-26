@@ -7,7 +7,7 @@ Start with the [open issues](https://github.com/ZebeastSantaCruz83142069/VIctory
 1. Fork the repo, clone your fork and create a topic branch from `main`.
 2. Read the [asset policy](docs/asset-policy.md). Keep proprietary inputs outside Git. Install the local policy hook with `cargo xtask install-hooks`.
 3. Change one behavior, add a synthetic regression case and run `bash tools/macos/tests/source-check.sh`.
-4. For launcher changes, build and dry-run both apps using the [quick checks](README.md#start-without-a-game). For performance or rendering changes, follow the [R7 validation guide](docs/r7-validation.md).
+4. For launcher changes, run the [developer app checks](README.md#start-without-a-game) and the [Swift launcher build and tests](launcher/app/README.md#build-the-launcher). Run the full Swift suite on an interactive Mac to include accessibility checks. For performance or rendering changes, follow the [R7 validation guide](docs/r7-validation.md).
 5. Inspect `git diff --cached`. Open a pull request explaining the reproduction, change, test results and remaining limitations. State the origin and license of any code you port.
 
 For the [full runtime](docs/sebmac-setup.md), development uses macOS on Apple Silicon. Run hardware tests serially, including GPU replays. Never use a player's live prefix for a test. Do not invoke the full setup on a shared build machine without coordinating the Wine environment.

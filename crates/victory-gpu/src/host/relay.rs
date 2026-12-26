@@ -212,6 +212,11 @@ static AIR: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static IS_RELAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // The upload-order test holds a landing until its own submitting
+    // thread has reached the corresponding wait.
+    #[cfg(test)]
+    pub(super) static UPLOAD_WAIT: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn line() -> MutexGuard<'static, Line> {
@@ -731,6 +736,12 @@ fn last(hit: impl Fn(&Flight) -> bool) -> Option<u64> {
 pub(crate) fn wait_upto(why: Why, seq: u64) -> bool {
     if seq == 0 || IS_RELAY.with(std::cell::Cell::get) || line().landed >= seq {
         return false;
+    }
+    #[cfg(test)]
+    if matches!(why, Why::Uploads)
+        && let Some(entered) = UPLOAD_WAIT.take()
+    {
+        let _ = entered.send(());
     }
     let started = Instant::now();
     if crate::host::holds_submissions()

@@ -340,9 +340,19 @@ pub(crate) struct Mac {
     /// from macbox-gdk a7b3583). Not exact: a zero's sign, and a median with
     /// a NaN among its operands.
     pub fast_minmax: bool,
+    /// A gather at a level reads inside it alone (`emit::Options::gather_clamp`).
+    pub gather_clamp: bool,
+    /// With it: a median of a NaN and a zero's sign before a reciprocal are
+    /// the console's (`emit::Options::med3_nan`).
+    pub med3_nan: bool,
     /// `v_rcp_f32` and `v_rcp_iflag_f32` divide with `arcp`
     /// (`emit::Options::rcp_fast`).
     pub rcp_fast: bool,
+    /// A lockstep branch in a block that is on no cycle hands its decision
+    /// over through slots of its own, stored once, and so needs no barrier
+    /// after its loads ([`Lower::lockstep_stay`],
+    /// `emit::Options::halves_site_slots`; from macbox-gdk a7b3583). Exact.
+    pub site_slots: bool,
 }
 
 thread_local! {
@@ -571,7 +581,7 @@ impl Lower<'_> {
         let helpers = self.x.mac.lock_helpers && self.s.pixel;
         let keys = self.x.mac.lock_keys && op == "umax" && !old_read;
         if !helpers && !keys {
-            return self.locked_atomic64(h, cs, coords, op, value, compare, not_rep);
+            return self.locked_atomic64(h, cs, coords, op, value, compare, not_rep, None);
         }
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -603,6 +613,7 @@ impl Lower<'_> {
                     .op(c, "isHelperLane.i1", Attr::ReadOnly, i1, 221, &[]),
             );
         }
+        let mut recheck = None;
         if keys {
             let k32 = {
                 let i64t = self.s.m.int(64);
@@ -610,6 +621,12 @@ impl Lower<'_> {
             };
             let high = self.s.m.bin(c, Bin::LShr, value, k32);
             let high = self.s.m.cast(c, Cast::Trunc, high, i32t);
+            // Hair raster and alpha prepasses can have competing maxima.
+            // Only include pixels behind the existing helper exclusion.
+            // A strict high-word win is conclusive without holding the lock.
+            if self.x.native.stage == HwStage::Cs || helpers {
+                recheck = Some(high);
+            }
             let above = self.s.m.cmp(c, pred::IUGT, seen.1, high);
             out = Some(match out {
                 Some(o) => self.s.m.bin(c, Bin::Or, o, above),
@@ -619,7 +636,7 @@ impl Lower<'_> {
         let t = self.s.m.bool(true);
         let goes = self.s.m.bin(c, Bin::Xor, out.expect("a lane test"), t);
         let at = self.begin_guarded(Some(goes));
-        let (lo, hi) = self.locked_atomic64(h, cs, coords, op, value, compare, not_rep);
+        let (lo, hi) = self.locked_atomic64(h, cs, coords, op, value, compare, not_rep, recheck);
         let r = self.end_guarded(at, &[(lo, seen.0), (hi, seen.1)]);
         (r[0], r[1])
     }

@@ -104,8 +104,9 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
     // Rosetta cannot resume these when they fault partway (#14, #50).
-    let masked = victory_loader::masked::masked_stores(&prepared.info, &original);
+    let (masked, refused) = victory_loader::masked::scan(&prepared.info, &original);
     println!("masked stores  {}", victory_loader::masked::summary(&masked));
+    println!("masked stores  {}", victory_loader::masked::refused_summary(&refused));
     // Under Rosetta, tracking is off unless asked for, and the stores it
     // cannot resume are patched when it is on (`victory_gpu::fault_tracking`).
     println!(
@@ -221,6 +222,19 @@ pub fn run(
         image.info().size_of_image,
     ) {
         println!("speed detail   {line}");
+    }
+    // The race in the title's 16-bit range allocator fixed: its slot ensure
+    // under the allocator's lock, its free-node check rejecting -1
+    // (`VICTORY_RANGE_ALLOCATOR_FIX=1`; off unless asked), from the fork of
+    // the same base (larp d3ef0dae, there from Victory-xmem PR #466).
+    #[cfg(windows)]
+    if let Some(line) = victory_loader::range_allocator::at_start(
+        std::env::var(victory_loader::range_allocator::SWITCH).ok().as_deref(),
+        &hash,
+        image.base() as u64,
+        image.info().size_of_image,
+    ) {
+        println!("range alloc    {line}");
     }
     // The title's output size, render scale and upscaler (`VICTORY_OUTPUT`,
     // `VICTORY_RENDER_SCALE`/`VICTORY_RENDER_SIZE`, `VICTORY_UPSCALER`,
@@ -555,6 +569,16 @@ pub fn run(
             Ok(()) => println!("pop watch      on: how long models are asked for is logged every 2 s"),
             Err(why) => println!("pop watch      not started: {why}"),
         }
+    }
+    // macOS port: the title's pauses of the world in the log
+    // (victory_loader::pause_watch); only with `VICTORY_PAUSE_WATCH=1`.
+    if let Some(line) = victory_loader::pause_watch::at_start(
+        std::env::var(victory_loader::pause_watch::SWITCH).ok().as_deref(),
+        &hash,
+        image.base(),
+        image.info().size_of_image,
+    ) {
+        println!("pause watch    {line}");
     }
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
