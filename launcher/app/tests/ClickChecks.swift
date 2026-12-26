@@ -326,7 +326,7 @@ final class Hand {
     t.expect(hand.find("Review changes", "AXButton") == nil, "a clean profile needs no review action")
     app.builds = []
     await hand.settle(250)
-    let guide = "https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v1.0.6/docs/sebmac-setup.md"
+    let guide = "https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.6/docs/sebmac-setup.md"
     t.expect(hand.openedURLs.isEmpty, "an empty installation opens no site by itself")
     t.expect(await hand.press("Setup guide", "AXButton"), "the empty Play page offers setup")
     t.equal(hand.openedURLs.map(\.absoluteString), [guide], "the guide matches the release tag")

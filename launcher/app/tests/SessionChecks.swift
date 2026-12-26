@@ -184,19 +184,19 @@ private struct InventedLog {
     t.expect(builds[1].title != builds[2].title, "older builds have distinct IDs")
     try files.removeItem(at: testBuild)
 
-    // v1.0.6 follows V1.05 and v0.1.4. A refresh respects the saved folder even when a newer package appears.
+    // v0.1.6 follows V1.05 and v0.1.4. A refresh respects the saved folder even when a newer package appears.
     let previous = try make(Builds.installedName + "-v1.0.2", "Previous release\n", day: 3)
     let selection = AppModel()
     selection.builds = Builds.find()
     selection.preferences.build = previous.lastPathComponent
     t.expect(!selection.otherReleaseAvailable, "no release notice without a staged update")
-    let release = try make(Builds.installedName + "-v1.0.6", "Runtime release v1.0.6\n", day: 4)
+    let release = try make(Builds.installedName + "-v0.1.6", "Runtime release v0.1.6\n", day: 4)
     selection.builds = Builds.find()
-    t.equal(selection.build?.name, previous.lastPathComponent, "staging v1.0.6 keeps the selected v1.0.2")
+    t.equal(selection.build?.name, previous.lastPathComponent, "staging v0.1.6 keeps the selected v1.0.2")
     t.expect(selection.otherReleaseAvailable, "show the staged update when the older build stays selected")
     selection.preferences.build = release.lastPathComponent
     t.expect(!selection.otherReleaseAvailable, "hide the notice after switching")
-    t.equal(selection.build?.name, release.lastPathComponent, "select v1.0.6 alongside v1.0.2")
+    t.equal(selection.build?.name, release.lastPathComponent, "select v0.1.6 alongside v1.0.2")
     selection.preferences.build = previous.lastPathComponent
     t.equal(selection.build?.name, previous.lastPathComponent, "switch back to v1.0.2")
     selection.preferences.build = Builds.installedName + "-missing"
@@ -204,29 +204,29 @@ private struct InventedLog {
     selection.builds.removeAll { $0.installed }
     t.equal(selection.build?.name, release.lastPathComponent, "a missing selection falls back by package date")
     selection.preferences.build = ""
-    t.equal(selection.build?.name, release.lastPathComponent, "without Installed or a choice, v1.0.6 is newer than v1.0.2")
+    t.equal(selection.build?.name, release.lastPathComponent, "without Installed or a choice, v0.1.6 is newer than v1.0.2")
 
     // The release before this one keeps its name, its selection and what it can do.
     let before = try make(Builds.installedName + "-v0.1.4", "Runtime release v0.1.4\n", day: 3)
     selection.builds = Builds.find()
     selection.preferences.build = before.lastPathComponent
-    t.equal(selection.build?.name, before.lastPathComponent, "staging v1.0.6 keeps the selected v0.1.4")
-    t.expect(selection.otherReleaseAvailable, "with v0.1.4 selected, v1.0.6 is offered")
+    t.equal(selection.build?.name, before.lastPathComponent, "staging v0.1.6 keeps the selected v0.1.4")
+    t.expect(selection.otherReleaseAvailable, "with v0.1.4 selected, v0.1.6 is offered")
     selection.preferences.build = release.lastPathComponent
-    t.expect(!selection.otherReleaseAvailable, "with v1.0.6 selected, v0.1.4 is not")
+    t.expect(!selection.otherReleaseAvailable, "with v0.1.6 selected, v0.1.4 is not")
     t.expect(Builds.read(before)?.title.hasPrefix("v0.1.4 · ") == true, "the older release keeps its name")
     t.expect(Builds.read(before)?.about.contains("Built from v0.1.4 source. Prepares Metal pipelines") == true, "and what it can do")
 
     let rollback = try make(Builds.installedName + "-V1.05", "Runtime release V1.05\n", day: 3)
     selection.preferences.build = rollback.lastPathComponent
     selection.builds = Builds.find()
-    t.equal(selection.build?.name, rollback.lastPathComponent, "installing v1.0.6 keeps a V1.05 selection")
-    t.expect(selection.otherReleaseAvailable, "v1.0.6 is offered with V1.05 selected")
+    t.equal(selection.build?.name, rollback.lastPathComponent, "installing v0.1.6 keeps a V1.05 selection")
+    t.expect(selection.otherReleaseAvailable, "v0.1.6 is offered with V1.05 selected")
     t.expect(selection.build?.title.hasPrefix("V1.05 · ") == true, "V1.05 keeps its release label")
 
-    let rebuilt = try make(Builds.installedName + "-My copy", "Runtime release v1.0.6\n", day: 4)
+    let rebuilt = try make(Builds.installedName + "-My copy", "Runtime release v0.1.6\n", day: 4)
     let renamed = try make(Builds.installedName + "-v1.0.3-test1", "Older runtime\n", day: 3)
-    t.expect(Builds.read(release)?.title.hasPrefix("v1.0.6 · ") == true, "release name from the packer")
+    t.expect(Builds.read(release)?.title.hasPrefix("v0.1.6 · ") == true, "release name from the packer")
     t.equal(Builds.read(rebuilt)?.title, "My copy", "a custom build keeps its name")
     t.expect(Builds.read(rebuilt)?.about.contains("Metal pipelines") == true, "the description identifies the new runtime")
     t.expect(Builds.read(renamed)?.about.contains("Metal pipelines") == false, "a folder name alone cannot claim prebuild support")

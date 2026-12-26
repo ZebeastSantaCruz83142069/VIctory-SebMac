@@ -6,7 +6,7 @@ import SwiftUI
 /// Use the guide at this release tag even when main moves on.
 struct RuntimeSetupButton: View {
     @Environment(\.openURL) private var open
-    private static let guide = ProjectLink.github.url.appending(path: "blob/v1.0.6/docs/sebmac-setup.md")
+    private static let guide = ProjectLink.github.url.appending(path: "blob/v0.1.6/docs/sebmac-setup.md")
 
     var body: some View {
         Button { open(Self.guide) } label: {
@@ -15,7 +15,7 @@ struct RuntimeSetupButton: View {
         .buttonStyle(QuietButton())
         .help(Self.guide.absoluteString)
         .accessibilityLabel("Setup guide")
-        .accessibilityHint("Opens the v1.0.6 runtime instructions on GitHub in your browser")
+        .accessibilityHint("Opens the v0.1.6 runtime instructions on GitHub in your browser")
     }
 }
 

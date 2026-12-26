@@ -703,7 +703,7 @@ enum Catalogue {
             id: "performance.first", page: .performance, group: "Task priority", title: "Inside the game",
             help: "Which work gets the processor first when there is too much of it.",
             kind: .choice([
-                Option(value: "record_fixed", label: "Drawing at fixed priority", note: "Requires v1.0.6 or later."),
+                Option(value: "record_fixed", label: "Drawing at fixed priority", note: "Requires v0.1.6 or later."),
                 Option(value: "record_high", label: "Drawing at high priority"),
                 Option(value: "ds", label: "Loading the world"),
                 Option(value: "title_ds", label: "Loading and the game's own work"),

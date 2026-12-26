@@ -5,12 +5,19 @@
 import Foundation
 import Observation
 
-/// The number in a release's tag: v1.0.6. The tags before it left a point out: V1.05 is 1.0.5.
+/// Parse a Git tag independently of the project’s release order. V1.05 parses as 1.0.5.
 struct ReleaseNumber: Comparable, Hashable {
     let major: Int, minor: Int, patch: Int
 
-    /// The first release that is found this way. Tags before it do not sort by age: v0.1.4 came after v1.0.2.
-    static let first = ReleaseNumber(1, 0, 6)
+    static let first = ReleaseNumber(0, 1, 6)
+
+    /// V1.05 was published as v0.1.5. Older 1.0 tags predate the 0.1 series.
+    /// The v1.0.6 development build and the v0.1.6 release represent the same update.
+    var updateOrder: Self {
+        if self == Self(1, 0, 6) { return .first }
+        if major == 1 && minor == 0 && patch < 6 { return Self(0, 1, 5) }
+        return self
+    }
 
     init(_ major: Int, _ minor: Int, _ patch: Int) { (self.major, self.minor, self.patch) = (major, minor, patch) }
 
@@ -51,16 +58,16 @@ struct Release: Equatable {
             var published_at: String?
             var assets: [Asset]?
         }
-        let own = ReleaseNumber(tag: installed) ?? .first
+        let own = ReleaseNumber(tag: installed)?.updateOrder ?? .first
         return try JSONDecoder().decode([Entry].self, from: answer).compactMap { entry -> Release? in
             guard entry.draft != true, entry.prerelease != true, let number = ReleaseNumber(tag: entry.tag_name),
-                number >= .first, number > own
+                number.updateOrder >= .first, number.updateOrder > own
             else { return nil }
             let file = entry.assets?.first { $0.name == "VIctory-SebMac-\(entry.tag_name)-macOS-arm64.zip" }
             return Release(tag: entry.tag_name, number: number, published: entry.published_at.flatMap { try? Date($0, strategy: .iso8601) },
                            file: file?.name, bytes: file?.size)
         }
-        .max { $0.number < $1.number }
+        .max { $0.number.updateOrder < $1.number.updateOrder }
     }
 }
 

@@ -139,7 +139,7 @@ The optional mono effects ramp follows the
 [WinMac v0.1.6 mixer](https://github.com/sahib453/WinMac/blob/v0.1.6/crates/winmac-hle/src/modules/dsp.rs).
 Copyright © 2026 WinMac contributors, GPL-3.0-or-later.
 
-## Additional adaptations for VIctory-SebMac v1.0.6
+## Additional adaptations for VIctory-SebMac v0.1.6
 
 [ZverDVD 0.5.0](https://github.com/Animacustoms/ZverDVD_M1_Max/releases/tag/zverdvd-v0.5.0)
 by Twister and contributors, GPL-3.0-or-later, supplies the following changes.

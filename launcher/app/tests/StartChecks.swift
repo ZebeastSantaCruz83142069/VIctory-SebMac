@@ -350,7 +350,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
 /// An upgrade must preserve those values, even if the first preflight fails.
 @MainActor private func upgradeChecks(_ t: Checks, runner: Runner) async throws {
     let files = FileManager.default
-    let oldName = Builds.installedName, newName = oldName + "-v1.0.6"
+    let oldName = Builds.installedName, newName = oldName + "-v0.1.6"
     let current = Paths.support / "current.json", preferences = Paths.support / "preferences.json"
     let saved = t.folder / "saved-runtime"
     defer {

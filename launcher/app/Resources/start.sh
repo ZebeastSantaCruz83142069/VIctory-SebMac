@@ -349,7 +349,7 @@ prepare_shaders() {
     } | /usr/bin/shasum -a 256 | cut -c1-64)
     metal=${VICTORY_METAL_CACHE:-$cache}
     track_segments=0
-    if [ -f "$rt/PROVENANCE.txt" ] && grep -Fqx -e 'Runtime release V1.05' -e 'Runtime release v1.0.6' "$rt/PROVENANCE.txt"; then track_segments=1; fi
+    if [ -f "$rt/PROVENANCE.txt" ] && grep -Fqx -e 'Runtime release V1.05' -e 'Runtime release v0.1.6' -e 'Runtime release v1.0.6' "$rt/PROVENANCE.txt"; then track_segments=1; fi
     saved=$(awk -v mark="$mark" '$1 == mark && (NF == 3 || NF == 4) { last=$2 " " $3 } END { print last }' "$cache/prepared.txt" 2>/dev/null || true)
     if [ -n "$saved" ]; then
         if list_complete && cache_present "${saved%% *}" "${saved#* }" && segments_present "${saved#* }"; then return 0; fi

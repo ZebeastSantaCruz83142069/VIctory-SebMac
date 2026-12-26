@@ -1,6 +1,6 @@
-# Build R7 for VIctory-SebMac v1.0.6
+# Build R7 for VIctory-SebMac v0.1.6
 
-[Download VIctory Launcher 1.1.9 and the matching source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v1.0.6/VIctory-SebMac-v1.0.6-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v1.0.6/VIctory-SebMac-v1.0.6-macOS-arm64.zip.sha256) · [Release notes](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v1.0.6)
+[Download VIctory Launcher 1.1.9 and the matching source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.6/VIctory-SebMac-v0.1.6-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.6/VIctory-SebMac-v0.1.6-macOS-arm64.zip.sha256) · [Release notes](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.6)
 
 The [release launcher](../launcher/app/README.md) runs on Apple silicon with macOS 26 or later. It opens without a runtime. To play, build R7 on your Mac and select it in **Builds**. The [developer apps](#developer-apps) have separate runtime and save locations.
 
@@ -13,8 +13,8 @@ You need Rosetta 2, Homebrew, Git, Xcode Command Line Tools, Python 3 and your o
 Start in a folder with room for a new checkout. The stamped build and packer read Git metadata, so use a clone of the release tag. The source snapshot in the ZIP is suitable for reviewing the code or [rebuilding the Swift app](../launcher/app/README.md#build-the-launcher).
 
 ```sh
-git clone --depth 1 --branch v1.0.6 https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac.git VIctory-SebMac-v1.0.6
-cd VIctory-SebMac-v1.0.6
+git clone --depth 1 --branch v0.1.6 https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac.git VIctory-SebMac-v0.1.6
+cd VIctory-SebMac-v0.1.6
 ```
 
 Close other Wine sessions. Review [setup.sh](../setup.sh) before running it. It installs missing Homebrew packages, configures Rust, points a shared cache alias at this checkout, builds Wine, adds Apple’s D3DMetal locally and checks the executable under Wine. Run one setup at a time. Continue in the same checkout for the remaining steps.
@@ -65,17 +65,17 @@ The seed needs a local `drive_c`, a relative `dosdevices/c:` link to `../drive_c
 
 ## 3. Stage the release runtime
 
-**v1.0.6 follows V1.05. Earlier releases include v0.1.4 and v1.0.2, in that order from newest to oldest.** The launcher keeps a saved choice, then prefers the Installed folder, then the most recently packaged build. It does not compare version numbers. If the Play page shows an older selection, choose **Builds → Refresh**, select **v1.0.6** and use **Verify files**.
+**v0.1.6 follows V1.05. Earlier releases include v0.1.4 and v1.0.2, in that order from newest to oldest.** The launcher keeps a saved choice, then prefers the Installed folder, then the most recently packaged build. It does not compare version numbers. If the Play page shows an older selection, choose **Builds → Refresh**, select **v0.1.6** and use **Verify files**.
 
 Use the explicit destination below so VIctory Launcher can find your build. This creates a **new** folder beside any earlier R7 builds. The packer refuses to replace an existing folder. Keep the output private because it contains local Wine and Apple dependencies.
 
 ```sh
 mkdir -p "$HOME/Skydive"
-python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v1.0.6"
+python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v0.1.6"
 ```
 
 1. Open **VIctory Launcher → Builds → Refresh**.
-2. Select **v1.0.6** with its short manifest ID and choose **Verify files**. An earlier selection stays active while its folder remains available. Check the **Selected** badge before playing. To roll back, select your previous build and verify it again. The internal `1.0.0-R7` name preserves the existing folder layout.
+2. Select **v0.1.6** with its short manifest ID and choose **Verify files**. An earlier selection stays active while its folder remains available. Check the **Selected** badge before playing. To roll back, select your previous build and verify it again. The internal `1.0.0-R7` name preserves the existing folder layout.
 3. Check your game folder and packed textures in **Launch options**, close other Wine sessions and press **Play**. Allow time for [shader preparation](../launcher/app/README.md#shaders-before-the-first-start).
 
 Verification checks files against the package’s own manifest. Use only a runtime you trust and built yourself.
@@ -98,7 +98,7 @@ For another local runtime, pass an unused absolute destination to the packer and
 ## Troubleshooting
 
 - **No build found.** Check the destination in step 3. It must be a real folder directly under `~/Skydive` with a `RELEASE.sha256` file and `tools/macos/zver-r7.sh`. Click **Refresh**.
-- **Destination exists.** To keep both builds, choose an unused suffix such as `VIctory-SebMac-1.0.0-R7-v1.0.6-local`. Select the new suffix in **Builds**.
+- **Destination exists.** To keep both builds, choose an unused suffix such as `VIctory-SebMac-1.0.0-R7-v0.1.6-local`. Select the new suffix in **Builds**.
 - **Missing stamp, wrong revision or binary mismatch.** Use a clean checkout of the tag, run `sh tools/macos/build-stamped.sh` and wait for it to finish before packing. Keep the generated files together in that checkout.
 - **Verification failed.** Check the file list and executable permissions. Stage a fresh copy in a new folder if files are missing or damaged.
 - **Missing or incompatible BCPack tables.** Check [the file and its location](#packed-textures). Rebuilding R7 does not create the file.

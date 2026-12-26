@@ -102,7 +102,7 @@ export VICTORY_FRAMEGEN_FILL=1
 # Full screen at the first picture (docs/macos.md), the 16:9 picture kept in proportion on a 16:10 display, below the notch.
 export VICTORY_METAL_FULLSCREEN=1
 export VICTORY_HIDE_CURSOR=1  # no mouse pointer over the picture; a connected controller leaves the mouse alone
-# v1.0.6. Leave cutscene depth alone unless the player asks for the bar workaround.
+# v0.1.6. Leave cutscene depth alone unless the player asks for the bar workaround.
 export VICTORY_NO_DEPTH_WRITE=''
 export VICTORY_VM_REGION_SHORT=1  # query mapping bounds and protection without scanning resident pages
 export VICTORY_DSTORAGE_CHECK=1
