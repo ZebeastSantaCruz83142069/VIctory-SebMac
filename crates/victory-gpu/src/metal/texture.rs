@@ -2257,6 +2257,9 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey
         Some(l) => (memory, l.size as usize),
         None => (memory, 0),
     };
+    // mac (`VICTORY_METAL_R8_ATOMICS`, off unless set; `super::wide_r8`): an
+    // R8Uint texture programs write is R32Uint.
+    let format = if card.is_none() && super::wide_r8::wanted(desc) { mtl::R32_UINT } else { format };
     let made = m.texture(TextureArgs {
         kind,
         format,
@@ -2272,6 +2275,9 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, key: Option<(MemoryKey
         storage: 2,
         ..Default::default()
     })?;
+    if super::wide_r8::is(format, desc.format) {
+        super::wide_r8::made(desc);
+    }
     if lazy.is_some() {
         let width = (desc.width >> drop).max(1) as u32;
         super::rt_usage::note_lazy(super::rt_usage::bytes_of(width, desc.height.max(1), layers, format));
@@ -3274,6 +3280,12 @@ pub(crate) fn repoint_promoted(m: &super::Metal) {
 }
 
 impl MetalTexture {
+    /// mac (`VICTORY_METAL_R8_ATOMICS`): an R8Uint texture kept as R32Uint
+    /// ([`super::wide_r8`]).
+    pub(crate) fn wide_r8(&self) -> bool {
+        super::wide_r8::is(self.format, self.console_format)
+    }
+
     /// What `super::evict_watch` says of it (`frame`: of an eviction).
     fn watch_info(&self, frame: u64) -> super::evict_watch::Info {
         super::evict_watch::Info {
@@ -3303,6 +3315,8 @@ impl MetalTexture {
             return n.view(title_key);
         }
         let (format, kind, level, levels, slice, slices, swizzle) = key;
+        // mac (`VICTORY_METAL_R8_ATOMICS`): the format its views have.
+        let format = if self.wide_r8() { super::wide_r8::view_format(format)? } else { format };
         // Metal stops the process on a view it does not make.
         if !format::view_compatible(self.format, format) {
             return None;

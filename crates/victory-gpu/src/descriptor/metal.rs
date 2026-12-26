@@ -3876,6 +3876,12 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     texture_entry_of(t, resource, desc, unordered, meta)
 }
 
+/// Tests: the heap entry of `resource`'s view of `desc`, as a slot gets it.
+#[cfg(test)]
+pub(crate) fn texture_entry_for_test(resource: This, desc: &[u32; 10], unordered: bool) -> Option<[u64; 3]> {
+    texture_entry(resource, Some(desc), unordered, &mut SlotMeta::default()).map(|e| [e.gpu, e.view, e.metadata])
+}
+
 /// [`texture_entry`] of the texture `t` found for `resource` (null: a mip
 /// handle's texture, which has no resource object).
 fn texture_entry_of(

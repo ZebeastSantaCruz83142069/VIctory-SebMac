@@ -61,6 +61,10 @@ fn main() {
     ] {
         compile(profile, entry, std::path::Path::new("src/metal/draw-test.hlsl"), dst);
     }
+    println!("cargo:rerun-if-changed=src/metal/atomic-test.hlsl");
+    for (entry, dst) in [("mark", "metal-atomic-mark.dxil"), ("read", "metal-atomic-read.dxil")] {
+        compile("cs_6_6", entry, std::path::Path::new("src/metal/atomic-test.hlsl"), dst);
+    }
     println!("cargo:rustc-cfg=victory_dxc_metal");
     compile("cs_6_0", "main", std::path::Path::new("src/indirect-clamp.hlsl"), "indirect-clamp.dxil");
     println!("cargo:rustc-cfg=victory_dxc_clamp");

@@ -724,6 +724,12 @@ impl MetalTarget {
             refused(format_args!("a depth/stencil texture"));
             return None;
         }
+        // mac (`VICTORY_METAL_R8_ATOMICS`): its texels are of 32 bits, the title's of 8.
+        if texture.wide_r8() {
+            crate::metal::wide_r8::note(crate::metal::wide_r8::Left::Back, u64::from(texture.width), u64::from(texture.height));
+            refused(format_args!("kept as R32Uint (VICTORY_METAL_R8_ATOMICS)"));
+            return None;
+        }
         let Some((layout, at, size)) = crate::resource::title_texture(resource) else {
             refused(format_args!("no console layout of one plane inside its memory"));
             return None;
