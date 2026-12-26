@@ -56,7 +56,7 @@ struct Release: Equatable {
             guard entry.draft != true, entry.prerelease != true, let number = ReleaseNumber(tag: entry.tag_name),
                 number >= .first, number > own
             else { return nil }
-            let file = entry.assets?.first { $0.name.wholeMatch(of: #/VIctory-SebMac-[A-Za-z0-9._-]+-macOS-arm64\.zip/#) != nil }
+            let file = entry.assets?.first { $0.name == "VIctory-SebMac-\(entry.tag_name)-macOS-arm64.zip" }
             return Release(tag: entry.tag_name, number: number, published: entry.published_at.flatMap { try? Date($0, strategy: .iso8601) },
                            file: file?.name, bytes: file?.size)
         }

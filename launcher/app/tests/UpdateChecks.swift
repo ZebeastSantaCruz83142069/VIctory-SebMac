@@ -70,6 +70,9 @@ final class GitHub: @unchecked Sendable {
     let odd = try newest([GitHub.entry("v1.0.7", assets: #"{"name": "VIctory-SebMac-x/../../y-macOS-arm64.zip", "size": 1}"#)], after: "v1.0.6")
     t.expect(odd != nil && odd?.download == nil, "a file with a path in its name is not offered")
 
+    let mixed = try newest([GitHub.entry("v1.0.7", assets: GitHub.zip("v1.0.6"))], after: "v1.0.6")
+    t.expect(mixed != nil && mixed?.download == nil, "a mismatched ZIP cannot be offered as the newer build")
+
     // What is sent.
     let request = Updates.request
     t.equal(request.url?.absoluteString, "https://api.github.com/repos/ZebeastSantaCruz83142069/VIctory-SebMac/releases?per_page=50", "the project's releases are asked for")
