@@ -11444,7 +11444,7 @@ impl<'a> Lower<'a> {
     /// console compiler's flag after a join (`if (c) { x = load; f = .. }
     /// if (f) use(x)`, with `f` 0 on the other path), where the register
     /// that holds `x` holds a stale value, often a lane mask, on that path.
-    fn dead_on_edge(&self, b: usize, n: usize, reg: Reg) -> bool {
+    fn dead_on_edge(&self, b: usize, n: usize, reg: Reg, visits_per_block: usize) -> bool {
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
@@ -11486,7 +11486,7 @@ impl<'a> Lower<'a> {
             }
             at.insert(key, env.clone());
             visits += 1;
-            if visits > 4 * p.blocks.len() + 64 {
+            if visits > visits_per_block * p.blocks.len() + 64 {
                 return false;
             }
             for (i, inst) in block.insts.iter().enumerate() {
@@ -11969,7 +11969,7 @@ impl<'a> Lower<'a> {
                     // No lane from this edge reads it, or no lane comes
                     // along it at all: any value will do.
                     _ if read
-                        && (self.never_taken(q, b) || self.dead_on_edge(b, n, phi.reg)) =>
+                        && (self.never_taken(q, b) || self.dead_on_edge(b, n, phi.reg, 4)) =>
                     {
                         if bit {
                             self.s.m.bool(false)
@@ -12036,6 +12036,13 @@ impl<'a> Lower<'a> {
                     // A mask nothing else read as one (`Structured::joined`).
                     (None, _) => match self.x.st.joined.get(&arg) {
                         Some(&m) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
+                        // A reused scalar register may be data on one path and a
+                        // mask on another. Where no lane can observe that path's
+                        // word before it is overwritten, the mask bit is arbitrary.
+                        // A wave64 mask has two words; proving just one dead is
+                        // not enough, so keep that case conservative. Ray walks
+                        // can need more visits than data phis, still bounded.
+                        None if !self.x.native.wave64 && self.dead_on_edge(b, n, phi.reg, 8) => self.s.m.bool(false),
                         None => return Err(unsupported(offset, UNTRACKED)),
                     },
                 };
