@@ -21,7 +21,7 @@ diff --git a/dlls/mmdevapi/spatialaudio.c b/dlls/mmdevapi/spatialaudio.c
 @@ -101,6 +101,14 @@
      LONG ref;
      CRITICAL_SECTION lock;
- 
+
 +    /* Set when the client releases its last reference, before the audio
 +     * client goes: GetBuffer on the stream's objects fails from then on. */
 +    BOOL released;
@@ -32,7 +32,7 @@ diff --git a/dlls/mmdevapi/spatialaudio.c b/dlls/mmdevapi/spatialaudio.c
 +
      SpatialAudioImpl *sa_client;
      SpatialAudioObjectRenderStreamActivationParams params;
- 
+
 @@ -184,11 +192,18 @@
      ULONG ref = InterlockedDecrement(&This->ref);
      TRACE("(%p) new ref %lu\n", This, ref);
@@ -46,7 +46,7 @@ diff --git a/dlls/mmdevapi/spatialaudio.c b/dlls/mmdevapi/spatialaudio.c
 -        LeaveCriticalSection(&This->sa_stream->lock);
 +        last = stream->orphaned && list_empty(&stream->objects);
 +        LeaveCriticalSection(&stream->lock);
- 
+
 -        ISpatialAudioObjectRenderStream_Release(&This->sa_stream->ISpatialAudioObjectRenderStream_iface);
 +        if(last){
 +            DeleteCriticalSection(&stream->lock);
@@ -57,14 +57,14 @@ diff --git a/dlls/mmdevapi/spatialaudio.c b/dlls/mmdevapi/spatialaudio.c
      }
 @@ -203,6 +218,11 @@
      TRACE("(%p)->(%p, %p)\n", This, buffer, bytes);
- 
+
      EnterCriticalSection(&This->sa_stream->lock);
 +
 +    if(This->sa_stream->released){
 +        LeaveCriticalSection(&This->sa_stream->lock);
 +        return SPTLAUDCLNT_E_RESOURCES_INVALIDATED;
 +    }
- 
+
      if(This->sa_stream->update_frames == ~0){
          LeaveCriticalSection(&This->sa_stream->lock);
 @@ -310,6 +330,15 @@
@@ -103,11 +103,10 @@ diff --git a/dlls/mmdevapi/spatialaudio.c b/dlls/mmdevapi/spatialaudio.c
      }
      return ref;
  }
-@@ -510,7 +547,6 @@
+@@ -510,6 +547,5 @@
      }
- 
+
      obj->sa_stream = This;
 -    SAORS_AddRef(&This->ISpatialAudioObjectRenderStream_iface);
- 
+
      obj->buf = calloc(This->period_frames, This->sa_client->object_fmtex.Format.nBlockAlign);
- 

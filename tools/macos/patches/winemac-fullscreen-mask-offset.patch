@@ -22,7 +22,7 @@ diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
 --- a/dlls/winemac.drv/window.c
 +++ b/dlls/winemac.drv/window.c
 @@ -1727,7 +1727,18 @@
- 
+
      if (fullscreen || fullscreen != data->fullscreen)
      {
 -        CGRect rect = (fullscreen && !EqualRect(&data->rects.window, &data->rects.visible)) ? cgrect_from_rect(data->rects.window) : CGRectZero;

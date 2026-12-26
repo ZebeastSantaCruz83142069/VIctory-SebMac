@@ -18,18 +18,18 @@ tools/macos/build-crossover-wine.sh.
 @@ -249,10 +249,13 @@
      data->Reserved = (ULONG_PTR)iface;
  }
- 
+
 +/* Threads enumerate devices at the same time (xinput's and the application's). */
 +static SRWLOCK devinst_lock = SRWLOCK_INIT;
  static WCHAR **devinst_table;
  static unsigned int devinst_table_size;
- 
+
 -static DEVINST get_devinst_for_device_id(const WCHAR *id)
 +/* called with devinst_lock held */
 +static DEVINST find_devinst_for_device_id(const WCHAR *id)
  {
      unsigned int i;
- 
+
 @@ -265,12 +268,34 @@
      }
      return i;
@@ -38,7 +38,7 @@ tools/macos/build-crossover-wine.sh.
 +static DEVINST get_devinst_for_device_id(const WCHAR *id)
 +{
 +    DEVINST ret;
- 
+
 +    AcquireSRWLockShared(&devinst_lock);
 +    ret = find_devinst_for_device_id(id);
 +    ReleaseSRWLockShared(&devinst_lock);
@@ -59,7 +59,7 @@ tools/macos/build-crossover-wine.sh.
  static DEVINST alloc_devinst_for_device_id(const WCHAR *id)
  {
      DEVINST ret;
- 
+
 -    ret = get_devinst_for_device_id(id);
 +    AcquireSRWLockExclusive(&devinst_lock);
 +    ret = find_devinst_for_device_id(id);
@@ -73,9 +73,9 @@ tools/macos/build-crossover-wine.sh.
 +    ReleaseSRWLockExclusive(&devinst_lock);
      return ret;
  }
- 
+
 @@ -902,9 +928,11 @@
- 
+
  static struct device *get_devnode_device(DEVINST devnode, HDEVINFO *set, SP_DEVINFO_DATA *data)
  {
 +    const WCHAR *id = get_device_id(devnode);
@@ -88,7 +88,7 @@ tools/macos/build-crossover-wine.sh.
          WARN("device node %lu not found\n", devnode);
          return NULL;
 @@ -912,7 +940,7 @@
- 
+
      *set = SetupDiCreateDeviceInfoListExW(NULL, NULL, NULL, NULL);
      if (*set == INVALID_HANDLE_VALUE) return NULL;
 -    if (!SetupDiOpenDeviceInfoW(*set, devinst_table[devnode], NULL, 0, data))
@@ -103,11 +103,11 @@ tools/macos/build-crossover-wine.sh.
 +    const WCHAR *id = get_device_id(devnode);
 +
      TRACE("%lu, %p, %lu, %#lx\n", devnode, buffer, len, flags);
- 
+
 -    if (devnode >= devinst_table_size || !devinst_table[devnode])
 +    if (!id)
          return CR_NO_SUCH_DEVINST;
- 
+
 -    WideCharToMultiByte(CP_ACP, 0, devinst_table[devnode], -1, buffer, len, 0, 0);
 +    WideCharToMultiByte(CP_ACP, 0, id, -1, buffer, len, 0, 0);
      TRACE("Returning %s\n", debugstr_a(buffer));
@@ -120,11 +120,11 @@ tools/macos/build-crossover-wine.sh.
 +    const WCHAR *id = get_device_id(devnode);
 +
      TRACE("%lu, %p, %lu, %#lx\n", devnode, buffer, len, flags);
- 
+
 -    if (devnode >= devinst_table_size || !devinst_table[devnode])
 +    if (!id)
          return CR_NO_SUCH_DEVINST;
- 
+
 -    lstrcpynW(buffer, devinst_table[devnode], len);
 +    lstrcpynW(buffer, id, len);
      TRACE("Returning %s\n", debugstr_w(buffer));
@@ -137,20 +137,20 @@ tools/macos/build-crossover-wine.sh.
 +    const WCHAR *id = get_device_id(devnode);
 +
      TRACE("%p, %lu, %#lx\n", len, devnode, flags);
- 
+
 -    if (devnode >= devinst_table_size || !devinst_table[devnode])
 +    if (!id)
          return CR_NO_SUCH_DEVINST;
- 
+
 -    *len = lstrlenW(devinst_table[devnode]);
 +    *len = lstrlenW(id);
      return CR_SUCCESS;
  }
- 
+
 @@ -4663,7 +4697,8 @@
          return CR_CALL_NOT_IMPLEMENTED;
      }
- 
+
 -    if ((ret = get_devinst_for_device_id(device_id)) < devinst_table_size && devinst_table[ret])
 +    ret = get_devinst_for_device_id(device_id);
 +    if (get_device_id(ret))

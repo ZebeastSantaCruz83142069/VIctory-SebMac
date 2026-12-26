@@ -23,7 +23,7 @@ tools/macos/build-crossover-wine.sh.
 --- a/dlls/ntdll/sync.c
 +++ b/dlls/ntdll/sync.c
 @@ -844,11 +844,29 @@
- 
+
      return &futex_queues[(val >> 4) % ARRAY_SIZE(futex_queues)];
  }
 +
@@ -33,7 +33,7 @@ tools/macos/build-crossover-wine.sh.
 + * busy, so they sleep instead: 50 us eight times, then 1 ms at a time. */
 +#define FUTEX_SPINS 1024
 +#define FUTEX_SHORT_SLEEPS 8
- 
+
  static void spin_lock( LONG *lock )
  {
 +    unsigned int tries = 0;
@@ -51,5 +51,5 @@ tools/macos/build-crossover-wine.sh.
 +        }
 +    }
  }
- 
+
  static void spin_unlock( LONG *lock )
