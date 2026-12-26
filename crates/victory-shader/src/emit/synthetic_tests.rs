@@ -69,6 +69,10 @@ fn build(words: &[u32]) -> Result<HostShader, crate::ShaderError> {
 }
 
 fn build_wave(words: &[u32], wave64: bool) -> Result<HostShader, crate::ShaderError> {
+    build_with(words, wave64, Default::default())
+}
+
+fn build_with(words: &[u32], wave64: bool, mac: lower::Mac) -> Result<HostShader, crate::ShaderError> {
     let wave = if wave64 { 64 } else { 32 };
     let range = |kind, table_offset_dwords, dwords, stride| UsedResource {
         kind,
@@ -103,7 +107,7 @@ fn build_wave(words: &[u32], wave64: bool) -> Result<HostShader, crate::ShaderEr
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
-    let lowered = lowered(&native)?;
+    let lowered = lowered_with(&native, mac)?;
     Ok(HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -129,6 +133,10 @@ fn build_wave(words: &[u32], wave64: bool) -> Result<HostShader, crate::ShaderEr
 }
 
 fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError> {
+    lowered_with(native, Default::default())
+}
+
+fn lowered_with(native: &NativeProgram, mac: lower::Mac) -> Result<lower::Lowered, crate::ShaderError> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
@@ -150,7 +158,7 @@ fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError>
         host_wave32: false,
         narrow_waves: false,
         halves_local: Default::default(),
-        mac: Default::default(),
+        mac,
         view_marks: false,
     })
 }
@@ -215,7 +223,17 @@ fn gathers_at_a_level_match_the_hardware() {
         records.push([offset, u.to_bits(), v.to_bits(), level]);
     }
     let input: Vec<u32> = records.iter().flatten().copied().collect();
-    let shader = build(&program(true)).expect("lower");
+    // With `Options::gather_clamp` too (`VICTORY_GATHER_CLAMP`): the same.
+    let plain = build(&program(true)).expect("lower");
+    let clamped = build_with(&program(true), false, lower::Mac { gather_clamp: true, ..Default::default() }).expect("lower");
+    assert!(plain.dxil != clamped.dxil);
+    gathers_match(&plain, &records, &input, &texels, &texel);
+    gathers_match(&clamped, &records, &input, &texels, &texel);
+}
+
+/// What [`gathers_at_a_level_match_the_hardware`] asks of `shader`.
+fn gathers_match(shader: &HostShader, records: &[[u32; 4]], input: &[u32], texels: &[[f32; 4]], texel: &dyn Fn(u32, i64, i64) -> f32) {
+    let rounded = |u: f32| ((f64::from(u * 24.0) * 512.0).floor() as i64 - 255) >> 9;
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
             .expect("DXIL validation failed");

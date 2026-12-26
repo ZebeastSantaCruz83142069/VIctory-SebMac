@@ -1,5 +1,4 @@
-# The repository is text-only by policy, with one exception (see docs/asset-policy.md).
+# The repository is text-only by policy (see docs/asset-policy.md).
 * text=auto eol=lf
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
-launcher/app/Resources/bcpack-tables.bin binary

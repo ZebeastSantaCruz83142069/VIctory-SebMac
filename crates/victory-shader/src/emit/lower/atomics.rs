@@ -26,6 +26,7 @@ impl<'a> Lower<'a> {
         value: V,
         compare: Option<V>,
         not_rep: V,
+        recheck_high: Option<V>,
     ) -> (V, V) {
         let i32t = self.s.t.i32;
         let i64t = self.s.m.int(64);
@@ -216,6 +217,7 @@ impl<'a> Lower<'a> {
         // branch the others skip: a wave whose lanes all finished in the
         // rounds runs no turn at all (on D3DMetal the turns cost a wave
         // about as much again as the rounds even when every turn is empty).
+        let mut before_turns = c;
         match finished {
             Some((is, yes)) => {
                 let open = self.s.m.bin(c, Bin::Xor, is, yes);
@@ -237,7 +239,24 @@ impl<'a> Lower<'a> {
                 }
                 let any = self.s.m.cmp(c, pred::NE, w, zero);
                 let open = self.s.m.bin(c, Bin::And, open, any);
-                self.s.m.terminate(c, Term::CondBr(open, head, done));
+                if let Some(high) = recheck_high {
+                    // The first four attempts may have published the winner.
+                    // Only lanes left after the reconverging ballot re-read it.
+                    // No lower word from an unlocked read participates. Ties
+                    // still require the full key, and the spin bound is intact.
+                    let check = self.s.m.new_block();
+                    self.s.m.terminate(c, Term::CondBr(open, check, done));
+                    let mut args = vec![h, iu];
+                    args.extend(cs);
+                    args.extend([iu, iu, iu]);
+                    let seen = self.s.op(check, "textureLoad.i32", Attr::ReadOnly, self.s.t.res_ret_i32, 66, &args);
+                    let upper = self.s.m.extract(check, seen, 1);
+                    let beaten = self.s.m.cmp(check, pred::IUGT, upper, high);
+                    self.s.m.terminate(check, Term::CondBr(beaten, done, head));
+                    before_turns = check;
+                } else {
+                    self.s.m.terminate(c, Term::CondBr(open, head, done));
+                }
             }
             None => self.s.m.terminate(c, Term::Br(head)),
         }
@@ -279,13 +298,17 @@ impl<'a> Lower<'a> {
         self.s.m.set_phi(ohi, vec![(hi, held), (phi_, head)]);
         let next = self.s.m.bin(latch, Bin::Add, i, one);
         let more = self.s.m.cmp(latch, pred::IULT, next, lanes);
-        self.s.m.set_phi(i, vec![(zero, c), (next, latch)]);
-        self.s.m.set_phi(plo, vec![(olo0, c), (olo, latch)]);
-        self.s.m.set_phi(phi_, vec![(ohi0, c), (ohi, latch)]);
+        self.s.m.set_phi(i, vec![(zero, before_turns), (next, latch)]);
+        self.s.m.set_phi(plo, vec![(olo0, before_turns), (olo, latch)]);
+        self.s.m.set_phi(phi_, vec![(ohi0, before_turns), (ohi, latch)]);
         self.s.m.terminate(latch, Term::CondBr(more, head, done));
         self.cur = done;
         if finished.is_none() {
             return (olo, ohi);
+        }
+        if recheck_high.is_some() {
+            // Only non-returning umax takes the extra edge into done.
+            return (zero, zero);
         }
         // From the turns, or from the rounds for lanes that skipped them.
         let rlo = self.s.m.phi(done, i32t);

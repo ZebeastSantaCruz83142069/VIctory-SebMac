@@ -692,6 +692,29 @@ fn a_minimum_maximum_or_median_only_floats_read_takes_fewer_instructions() {
     assert_eq!(count(&SATURATE_V5), count(&[mov(5, 1)]) + 1);
 }
 
+/// `Mac::med3_nan`: a median between two constants is as long as without
+/// it, one of three unknown values longer by what a NaN asks; a maximum a
+/// reciprocal reads has the exact form; alone the option changes nothing.
+#[test]
+fn medians_of_a_nan_and_zeros_before_a_reciprocal_cost_what_they_must() {
+    let both = Mac { med3_nan: true, ..own() };
+    let then_add = |words: &[u32]| words.iter().copied().chain([ADD_V0_V5_V4]).collect::<Vec<u32>>();
+    // v_med3_f32 v5, v1, 0, 1.0.
+    let between = then_add(&[0xD557_0005, 0x101 | 128 << 9 | 242 << 18]);
+    let of_three = then_add(&vop3_v5(V_MED3_F32, false));
+    let count = |body: &[u32], mac| lowered(body, mac).shape.instructions;
+    assert!(count(&between, both) <= count(&between, own()));
+    assert_eq!(count(&of_three, both), count(&of_three, own()) + 5);
+    // v5 = max(v1, v2), v0 = 1 / v5.
+    let reciprocal = [vop2(V_MAX_F32, 5, vg(1), 2), 0x7E00_5400 | vg(5)];
+    assert!(lowered(&reciprocal, own()).dxil != lowered(&reciprocal, daz()).dxil);
+    assert_eq!(lowered(&reciprocal, both).dxil, lowered(&reciprocal, daz()).dxil);
+    for (what, body, _) in float_read() {
+        let alone = Mac { med3_nan: true, ..daz() };
+        assert_eq!(lowered(&body, alone).dxil, lowered(&body, daz()).dxil, "{what}");
+    }
+}
+
 /// A result whose bits something reads keeps the exact form: stored as it
 /// is, or moved as well as added.
 #[test]

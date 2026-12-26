@@ -531,10 +531,17 @@ impl Drive {
             }
         }
         let (since, at) = *self.anchor.get_or_insert((t, place));
-        // Standing because someone stands ahead is not being stuck.
-        if length(minus(place, at)) > 1.0 || wanted < 2.0 {
+        // A blocked lane change can ask for 1.2 m/s indefinitely. This
+        // still applies throttle. Give it more time than a normal start,
+        // but keep waiting for traffic in the target lane or behind us.
+        let merging = wanted < 2.0;
+        let wait = merging
+            && (wanted < 0.8 || self.ahead.is_some() || speed >= 0.3 || (off - self.side - self.aside).abs() <= 1.0);
+        if length(minus(place, at)) > 1.0 || wait {
             self.anchor = Some((t, place));
-        } else if t - since > 2.5 {
+        } else if t - since > (if merging { 6.0 } else { 2.5 })
+            && (!merging || others.room_behind(&self.line, along, off))
+        {
             let again = (along - self.stuck.0).abs() < 25.0;
             self.stuck = (along, if again { self.stuck.1 + 1 } else { 1 });
             // Past it on one side, then the other, then well beyond.
@@ -831,6 +838,14 @@ impl Pilot {
             if !now.over {
                 self.tell(t, &now.pad);
                 return now.pad;
+            }
+            // A failed reverse is not a waypoint. Do not steer towards
+            // later roads when neither direction moves the car.
+            if matches!(&self.doing, Some((_, Doing::Drive(d))) if d.dead >= 5) {
+                self.steps.clear();
+                self.doing = None;
+                self.say.push("route stopped without reaching the goal".into());
+                return PadState::default();
             }
             self.steps.pop_front();
             self.doing = None;
@@ -1227,6 +1242,51 @@ mod tests {
             }
         }
         (nearest, stood, None, pilot)
+    }
+
+    #[test]
+    fn a_lane_change_at_crawl_speed_can_still_get_stuck() {
+        // The planned lane is clear but a vehicle in the current lane
+        // limits allows_out() to 1.2 m/s. The car must actually travel.
+        for (rolling, blocked, recover) in [(false, false, true), (true, false, false), (false, true, false)] {
+            let mut drive = Drive::new(&[(0.0, 0.0), (0.0, 300.0)], 30.0, 0.0, ANY_LANE);
+            let mut motion = Motion::default();
+            let mut traffic = Traffic::default();
+            for n in 0..=100 {
+                let t = n as f64 / 10.0;
+                let y = 100.0 + if rolling { t as f32 * 0.5 } else { 0.0 };
+                let at = (3.1, y);
+                motion.seen.push_back((t, at));
+                let front = (1, (3.1, 107.0), false);
+                let rear = (2, (3.1, 94.0), false);
+                traffic.note(t, at, [front].into_iter().chain(blocked.then_some(rear)));
+                let now = drive.step(t, &motion, &traffic, false);
+                if n == 20 {
+                    assert!((drive.said.2 - 1.2).abs() < 0.01);
+                    assert!(now.pad.right_trigger > 0.0);
+                }
+                if drive.back.is_some() {
+                    assert!(t >= 6.0);
+                    break;
+                }
+            }
+            assert_eq!(drive.back.is_some(), recover, "rolling {rolling}, blocked {blocked}");
+        }
+    }
+
+    #[test]
+    fn a_car_that_cannot_move_never_skips_to_a_later_road() {
+        let mut pilot = Pilot::default();
+        pilot.load("road 0,0 0,300\nroad 0,300 100,300");
+        for n in 0..400 {
+            let t = n as f64 / 10.0;
+            pilot.motion.seen.push_back((t, (0.0, 15.0)));
+            pilot.pad(t, None);
+        }
+        assert_eq!(pilot.begun, 1);
+        assert!(pilot.steps.is_empty());
+        assert!(pilot.say.iter().any(|s| s.contains("route stopped")));
+        assert_eq!(pilot.pad(50.0, None), PadState::default());
     }
 
     #[test]

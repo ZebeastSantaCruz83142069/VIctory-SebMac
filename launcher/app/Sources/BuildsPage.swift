@@ -3,6 +3,22 @@
 
 import SwiftUI
 
+/// The versioned guide matches this launcher even after the main branch moves on.
+struct RuntimeSetupButton: View {
+    @Environment(\.openURL) private var open
+    private static let guide = ProjectLink.github.url.appending(path: "blob/v0.1.4/docs/sebmac-setup.md")
+
+    var body: some View {
+        Button { open(Self.guide) } label: {
+            Label("Setup guide", systemImage: "arrow.up.right")
+        }
+        .buttonStyle(QuietButton())
+        .help(Self.guide.absoluteString)
+        .accessibilityLabel("Setup guide")
+        .accessibilityHint("Opens the v0.1.4 runtime instructions on GitHub in your browser")
+    }
+}
+
 struct BuildsPage: View {
     @Environment(AppModel.self) private var app
     @State private var checking: Set<String> = []
@@ -33,8 +49,10 @@ struct BuildsPage: View {
                 Card {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("No build found").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.text)
-                        Text("Place \(Builds.installedName) in ~/Skydive, then click Refresh.")
+                        Text(LookWords.missingBuild)
                             .font(.system(size: 13)).foregroundStyle(Theme.dim)
+                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        RuntimeSetupButton().padding(.top, 6)
                     }
                     .padding(18)
                 }
@@ -45,7 +63,7 @@ struct BuildsPage: View {
                         row(build)
                     }
                 }
-                Text("Builds share your saves. Older versions may ignore newer options. Choose Installed to switch back.")
+                Text("Builds share your saves. Select your v0.1.4 runtime to prepare Metal pipelines before play. You can choose an older build here at any time.")
                     .font(.system(size: 13)).foregroundStyle(Theme.dim)
             }
         }
@@ -125,7 +143,7 @@ struct BuildsPage: View {
                 .foregroundStyle(Theme.good).font(.system(size: 12, weight: .medium))
         case .damaged(let files):
             VStack(alignment: .leading, spacing: 4) {
-                Label(files.count == 1 ? "One file is missing or changed. Choose another build." : "\(files.count.formatted()) files are missing or changed. Choose another build.", systemImage: "exclamationmark.triangle.fill")
+                Label(files.count == 1 ? "One file is missing, changed or unusable. Choose another build." : "\(files.count.formatted()) files are missing, changed or unusable. Choose another build.", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(Theme.bad).font(.system(size: 12, weight: .medium))
                 Text(files.prefix(3).joined(separator: "\n") + (files.count > 3 ? "\n…" : ""))
                     .font(.system(size: 11)).foregroundStyle(Theme.faint)

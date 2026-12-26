@@ -20,7 +20,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -33,6 +33,8 @@ use crate::{HleModule, hle_export};
 pub mod capture;
 #[cfg(windows)]
 pub(crate) mod silent;
+#[cfg(windows)]
+pub(crate) mod steady;
 
 // The APU heap.
 
@@ -142,8 +144,13 @@ fn heap_alloc(size: usize, align: usize) -> Result<(*mut u8, u32), HeapRefusal> 
     let Some((layout, apu)) = fit else {
         return Err(HeapRefusal::NoDeviceRange { size, align });
     };
+    // After WinMac a5e24fc. The device range is already reserved, but
+    // neither map exposes it yet. Let the mixer and decoder access other
+    // live blocks while the host allocator prepares this one.
+    drop(heap);
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    let mut heap = lock(&HEAP);
     if ptr.is_null() {
         heap.give_back(apu, apu + layout.size() as u32);
         return Err(HeapRefusal::HostAllocator {
@@ -223,16 +230,21 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
 /// call back into the heap.
 fn with_heap_bytes<R>(apu: u32, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
     let heap = lock(&HEAP);
+    let address = mapped_bytes(&heap, apu, len)?;
+    // SAFETY: the mapping covers this range and the lock keeps it allocated
+    // until the closure returns.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, len) };
+    Some(f(bytes))
+}
+
+/// Return a checked address for use only while the heap lock is held.
+fn mapped_bytes(heap: &Heap, apu: u32, len: usize) -> Option<usize> {
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
     if offset.checked_add(len)? > heap.blocks[&host].size {
         return None;
     }
-    // SAFETY: inside a live heap block, which the title and the audio
-    // hardware share like on the console; the lock keeps it allocated
-    // until `f` returns.
-    let bytes = unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) };
-    Some(f(bytes))
+    host.checked_add(offset)
 }
 
 pub extern "system" fn ApuAlloc(
@@ -443,14 +455,15 @@ struct Context(*mut u32);
 
 impl Context {
     fn get(self, word: usize) -> u32 {
-        // SAFETY: inside the context array; the title reads and writes it
-        // concurrently, like the hardware's.
-        unsafe { self.0.add(word).read_volatile() }
+        // SAFETY: these are aligned words in a 64-byte context. The XMA
+        // read lock keeps the context array alive for this command or pass.
+        unsafe { AtomicU32::from_ptr(self.0.add(word)) }.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     fn set(self, word: usize, value: u32) {
-        // SAFETY: as above.
-        unsafe { self.0.add(word).write_volatile(value) }
+        // SAFETY: same aligned word as in get.
+        unsafe { AtomicU32::from_ptr(self.0.add(word)) }.store(value, Ordering::Release);
     }
 
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
@@ -459,7 +472,23 @@ impl Context {
 
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        self.merge(word, self.get(word), mask, value << shift);
+    }
+
+    // Adapted from froziik's atomic context update in sahib453/WinMac
+    // a5e24fc7372af307c44e3f98b95aeef56d490783 (GPL-3.0-or-later).
+    // A cursor update and a title input refill share word 0. If the word
+    // changes, merge into its new contents or a refill flag can disappear.
+    fn merge(self, word: usize, mut old: u32, mask: u32, bits: u32) {
+        // SAFETY: same aligned word as in get.
+        let cell = unsafe { AtomicU32::from_ptr(self.0.add(word)) };
+        loop {
+            let new = (old & !mask) | (bits & mask);
+            match cell.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(actual) => old = actual,
+            }
+        }
     }
 
     fn channels(self) -> usize {
@@ -555,6 +584,12 @@ impl Xma {
             t.taken += blocks as usize;
             t.takes += 1;
             t.partial_takes += u32::from(blocks < size);
+            // WinMac's opportunistic refill, adapted to the existing heap
+            // and single decoder. Only PCM already available can be copied.
+            // Always wake the decoder below, including on heap contention.
+            if blocks != 0 {
+                refill_ready(context, voice, blocks);
+            }
         }
         drop(slot);
         wake_decoder();
@@ -602,31 +637,82 @@ fn pump(context: Context, voice: &mut Voice) {
         return;
     }
     while context.field(1, 31, 1) == 1 {
-        if voice.pcm.len() < SAMPLES_PER_BLOCK && !decode(context, voice) {
-            return;
+        if voice.pcm.len() < SAMPLES_PER_BLOCK {
+            // A successful step can consume input without producing PCM.
+            // Crossing inputs and skipping up to seven 128-sample subframes
+            // can take two empty steps before samples arrive. Never publish a
+            // silent block for either, or spin on a loop that skips itself.
+            for _ in 0..3 {
+                if !decode(context, voice) {
+                    return;
+                }
+                if !voice.pcm.is_empty() {
+                    break;
+                }
+            }
+            if voice.pcm.is_empty() {
+                return;
+            }
         }
-        // The write block is the title's too: taken modulo the ring before
-        // the first write, which would otherwise land past the ring's end.
-        let write = context.field(0, 27, 5) % size;
-        let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
-        let written = with_heap_bytes(address as u32, BLOCK_BYTES, |out| {
-            write_pcm_block(&mut voice.pcm, &mut voice.trace.peak, out);
-        });
-        if written.is_none() {
+        if !publish_ready(context, voice, &mut lock(&HEAP), size) {
             return;
-        }
-        voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
-        let write = (write + 1) % size;
-        context.set_field(0, 27, 5, write);
-        // The read block is the title's: taken modulo the ring like the
-        // write block and `advance_read`'s. Compared as it is, one at or
-        // past the end would never be met, and a stream that loops would
-        // keep this voice (and its lock) filling forever.
-        if write == context.field(9, 0, 5) % size {
-            // Full: nothing more until the title advances its read block.
-            context.set_field(1, 31, 1, 0);
         }
     }
+}
+
+/// Adapted from sahib453/WinMac a5e24fc, audio.rs (GPL-3.0-or-later).
+/// The caller already holds the voice. Never decode or wait for the heap
+/// from the mixer. One frame holds at most eight 256-byte stereo blocks.
+fn refill_ready(context: Context, voice: &mut Voice, taken: u32) {
+    if taken == 0 || voice.pcm.len() < SAMPLES_PER_BLOCK {
+        return;
+    }
+    if let Ok(mut heap) = HEAP.try_lock() {
+        const MAX_BLOCKS: u32 = (2 * xma::FRAME_SAMPLES / SAMPLES_PER_BLOCK) as u32;
+        publish_ready(context, voice, &mut heap, taken.min(MAX_BLOCKS));
+    }
+}
+
+/// Publish up to one decoded frame using the same copy and cursor rules
+/// from both paths. No packet may cross out of its original allocation.
+fn publish_ready(
+    context: Context,
+    voice: &mut Voice,
+    heap: &mut MutexGuard<'_, Heap>,
+    budget: u32,
+) -> bool {
+    let size = context.field(0, 22, 5);
+    if size == 0 || budget == 0 || context.field(1, 31, 1) == 0 {
+        return false;
+    }
+    let Some(base) = mapped_bytes(heap, context.get(7), size as usize * BLOCK_BYTES) else {
+        return false;
+    };
+    let mut write = context.field(0, 27, 5) % size;
+    let mut copied = false;
+    for _ in 0..budget.min(size) {
+        if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
+            break;
+        }
+        let address = base + write as usize * BLOCK_BYTES;
+        // SAFETY: the heap guard covers the full allocation and write is
+        // reduced modulo the ring size. Borrow only the free output block.
+        // The mixer can still consume the other blocks while we copy.
+        let out = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, BLOCK_BYTES) };
+        write_pcm_block(&mut voice.pcm, &mut voice.trace.peak, out);
+        copied = true;
+        voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
+        write = (write + 1) % size;
+        context.set_field(0, 27, 5, write);
+        if write == context.field(9, 0, 5) % size {
+            context.set_field(1, 31, 1, 0);
+            break;
+        }
+        if context.field(1, 31, 1) == 0 {
+            break;
+        }
+    }
+    copied
 }
 
 /// Takes one output block from the queue, using its two contiguous runs.
@@ -647,6 +733,44 @@ fn write_pcm_block(pcm: &mut VecDeque<i16>, peak: &mut i16, out: &mut [u8]) {
     *peak = loudest;
     silence.fill(0);
     drop(pcm.drain(..samples));
+}
+
+/// A single-stream frame can begin in one input and finish in the next.
+/// Only join two valid packets with an exact match between the encoded length
+/// and the next header's continuation count. Never infer an unmapped address,
+/// join interleaved streams, or change loop handling.
+fn complete_split_frame(
+    context: Context,
+    current: u32,
+    at: usize,
+    mut pair: Vec<u8>,
+) -> Option<xma::Frame> {
+    const BITS: usize = xma::PACKET_BYTES * 8;
+    let next = 1 - current as usize;
+    if context.field(next, 0, 12) == 0 || context.field(0, 12, 8) != 0 {
+        return None;
+    }
+    let first = xma::packet(&pair, 0)?;
+    let pos = at % BITS;
+    if first.skip != 0 || first.frames == 0 || pos < 32 + first.first_frame_bit as usize {
+        return None;
+    }
+    let address = context.get(5 + next) & !0x7ff;
+    with_heap_bytes(address, xma::PACKET_BYTES, |data| pair.extend_from_slice(data))?;
+    let second = xma::packet(&pair, 1)?;
+    let tail = second.first_frame_bit as usize;
+    if second.frames == 0 || tail == 0 || tail >= BITS - 32 {
+        return None;
+    }
+    let mut frame = xma::read_frame(&pair, pos)?;
+    if frame.bits != BITS - pos + tail || frame.next != Some(BITS + 32 + tail) {
+        return None;
+    }
+    // Finish this input normally. The next decode switches inputs and
+    // starts at the first new frame after the continuation bits.
+    frame.start = at;
+    frame.next = None;
+    Some(frame)
 }
 
 /// Decodes the next frame of the current input into `voice.pcm`; false
@@ -682,7 +806,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     };
     let read = context.field(2, 0, 26) as usize;
     // The frame is copied out with the heap locked and decoded after.
-    let Some((at, frame)) = with_heap_bytes(
+    let Some((at, frame, partial)) = with_heap_bytes(
         address & !0x7ff,
         packets as usize * xma::PACKET_BYTES,
         |data| {
@@ -691,12 +815,25 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             } else {
                 read
             };
-            (at, xma::read_frame(data, at))
+            let frame = xma::read_frame(data, at);
+            let partial = if frame.is_none()
+                && valid == 3
+                && at < data.len() * 8
+                && at / (xma::PACKET_BYTES * 8) + 1 == packets as usize
+            {
+                let mut pair = Vec::with_capacity(2 * xma::PACKET_BYTES);
+                pair.extend_from_slice(&data[data.len() - xma::PACKET_BYTES..]);
+                Some(pair)
+            } else {
+                None
+            };
+            (at, frame, partial)
         },
     ) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    let frame = frame.or_else(|| complete_split_frame(context, current, at, partial?));
     let Some(frame) = frame else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
@@ -780,6 +917,53 @@ fn dump_input(index: u32, context: Context) {
     );
 }
 
+/// Only publish a real decoder. Caching the submitting thread on a spawn
+/// failure would send it every later wake and leave the rings silent.
+struct DecoderWorker {
+    ready: OnceLock<std::thread::Thread>,
+    failed_at: Mutex<Option<Instant>>,
+}
+
+impl DecoderWorker {
+    const fn new() -> Self {
+        Self {
+            ready: OnceLock::new(),
+            failed_at: Mutex::new(None),
+        }
+    }
+
+    fn get_or_start(
+        &self,
+        now: impl Fn() -> Instant,
+        spawn: impl FnOnce() -> std::io::Result<std::thread::Thread>,
+    ) -> Option<&std::thread::Thread> {
+        if let Some(thread) = self.ready.get() {
+            return Some(thread);
+        }
+        // Serialize cold starts, including a retry racing another command.
+        // No sleeps or retry loop on the mixer. A later request can retry
+        // once per second if the host remains out of threads.
+        let mut failed_at = lock(&self.failed_at);
+        if let Some(thread) = self.ready.get() {
+            return Some(thread);
+        }
+        if failed_at.is_some_and(|at| {
+            now().saturating_duration_since(at) < std::time::Duration::from_secs(1)
+        }) {
+            return None;
+        }
+        match spawn() {
+            Ok(thread) => Some(self.ready.get_or_init(|| thread)),
+            Err(error) => {
+                *failed_at = Some(now());
+                drop(failed_at);
+                tracing::warn!(%error, "XMA decoder unavailable, a later request can retry");
+                None
+            }
+        }
+    }
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 ///
@@ -789,26 +973,31 @@ fn dump_input(index: u32, context: Context) {
 /// park leaves a token that makes it return at once. So the thread either
 /// sees the voice or is woken, and a wake-up is never missed.
 fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            std::thread::Builder::new()
-                .name("victory XMA decoder".into())
-                .spawn(|| {
-                    loop {
-                        if xma().pump() {
-                            // A 256-byte output block lasts 2.7 ms at 48 kHz
-                            // mono. Polling also sees what a title writes to
-                            // a context without a command.
-                            std::thread::park_timeout(std::time::Duration::from_millis(2));
-                        } else {
-                            std::thread::park();
-                        }
+    static DECODER: DecoderWorker = DecoderWorker::new();
+    if let Some(worker) = DECODER.get_or_start(Instant::now, || {
+        std::thread::Builder::new()
+            .name("victory XMA decoder".into())
+            .spawn(|| {
+                // mac (`VICTORY_THREAD_PRIORITY=record_feed`): level with the title's recording threads.
+                super::priority::feed_thread("XMA decoder");
+                xma::set_fast(std::env::var("VICTORY_XMA_FAST").is_ok_and(|v| v.trim() == "1"));
+                loop {
+                    // mac (`VICTORY_THREAD_PRIORITY=record_feed`, one load without it): for the line.
+                    super::priority::feed_tick();
+                    if xma().pump() {
+                        // A 256-byte output block lasts 2.7 ms at 48 kHz
+                        // mono. Polling also sees what a title writes to
+                        // a context without a command.
+                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                    } else {
+                        std::thread::park();
                     }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+                }
+            })
+            .map(|h| h.thread().clone())
+    }) {
+        worker.unpark();
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -1066,6 +1255,109 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn decoder_start_retries_after_failure_and_publishes_only_one_worker() {
+        let worker = DecoderWorker::new();
+        let start = Instant::now();
+        let mut failures = 0;
+        for sec in 0..2 {
+            let at = start + Duration::from_secs(sec);
+            let fail = || {
+                failures += 1;
+                Err(std::io::ErrorKind::WouldBlock.into())
+            };
+            assert!(worker.get_or_start(|| at, fail).is_none());
+            let early = at + Duration::from_millis(999);
+            for _ in 0..32 {
+                assert!(
+                    worker
+                        .get_or_start(|| early, || panic!("retry storm"))
+                        .is_none()
+                );
+            }
+        }
+        assert_eq!(failures, 2);
+        let retry = start + Duration::from_secs(2);
+        let attempts = AtomicU32::new(0);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let request = || {
+                barrier.wait();
+                worker
+                    .get_or_start(
+                        || retry,
+                        || {
+                            attempts.fetch_add(1, Ordering::Relaxed);
+                            Ok(std::thread::current())
+                        },
+                    )
+                    .unwrap()
+                    .id()
+            };
+            let other = scope.spawn(request);
+            assert_eq!(request(), other.join().unwrap());
+        });
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        // The steady path consults neither the clock nor the spawner.
+        assert!(
+            worker
+                .get_or_start(|| unreachable!(), || unreachable!())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn publishing_a_cursor_preserves_an_intervening_input_refill() {
+        let mut words = [0u32; 16];
+        let c = Context(words.as_mut_ptr());
+        c.set(0, 2 | 1 << 20 | 4 << 22);
+        let stale = c.get(0);
+        c.set_field(0, 21, 1, 1); // input 1 became valid
+        c.merge(0, stale, 31 << 27, 3 << 27);
+        assert_eq!(c.field(0, 20, 2), 3);
+        assert_eq!(c.field(0, 27, 5), 3);
+        assert_eq!(c.field(0, 22, 5), 4);
+
+        // Consuming input 0 must not resurrect an older write position.
+        let stale = c.get(0);
+        c.set_field(0, 27, 5, 0);
+        c.merge(0, stale, 1 << 20, 0);
+        assert_eq!(c.get(0), 2 | 1 << 21 | 4 << 22);
+    }
+
+    #[test]
+    fn marking_output_full_preserves_the_next_input_length() {
+        let mut words = [0u32; 16];
+        let c = Context(words.as_mut_ptr());
+        c.set(1, 1 << 31 | 1 << 29 | 3 << 27 | 4);
+        let stale = c.get(1);
+        c.set_field(1, 0, 12, 37);
+        c.merge(1, stale, 1 << 31, 0);
+        assert_eq!(c.get(1), 1 << 29 | 3 << 27 | 37);
+        assert_eq!(c.channels(), 2);
+    }
+
+    #[test]
+    fn an_unpublished_allocation_reserves_space_and_can_roll_back() {
+        let mut heap = Heap {
+            blocks: BTreeMap::new(),
+            by_apu: BTreeMap::new(),
+            free: BTreeMap::new(),
+            created: false,
+        };
+        let pending = heap.take(8192, 256).unwrap();
+        let other = heap.take(4096, 256).unwrap();
+        assert_eq!(other, pending + 8192);
+        assert_eq!(mapped_bytes(&heap, pending, 1), None);
+        assert_eq!(mapped_bytes(&heap, pending + 8191, 1), None);
+        // An unrelated completion can return its range while allocation
+        // is in progress. A later failure restores both ranges as one.
+        heap.give_back(other, other + 4096);
+        assert_eq!(heap.free.first_key_value(), Some((&other, &u32::MAX)));
+        heap.give_back(pending, pending + 8192);
+        assert_eq!(heap.take(12288, 256), Some(pending));
+    }
+
+    #[test]
     fn heap_maps_every_byte_of_a_block() {
         let _serial = lock(&CONTEXT_TESTS);
         let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
@@ -1181,6 +1473,218 @@ mod tests {
     }
 
     #[test]
+    fn xma_empty_decode_steps_never_advance_the_output_ring() {
+        let _serial = lock(&CONTEXT_TESTS);
+        const BLOCKS: usize = 31;
+        let stream = silent_stream();
+        let (input, source) = heap_alloc(stream.len(), 0x800).unwrap();
+        let (output, dest) = heap_alloc(BLOCKS * BLOCK_BYTES, 0x100).unwrap();
+        with_heap_bytes(source, stream.len(), |bytes| bytes.copy_from_slice(&stream)).unwrap();
+        // Six mono frames plus the overlap tail occupy 26 blocks.
+        for (skip, switch, empty_loop, blocks) in [
+            (0, false, false, 26),
+            (4, false, false, 22),
+            (7, false, false, 19),
+            (0, true, false, 26),
+            (7, true, false, 19),
+            (4, false, true, 0),
+        ] {
+            with_heap_bytes(dest, BLOCKS * BLOCK_BYTES, |bytes| bytes.fill(0x55)).unwrap();
+            let mut words = [0u32; 16];
+            let c = Context(words.as_mut_ptr());
+            c.set(0, 2 | 1 << 20 | (BLOCKS as u32) << 22);
+            c.set(1, 1 << 31 | 3 << 27 | skip << 24);
+            c.set(2, 32);
+            c.set(5, source);
+            c.set(7, dest);
+            if switch {
+                // The first input is exhausted. The second has all six frames.
+                c.set_field(0, 0, 12, 1);
+                c.set_field(0, 21, 1, 1);
+                c.set_field(1, 0, 12, 2);
+                c.set(2, (xma::PACKET_BYTES * 8) as u32);
+                c.set(6, source);
+            }
+            if empty_loop {
+                // Skip the whole first frame on each repeat. Keep it finite
+                // so the test would still end without the per-pass bound.
+                c.set_field(0, 12, 8, 8);
+                c.set_field(1, 12, 2, 3);
+                c.set_field(1, 17, 3, 4);
+                c.set(3, 32);
+                c.set(4, 32);
+            }
+            let mut voice = Voice {
+                decoder: None,
+                pcm: VecDeque::new(),
+                skip: skip as usize * xma::SUBFRAME_SAMPLES,
+                ended: false,
+                trace: Trace {
+                    since: Instant::now(),
+                    produced: 0,
+                    taken: 0,
+                    takes: 0,
+                    partial_takes: 0,
+                    frames: 0,
+                    bad_frames: 0,
+                    peak: 0,
+                    ended_ms: None,
+                },
+            };
+            pump(c, &mut voice);
+            assert_eq!(c.field(0, 27, 5) as usize, blocks, "skip={skip} switch={switch} empty_loop={empty_loop}");
+            assert_eq!(voice.trace.produced, blocks * SAMPLES_PER_BLOCK);
+            assert_eq!(voice.trace.bad_frames, 0);
+            assert_eq!(voice.ended, !empty_loop);
+            assert_eq!(voice.trace.frames, if empty_loop { 3 } else { 6 });
+            with_heap_bytes(dest, BLOCKS * BLOCK_BYTES, |bytes| {
+                let (written, untouched) = bytes.split_at(blocks * BLOCK_BYTES);
+                assert!(written.iter().all(|&b| b == 0));
+                assert!(untouched.iter().all(|&b| b == 0x55));
+            }).unwrap();
+        }
+        heap_free(input);
+        heap_free(output);
+    }
+
+    // A private context, independent of the global decoder thread. A sentinel
+    // in unused ring storage detects publication even when the PCM is silent.
+    fn pump_synthetic(stream: &[u8], mut words: [u32; 16]) -> (usize, u32, usize) {
+        let context = Context(words.as_mut_ptr());
+        let size = context.field(0, 22, 5) as usize;
+        let (input, a) = heap_alloc(stream.len(), xma::PACKET_BYTES).unwrap();
+        let (output, b) = heap_alloc((size + 1) * BLOCK_BYTES, BLOCK_BYTES).unwrap();
+        with_heap_bytes(a, stream.len(), |bytes| bytes.copy_from_slice(stream)).unwrap();
+        with_heap_bytes(b, (size + 1) * BLOCK_BYTES, |bytes| bytes.fill(0x55)).unwrap();
+        context.set(5, a);
+        context.set(6, a + xma::PACKET_BYTES as u32);
+        context.set(7, b);
+        let mut voice = Voice {
+            decoder: None,
+            pcm: VecDeque::new(),
+            skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        pump(context, &mut voice);
+        let blocks = voice.trace.produced * context.channels() / SAMPLES_PER_BLOCK;
+        let clean = with_heap_bytes(b, (size + 1) * BLOCK_BYTES, |bytes| {
+            bytes[blocks * BLOCK_BYTES..].iter().all(|&b| b == 0x55)
+        });
+        heap_free(output);
+        heap_free(input);
+        assert_eq!(clean, Some(true), "wrote past published PCM");
+        assert_eq!(context.field(0, 27, 5) as usize, blocks % size);
+        assert_eq!(voice.trace.bad_frames, 0);
+        (blocks, voice.trace.frames, voice.pcm.len())
+    }
+
+    // Two complete frames. The first one's last bits are in the next packet.
+    fn crossing_packets(prefix: usize) -> Vec<u8> {
+        let bits = 8 * xma::PACKET_BYTES;
+        let mut stream = vec![0xff; xma::PACKET_BYTES * 2];
+        let mut put = |at: usize, value: u32, width: usize| {
+            for i in 0..width {
+                let (p, bit) = (at + i, (value >> (width - 1 - i)) & 1);
+                stream[p / 8] = (stream[p / 8] & !(0x80 >> (p % 8))) | ((bit as u8) << (7 - p % 8));
+            }
+        };
+        let tail = 31 - prefix;
+        put(0, 1 << 26 | ((bits - prefix - 32) as u32) << 11, 32);
+        put(bits, 1 << 26 | (tail as u32) << 11, 32);
+        let empty = 31 << 16 | 2 << 14;
+        put(bits - prefix, empty >> tail, prefix);
+        put(bits + 32, empty, tail);
+        put(bits + 32 + tail, empty, 31);
+        stream
+    }
+
+    #[test]
+    fn xma_across_valid_inputs_keeps_one_complete_frame() {
+        let _serial = lock(&CONTEXT_TESTS);
+        xma::set_fast(std::env::var("VICTORY_XMA_FAST").as_deref() == Ok("1"));
+        for prefix in 1..31 {
+            let stream = crossing_packets(prefix);
+            let mut words = [0; 16];
+            words[0] = 2 | 1 << 20 | 31 << 22;
+            words[1] = 1 << 31 | 3 << 27;
+            words[2] = (8 * xma::PACKET_BYTES - prefix) as u32;
+            let contiguous = pump_synthetic(&stream, words);
+            assert_eq!(contiguous, (10, 2, 0));
+            words[0] = 1 | 3 << 20 | 31 << 22;
+            words[1] |= 1;
+            assert_eq!(pump_synthetic(&stream, words), contiguous, "prefix {prefix}");
+        }
+    }
+
+    #[test]
+    fn ready_pcm_is_published_without_waiting_or_decoding() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (buffer, address) = heap_alloc(4 * BLOCK_BYTES, BLOCK_BYTES).unwrap();
+        let mut words = [0u32; 16];
+        let c = Context(words.as_mut_ptr());
+        c.set(0, 4 << 22 | 3 << 27);
+        c.set(1, 1 << 31 | 1 << 29);
+        c.set(7, address);
+        c.set(9, 1);
+        let mut voice = Voice {
+            decoder: None,
+            pcm: (0..(3 * SAMPLES_PER_BLOCK) as i16).collect(),
+            skip: 0,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        with_heap_bytes(address, 4 * BLOCK_BYTES, |ring| ring.fill(0x55)).unwrap();
+        {
+            let _held = lock(&HEAP);
+            refill_ready(c, &mut voice, 2);
+        }
+        assert_eq!(voice.pcm.len(), 3 * SAMPLES_PER_BLOCK);
+        assert_eq!(c.field(0, 27, 5), 3);
+        refill_ready(c, &mut voice, 1);
+        assert_eq!(c.field(0, 27, 5), 0);
+        assert_eq!(c.field(1, 31, 1), 1);
+        refill_ready(c, &mut voice, u32::MAX);
+        assert_eq!(c.field(0, 27, 5), 1);
+        assert_eq!(c.field(1, 31, 1), 0);
+        assert!(voice.decoder.is_none());
+        assert_eq!(voice.trace.produced, 128);
+        assert_eq!(voice.pcm.len(), SAMPLES_PER_BLOCK);
+        with_heap_bytes(address, 4 * BLOCK_BYTES, |ring| {
+            for i in 0..(2 * SAMPLES_PER_BLOCK) {
+                let offset = (3 * BLOCK_BYTES + 2 * i) % (4 * BLOCK_BYTES);
+                assert_eq!(ring[offset..offset + 2], (i as i16).to_le_bytes());
+            }
+            assert!(ring[BLOCK_BYTES..3 * BLOCK_BYTES].iter().all(|&x| x == 0x55));
+        }).unwrap();
+        c.set(7, address + BLOCK_BYTES as u32);
+        c.set_field(1, 31, 1, 1);
+        refill_ready(c, &mut voice, 1);
+        assert_eq!(voice.pcm.len(), SAMPLES_PER_BLOCK);
+        heap_free(buffer);
+    }
+
+    #[test]
     fn pcm_blocks_read_both_runs_and_pad_only_the_short_block() {
         let mut pcm = VecDeque::with_capacity(SAMPLES_PER_BLOCK + 4);
         let capacity = pcm.capacity();
@@ -1223,6 +1727,7 @@ mod tests {
     #[test]
     #[ignore = "times complete XMA passes through synthetic APU rings"]
     fn benchmark_xma_pump() {
+        let _serial = lock(&CONTEXT_TESTS);
         const VOICES: u32 = 16;
         const PASSES: usize = 600;
         const RING: usize = 4 * BLOCK_BYTES;

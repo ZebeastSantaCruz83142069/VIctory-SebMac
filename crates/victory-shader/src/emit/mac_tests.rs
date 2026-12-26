@@ -95,6 +95,16 @@ fn lowered_with(
     mac: Mac,
     atomic_locks: bool,
 ) -> lower::Lowered {
+    lowered_rounds(native, outputs, mac, atomic_locks, false)
+}
+
+fn lowered_rounds(
+    native: &NativeProgram,
+    outputs: Vec<SigElement>,
+    mac: Mac,
+    atomic_locks: bool,
+    atomic_lock_rounds: bool,
+) -> lower::Lowered {
     let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
     let st = structure::structure(&p).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
@@ -110,7 +120,7 @@ fn lowered_with(
         prims: vec![],
         mesh_stride: 0,
         atomic_locks,
-        atomic_lock_rounds: false,
+        atomic_lock_rounds,
         atomic_umax: false,
         bias_as_gradients: false,
         host_wave32: false,
@@ -173,7 +183,10 @@ const EARLY: Mac = Mac {
     read_marks_verify: false,
     host_daz: false,
     fast_minmax: false,
+    gather_clamp: false,
+    med3_nan: false,
     rcp_fast: false,
+    site_slots: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -369,7 +382,10 @@ const WRITERS: Mac = Mac {
     read_marks_verify: false,
     host_daz: false,
     fast_minmax: false,
+    gather_clamp: false,
+    med3_nan: false,
     rcp_fast: false,
+    site_slots: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a
@@ -458,6 +474,40 @@ fn lock_calls(l: &lower::Lowered) -> [usize; 3] {
 
 const UMAX: u32 = 0x17;
 const SWAP: u32 = 0x0F;
+
+#[test]
+fn only_nonreturning_compute_maxima_recheck_before_the_serial_turns() {
+    for (op, glc, mac, loads) in [
+        (UMAX, false, WRITERS, 4),
+        (UMAX, true, WRITERS, 2),
+        (SWAP, false, WRITERS, 0),
+        (UMAX, false, Mac::default(), 2),
+    ] {
+        let cs = atomic_compute(op, 3, glc);
+        let code = lowered_rounds(&cs, vec![], mac, true, true);
+        assert_eq!(lock_calls(&code), [0, loads, 2]);
+    }
+}
+
+#[test]
+fn pixel_recheck_keeps_both_helper_tests_and_excludes_returning_operations() {
+    let helpers = Mac { lock_keys: false, ..WRITERS };
+    let keys = Mac { lock_helpers: false, ..WRITERS };
+    for (op, glc, mac, calls) in [
+        // Outer helper guard and round exclusion, initial and late key
+        // loads, two locked loads and two compare-exchanges.
+        (UMAX, false, WRITERS, [2, 4, 2]),
+        (UMAX, true, WRITERS, [2, 3, 2]),
+        (SWAP, false, WRITERS, [2, 0, 2]),
+        (UMAX, false, helpers, [2, 2, 2]),
+        (UMAX, false, keys, [1, 3, 2]),
+        (UMAX, false, Mac::default(), [1, 2, 2]),
+    ] {
+        let ps = atomic_pixel(op, 3, glc);
+        let code = lowered_rounds(&ps, vec![target()], mac, true, true);
+        assert_eq!(lock_calls(&code), calls, "op {op}, glc {glc}, {mac:?}");
+    }
+}
 
 /// What the settings add to a 64-bit atomic under locks, by stage,
 /// operation and whether the old value is read; and that everything else
@@ -683,6 +733,36 @@ fn lane(value: (u32, u32), helper: bool) -> Lane {
         pc: 0,
         old: (0, 0),
     }
+}
+
+/// One shared texel, one winner per round, then a simultaneous recheck
+/// before the serial turns. The highest helper key must never participate.
+#[test]
+fn pixel_recheck_keeps_low_word_winners_and_ignores_helpers() {
+    let start = (0, u32::MAX);
+    let mut lanes = vec![lane((u32::MAX, u32::MAX), true)];
+    for i in 0..super::ATOMIC_LOCK_ROUNDS {
+        lanes.push(lane((7, i), false));
+    }
+    lanes.push(lane((6, u32::MAX), false));
+    lanes.push(lane((7, 15), false));
+    let live: Vec<_> = lanes.iter().filter(|l| !l.helper).cloned().collect();
+    let (winners, waiting) = live.split_at(super::ATOMIC_LOCK_ROUNDS as usize);
+    let seen = want(start, winners);
+    let mut t = Texel { hi: seen.0, lo: seen.1, lock: false };
+    let mut turns = waiting.to_vec();
+    for l in &mut turns {
+        assert!(step(&mut t, l, Form::KeyFirst));
+    }
+    turns.retain(|l| l.pc != 7);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].value, (7, 15));
+    let got = run(seen, &turns, Form::Locked, |_| 0);
+    assert_eq!(got, want(start, &lanes));
+    // Either >= on HIGH or comparing a newer HIGH with a stale LOW
+    // would lose the actual winner.
+    assert_eq!(seen.0, got.0);
+    assert!(seen < got && (seen.0, start.1) > got);
 }
 
 /// Every interleaving of two lanes (by depth-first search over the

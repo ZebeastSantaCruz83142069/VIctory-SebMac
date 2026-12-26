@@ -193,6 +193,59 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     (end / 8 < data.len()).then_some(end)
 }
 
+// XMA lookup tables and rounding adapted from ZverDVD 0.4.0,
+// 0d9d74638b69a52e2448851d6c1ff1b790c46bd1 (GPL-3.0-or-later).
+// The comparison path is compiled only for synthetic tests.
+const FAST_OFF: u8 = 0;
+const FAST_ON: u8 = 1;
+#[cfg(test)]
+const FAST_CHECK: u8 = 2;
+
+static FAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(FAST_OFF);
+#[cfg(test)]
+static FAST_DIFFERENCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Select the equivalent fast decoder once when the XMA worker starts.
+/// Prepare the tables here, before the worker takes a voice lock.
+pub fn set_fast(enabled: bool) {
+    if enabled {
+        let _ = codes();
+    }
+    FAST.store(u8::from(enabled), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn fast_differences() -> u64 {
+    FAST_DIFFERENCES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+fn fast() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = tests::FAST.with(std::cell::Cell::get) {
+        return mode;
+    }
+    FAST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `old()` or `new()` as the switch says; with `check` both, the old one's
+/// answer, a difference counted.
+#[inline]
+fn either<T: PartialEq>(old: impl FnOnce() -> T, new: impl FnOnce() -> T) -> T {
+    match fast() {
+        FAST_ON => new(),
+        #[cfg(test)]
+        FAST_CHECK => {
+            let (old, new) = (old(), new());
+            if old != new {
+                FAST_DIFFERENCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            old
+        }
+        _ => old(),
+    }
+}
+
 // Bitstream reading inside a frame.
 
 struct Bits<'a> {
@@ -242,6 +295,11 @@ impl Bits<'_> {
 struct Vlc {
     /// Left-aligned code, length, symbol; sorted by code.
     codes: Vec<(u32, u8, i32)>,
+    /// mac (`VICTORY_XMA_FAST`): by a word's first [`Vlc::FIRST_BITS`] bits,
+    /// the length and symbol of the code it begins with, where that code is
+    /// no longer than those bits (every word with them then begins with
+    /// it); length 0 where it is longer, and the code is searched for.
+    first: Vec<(u8, i32)>,
 }
 
 impl Vlc {
@@ -252,13 +310,36 @@ impl Vlc {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        let mut vlc = Vlc { codes, first: Vec::new() };
+        vlc.first = (0..1u32 << Self::FIRST_BITS)
+            .map(|i| {
+                let (len, symbol) = vlc.searched(i << (32 - Self::FIRST_BITS));
+                if u32::from(len) <= Self::FIRST_BITS { (len, symbol) } else { (0, 0) }
+            })
+            .collect();
+        vlc
+    }
+
+    const FIRST_BITS: u32 = 10;
+
+    /// The length and symbol of the code word `v` begins with, by search.
+    fn searched(&self, v: u32) -> (u8, i32) {
+        let i = self.codes.partition_point(|c| c.0 <= v) - 1;
+        let (_, len, symbol) = self.codes[i];
+        (len, symbol)
+    }
+
+    /// [`Vlc::searched`], from the table where the code is short.
+    fn tabled(&self, v: u32) -> (u8, i32) {
+        match self.first[(v >> (32 - Self::FIRST_BITS)) as usize] {
+            (0, _) => self.searched(v),
+            found => found,
+        }
     }
 
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
-        let i = self.codes.partition_point(|c| c.0 <= v) - 1;
-        let (_, len, symbol) = self.codes[i];
+        let (len, symbol) = either(|| self.searched(v), || self.tabled(v));
         bits.pos += len as usize;
         symbol
     }
@@ -1047,23 +1128,11 @@ impl Decoder {
             }
             // Quantisation step (16-bit samples: 90 * 16 >> 4).
             let mut quant_step = 90;
-            let mut step = b.signed(6);
+            let step = b.signed(6);
             quant_step += step;
             if step == -32 || step == 31 {
-                let negative = step == -32;
-                let mut quant = 0;
-                while b.pos + 5 < b.end {
-                    step = b.read(5) as i32;
-                    if step != 31 {
-                        break;
-                    }
-                    quant += 31;
-                }
-                quant_step += if negative {
-                    -(quant + step)
-                } else {
-                    quant + step
-                };
+                let more = step_extension(b);
+                quant_step += if step == -32 { -more } else { more };
             }
             if self.channels_for_cur_subframe == 1 {
                 self.ch[self.channel_indexes[0]].quant_step = quant_step;
@@ -1108,7 +1177,8 @@ impl Decoder {
                     let end = sfb[band + 1].min(subframe_len);
                     let exp =
                         ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = 10f32.powf(exp as f32 / 20.0);
+                    let quant = either(|| quant_computed(exp).to_bits(), || quant_tabled(exp).to_bits());
+                    let quant = f32::from_bits(quant);
                     for (t, &c) in tmp[sfb[band]..end]
                         .iter_mut()
                         .zip(&ch.coeffs[sfb[band]..end])
@@ -1199,13 +1269,185 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
     }
 }
 
+/// A band's quantisation step for exponent `exp` (twentieths of a decade).
+fn quant_computed(exp: i32) -> f32 {
+    10f32.powf(exp as f32 / 20.0)
+}
+
+/// [`quant_computed`], kept by exponent from -256 to 255 once computed (the
+/// same call; no step's bits are 0, which marks a place not filled yet).
+fn quant_tabled(exp: i32) -> f32 {
+    static STEPS: [std::sync::atomic::AtomicU32; 512] = [const { std::sync::atomic::AtomicU32::new(0) }; 512];
+    let Some(step) = usize::try_from(i64::from(exp) + 256).ok().and_then(|i| STEPS.get(i)) else {
+        return quant_computed(exp);
+    };
+    match step.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            let made = quant_computed(exp);
+            step.store(made.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            made
+        }
+        bits => f32::from_bits(bits),
+    }
+}
+
 fn to_i16(v: f32) -> i16 {
+    either(|| to_i16_rounded(v), || to_i16_plain(v))
+}
+
+fn to_i16_rounded(v: f32) -> i16 {
     (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+}
+
+/// [`to_i16_rounded`] without the C library's `roundf`: clamped first
+/// (whole numbers both ends, so the rounding stays inside), then rounded
+/// half away from zero by the fraction left after truncation, which is
+/// exact for a number of this size. A NaN gives 0 both ways.
+fn to_i16_plain(v: f32) -> i16 {
+    let x = (v * 32768.0).clamp(-32768.0, 32767.0);
+    let t = x as i32;
+    let d = x - t as f32;
+    (if d >= 0.5 {
+        t + 1
+    } else if d <= -0.5 {
+        t - 1
+    } else {
+        t
+    }) as i16
+}
+
+/// What follows a quantisation step at the end of its range: numbers of 5
+/// bits, summed, up to and with the first that is not 31, or the packet's last
+/// 5 bits. (As WinMac #278, baba739, GPL-3.0: the last 5 were left unread, and
+/// the sum ended by the packet counted its last number twice.)
+fn step_extension(b: &mut Bits) -> i32 {
+    let mut sum = 0;
+    while b.pos + 5 <= b.end {
+        let more = b.read(5) as i32;
+        sum += more;
+        if more != 31 {
+            break;
+        }
+    }
+    sum
 }
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        /// `VICTORY_XMA_FAST` for this thread's decoding, in place of the process's.
+        pub(super) static FAST: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// `VICTORY_XMA_FAST`: a sample is rounded the same without `roundf`:
+    /// every 65537th f32 of all, the halves around every 16-bit step, the ends
+    /// and what is not a number.
+    #[test]
+    fn samples_round_the_same_without_roundf() {
+        let same = |v: f32| assert_eq!(to_i16_plain(v), to_i16_rounded(v), "{v:e} ({:#010x})", v.to_bits());
+        for bits in (0..=u32::MAX).step_by(65537) {
+            same(f32::from_bits(bits));
+        }
+        for k in -140_000i32..=140_000 {
+            // Quarters of a step: ..., -0.75, -0.5, -0.25, 0, 0.25, 0.5, ...
+            let v = k as f32 / 4.0 / 32768.0;
+            for near in [v, f32::from_bits(v.to_bits().wrapping_add(1)), f32::from_bits(v.to_bits().wrapping_sub(1))] {
+                same(near);
+            }
+        }
+        for v in [0.0, -0.0, 0.5 / 32768.0, -0.5 / 32768.0, 1.0, -1.0, 2.0, -2.0, f32::MAX, f32::MIN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::MIN_POSITIVE] {
+            same(v);
+        }
+        assert_eq!((to_i16_plain(0.5 / 32768.0), to_i16_plain(-0.5 / 32768.0), to_i16_plain(1.5 / 32768.0), to_i16_plain(-1.5 / 32768.0)), (1, -1, 2, -2));
+        assert_eq!((to_i16_plain(1.0), to_i16_plain(-1.0), to_i16_plain(32766.5 / 32768.0), to_i16_plain(-32767.5 / 32768.0)), (32767, -32768, 32767, -32768));
+    }
+
+    /// `VICTORY_XMA_FAST`: every code table gives the same length and symbol
+    /// by its first-bits table as by search, at each code's first and last
+    /// word and beside them, and at words of noise; and a quantisation step
+    /// from the table has the computed one's bits, in the table and outside.
+    #[test]
+    fn codes_and_steps_are_the_same_from_their_tables() {
+        let c = codes();
+        let mut noise = Noise(0x2545_f491_4f6c_dd1d);
+        for (name, vlc) in [("scale", &c.scale), ("scale_rl", &c.scale_rl), ("coef0", &c.coef[0]), ("coef1", &c.coef[1]), ("vec4", &c.vec4), ("vec2", &c.vec2), ("vec1", &c.vec1)] {
+            let mut words: Vec<u32> = vec![0, u32::MAX];
+            for &(code, len, _) in &vlc.codes {
+                let last = code.wrapping_add((1u64 << (32 - len)) as u32).wrapping_sub(1);
+                words.extend([code, code.wrapping_sub(1), code.wrapping_add(1), last, last.wrapping_add(1)]);
+            }
+            words.extend((0..4096).map(|_| noise.next() as u32));
+            for v in words {
+                assert_eq!(vlc.tabled(v), vlc.searched(v), "{name}: {v:#010x}");
+            }
+            assert!(vlc.first.iter().any(|&(len, _)| len != 0), "{name}: no code in the table");
+        }
+        for exp in -400..=400 {
+            for _ in 0..2 {
+                assert_eq!(quant_tabled(exp).to_bits(), quant_computed(exp).to_bits(), "{exp}");
+            }
+        }
+    }
+
+    /// `VICTORY_XMA_FAST=1` and `=check` decode the noise streams of
+    /// [`noise_frames_decode_to_a_frame_of_samples`] to the same samples and
+    /// results as without the switch, and `check` counts no difference.
+    #[test]
+    fn the_fast_ways_decode_the_same_samples() {
+        let decoded = |mode: u8| {
+            FAST.with(|f| f.set(Some(mode)));
+            let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
+            let (mut all, mut results) = (Vec::new(), Vec::new());
+            for channels in [1, 2] {
+                for rate in [24_000, 32_000, 44_100, 48_000] {
+                    let mut decoder = Decoder::new(channels, rate);
+                    for round in 0..96 {
+                        // (Denser streams than the test above: more of them decode some way in.)
+                        let data = noise.bytes(64 + round * 89 % 4096, [0, 0, 1, 2][round % 4]);
+                        let bits = match round % 2 {
+                            0 => data.len() * 8,
+                            _ => noise.below(data.len() * 8 + 1),
+                        };
+                        results.push(decoder.decode(&data, bits, &mut all).is_ok());
+                        if round % 16 == 15 {
+                            decoder.reset();
+                        }
+                    }
+                    decoder.flush(&mut all);
+                }
+            }
+            FAST.with(|f| f.set(None));
+            (all, results)
+        };
+        let differed = fast_differences();
+        let (plain, fast, checked) = (decoded(FAST_OFF), decoded(FAST_ON), decoded(FAST_CHECK));
+        assert!(plain.0.iter().any(|&s| s != 0), "the streams decode to silence alone");
+        assert!(plain == fast, "VICTORY_XMA_FAST=1 decodes other samples");
+        assert!(plain == checked, "VICTORY_XMA_FAST=check decodes other samples");
+        assert_eq!(fast_differences(), differed, "check counted a difference");
+    }
     use super::*;
+
+    /// A step's extension that ends with the packet, one that the packet
+    /// cuts off, and none.
+    #[test]
+    fn a_steps_extension_reads_to_the_packets_last_bit() {
+        for (numbers, end, sum, read) in [
+            (&[31u32, 31, 4][..], 15, 66, 15), // its last number is the packet's last
+            (&[31, 31, 4], 40, 66, 15),
+            (&[7, 31], 40, 7, 5),
+            (&[31, 31], 10, 62, 10), // cut off: what was read, once
+            (&[31, 31], 9, 31, 5),   // 4 bits are no number
+            (&[], 4, 0, 0),
+        ] {
+            let mut data = [0u8; 8];
+            for (i, &n) in numbers.iter().enumerate() {
+                put_bits(&mut data, 5 * i, 5, n);
+            }
+            let mut b = Bits { data: &data, pos: 0, end };
+            assert_eq!((step_extension(&mut b), b.pos), (sum, read), "{numbers:?} in {end} bits");
+        }
+    }
 
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.
     fn put_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {

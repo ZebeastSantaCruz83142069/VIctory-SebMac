@@ -43,7 +43,7 @@ METAL_UPSCALER_JITTER | x,y | What the small shift of each frame is multiplied b
 METALFX_FAST_PACK | 1;0 | A shorter way to hand the picture to MetalFX and take it back. |
 METALFX_WIRES | 1;0 | Wires and thin masts are drawn as lines before MetalFX takes the picture, not as strings of beads. |
 METALFX_DITHER | 1;0 | The dots at the edges of shadows are evened out before MetalFX takes the picture. |
-METALFX_CLEAN_INPUT | 1;0 | Broken pixels (negative or endless brightness) are cleaned before MetalFX takes the picture, so that they do not spread. | It costs one more pass a frame.
+METALFX_CLEAN_INPUT | 1;0 | Broken pixels (negative or endless brightness) are cleaned before MetalFX takes the picture, so that they do not spread. | Shares the wire or dither pass when available. Otherwise it adds one pass per frame.
 METAL_SHARPEN_LIMIT | 1;0 | Keeps the sharpening from drawing bright or dark rims at hard edges. |
 METAL_SHARPEN_TILE | 1;0 | The sharpening reads each pixel once for a whole tile. The same picture, faster. |
 METAL_PRESENT_SHARP | 1;0 | How the finished picture is fitted to the display: smooth and slightly sharpened (1, also when not set) or pixel by pixel (0). |
@@ -58,9 +58,12 @@ PRESENT_PLANE | number | Which of the game's two pictures is shown as the base, 
 PRESENT_COMPOSITE | 1;0 | Lays the game's HUD picture over the 3D picture. Without it the HUD is missing. |
 PRESENT_MAX | WIDTHxHEIGHT | The finished picture is fitted into this size. |
 FRAMEGEN | mvfg;metalfx;0 | Shows one generated frame between two real ones: with the layer's own generator (mvfg), Apple's (metalfx) or not at all (0). |
+FRAMEGEN_MAX | 24 to 480 | Caps the refresh rate used to decide when to interpolate. MVFG normally uses the display rate. |
 FRAMEGEN_PACE | seen;even;0.1 to 1 | The rhythm the frames are shown in: seen and even keep it regular, a number like 0.80 shows real frames sooner but less evenly. |
 FRAMEGEN_PAIR | 1;0 | Real and generated frame are handed to the display as a pair, in the right order. |
 FRAMEGEN_QUEUE | 1;0 | Frames go to the display by a queue of their own, so that none is left out. | It cannot be compared by GPU time, only by real frames a second.
+FRAMEGEN_FREE | 1;0 | Finished frames are handed to the display without waiting for the thread that sends the game's work to the GPU. | It needs _QUEUE.
+FRAMEGEN_FIRST | 1;0 | The thread that hands frames to the display goes before all others, so that none comes late. |
 FRAMEGEN_LIGHT | 1;0 | Keeps your car's own shadow whole in generated frames. | It needs _CAMERA and _PLANE. Faint outlines remain.
 FRAMEGEN_DETAIL | 1;0 | Generated frames keep the fine detail of the real ones. | It needs _ROAD.
 FRAMEGEN_SHADE | 1;0 | Road under trees keeps its spots of light and shade in generated frames, without torn patches behind your car. | It needs _ROAD.
@@ -83,6 +86,7 @@ MIP_PREVIEW | 1;0 | Shows a coarser texture until the fine one is there, not an 
 MIP_FINE_PREVIEW | 1;0 | While a texture loads, its finest step that is already there is shown. |
 MAPDATA_BUDGET | 2 to 200 | How much time of a frame the game may use to put new pieces of the map in place, as a multiple of its own limit. |
 MAPDATA_EVICT | 1;0 | Removes pieces of the map that are no longer needed, in place of the game. |
+HAIR_TABLES | 1;0 | Hair keeps its own colour while people come and go. |
 LOD_MASK_ALL | 1;0 | Every draw follows the game's dither mask, so that models change over softly. |
 LOD_MASK_PS | list of programs | The draws of these programs follow the game's dither mask, so that models change over softly. | VICTORY_LOD_MASK_ALL covers it.
 SCREEN_PASS_WAIT | seconds, up to 25 | How long programs that draw the whole screen may keep a frame waiting while they are translated. 0 is not at all. |
@@ -104,7 +108,9 @@ AMBIENT_REFLECT | 0 to 1 | The most a reflection may hold, as a share of the lig
 AMBIENT_REFLECT_FLOOR | 0 to 1 | The least light a reflection gets, so that metal does not turn black. |
 AMBIENT_SETTLE | milliseconds,jump | How fast the soft light follows a change. |
 AMBIENT_FAST_PACK | 1;0 | A shorter way to store the soft light. |
-METAL_AMBIENT_OPT | depth,g84 | Shorter ways to work out the soft light. The same picture. |
+DEPTH_TWIN_GROUPS | 1;0 | Refresh depth maps after grouped writes, including lamp shadows. |
+METAL_NIGHT_CONTACT | 1;0 | Stabilize night shading where objects meet the ground. Uses the Standard sky settings. |
+METAL_AMBIENT_OPT | depth,g84,area | Sample small lights across each cell to reduce flicker. Without area, keep the older sparse sampling. |
 EXPOSURE_REALTIME | 1;0 | The eye gets used to light and dark in real time. Without it, white after a cut lasts for many seconds. |
 ALPHA_LIGHT | 0;scale | The ray-traced light in fog, glass and hair. This GPU cannot make it; 0 clears it, so that no wrong light shows. |
 RAY_SKIP | activate,shadow | Leaves out two ray tracing steps that only show coloured noise on this GPU. |
@@ -128,28 +134,46 @@ DS_HAPTICS_GAIN_DB | -24 to 24 | The strength of the haptic feedback in decibels
 PROMPTS | playstation;auto;xbox | Which button pictures the game shows. auto follows the controller. |
 KEYS | menu:KEY:SECONDS | Presses a key in the start menus until the world is there. Empty: you press it yourself. |
 SILENT_AUDIO | 1;0 | The game plays without sound. |
+AUDIO_PACING | 1;0 | Uses timed waits for short pauses after audio mixer polls. Try this if sound breaks up under load. |
+AUDIO_STEADY | 1;count;0 | A sound buffer that is full for a moment is tried again, so the sound does not stop. count only counts how often that happens. |
+SPATIAL_QUEUE | 1;0 | Buffers 48 kHz static spatial audio to smooth out uneven mixer updates. Adds a short delay. Unsupported streams use the host renderer. |
+XMA_FAST | 1;0 | Prepares lookup tables for the audio decoder to reduce repeated work. |
+DSP_RAMP | 1;0 | Smooths commanded volume changes within blocks of mono convolution effects. |
 DSP_GAIN | number | The loudness of televisions, phone calls and echo (2). |
 DSP_CONVOLVE | 1;0 | Works out echo and the sound of televisions and phone calls. 0 leaves them silent. |
 TIME_STEP_MAX | over 0.067 up to 2 seconds | How much time may pass in the game in one frame. Higher keeps the game at real speed below 15 frames a second. | Physics and animation then take larger steps than the game was made for.
 NO_HANG_WATCHDOG | 1;0 | Turns off the game's own watchdog, which ends it when it seems to hang. |
+EXIT_BY_HOST | 1;0 | macOS ends the game's process, so that it cannot hang when you quit. |
+RANGE_ALLOCATOR_FIX | 1;0 | Two of the game's threads can no longer be given the same piece of memory. | Only for the game's version 1.0.2.1. Any other version is left as it is.
+PAUSE_WATCH | 1;0 | Notes in the log when the game holds the world still while the picture goes on. |
 STEP_OVER | pool;addresses | Steps over a stop the game makes on purpose when one of its lists is full. |
 CRASH_TRAIL | 1;0 | Keeps about the last minute in memory and writes it to a file if the game crashes. | Measured cost: 0.02 ms a frame.
 CPU_LOAD | 1;0 | Writes a line a minute on how busy the processor is. |
-THREAD_PRIORITY | ds;title | Which threads go first: those that load files (ds) or the game's own background threads (title). |
+THREAD_PRIORITY | record_high;ds;title | Which threads go first: those that record the frame's drawing (record_high), those that load files (ds) or the game's own background threads (title). |
 QOS | 1;app;0 | Starts the game with the system's highest priority. |
-METAL_HIGH_PRIORITY | 0;1;2 | The threads that hand work to the GPU go first (1), and those that prepare textures as well (2). |
+METAL_HIGH_PRIORITY | 0;1;2;submit | The threads that hand work to the GPU go first (1), and those that prepare textures as well (2). submit puts the one that sends the work before all others. |
 METAL_QOS | 1;0 | Threads that hand over or show pictures stay on the fast processor cores. |
 PIPELINE_WAIT_MS | milliseconds | How long a frame waits for a program that is not translated yet. Longer: fewer gaps in the picture, more jerks. |
 PIPELINE_WAITED_FAST | 1;0 | Programs that a frame waits for are translated first. |
 DISPATCH_WAIT | 1;0 | Calculations wait for their program and are never left out. That prevents damage that would stay in the picture. |
 DSTORAGE_INFLATE | libdeflate;miniz | Which library unpacks the game's files. libdeflate is the faster one. |
 DSTORAGE_INFLATE_CACHE | megabytes | Keeps unpacked pieces, for when the game asks for them again. |
-DSTORAGE_BATCH | 1;0 | Small file requests go first when they were waiting for large ones. |
+DSTORAGE_BATCH | 1;oldest;0 | Prefer the shortest remaining batch (1), prefer earlier status requests (oldest), or disable batching (0). | Oldest is experimental.
 DSTORAGE_BCPACK_DIRECT | 1;0 | Unpacks textures without a detour through new memory. |
 DSTORAGE_ORDER | 1;0 | File requests are done in the order the game made them. |
 DSTORAGE_SKIP_ADLER | 1;0 | Leaves out the check of unpacked data. |
 DSTORAGE_OPTIONS | 1;0 | File queues are sent only when the game says so, as on the console. |
 METAL_NOBOUNDS | list of programs | The heavy programs in this list run without checking each memory access. It saves about 1.4 ms a frame. | A wrong list can read wrong memory. Watch gpu_errors in the log.
+METAL_NOBOUNDS_ALL | 1;0 | All the programs that calculate run without checking each memory access. What they write still stays inside its own buffer. |
+METAL_BOUNDS_KEEP | list of programs | These programs keep their memory checks. | It goes with VICTORY_METAL_NOBOUNDS_ALL=1.
+METAL_SKIP_DISPATCH | list of programs | The programs in this list are not run, because the layer replaces their light with its own. | Requires VICTORY_AMBIENT=estimate, VICTORY_ALPHA_LIGHT=0, no original light mixed in and no ambient probe. Counter clears always run.
+METAL_RECT_VERTEX | 1;0 | Rectangles of light and weather are drawn as plain triangles. The same picture, faster. |
+METAL_COPIES_IN_COMPUTE | 1;0 | Small copies are made between calculations, so that the GPU does not stop for them. |
+METAL_PULL_IN_TITLE | 1;0 | Experimental. Lets a geometry pull use an open concurrent compute encoder when the required barriers and fences allow it. |
+METAL_PULL_ONE_ENC | 1;0 | The preparations for a drawing step are handed to the GPU in one piece. |
+METAL_LIGHT_EVERY | 2 | The estimate of indirect light is made for every second frame. The light is then a frame late half the time. |
+METAL_UNORM_CLEARS | 1;0 | Clears some textures to the exact values the console would. |
+NOFENCE | 1;all;list of programs | The programs of the light in fog wait less for their own reads. |
 METAL_CONSERVATIVE_GRID | COLUMNSxROWS;1 | The grid lamps and fog are sorted into: one cell for 32x32 pixels of the 3D picture. | It has to fit VICTORY_RENDER_SIZE, or lamps flicker.
 METAL_CONSERVATIVE | 1;0 | Draws some shapes over every pixel they touch, as the console does. |
 METAL_BUDGET_GB | gigabytes | Above this much GPU memory, unused memory is given back at once. For Macs with little memory. |
@@ -206,6 +230,7 @@ METAL_BG_REFRESH | 1;0 | Looks for changed textures beside the frame, not in it.
 METAL_HOLD_RELEASE | 1;0 | Memory is given back only when the GPU is done with it. |
 METAL_ASYNC_RESIDENCY | 1;0 | New memory is made known to the GPU beside the frame. |
 METAL_RESIDENCY_BATCH | 1;0 | Memory is given back in groups. |
+METAL_RESIDENCY_KEEP | milliseconds | Refreshes residency requests for GPU memory at the chosen interval from 100 to 60000 milliseconds. Leave unset to disable. |
 METAL_WRITABLE_ALIAS | 1;0 | Lets the GPU write into the game's memory. |
 METAL_BC_CASTS | 1;0 | Compressed textures can be written block by block. |
 METAL_CPU_TIMES | 1;0 | Writes the processor's times to the log. |
@@ -232,6 +257,10 @@ HALVES_LDS_ROUNDS | 1;0 | The two halves wait for each other in loops. |
 HALVES_GROUP_SKIP | 1;0 | Skips parts of a program that no thread needs. |
 HALVES_FAST_FIRST | 1;0 | Tries the short translation of a program first. |
 HALVES_EXACT_FIRST | 1;0 | Tries the exact translation of a program before a rough one. |
+HALVES_SITE_SLOTS | 1;all;list of programs | One wait fewer in the programs of the sun's shadows. |
+GATHER_CLAMP | 1;0 | Programs that read four neighbouring pixels do not read past a texture's edge. |
+MED3_NAN | 1;0 | Broken numbers in a middle of three come out as on the console. | It goes with VICTORY_FAST_MINMAX=1.
+MSC_COMPUTE_UNORM | 1;0 | Broken numbers written into textures become 0, as on the console. | It goes with VICTORY_MSC_STAGE_FLAGS=1.
 DESCRIPTOR_AS_DATA | 1;0 | Lets programs treat a reference as plain numbers, as some of the game's do. |
 VIEW_SHAPE_PADDING | number | Compares references without their unused parts. |
 VIEW_INLINE | all;1 | References are written in full where they are used. |
@@ -239,6 +268,10 @@ SLOT_STEPS | batch;verify | Changed references are worked through in groups. |
 HEAP_LOCKS | 1;0 | More, smaller locks, so that threads wait less for each other. |
 HEAP_SYNC_FAST | 1;0 | A faster way to keep the game's references up to date. |
 HEAP_SYNC_THREADS | number | How many threads do that. |
+HEAP_SYNC_CALLER | 1;0 | The thread that sends work to the graphics chip does its own share of the preparation, and does not wait for helpers that have not begun. |
+HEAP_SYNC_CACHE | thread2;thread;1;0 | Remembers what the game's references were made into, so that they are not made again. thread2 remembers it for each thread and is the fastest. |
+HEAP_SYNC_TYPED | 1;0 | Remembers one more kind of reference. | It goes with VICTORY_HEAP_SYNC_CACHE=thread2.
+SLOT_COUNT_LOCAL | 1;0 | Each thread keeps its own counters, so that threads do not wait for each other. |
 CENSUS_FAST | 1;0 | A faster count of what is in use. |
 CENSUS_BATCH | 1;0 | Does that count in groups. |
 MIRROR_PUT_OFF | 1;0 | Leaves small updates to the next step that needs them. |
@@ -246,6 +279,7 @@ MIRROR_VIEW_NOLOCK | 1;0 | New memory is taken up without stopping other threads
 BUILDING_SHORT | 1;0 | Long work is done in pieces, so that others can go between. |
 RELEASE_TOGETHER | 1;0 | Memory the game gives back in one go is taken back in one go. |
 PAIR_LATE_NULL | 1;0 | Memory is forgotten only when the GPU is done with it. |
+PAID_BEFORE_UNMAP | 1;0 | The game gets memory back only after the last write to it is done. |
 LIST_UPLOAD_WARM | 1 to 768 | Prepares memory in the menus, so that the first minutes are smoother. |
 SHADOW_TYPED_EVICT | frames | Copies that have not been used for this many frames are given up. |
 SHADOW_TYPED_REFILL | 1;0 | Such a copy is filled again when it is needed. |
@@ -280,7 +314,7 @@ METAL_DLL | - | Where the Metal part of the layer is. The package sets it. |
 MSC_LIB | - | Where Apple's shader converter is. The package sets it. |
 CACHE_DIR | - | Where translated programs are kept. The package sets it. |
 METAL_CACHE | - | Where finished Metal programs are kept. The package sets it. |
-BCPACK_TABLES | - | Tables to unpack textures. The package sets it. |
+BCPACK_TABLES | - | Local table file for packed textures. Select it in Launch options. |
 PILOT | - | Steers the game by itself in tests. It never belongs in a normal game. |
 KEYS_FROM_WORLD | 1;0 | Counts the times in VICTORY_KEYS from the moment the world is there. |
 LOW_GUARDS | 1;0 | Keeps the lowest addresses protected. |

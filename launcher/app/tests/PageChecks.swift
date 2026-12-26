@@ -41,6 +41,19 @@ private func contrast(_ a: Color, _ b: Color) -> Double {
     if let illustration = Causeway.illustration {
         t.expect(illustration.isValid, "the optional illustration decodes")
     }
+    // The words stand in the darkest part. They have to be readable there on any picture, a white one too.
+    let shading = Causeway.shading
+    t.expect(shading.first?.at == 0 && zip(shading, shading.dropFirst()).allSatisfy { $0.at < $1.at && $0.strength > $1.strength }, "the shade only gets lighter to the right")
+    t.expect(shading.last.map { $0.at <= 0.7 && $0.strength == 0 } == true, "the right part of the picture has its own colours")
+    for stop in shading where stop.at <= 0.46 {
+        // Mixed as the window mixes them: the sRGB values themselves, not the light they stand for.
+        let shade = NSColor(Causeway.shade).usingColorSpace(.sRGB)!
+        func mix(_ part: CGFloat) -> Double { Double(part) * stop.strength + 1 - stop.strength }
+        let back = Color(.sRGB, red: mix(shade.redComponent), green: mix(shade.greenComponent), blue: mix(shade.blueComponent))
+        for (name, ink) in [("text", Theme.text), ("dim", Theme.dim), ("faint", Theme.faint), ("accent", Theme.accent)] {
+            t.expect(contrast(ink, back) >= 4.5, "\(name) on the picture at \(stop.at): \(contrast(ink, back))")
+        }
+    }
     for side in [16, 32, 128, 512] {
         let mark = ImageRenderer(content: AppMark().frame(width: CGFloat(side), height: CGFloat(side)))
         t.equal(mark.cgImage?.width, side, "icon at \(side) points")
@@ -59,6 +72,26 @@ private func contrast(_ a: Color, _ b: Color) -> Double {
         t.equal(LookWords.blocking(child, ["frames.mode": "0"])?.id, "frames.mode", "link to the immediate parent")
         t.equal(LookWords.blocking(child, ["display.upscaler": "own"])?.id, "display.upscaler", "link across pages")
     }
+    if let repair = Catalogue.byID["frames.light"] {
+        let model = AppModel()
+        let checks: [(Values, String?)] = [
+            ([:], nil),
+            (["frames.camera": "0"], "frames.camera"),
+            (["frames.plane": "0"], "frames.plane"),
+            (["frames.plane": "0", "frames.camera": "0"], "frames.camera"),
+            (["frames.plane": "0", "frames.mode": "0"], "frames.mode"),
+            (["frames.fill": "0"], "frames.fill"),
+            (["display.upscaler": "own"], "display.upscaler")
+        ]
+        for (values, blocker) in checks {
+            model.profile.values = values
+            t.equal(LookWords.blocking(repair, values)?.id, blocker, "car shadow repair links to its blocker")
+            t.equal(LookWords.idle(repair, values) != nil, blocker != nil, "car shadow repair explains inactivity")
+            t.equal(model.isIdle(repair), blocker != nil, "the review agrees with the control")
+        }
+        t.expect(LookWords.idle(repair, ["frames.plane": "0"])?.contains("Separate map and text") == true,
+                 "the explanation names the inactive HUD setting")
+    } else { t.expect(false, "the car shadow repair setting exists") }
     for page in Page.allCases {
         t.expect(NSImage(systemSymbolName: page.symbol, accessibilityDescription: nil) != nil, "the sign of \(page.rawValue) exists")
         t.expect(!page.title.isEmpty, "\(page.rawValue) has a title")
@@ -102,16 +135,17 @@ private func contrast(_ a: Color, _ b: Color) -> Double {
             t.equal(LookWords.idle(setting, all) == nil, needs.values.contains(value) && LookWords.idle(other, all) == nil, "\(setting.id) with \(other.id) = \(value)")
         }
     }
-    let states: [Runner.State] = [.idle, .starting("Checking the build"), .preparing(done: 0, total: 0), .preparing(done: 13420, total: 26503), .running(since: Date()), .stopping, .failed("No game."), .elsewhere]
+    let states: [Runner.State] = [.idle, .starting("Checking the build"), .preparing(.shaders, done: 0, total: 0), .preparing(.shaders, done: 13420, total: 26503), .preparing(.pipelines, done: 1200, total: 4100), .running(since: Date()), .stopping, .failed("No game."), .elsewhere]
     for state in states {
         t.expect(!LookWords.headline(state).isEmpty && !LookWords.detail(state, "All as tested.").isEmpty, "words for \(state)")
     }
-    t.equal(LookWords.short(.preparing(done: 0, total: 0)), "Preparing shaders", "no share before the first count")
-    t.equal(LookWords.short(.preparing(done: 13420, total: 26503)), "Preparing shaders, 50%", "the share in the bar")
+    t.equal(LookWords.short(.preparing(.shaders, done: 0, total: 0)), "Preparing shaders", "no share before the first count")
+    t.equal(LookWords.short(.preparing(.shaders, done: 13420, total: 26503)), "Preparing shaders, 50%", "the share in the bar")
+    t.equal(LookWords.short(.preparing(.pipelines, done: 1025, total: 4100)), "Building shaders for this Mac, 25%", "the share of the second step")
     t.equal([LookWords.share(0, 26503), LookWords.share(26502, 26503), LookWords.share(26503, 26503)], ["0%", "99%", "100%"], "never all of them while one is left")
     // The common recovery messages should fit in five lines. Longer errors can grow vertically.
     for what in ["The game stopped while it was loading.", "The game closed with an error while it was loading (code 134).", "Rosetta reported an error while the game was loading."] {
-        for text in [Runner.suspect(1), Runner.suspect(96), Runner.again(true), Runner.again(false)] {
+        for text in [Runner.suspect(1), Runner.suspect(96), Runner.again] {
             let whole = "\(what) \(text)" as NSString
             let box = whole.boundingRect(with: NSSize(width: PlayPage.words, height: 1000), options: [.usesLineFragmentOrigin], attributes: [.font: NSFont.systemFont(ofSize: 15)])
             let line = ("X" as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 15)]).height

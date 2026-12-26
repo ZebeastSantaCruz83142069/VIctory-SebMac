@@ -7,7 +7,8 @@
 //! streams in (#50). Knowing where the title uses these stores is the
 //! first step to patching them so tracking can come back on. The scan
 //! reads bytes, not decoded instructions, so a match inside another
-//! instruction's bytes is possible, though rare.
+//! instruction's bytes is possible, though rare: the forms that have no
+//! second source are checked for saying so ([`decode`]).
 
 use victory_pe::ImageInfo;
 use victory_pe::layout::section_flags;
@@ -36,8 +37,20 @@ pub enum MaskedKind {
 /// The masked store whose encoding starts at `at`, if one does: a
 /// three-byte VEX prefix (`c4`) in the 0F38 map with the 66 prefix, then
 /// opcode 8e (`vpmaskmov`, W picks d or q), 2e (`vmaskmovps`) or 2f
-/// (`vmaskmovpd`), and a memory operand.
+/// (`vmaskmovpd`), and a memory operand; or in the 0F3A map opcode 1d
+/// (`vcvtps2ph`), 19 (`vextractf128`) or 39 (`vextracti128`) and one.
+///
+/// Those of the 0F3A map have no second source, and their VEX.vvvv must be
+/// 1111: with any other the processor refuses them, so such bytes are inside
+/// another instruction. One title has them, across two `mov r32, imm32`;
+/// the jump written there broke that function. (From WinMac #277, 6df1e28,
+/// GPL-3.0.)
 fn decode(code: &[u8], at: usize) -> Option<(MaskedKind, bool)> {
+    look(code, at).filter(|found| found.2).map(|(kind, wide, _)| (kind, wide))
+}
+
+/// [`decode`], and whether VEX.vvvv is one the instruction may have.
+fn look(code: &[u8], at: usize) -> Option<(MaskedKind, bool, bool)> {
     let &[c4, b1, b2, opcode, modrm] = code.get(at..at + 5)? else {
         return None;
     };
@@ -55,13 +68,20 @@ fn decode(code: &[u8], at: usize) -> Option<(MaskedKind, bool)> {
         (3, 0x39) if !w && b2 & 4 != 0 => MaskedKind::Vextracti128,
         _ => return None,
     };
-    Some((kind, b2 & 4 != 0))
+    let no_source = matches!(kind, MaskedKind::Vcvtps2ph | MaskedKind::Vextractf128 | MaskedKind::Vextracti128);
+    Some((kind, b2 & 4 != 0, !no_source || b2 & 0x78 == 0x78))
 }
 
 /// Every masked store in the executable sections of `bytes` (the image
 /// file `info` was parsed from), by RVA.
 pub fn masked_stores(info: &ImageInfo, bytes: &[u8]) -> Vec<MaskedStore> {
-    let mut found = Vec::new();
+    scan(info, bytes).0
+}
+
+/// [`masked_stores`], and the RVAs of what looks like one but for a VEX.vvvv
+/// it cannot have: bytes of other instructions, left alone.
+pub fn scan(info: &ImageInfo, bytes: &[u8]) -> (Vec<MaskedStore>, Vec<u32>) {
+    let (mut found, mut refused) = (Vec::new(), Vec::new());
     for s in info
         .sections
         .iter()
@@ -71,19 +91,25 @@ pub fn masked_stores(info: &ImageInfo, bytes: &[u8]) -> Vec<MaskedStore> {
         let end = start.saturating_add(s.file_size as usize).min(bytes.len());
         let code = &bytes[start..end];
         for at in 0..code.len() {
-            if let Some((kind, wide)) = decode(code, at) {
+            if let Some((kind, wide, may)) = look(code, at) {
                 // An offset past 4 GiB has no RVA; skip the store rather
                 // than wrap.
-                if let Some(rva) = u32::try_from(at)
-                    .ok()
-                    .and_then(|off| s.rva.checked_add(off))
-                {
-                    found.push(MaskedStore { rva, kind, wide });
+                match u32::try_from(at).ok().and_then(|off| s.rva.checked_add(off)) {
+                    Some(rva) if may => found.push(MaskedStore { rva, kind, wide }),
+                    Some(rva) => refused.push(rva),
+                    None => {}
                 }
             }
         }
     }
-    found
+    (found, refused)
+}
+
+/// The start-up report's line on what [`scan`] left alone.
+pub fn refused_summary(refused: &[u32]) -> String {
+    let first: Vec<String> = refused.iter().take(8).map(|rva| format!("{rva:#x}")).collect();
+    let more = if refused.len() > 8 { " ..." } else { "" };
+    format!("{} left alone, bytes of other instructions (VEX.vvvv){}{}{more}", refused.len(), if first.is_empty() { "" } else { ": " }, first.join(" "))
 }
 
 /// One line for the start-up report: how many of each kind, and the first
@@ -186,6 +212,43 @@ mod tests {
             decode(&[0xc4, 0xe2, 0x45, 0x2f, 0x08], 0),
             Some((MaskedKind::Vmaskmovpd, true))
         );
+    }
+
+    /// The forms with no second source, as they are and with a VEX.vvvv they
+    /// cannot have; the masked ones keep theirs, the mask register.
+    #[test]
+    fn stores_without_a_second_source_must_say_so() {
+        for (opcode, kind) in [(0x1d, MaskedKind::Vcvtps2ph), (0x19, MaskedKind::Vextractf128), (0x39, MaskedKind::Vextracti128)] {
+            for vvvv in 0..16u8 {
+                let found = decode(&[0xc4, 0xe3, vvvv << 3 | 5, opcode, 0x39, 0x01], 0);
+                assert_eq!(found, (vvvv == 15).then_some((kind, true)), "{kind:?}, vvvv {vvvv:04b}");
+            }
+        }
+        for vvvv in 0..16u8 {
+            assert_eq!(decode(&[0xc4, 0xe2, vvvv << 3 | 5, 0x8e, 0x30], 0), Some((MaskedKind::Vpmaskmovd, true)));
+        }
+        // Two synthetic immediate moves. A scanner starting inside the
+        // first immediate sees a reserved VEX field, then a genuine store.
+        let code = [
+            0xba, 0xc4, 0xe3, 0x05, 0x39, 0xbb, 0x11, 0x22, 0x33, 0x44,
+            0xc4, 0xe3, 0x7d, 0x39, 0x08, 0x00,
+        ];
+        assert_eq!(decode_store(&code, 1), None);
+        let info = exec_info(0x1000, code.len() as u32);
+        assert_eq!(masked_stores(&info, &code), [MaskedStore { rva: 0x100a, kind: MaskedKind::Vextracti128, wide: true }]);
+        let (found, refused) = scan(&info, &code);
+        assert_eq!((found.len(), &refused[..]), (1, &[0x1001][..]));
+        assert_eq!(refused_summary(&refused), "1 left alone, bytes of other instructions (VEX.vvvv): 0x1001");
+        assert_eq!(refused_summary(&[]), "0 left alone, bytes of other instructions (VEX.vvvv)");
+    }
+
+    /// What the start-up report says of the image `VICTORY_TEST_IMAGE` names.
+    #[test]
+    #[ignore = "a tool: needs VICTORY_TEST_IMAGE"]
+    fn the_report_on_an_image() {
+        let bytes = std::fs::read(std::env::var_os("VICTORY_TEST_IMAGE").expect("the image")).expect("read");
+        let (found, refused) = scan(&ImageInfo::parse(&bytes).expect("an image"), &bytes);
+        println!("{}\n{}", summary(&found), refused_summary(&refused));
     }
 
     #[test]

@@ -4,11 +4,18 @@ import datetime
 import hashlib
 import os
 from pathlib import Path
+import re
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DEST = Path.home() / "Library/Application Support/VIctory-SebMac/runtime-dev"
 BINARY = "target/x86_64-pc-windows-gnullvm/release/victory.exe"
+BINARIES = (BINARY, "target/metal-forja/x86_64-windows/victory_metal.dll",
+            "target/metal-forja/x86_64-unix/victory_metal.so")
+# Keep in sync with the stamp inputs in build-stamped.sh.
+EXE_SOURCES = ("crates", "apps", "Cargo.toml", "Cargo.lock", ":(exclude,glob)crates/*/examples/**")
+BRIDGE_SOURCES = ("tools/macos/metal-bridge.sh", "tools/macos/gnullvm-cc.sh")
 WINE = "target/wine-cx"
 FRAMEWORK = f"{WINE}/lib/external/D3DMetal.framework/Versions/A"
 WINE_FILES = (
@@ -22,11 +29,8 @@ EXECUTABLES = {
     f"{WINE}/bin/wine", f"{WINE}/bin/wineserver", "target/dxc-d3dmetal",
     "tools/macos/forjavi-play.sh", "tools/macos/play-main-mac.sh", "tools/macos/victory.sh",
 }
-# The tables packed textures are read with, at the same place as in the source tree (zver-r7.sh names them).
-TABLES = "launcher/app/Resources/bcpack-tables.bin"
 FILES = [
-    BINARY, TABLES, "target/metal-forja/x86_64-windows/victory_metal.dll",
-    "target/metal-forja/x86_64-unix/victory_metal.so", "target/dxc-d3dmetal",
+    *BINARIES, "target/dxc-d3dmetal",
     WINE, "tools/macos/forjavi-play.sh", "tools/macos/play-main-mac.sh",
     "tools/macos/victory.sh", "tools/macos/cpu-load.py", "tools/macos/zver-r7.sh",
     "tools/macos/bounded-run.sh", "tools/macos/fps-window.py",
@@ -66,7 +70,7 @@ verdict() {
     /usr/bin/shasum -a 256 -c --status RELEASE.sha256 ||
         { echo "R7 verification failed" >&2; exit 3; }
     warning=
-    header="forjavi-play: VIctory-SebMac R7 dev verified SHA-256 $(/usr/bin/shasum -a 256 RELEASE.sha256 | cut -c1-64)
+    header="forjavi-play: VIctory-SebMac R7 v0.1.4 verified SHA-256 $(/usr/bin/shasum -a 256 RELEASE.sha256 | cut -c1-64)
 "
 }
 
@@ -95,20 +99,56 @@ def check_inputs(root):
         resolved = path.resolve(strict=True)
         if item in WINE_FILES and wine not in resolved.parents:
             raise ValueError(f"Wine dependency outside the packaged tree: {item}")
+        # Even an internal link, including a linked parent, leaves the required
+        # path out of RELEASE.sha256. Both launcher checks require that path.
+        if item in WINE_FILES and resolved != wine / Path(item).relative_to(WINE):
+            raise ValueError(f"Required Wine dependency uses a link: {item}")
         if not path.is_file() or not os.access(path, os.R_OK) or not path.stat().st_size:
             raise ValueError(f"Expected a readable, nonempty file: {item}")
         if item in EXECUTABLES and not os.access(path, os.X_OK):
             raise PermissionError(f"Not executable: {item}")
 
 
-def stage(source, dest):
-    check_inputs(source)
-    if source == ROOT:
-        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-        dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT)
-    else:
-        commit, dirty = "synthetic-fixture", True
-    dest.mkdir(parents=True, exist_ok=False)
+def build_identity(source):
+    """The frozen wrapper cannot ask git whether the staged binaries are current."""
+    def metadata(name):
+        path = source / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Missing or redirected {name}")
+        return path.read_text(encoding="utf-8").splitlines()
+
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    lines = metadata("target/build-manifest.txt")
+    if len(lines) != 5 + len(BINARIES) or lines[0] != f"commit={commit}":
+        raise ValueError("Incomplete build manifest or wrong checkout revision")
+    exe = re.fullmatch(r"victory\.exe sources: clean(?:, unchanged since it was built from ([0-9a-f]{40}(?:[0-9a-f]{24})?))?", lines[1])
+    if not exe or lines[2] != "bridge sources: clean":
+        raise ValueError("Build manifest requires clean executable and bridge sources")
+    built_from = exe.group(1) or commit
+    for name, revision in ((BINARY + ".stamp", built_from), ("target/metal-forja/build.stamp", commit)):
+        stamp = metadata(name)
+        if stamp[:2] != [f"commit={revision}", "tree=clean"]:
+            raise ValueError(f"Wrong revision or source state in {name}")
+    # ZV_BRIDGE_ONLY=1 may legitimately keep an earlier executable.
+    if built_from != commit and subprocess.run(
+        ["git", "diff", "--quiet", built_from, commit, "--", *EXE_SOURCES], cwd=source
+    ).returncode:
+        raise ValueError("Executable sources changed since the previous build")
+    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--",
+                                *EXE_SOURCES, *BRIDGE_SOURCES], cwd=source):
+        raise ValueError("Executable or bridge sources have uncommitted changes")
+
+    expected = {}
+    for line in lines[5:]:
+        value, _, name = line.partition("  ")
+        if name not in BINARIES or name in expected or not re.fullmatch("[0-9a-f]{64}", value):
+            raise ValueError("Invalid binary hashes in target/build-manifest.txt")
+        expected[name] = value
+    return commit, expected
+
+
+def copy_runtime(source, dest, commit, expected):
+    dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=source)
     for item in FILES:
         target = dest / item
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -116,19 +156,49 @@ def stage(source, dest):
     check_inputs(dest)
     freeze(dest / "tools/macos")
     with (dest / "PROVENANCE.txt").open("x") as f:
-        print("VIctory-SebMac R7 dev", datetime.datetime.now(datetime.timezone.utc).isoformat(), file=f)
+        print("VIctory-SebMac R7 v0.1.4", datetime.datetime.now(datetime.timezone.utc).isoformat(), file=f)
         print("Checkout at staging", commit, "dirty" if dirty else "clean", file=f)
+        print("Runtime release v0.1.4", file=f)
         for name in ["Cargo.lock", "tools/macos/metal-bridge.sh", "tools/macos/zver-r7.sh"]:
-            print(digest(ROOT / name), name, file=f)
+            print(digest(source / name), name, file=f)
+    # Compare exactly the bytes used for RELEASE.sha256 with the *original*
+    # build manifest, even if another build finished while Wine was copied.
+    hashes = {str(path.relative_to(dest)): digest(path) for path in sorted(dest.rglob("*"))
+              if not path.is_symlink() and path.is_file()}
+    for name, value in expected.items():
+        if hashes.get(name) != value:
+            raise ValueError(f"Binary changed during staging: {name}")
+    if build_identity(source) != (commit, expected):
+        raise ValueError("Checkout or build changed during staging")
     with (dest / "RELEASE.sha256").open("x") as manifest:
-        for path in sorted(dest.rglob("*")):
-            if path.is_symlink() or not path.is_file() or path == dest / "RELEASE.sha256":
-                continue
-            print(digest(path), path.relative_to(dest), sep="  ", file=manifest)
+        for name, value in hashes.items():
+            print(value, name, sep="  ", file=manifest)
+
+
+def stage(source, dest):
+    if dest.exists() or dest.is_symlink():
+        raise FileExistsError(dest)
+    check_inputs(source)
+    commit, expected = build_identity(source)
+    for name, value in expected.items():
+        if digest(source / name) != value:
+            raise ValueError(f"Binary differs from target/build-manifest.txt: {name}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".r7-", dir=dest.parent) as folder:
+        staged = Path(folder) / "runtime"
+        staged.mkdir()
+        copy_runtime(source, staged, commit, expected)
+        dest.mkdir()  # Reserve the name exclusively before the same-volume rename.
+        staged.rename(dest)
     print(dest, digest(dest / "RELEASE.sha256"))
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("destination", type=Path, nargs="?", default=DEFAULT_DEST)
-    stage(ROOT, cli.parse_args().destination.absolute())
+    try:
+        stage(ROOT, cli.parse_args().destination.absolute())
+    except ValueError as error:
+        cli.error(f"{error}. Check your inputs and run sh tools/macos/build-stamped.sh in a clean checkout.")
+    except (OSError, subprocess.CalledProcessError) as error:
+        cli.error(str(error))

@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 permissions:
@@ -36,5 +37,30 @@ jobs:
           persist-credentials: false
       - run: zsh -n setup.sh
       - run: zsh tools/macos/tests/controller-build.sh
+      - run: python3 -B tools/macos/tests/resource-retirement.py
       - run: bash launcher/build.sh
       - run: python3 -B tools/macos/tests/r7-package.py target/launchers
+
+  swift_launcher:
+    name: Release launcher and startup
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Build and verify the Swift release launcher
+        run: |
+          bash launcher/app/build.sh target/launcher
+          resources="target/launcher/VIctory Launcher.app/Contents/Resources"
+          for file in start.sh switches.json first-pipelines.txt; do
+            cmp "launcher/app/Resources/$file" "$resources/$file"
+          done
+          test -x "$resources/start.sh"
+          test ! -e "$resources/bcpack-tables.bin"
+          test ! -L "$resources/bcpack-tables.bin"
+      # The click suite uses accessibility APIs in an interactive Mac session.
+      - name: Test profiles, builds, pages, sessions and saves
+        run: bash launcher/app/build.sh test target/launcher catalogue start page session save
+      - name: Test startup and shader preparation with synthetic inputs
+        run: bash launcher/app/tests/start-script.sh "target/launcher/VIctory Launcher.app/Contents/MacOS/VIctoryLauncher" target/launcher/shell-fixture

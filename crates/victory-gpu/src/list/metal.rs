@@ -219,6 +219,21 @@ impl Segment {
         }
     }
 
+    /// The title memory [`Segment::finish_downloads`] is to write, `(from,
+    /// to)` each.
+    pub(crate) fn copies_to(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.buffer_downloads.iter().filter(|d| d.len > 0).map(|d| (d.dst_va as usize, d.dst_va as usize + d.len))
+    }
+
+    /// A segment that only copies `bytes` to title address `to`.
+    #[cfg(test)]
+    pub(crate) fn copying(to: usize, bytes: &'static [u8]) -> Segment {
+        Segment {
+            buffer_downloads: vec![BufferDownload { dst_va: to as u64, src_ptr: bytes.as_ptr(), len: bytes.len(), handle: 0 }],
+            ..Segment::default()
+        }
+    }
+
     /// Copies any unwrapped texture-to-buffer staging downloads back into title
     /// memory once the GPU has finished running this segment, and notifies
     /// `crate::watch` of any GPU writes into title memory.
@@ -403,6 +418,11 @@ pub(crate) struct Recording {
     /// wait past other passes, the same from its first command to its last
     /// ([`Recording::clears_past_passes`]).
     past_pass: Option<bool>,
+    /// mac (`VICTORY_METAL_RECT_VERTEX=1`): whether this list's rectangle lists
+    /// are drawn by their vertex programs ([`Recording::rects_by_vertices`]),
+    /// and whether the draw being bound is.
+    rect_vertex: Option<bool>,
+    rect_draw: bool,
     /// Tests: the switch for this recording alone.
     #[cfg(test)]
     past_barrier_test: Option<bool>,
@@ -448,12 +468,21 @@ enum PastPass {
     Halves,
 }
 
-/// Frames a half of a run with `VICTORY_METAL_AB=clearpass` lasts at a time.
-const HALF_FRAMES: u64 = 64;
+/// Frames a half of a run with `VICTORY_METAL_AB=clearpass` lasts at a time,
+/// and whether a frame is of half B, the one with the switch.
+use crate::frame::{HALF_FRAMES, half_b};
 
-/// Whether frame `frame` is of half B, the one with the switch.
-fn half_b(frame: u64) -> bool {
-    frame / HALF_FRAMES % 2 == 1
+/// Whether the halves of this run differ by `VICTORY_METAL_RECT_VERTEX`
+/// (`VICTORY_METAL_AB=rects`).
+fn rect_halves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "rects");
+        if asked && !crate::mac_switches::rect_vertex() {
+            tracing::warn!("VICTORY_METAL_AB=rects does nothing: its switch (VICTORY_METAL_RECT_VERTEX=1) is off");
+        }
+        asked && crate::mac_switches::rect_vertex()
+    })
 }
 
 /// Whether the halves of this run differ by [`clear_past_pass`].
@@ -951,12 +980,24 @@ impl Recording {
         usize::from(self.clears_past_passes())
     }
 
-    /// With `VICTORY_METAL_AB=clearpass`, has the passes recorded from here
-    /// on say their half.
+    /// `VICTORY_METAL_RECT_VERTEX=1`: whether this list's rectangle lists are
+    /// drawn by their vertex programs. Decided once a list, with
+    /// `VICTORY_METAL_AB=rects` by the frame now.
+    fn rects_by_vertices(&mut self) -> bool {
+        *self
+            .rect_vertex
+            .get_or_insert_with(|| crate::mac_switches::rect_vertex() && (!rect_halves() || half_b(crate::frame::current())))
+    }
+
+    /// With `VICTORY_METAL_AB=clearpass` or `=rects`, has the passes recorded
+    /// from here on say their half.
     #[inline]
     fn mark_half(&mut self) {
         if clear_past_pass() == PastPass::Halves {
             let b = self.clears_past_passes();
+            self.current.stream.set_half_b(b);
+        } else if rect_halves() {
+            let b = self.rects_by_vertices();
             self.current.stream.set_half_b(b);
         }
     }
@@ -1439,8 +1480,14 @@ impl Recording {
                 self.flush_clears_where(|c| Arc::ptr_eq(&c.tex, t), ClearWhy::Copy);
             }
             self.end_pass();
-            if t.record_twin_sync(to_depth, &mut self.current.stream) {
-                self.current.keep.push(t.clone());
+            let complete = t.record_twin_sync(to_depth, &mut self.current.stream);
+            self.current.keep.push(t.clone()); // Partial copies can also name views.
+            if !complete && !writes
+                && let Some(u) = self.twin_uses.get_mut(&key)
+                && u.last == Some(BOTH)
+            {
+                // No new writer. Retry the original direction on the next read.
+                u.last = Some(if to_depth { crate::metal::texture::TWIN } else { DEPTH });
             }
         }
     }
@@ -2164,9 +2211,12 @@ impl Recording {
         } else {
             None
         };
-        // (A draw goes through a geometry program or does not by the title's own
-        // pipeline: a variant that differs in that cannot take its place.)
-        let lod = lod.filter(|pair| pair.0.geometry.is_some() == p.geometry.is_some());
+        // (A draw goes through a geometry program, or for rectangles a vertex
+        // program of their own, or does not, by the title's own pipeline: a
+        // variant that differs in that cannot take its place.)
+        let lod = lod.filter(|pair| {
+            pair.0.geometry.is_some() == p.geometry.is_some() && (!self.rect_draw || pair.0.rect_vertex.is_some())
+        });
         let p = lod.map_or(p, |pair| &pair.0);
         // VICTORY_METAL_CONSERVATIVE_GRID: a draw that is no triangle list goes
         // without the grid's geometry program, as `geometry_draw` has it.
@@ -2186,7 +2236,7 @@ impl Recording {
                 Visibility::Mesh => RenderStage::Mesh,
                 // The converter's geometry emulation runs the vertex
                 // program as an object program.
-                _ if p.geometry.is_some() && plain.is_none() => RenderStage::Object,
+                _ if p.geometry.is_some() && plain.is_none() && !self.rect_draw => RenderStage::Object,
                 _ => RenderStage::Vertex,
             };
             let entry = &mut stages[i];
@@ -2256,7 +2306,10 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        let handle = plain.unwrap_or_else(|| pull.map_or(p.handle, |q| q.render));
+        let handle = match p.rect_vertex {
+            Some(h) if self.rect_draw => h,
+            _ => plain.unwrap_or_else(|| pull.map_or(p.handle, |q| q.render)),
+        };
         if self.pass_rpipe != Some((handle, p.depth)) {
             s.render_pipeline(handle, p.depth);
             self.pass_rpipe = Some((handle, p.depth));
@@ -2683,6 +2736,8 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
 extern "system" fn close(this: This) -> crate::object::HRESULT {
     // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`; one load without it).
     crate::debug_delay::here(crate::debug_delay::Place::Close);
+    // mac: the threads that close lists (`VICTORY_METAL_FRAME_THREAD=1`, log only).
+    crate::metal::frame_thread::closed();
     let uploads = list_uploads(this);
     let mut put_off = false;
     with_state(this, |r| {
@@ -2702,6 +2757,8 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     // SAFETY: called from the list's own methods.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     let old = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    // mac (`VICTORY_THREAD_PRIORITY=record`): the thread starts a recording; nothing without the switch.
+    crate::title_recording();
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
@@ -2913,6 +2970,45 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
 }
 
 impl Recording {
+    /// Whether a draw of the bound pipeline's rectangle lists that is not
+    /// indexed goes through its vertex program for them.
+    fn rectangles_by_vertices(&mut self) -> bool {
+        self.topology == RECTANGLE_LIST
+            && crate::pipeline::metal_pipeline(self.pipeline as This).is_some_and(|p| p.rect_vertex.is_some())
+            && self.rects_by_vertices()
+    }
+
+    /// DrawInstanced.
+    fn draw(&mut self, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+        if self.topology == RECTANGLE_LIST
+            && crate::pipeline::metal_pipeline(self.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
+        {
+            let rects = vertices / 3;
+            if rects > 0 && instances > 0 && self.bind_draw_rects(Some((rects, first))).is_some() {
+                self.current.stream.draw(3, 0, rects * 6, instances, first_instance);
+            }
+            return;
+        }
+        let Ok(geometry) = self.geometry_draw() else {
+            return;
+        };
+        let Some(kind) = primitive(self.topology).or(geometry.map(|_| 3)) else {
+            return;
+        };
+        self.rect_draw = geometry.is_some() && self.rectangles_by_vertices();
+        let bound = self.bind_draw().is_some();
+        if std::mem::take(&mut self.rect_draw) {
+            if bound && vertices >= 3 && instances > 0 {
+                self.current.stream.draw(3, 0, vertices / 3 * 6, instances, first_instance);
+            }
+        } else if bound {
+            match geometry {
+                Some(sizes) => self.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
+                None => self.current.stream.draw(kind, first, vertices, instances, first_instance),
+            }
+        }
+    }
+
     /// Whether the draw goes through the pipeline's geometry program (its
     /// sizes), the input being triangles: a rectangle list, or a triangle
     /// list for a pipeline that has one. `None` for other draws; a
@@ -2931,29 +3027,7 @@ impl Recording {
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     super::count_draw();
     super::count_masked(this);
-    with(this, |r| {
-        if r.topology == RECTANGLE_LIST
-            && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
-        {
-            let rects = vertices / 3;
-            if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first))).is_some() {
-                r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
-            }
-            return;
-        }
-        let Ok(geometry) = r.geometry_draw() else {
-            return;
-        };
-        let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
-            return;
-        };
-        if r.bind_draw().is_some() {
-            match geometry {
-                Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
-                None => r.current.stream.draw(kind, first, vertices, instances, first_instance),
-            }
-        }
-    });
+    with(this, |r| r.draw(vertices, instances, first, first_instance));
 }
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
@@ -3042,7 +3116,13 @@ fn held_back(pipeline: This) -> bool {
 }
 
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
-    with(this, |r| {
+    with(this, |r| r.dispatch(asked, flags));
+}
+
+impl Recording {
+    /// A dispatch, its size in threads where `flags` has 0x20.
+    fn dispatch(&mut self, asked: [u32; 3], flags: u32) {
+        let r = self;
         if held_back(r.pipeline as This) {
             return;
         }
@@ -3070,6 +3150,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             crate::pipeline::note_left_out(r.pipeline as This);
             return;
         };
+        r.note_hair_tables(p);
         r.flush_pending_clears(ClearWhy::Dispatch);
         r.end_pass();
         r.thread_counts = threads;
@@ -3118,7 +3199,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.ambient(p);
         r.alpha_light(p);
         r.cull_counts(p);
-    });
+    }
 }
 
 /// mac: `VICTORY_METAL_INT_CLEARS=1` (off by default): a render target of an
@@ -3259,11 +3340,111 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
     0
 }
 
-/// The enhanced barrier call: one barrier, as the call without groups.
-/// (`VICTORY_METAL_ENHANCED_BARRIERS=1|2`, which read the groups, is gone:
-/// +2.75 ms and a GPU fault, closed by the owner 10 December; back from
-/// fbb7e8c7.)
-extern "system" fn barrier_groups(this: This, _count: u32, _groups: *const u8) {
+/// Native Metal depth synchronization for grouped barriers. Adapted from
+/// sahib453/WinMac #652 (aa76840395df, GPL-3.0). Preserve the existing full
+/// barrier, including its pending-clear behavior when no copy is required.
+/// The ordinary transition path above already handles the ungrouped form.
+///
+/// # Safety
+/// Non-null, in-bounds arrays must have count live D3D12_BARRIER_GROUPs
+/// and their declared texture records. Raw resources are borrowed.
+unsafe fn visit_group_depth_candidates(count: u32, groups: *const u8, mut visit: impl FnMut(This)) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP,
+        D3D12_BARRIER_SYNC_SPLIT, D3D12_BARRIER_TYPE_TEXTURE, D3D12_TEXTURE_BARRIER, D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+    };
+    const _: () = {
+        assert!(std::mem::size_of::<D3D12_BARRIER_GROUP>() == 16);
+        assert!(std::mem::size_of::<D3D12_TEXTURE_BARRIER>() == 64);
+        assert!(std::mem::offset_of!(D3D12_TEXTURE_BARRIER, pResource) == 24);
+        assert!(std::mem::size_of::<This>() == 8);
+    };
+    if groups.is_null() || count > 256 {
+        return;
+    }
+    let uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
+    let none = D3D12_BARRIER_ACCESS_NO_ACCESS.0;
+    for i in 0..count as usize {
+        // SAFETY: live group array as above, no alignment required.
+        let g = unsafe { groups.cast::<D3D12_BARRIER_GROUP>().add(i).read_unaligned() };
+        if g.Type != D3D12_BARRIER_TYPE_TEXTURE || g.NumBarriers == 0 || g.NumBarriers > 4096 {
+            continue;
+        }
+        // SAFETY: only the texture member is used for texture groups.
+        let records = unsafe { g.Anonymous.pTextureBarriers };
+        if records.is_null() {
+            continue;
+        }
+        for j in 0..g.NumBarriers as usize {
+            // SAFETY: the texture array has g.NumBarriers records. Read only
+            // scalar fields. The resource is borrowed, never a host COM object.
+            let resource = unsafe {
+                let p = records.add(j);
+                let before = (&raw const (*p).AccessBefore).read_unaligned().0;
+                let after = (&raw const (*p).AccessAfter).read_unaligned().0;
+                if before & (uav | none) != uav || after & (uav | none) != 0 {
+                    continue;
+                }
+                // A split begins without a consumer. A discarded map has no
+                // previous contents to restore from its writable texture.
+                if (&raw const (*p).SyncAfter).read_unaligned().0 & D3D12_BARRIER_SYNC_SPLIT.0 != 0
+                    || (&raw const (*p).Flags).read_unaligned().0 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 != 0
+                {
+                    continue;
+                }
+                (&raw const (*p).pResource).cast::<This>().read_unaligned()
+            };
+            if !resource.is_null() && resource.is_aligned() {
+                visit(resource);
+            }
+        }
+    }
+}
+
+/// # Safety
+/// As in visit_group_depth_candidates. The resources are live list arguments.
+unsafe fn existing_group_twins(count: u32, groups: *const u8) -> Vec<(Arc<MetalTexture>, bool)> {
+    let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
+    // SAFETY: the caller's contract. Only existing depth allocations
+    // participate. Aliases to the same Metal allocation count once per call.
+    unsafe {
+        visit_group_depth_candidates(count, groups, |resource| {
+            if let Some(t) = crate::metal::texture::existing_group_depth(resource)
+                && !syncs.iter().any(|(other, _)| Arc::ptr_eq(other, &t))
+            {
+                syncs.push((t, true));
+            }
+        });
+    }
+    syncs
+}
+
+/// Enhanced barriers remain global. Opt in only to depth twin synchronization.
+/// The older broad enhanced-barrier optimization remains disabled.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    use crate::metal::barrier_stats::why as reason;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("VICTORY_DEPTH_TWIN_GROUPS").as_deref() == Ok("1")) {
+        // SAFETY: same live groups, records and resources as the list method.
+        let mut syncs = unsafe { existing_group_twins(count, groups) };
+        if !syncs.is_empty() {
+            with_state(this, |r| {
+                // With no writable plane yet, only the submission prelude
+                // can have a copy to do. Keep pending clears as before.
+                syncs.retain(|(t, _)| {
+                    if t.twin_newer().is_some() {
+                        return true;
+                    }
+                    r.use_depth_twin(t, crate::metal::texture::DEPTH, false);
+                    false
+                });
+                let why = if syncs.is_empty() { 0 } else { reason::DEPTH_TWIN };
+                crate::metal::barrier_stats::call(true, true, reason::BARRIER_GROUPS | why);
+                r.barrier_recorded(true, true, &[], syncs);
+            });
+            return;
+        }
+    }
     barrier_for(this, 0, std::ptr::null(), true);
 }
 
@@ -3430,6 +3611,7 @@ impl Recording {
                 crate::pipeline::note_left_out(self.pipeline as This);
                 return true;
             };
+            self.note_hair_tables(p);
             self.flush_pending_clears(ClearWhy::IndirectDispatch);
             self.end_pass();
             // Group counts come from the records: user data reads 0, every lane.
@@ -3571,11 +3753,15 @@ impl Recording {
             },
             _ => None,
         };
-        let Some((p, pulled)) = self.bind_mesh(kind == 3 && count.is_null() && max == 1) else { return true };
+        self.rect_draw = kind == 0 && geometry.is_some() && self.rectangles_by_vertices();
+        let bound = self.bind_mesh(kind == 3 && count.is_null() && max == 1);
+        let rects = std::mem::take(&mut self.rect_draw);
+        let Some((p, pulled)) = bound else { return true };
         if kind == 3 && p.mesh && count.is_null() && max == 1 && !pulled && crate::pipeline::merge_draws() {
             self.merge_args();
         }
         let what = match (kind, geometry, primitive, index) {
+            _ if rects => Indirect::Rectangles,
             (0, Some(sizes), _, _) => Indirect::Geometry { sizes, indices: None },
             (1, Some(sizes), _, Some((_, _, gpu, wide, _, _))) => {
                 Indirect::Geometry { sizes, indices: Some(crate::metal::stream::GeometryIndices { wide, address: gpu }) }
@@ -3750,7 +3936,41 @@ fn footprint_span(f: &crate::resource::PlacedFootprint, at: [u32; 3], size: [u32
     Some((offset, bytes, pitch, image))
 }
 
+/// The `bytes` of title memory at `va` as they are now, in a buffer of the
+/// list's own (`VICTORY_HAIR_TABLES`). None if a page of them is not
+/// readable, or there is no memory for them.
+fn rows_read_now(va: u64, bytes: u64) -> Option<TempBuffer> {
+    let len = usize::try_from(bytes).ok().filter(|&n| n > 0)?;
+    let buf = crate::metal::metal()?.new_buffer_from(len.next_multiple_of(1 << 16), crate::metal::buffer_sources::Source::Temp)?;
+    let rows = TempBuffer(buf.handle);
+    // SAFETY: a shared Metal buffer of at least `len` bytes, made just above and named nowhere else.
+    let to = unsafe { std::slice::from_raw_parts_mut(buf.cpu as *mut u8, len) };
+    crate::host::read_into(va as *const u8, to).then_some(rows)
+}
+
 impl Recording {
+    /// mac (`VICTORY_HAIR_TABLES=1`): the two textures of colour rows the
+    /// hair's resolve has in its first table, if `p` is one
+    /// (`crate::hairtables`).
+    fn note_hair_tables(&self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::descriptor::View;
+        if !crate::hairtables::on() {
+            return;
+        }
+        let Some((shader, _)) = p.stages.first() else { return };
+        crate::hairtables::note(&shader.hash, || {
+            let Some(&Root::Table(table)) = self.roots[1].first() else { return [None; 2] };
+            crate::hairtables::VIEWS_AT.map(|at| {
+                let pin = crate::descriptor::view(table + at)?;
+                let placed = crate::descriptor::host::placed_texture(&pin);
+                match placed.as_ref().unwrap_or(&pin) {
+                    &View::Shader(resource, _) if resource != 0 => Some(resource),
+                    _ => None,
+                }
+            })
+        });
+    }
+
     /// Brings copy source `t` up to date with what the title wrote into its
     /// memory, as before a draw reads it (bypassing the once-per-frame check
     /// so reused staging textures updated mid-frame are never copied stale).
@@ -3906,6 +4126,23 @@ impl Recording {
                 let Some((offset, bytes, pitch, image)) = footprint_span(f, origin, size) else { return false };
                 if !plain(&to) {
                     return false;
+                }
+                // mac (`VICTORY_HAIR_TABLES=1`): the hair's colour rows, read now
+                // and not as the GPU runs the copy.
+                if crate::hairtables::read_at_recording(dst.resource as usize) {
+                    let rows = rows_read_now(base as u64 + offset, bytes);
+                    crate::hairtables::recorded(rows.is_some(), bytes);
+                    if let Some(rows) = rows {
+                        self.end_pass();
+                        let s = &mut self.current.stream;
+                        s.barrier();
+                        s.upload(rows.0, 0, pitch, image, to.handle, level, slice, at, size);
+                        s.barrier();
+                        self.current.temp_buffers.push(rows);
+                        to.gpu_wrote();
+                        self.current.keep.push(to);
+                        return true;
+                    }
                 }
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
@@ -4092,6 +4329,34 @@ extern "system" fn clear_unordered_float(
     clear_unordered(this, cpu, values.cast(), true, count, rects);
 }
 
+/// `ClearUnorderedAccessViewUint`'s values for a texture of Metal format
+/// `format` that holds no integers, as the floats whose writing leaves the
+/// bits D3D12 does: the low bits of each value are the channel's. A format
+/// that is not normalized takes the number itself. (From WinMac #234,
+/// ef69b38, GPL-3.0; the 10-10-10-2 one's alpha of two bits as in macbox-gdk
+/// #67.)
+fn uint_clear_words(format: u64, values: [u32; 4]) -> [u32; 4] {
+    use format::mtl::*;
+    let unorm = |v: u32, bits: u32| {
+        let most = (1u32 << bits) - 1;
+        (v & most) as f32 / most as f32
+    };
+    let snorm = |v: u32, bits: u32| {
+        let left = 32 - bits;
+        (((v << left) as i32 >> left) as f32 / ((1u32 << (bits - 1)) - 1) as f32).max(-1.0)
+    };
+    let [r, g, b, a] = values;
+    let floats = match format {
+        A8_UNORM | R8_UNORM | RG8_UNORM | RGBA8_UNORM | RGBA8_UNORM_SRGB | BGRA8_UNORM | BGRA8_UNORM_SRGB => values.map(|v| unorm(v, 8)),
+        R8_SNORM | RG8_SNORM | RGBA8_SNORM => values.map(|v| snorm(v, 8)),
+        R16_UNORM | RG16_UNORM | RGBA16_UNORM => values.map(|v| unorm(v, 16)),
+        R16_SNORM | RG16_SNORM | RGBA16_SNORM => values.map(|v| snorm(v, 16)),
+        RGB10A2_UNORM => [unorm(r, 10), unorm(g, 10), unorm(b, 10), unorm(a, 2)],
+        _ => values.map(|v| v as f32),
+    };
+    floats.map(f32::to_bits)
+}
+
 fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, count: u32, rects: *const RECT) {
     // SAFETY: four 32-bit values (null tolerated).
     let Some(&vals) = (unsafe { values.as_ref() }) else { return };
@@ -4250,7 +4515,9 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             Some(false) => 1,
             Some(true) => 2,
         };
-        let clear_vals = if !float && int_kind.is_none() {
+        let clear_vals = if !float && int_kind.is_none() && crate::mac_switches::unorm_clears() {
+            uint_clear_words(view_format, vals)
+        } else if !float && int_kind.is_none() {
             vals.map(|u| (u as f32).to_bits())
         } else {
             vals
@@ -4434,6 +4701,306 @@ mod tests {
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
 
+    // Synthetic, alignment-independent enhanced texture barriers. No device needed.
+    fn twin_record(resource: usize, before: u32, after: u32) -> [u8; 64] {
+        let mut data = [0u8; 64];
+        data[4..8].copy_from_slice(&0x80u32.to_le_bytes());
+        data[8..12].copy_from_slice(&before.to_le_bytes());
+        data[12..16].copy_from_slice(&after.to_le_bytes());
+        data[24..32].copy_from_slice(&resource.to_le_bytes());
+        data
+    }
+
+    fn twin_group(records: &[[u8; 64]]) -> windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_GROUP {
+        use windows::Win32::Graphics::Direct3D12::*;
+        D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: records.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: records.as_ptr().cast() },
+        }
+    }
+
+    #[test]
+    fn grouped_depth_only_completed_unordered_writes() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let mut records = [
+            twin_record(0x1000, 16, 128),
+            twin_record(0x2000, 128, 16),
+            twin_record(0x3000, 16, 16),
+            twin_record(0x4000, 16, 0x8000_0000),
+            twin_record(0x5000, 16, 32),
+            twin_record(0x6000, 16, 128),
+            twin_record(0x7000, 16, 128),
+            twin_record(0, 16, 128),
+        ];
+        records[5][4..8].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        records[6][56..60].copy_from_slice(&1u32.to_le_bytes());
+        let textures = twin_group(&records);
+        let groups = [
+            D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, ..Default::default() },
+            D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_BUFFER, ..Default::default() },
+            textures,
+            D3D12_BARRIER_GROUP { NumBarriers: 4097, ..textures },
+            D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, ..Default::default() },
+        ];
+        let mut seen = Vec::new();
+        // SAFETY: only the live records are visited. Fake identifiers are never dereferenced.
+        unsafe {
+            visit_group_depth_candidates(groups.len() as u32, groups.as_ptr().cast(), |p| seen.push(p as usize));
+            visit_group_depth_candidates(1, std::ptr::null(), |_| panic!("null groups"));
+            visit_group_depth_candidates(257, groups.as_ptr().cast(), |_| panic!("oversize groups"));
+        }
+        assert_eq!(seen, [0x1000, 0x5000]);
+    }
+
+    #[test]
+    fn grouped_depth_syncs_once_and_preserves_the_global_barrier() {
+        use crate::metal::stream::Kind;
+        use crate::metal::texture::{BOTH, DEPTH, TWIN};
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED grouped_depth_syncs_once_and_preserves_the_global_barrier: no Metal bridge");
+            return;
+        }
+        let depth = crate::resource::test_texture_depth(16, 16);
+        let color = crate::resource::test_target(16, 16, 28);
+        let t = crate::metal::texture::texture(depth).expect("depth texture");
+        assert!(t.depth_twin().is_some());
+        let records = [
+            twin_record(depth as usize, 16, 128),
+            twin_record(color as usize, 16, 128),
+            twin_record(depth as usize, 16, 128),
+        ];
+        let group = twin_group(&records);
+        // SAFETY: the group refers to live records and test resources.
+        let syncs = unsafe { existing_group_twins(1, std::ptr::from_ref(&group).cast()) };
+        assert_eq!(syncs.len(), 1);
+        assert!(Arc::ptr_eq(&syncs[0].0, &t) && syncs[0].1);
+        let mut r = Recording::default();
+        r.use_depth_twin(&t, TWIN, true);
+        r.barrier_recorded(true, true, &[], syncs.clone());
+        r.barrier_recorded(true, true, &[], syncs);
+        let ops = r.current.stream.kinds();
+        let n = |k: Kind| ops.iter().filter(|&&v| v == k as u64).count();
+        assert_eq!(n(Kind::SyncDepth), 1);
+        assert_eq!(n(Kind::Barrier), 2);
+        assert_eq!(ops[0], Kind::Barrier as u64);
+        assert_eq!(twin_submitted(DEPTH, None, None, TWIN), (Some(true), BOTH));
+        assert_eq!(twin_submitted(DEPTH, None, None, BOTH), (None, BOTH));
+    }
+
+    /// A lamp's shadow map is written by compute. The next reader can use a
+    /// bindless index, so no explicit read of the map reaches the recorder.
+    /// Check the actual D16 contents after two enhanced barriers, including
+    /// the stale-value control with VICTORY_DEPTH_TWIN_GROUPS disabled.
+    #[test]
+    fn grouped_depth_reaches_a_bindless_reader_on_metal() {
+        use super::super::{ALLOCATOR_IIDS, LIST_IIDS, allocator_release, create_allocator, create_list, list_release};
+        use crate::metal::stream::Kind;
+        use crate::metal::texture::{TWIN, existing_group_depth, kind, texture};
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED grouped_depth_reaches_a_bindless_reader_on_metal: no Metal bridge");
+            return;
+        };
+        let enabled = std::env::var("VICTORY_DEPTH_TWIN_GROUPS").as_deref() == Ok("1");
+        let null: This = std::ptr::null();
+        let (mut allocator, mut list) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), 0);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[0], &mut list), 0);
+
+        let map = crate::resource::test_texture_flags(16, 16, 55, 1, 6);
+        let other = test_texture(16, 16, 55, 1);
+        assert!(existing_group_depth(map).is_none());
+        let untouched = texture(other).unwrap();
+        let tex = texture(map).unwrap();
+        let t = tex.depth_twin().unwrap();
+        let plane = &t.planes[0];
+        let v = plane.view((plane.format, kind::TWO, 0, 1, 0, 1, 0)).unwrap();
+        let out = m.new_buffer(65536).unwrap();
+        let fill = |s: &mut Stream, value| s.clear_uav(2, v.handle, 0, 16 | (16 << 32), 1, [value, 0, 0, 0]);
+        with_state(list, |r| {
+            let s = &mut r.current.stream;
+            fill(s, 0x1234);
+            s.barrier();
+            assert!(tex.record_twin_sync(true, s));
+            s.barrier();
+            fill(s, 0x7fff);
+            r.use_depth_twin(&tex, TWIN, true);
+        });
+        let records = [twin_record(map as usize, 16, 128), twin_record(other as usize, 16, 128)];
+        let group = twin_group(&records);
+        for _ in 0..2 {
+            barrier_groups(list, 1, std::ptr::from_ref(&group).cast());
+        }
+        assert!(untouched.twin_newer().is_none(), "created an unrelated writable texture");
+        with_state(list, |r| {
+            let s = &mut r.current.stream;
+            let copies = s.kinds().iter().filter(|&&k| k == Kind::SyncDepth as u64).count();
+            assert_eq!(copies, 1 + usize::from(enabled));
+            s.barrier();
+            fill(s, 0);
+            s.barrier();
+            assert!(tex.record_twin_sync(false, s));
+            s.barrier();
+            s.download(plane.handle, 0, 0, [0, 0, 0], [16, 16, 1], out.handle, 0, 256, 4096);
+            let serial = m.submit(s).unwrap();
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        });
+        assert_eq!(m.errors(), 0);
+        for row in 0..16 {
+            // SAFETY: the completed download has 16 rows of 16 D16 texels,
+            // 256 bytes apart in the buffer kept live until the check ends.
+            let pixels = unsafe { std::slice::from_raw_parts((out.cpu + row * 256) as *const u16, 16) };
+            assert_eq!(pixels, &[if enabled { 0x7fff } else { 0x1234 }; 16]);
+        }
+        m.release(out.handle);
+        list_release(list);
+        allocator_release(allocator);
+    }
+
+    /// A refused view on the second layer must not publish BOTH or hide the
+    /// retry. A successful retry suppresses another copy in the same list.
+    #[test]
+    fn grouped_depth_retries_a_partial_copy_in_the_list() {
+        use crate::metal::stream::Kind;
+        use crate::metal::texture::{BOTH, DEPTH, REFUSE_DEPTH_VIEW, TWIN, texture};
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED grouped_depth_retries_a_partial_copy_in_the_list: no Metal bridge");
+            return;
+        }
+        let tex = texture(crate::resource::test_texture_shaped(16, 16, 20, 1, 6, 2, 1)).unwrap();
+        let twin = tex.depth_twin().unwrap();
+        assert_eq!(twin.planes.len(), 2);
+        for (writer, reader) in [(TWIN, DEPTH), (DEPTH, TWIN)] {
+            let mut r = Recording::default();
+            r.use_depth_twin(&tex, writer, true);
+            REFUSE_DEPTH_VIEW.set(Some((twin.planes[1].handle, 1)));
+            for (last, count) in [(writer, 3), (BOTH, 7), (BOTH, 7)] {
+                r.use_depth_twin(&tex, reader, false);
+                assert_eq!(REFUSE_DEPTH_VIEW.take(), None);
+                assert_eq!(r.twin_uses[&(Arc::as_ptr(&tex) as usize)].last, Some(last));
+                assert_eq!(r.current.stream.kinds().iter().filter(|&&k| k == Kind::SyncDepth as u64).count(), count);
+            }
+        }
+    }
+
+    /// Record the reader before the first UAV exists. Submit the producer
+    /// first through the real queue. No explicit depth read is reported to
+    /// the recorder. Verify the touched layer, its neighbour and stencil
+    /// through a depth-to-colour round trip, including the switch-off control.
+    #[test]
+    fn grouped_depth_follows_submission_order_for_array_views() {
+        use super::super::{ALLOCATOR_IIDS, LIST_IIDS, allocator_release, create_allocator, create_list, list_release};
+        use crate::metal::queue;
+        use crate::metal::texture::{BOTH, REFUSE_DEPTH_VIEW, TWIN, texture};
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED grouped_depth_follows_submission_order_for_array_views: no Metal bridge");
+            return;
+        };
+        let enabled = std::env::var("VICTORY_DEPTH_TWIN_GROUPS").as_deref() == Ok("1");
+        let null: This = std::ptr::null();
+        let make = || {
+            let (mut allocator, mut list) = (null, null);
+            assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), 0);
+            assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[0], &mut list), 0);
+            (allocator, list)
+        };
+        let q = crate::queue::for_test();
+        for (format, canary, old, new) in [(55, 0x3210, 0x1234, 0x7fff), (20, 0.5f32.to_bits(), 0.25f32.to_bits(), 0.75f32.to_bits())] {
+            let map = crate::resource::test_texture_shaped(16, 16, format, 1, 6, 2, 1);
+            let tex = texture(map).unwrap();
+            let [(wa, writer), (ra, reader), (na, next)] = [make(), make(), make()];
+            let mut records = [twin_record(map as usize, 16, 128)];
+            records[0][..4].copy_from_slice(&0x8000_0000u32.to_le_bytes()); // split end
+            records[0][32..36].copy_from_slice(&1u32.to_le_bytes()); // subresource 1
+            let group = twin_group(&records);
+            let transition = |list| barrier_groups(list, 1, std::ptr::from_ref(&group).cast());
+            transition(reader);
+            transition(reader);
+            assert!(tex.twin_newer().is_none(), "a reader must not allocate writable planes");
+            assert_eq!(close(reader), 0);
+            assert_eq!(segments(reader)[0].twin_uses.len(), usize::from(enabled));
+
+            let fill = |slice, plane, value| {
+                let mut slot = [0u64; 4];
+                let cpu = slot.as_mut_ptr() as u64;
+                let dxgi = if plane == 1 { 62 } else if format == 55 { 57 } else { 42 };
+                let desc = [dxgi, 5, 0, slice, 1, plane, 0, 0, 0, 0]; // a single slice of a 2D array
+                crate::descriptor::create_uav(null, map, null, &desc, cpu);
+                clear_unordered(writer, cpu, &[value, 0, 0, 0], false, 0, std::ptr::null());
+            };
+            fill(0, 0, canary);
+            fill(1, 0, old);
+            if format == 20 {
+                fill(0, 1, 0x5a);
+                fill(1, 1, 0x39);
+            }
+            let twin = tex.depth_twin().unwrap();
+            with_state(writer, |r| {
+                let s = &mut r.current.stream;
+                s.barrier();
+                assert!(tex.record_twin_sync(true, s));
+                s.barrier();
+            });
+            fill(1, 0, new);
+            assert_eq!(close(writer), 0);
+            let out = m.new_buffer(65536).unwrap();
+            // D16: read the result of the original transition. D32/S8:
+            // refuse one view once and require the next list to retry.
+            let retry = enabled && format == 20;
+            if retry {
+                transition(next);
+            }
+            with_state(next, |r| {
+                let s = &mut r.current.stream;
+                s.barrier();
+                assert!(tex.record_twin_sync(false, s));
+                s.barrier();
+                for (plane, t) in twin.planes.iter().enumerate() {
+                    for slice in 0..2 {
+                        let offset = (2 * plane as u64 + u64::from(slice)) * 4096;
+                        s.download(t.handle, 0, slice, [0, 0, 0], [16, 16, 1], out.handle, offset, 256, 4096);
+                    }
+                }
+            });
+            assert_eq!(close(next), 0);
+            if retry {
+                queue::execute(q, &[writer]);
+                REFUSE_DEPTH_VIEW.set(Some((tex.handle, 1)));
+                queue::execute(q, &[reader]);
+                assert_eq!(REFUSE_DEPTH_VIEW.take(), None);
+                assert_eq!(twin.newer.load(Ordering::Relaxed), TWIN);
+                queue::execute(q, &[next]);
+            } else {
+                queue::execute(q, &[writer, reader, next]);
+            }
+            let token = queue::pending_token();
+            if let Some(serial) = queue::serial_for_token(token) {
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            }
+            assert!(queue::token_finished(token));
+            assert_eq!(m.errors(), 0);
+            assert_eq!(twin.newer.load(Ordering::Relaxed), if enabled { BOTH } else { TWIN });
+            for plane in 0..twin.planes.len() {
+                let bytes = if plane == 1 { 1 } else if format == 55 { 2 } else { 4 };
+                let expected = if plane == 1 { [0x5a, 0x39] } else { [canary, if enabled { new } else { old }] };
+                for (slice, value) in expected.into_iter().enumerate() {
+                    for row in 0..16 {
+                        let at = out.cpu + (2 * plane + slice) * 4096 + row * 256;
+                        // SAFETY: the completed 16-wide row fits in its 256-byte pitch.
+                        let data = unsafe { std::slice::from_raw_parts(at as *const u8, 16 * bytes) };
+                        assert!(data.chunks_exact(bytes).all(|v| v == &value.to_le_bytes()[..bytes]),
+                            "format {format}, plane {plane}, slice {slice}, row {row}");
+                    }
+                }
+            }
+            m.release(out.handle);
+            for (alloc, list) in [(wa, writer), (ra, reader), (na, next)] {
+                list_release(list);
+                allocator_release(alloc);
+            }
+        }
+    }
+
     #[test]
     fn an_integer_clear_saturates_as_d3d_converts_it() {
         let c = [f32::INFINITY, -3.7, f32::NAN, 5.9];
@@ -4517,6 +5084,54 @@ mod tests {
             assert!(wrong.is_empty(), "{what}: {} texels wrong, the first at {:?}", wrong.len(), wrong.first());
         }
         for &buffer in &rows {
+            crate::metal::memory::unwrap(buffer_bytes(buffer).unwrap().0 as usize, 0);
+        }
+    }
+
+    /// A texture the hair's resolve named takes the rows its source had as
+    /// the copy was recorded (`VICTORY_HAIR_TABLES`); any other takes those
+    /// it has as the GPU runs the copy, as before.
+    #[test]
+    fn a_hair_tables_rows_are_the_ones_of_its_recording() {
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED a_hair_tables_rows_are_the_ones_of_its_recording: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        const RGBA8_UNORM: u32 = 28;
+        let [table, other] = [(); 2].map(|_| test_texture(64, 64, RGBA8_UNORM, 1));
+        let [source, back] = [(); 2].map(|_| test_buffer(1 << 16));
+        for &buffer in &[source, back] {
+            let (at, len) = buffer_bytes(buffer).expect("buffer memory");
+            crate::metal::memory::wrap(at as usize, len as usize);
+        }
+        // SAFETY: the source buffer's 64 KiB, and the GPU is not running when they are written.
+        let rows = unsafe { std::slice::from_raw_parts_mut(buffer_bytes(source).unwrap().0, 1 << 16) };
+        rows.fill(0x11);
+        let footprint = |offset| PlacedFootprint { offset, format: RGBA8_UNORM, width: 64, height: 64, depth: 1, row_pitch: 256 };
+        crate::hairtables::name(table as usize);
+        let mut r = Recording::default();
+        for (k, texture) in [table, other].into_iter().enumerate() {
+            // (Eight rows, a few in from the texture's corner.)
+            let rows = Some([0, 0, 0, 64, 8, 1]);
+            assert!(r.copy_region(&CopyLocation::whole(texture), [0, 4, 0], &CopyLocation::placed(source, footprint(512)), rows));
+            assert!(r.copy_region(&CopyLocation::placed(back, footprint(k as u64 * 64 * 256)), [0; 3], &CopyLocation::whole(texture), None));
+        }
+        r.close();
+        crate::hairtables::unname(table as usize);
+        // The title writes its next frame's rows before the list runs.
+        rows.fill(0x22);
+        for segment in &r.done {
+            let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        }
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        // SAFETY: as above; the GPU is done.
+        let got = unsafe { std::slice::from_raw_parts(buffer_bytes(back).unwrap().0.cast_const(), 2 * 64 * 256) };
+        for (k, want) in [0x11, 0x22].into_iter().enumerate() {
+            let texels = &got[k * 64 * 256..][..64 * 256];
+            assert!(texels.iter().enumerate().all(|(i, &b)| b == if (4..12).contains(&(i / 256)) { want } else { 0 }), "texture {k}: not {want:#x}");
+        }
+        for &buffer in &[source, back] {
             crate::metal::memory::unwrap(buffer_bytes(buffer).unwrap().0 as usize, 0);
         }
     }
@@ -4670,6 +5285,60 @@ mod tests {
             assert_eq!(&px[at..at + 4], &[255, 0, 0, 255], "{name}: texel {x},{y}");
         }
         m.release(out.handle);
+    }
+
+    /// Whole numbers cleared into a normalized texture: each channel's bits.
+    #[test]
+    fn whole_numbers_clear_a_normalized_texture_by_its_channels_bits() {
+        use crate::metal::format::mtl;
+        let of = |format, values| uint_clear_words(format, values).map(f32::from_bits);
+        assert_eq!(of(mtl::RGBA8_UNORM, [0, 1, 255, u32::MAX]), [0.0, 1.0 / 255.0, 1.0, 1.0]);
+        assert_eq!(of(mtl::RGBA8_SNORM, [0, 0x7F, 0x80, 0xFF]), [0.0, 1.0, -1.0, -1.0 / 127.0]);
+        assert_eq!(of(mtl::RGBA16_UNORM, [0, 1, 0x1_8000, 0xFFFF]), [0.0, 1.0 / 65535.0, 32768.0 / 65535.0, 1.0]);
+        assert_eq!(of(mtl::RGBA16_SNORM, [0, 0x7FFF, 0x8000, 0xFFFF]), [0.0, 1.0, -1.0, -1.0 / 32767.0]);
+        assert_eq!(of(mtl::RGB10A2_UNORM, [0, 1023, 511, 3]), [0.0, 1.0, 511.0 / 1023.0, 1.0]);
+        assert_eq!(of(mtl::RGB10A2_UNORM, [0, 0, 0, 1])[3], 1.0 / 3.0);
+        assert_eq!(of(mtl::R32_FLOAT, [0, 2, 5, 10]), [0.0, 2.0, 5.0, 10.0]);
+    }
+
+    /// `VICTORY_METAL_RECT_VERTEX`: a rectangle list is drawn by its second
+    /// pipeline with twice the vertices where the list is of the half that
+    /// does, else through the geometry program; an indexed one always through
+    /// that. The program is the title's own.
+    #[test]
+    #[ignore = "needs VICTORY_METAL_RECT_VERTEX=1 and VICTORY_TEST_DUMP_DIR, the title's programs"]
+    fn rectangle_lists_are_drawn_by_either_pipeline() {
+        use crate::metal::stream::Kind;
+        let dir = std::env::var("VICTORY_TEST_DUMP_DIR").expect("the folder");
+        let bytes = std::fs::read(std::path::Path::new(&dir).join("30ee260ef303ac7b.vertex.cdxil")).expect("the program");
+        let pipeline = crate::pipeline::rectangles_for_test(&bytes);
+        let p = crate::pipeline::metal_pipeline(pipeline).expect("made");
+        let (second, sizes) = (p.rect_vertex.expect("a second pipeline"), p.geometry.expect("a geometry program"));
+        assert!(second != p.handle);
+        let depth = crate::resource::test_texture_depth(64, 64);
+        let mut recorded = Vec::new();
+        for by_vertices in [true, false] {
+            let mut r = Recording { rect_vertex: Some(by_vertices), topology: RECTANGLE_LIST, pipeline: pipeline as usize, ..Recording::default() };
+            r.depth = Some(RtvRecord::whole(depth));
+            assert!(r.pass());
+            for (vertices, instances) in [(3, 1), (7, 5), (2, 1), (6, 0)] {
+                r.draw(vertices, instances, 0, 9);
+            }
+            assert!(!r.rect_draw);
+            r.end_pass();
+            let of = |kind: Kind| r.current.stream.operands(kind);
+            if by_vertices {
+                assert_eq!(of(Kind::RenderPipeline).iter().map(|o| o[0]).collect::<Vec<_>>(), [second]);
+                assert_eq!(of(Kind::Draw), [[3, 0, 6, 1, 9], [3, 0, 12, 5, 9]]);
+                assert!(of(Kind::DrawGeometry).is_empty());
+            } else {
+                assert_eq!(of(Kind::RenderPipeline).iter().map(|o| o[0]).collect::<Vec<_>>(), [p.handle]);
+                assert!(of(Kind::Draw).is_empty());
+                let drawn = of(Kind::DrawGeometry);
+                assert_eq!(drawn[0][2..], [3, 1, 0, 0, 9, sizes[0], sizes[1], sizes[2]]);
+            }
+            recorded.push(r);
+        }
     }
 
     /// `VICTORY_METAL_AB=clearpass`: the halves by frames, and the setting.
@@ -5126,12 +5795,13 @@ mod tests {
 
     /// With VICTORY_METAL_CLEAR_PAST_PASS=1, VICTORY_METAL_AB=clearpass and
     /// VICTORY_METAL_GPU_TIMES=1: seven seconds of command buffers of one half,
-    /// the other, both and neither, for the bridge's "ab clearpass" line.
+    /// the other, both and neither, for the bridge's "ab clearpass" (or "ab
+    /// rects") line.
     #[test]
     #[ignore = "seven seconds, for the bridge's line; needs the switches"]
     fn the_bridge_tells_the_halves_of_passes_apart() {
         let m = crate::metal::metal().expect("the bridge");
-        assert!(clear_halves(), "the switches");
+        assert!(clear_halves() || rect_halves(), "the switches");
         let [a, b] = [(); 2].map(|_| crate::resource::test_target(512, 512, 28));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(7);
         let mut counts = [0u64; 4];

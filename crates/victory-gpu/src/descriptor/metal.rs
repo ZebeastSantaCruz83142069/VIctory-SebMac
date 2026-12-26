@@ -88,6 +88,10 @@ const WRAP_CHUNK_SHIFT: usize = 10;
 #[derive(Default)]
 struct SlotMeta {
     wrap_id: u64,
+    /// mac (`made`): the wrap's (or span's) object, which a lookup pins for
+    /// the segment being recorded; a slot written from what was kept pins it
+    /// the same (`crate::metal::memory::pin`).
+    wrap_handle: u64,
     null_view: u64,
     missed_va: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
@@ -101,12 +105,17 @@ struct SlotMeta {
     kind: u8,
     /// mac (`VICTORY_HEAP_SYNC_CACHE=1`, [`made`]): set where the entry may
     /// be kept by its view record: a raw or structured buffer view, or a
-    /// constant buffer view, all of whose bytes one wrap holds; the memory
-    /// named for the page table at its making (address, bytes).
+    /// constant buffer view, all of whose bytes one wrap holds (and with
+    /// `VICTORY_HEAP_SYNC_TYPED=1` a typed one with a texture buffer of its
+    /// own over that wrap); the memory named for the page table at its
+    /// making (address, bytes).
     named: Option<(u64, u64)>,
     /// mac (`made`, log only): why a buffer or constant buffer view's entry
     /// may not be kept ([`unkept`]; 0: it may, or it is no such view).
     unkept: u8,
+    /// mac (`VICTORY_HEAP_SYNC_TYPED=1`): what a typed buffer view was made
+    /// from ([`made::typed`]; `made::typed::NO`: it is none).
+    typed: u8,
     /// `VICTORY_MIPS_ON_CARD`: the view is of a mip handle: which texture its
     /// levels are (`mipcard::shown_and_ident`), and whether the handle showed
     /// none yet (the entry made is null).
@@ -115,10 +124,34 @@ struct SlotMeta {
     mip_null: bool,
 }
 
+/// mac (`VICTORY_HEAP_SYNC_CACHE=1`, log only): a line for every frame
+/// summary, over its `frames` frames, of what the slots written from what
+/// was kept did besides: the wraps they pinned that their segment had not
+/// pinned yet. `None` without the switch.
+///
+/// And how often the places may have moved and a wrap or span went (the
+/// steps of `memory`'s two epochs a frame), and with
+/// `VICTORY_HEAP_SYNC_CACHE_CHECK=1` what the check found.
+pub(crate) fn kept_line(frames: f64) -> Option<String> {
+    made::on().then(|| {
+        let line = made::line(frames.max(1.0), made::take_pinned(), made::take_epochs(), made::checking().then(made::take_checked));
+        // mac (`VICTORY_HEAP_SYNC_TYPED=1`; without it why typed views are not kept is said all the same).
+        let line = line + &made::typed_line(frames.max(1.0), made::typed_mode(), made::take_typed());
+        if made::by_thread2() {
+            line + &made::thread2_line(frames.max(1.0), made::take_thread2())
+        } else if made::by_thread() {
+            line + &made::thread_line(frames.max(1.0), made::take_thread())
+        } else {
+            line
+        }
+    })
+}
+
 /// Why a buffer or constant buffer view is not kept by its view record
 /// (`crate::metal::upload_stats::add_unkept` counts them).
 mod unkept {
-    /// A typed view: its texture buffer has a life of its own.
+    /// A typed view: its texture buffer has a life of its own. (With
+    /// `VICTORY_HEAP_SYNC_TYPED=1` only one that may not be kept even so.)
     pub(super) const TYPED: u8 = 1;
     /// A wrap holds only the first part of it.
     pub(super) const PART: u8 = 2;
@@ -369,6 +402,33 @@ mod slot_textures_tests {
     }
 }
 
+/// mac: `VICTORY_SLOT_COUNT_LOCAL=1` (off by default; an audit of the hot
+/// path of 21 December): the counts of kept records found
+/// (`VICTORY_HEAP_SYNC_CACHE=thread2`) are added up by each thread in cells
+/// of its own and poured into the shared counters once a sync of changed
+/// slots (`MetalHeap::sync_changed`), not written into them for every slot
+/// from every thread. The lines say the same numbers.
+fn count_local() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_SLOT_COUNT_LOCAL").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_SLOT_COUNT_LOCAL=1: the slots' counts (kept records found) are added up by thread and poured out once a sync");
+        }
+        on
+    })
+}
+
+/// What a thread counted in cells of its own ([`count_local`]) goes into the
+/// shared counters when this is dropped: at the end of a sync of changed slots.
+struct CountsPoured;
+
+impl Drop for CountsPoured {
+    fn drop(&mut self) {
+        made::pour();
+    }
+}
+
 /// mac: `VICTORY_HEAP_SYNC_CACHE=1` (off by default): what a buffer or
 /// constant buffer view was made is kept by its view record (index and
 /// generation), and a heap sync that finds a changed slot naming a record
@@ -441,10 +501,180 @@ mod made {
         /// takes when the wrap goes.
         pub(super) wrap_id: u64,
         pub(super) null_view: u64,
+        /// The wrap's object (0: not known), pinned at each writing from
+        /// this as a lookup pins it.
+        pub(super) wrap_handle: u64,
         /// The memory named for the page table at each making: address, bytes.
         pub(super) named: (u64, u64),
         /// `crate::metal::upload_stats::kind`.
         pub(super) kind: u8,
+        /// A typed view's ([`typed_mode`]): its entry names a texture buffer
+        /// over the wrap, which is given back when the wrap goes.
+        pub(super) typed: bool,
+    }
+
+    /// What a typed buffer view was made from (`SlotMeta::typed`).
+    pub(super) mod typed {
+        /// No typed view.
+        pub(crate) const NO: u8 = 0;
+        /// A texture buffer over the wrap that holds all of it: this one may be kept.
+        pub(crate) const WHOLE: u8 = 1;
+        /// A shadow copy (a format of three channels, or an offset Metal does
+        /// not take): with `VICTORY_SHADOW_TYPED_REFILL=1` it is filled again
+        /// at every lookup, and a sweep may take it.
+        pub(crate) const SHADOW: u8 = 2;
+        /// Its wrap ends inside it.
+        pub(crate) const CUT: u8 = 3;
+        /// No wrap holds it (yet).
+        pub(crate) const NO_WRAP: u8 = 4;
+        /// No texture buffer was made (a format or offset not taken): the stand-in.
+        pub(crate) const REFUSED: u8 = 5;
+    }
+
+    /// Whether typed buffer views are kept.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Typed {
+        Off,
+        On,
+        /// In every other 64 frames (`VICTORY_METAL_AB=typed`).
+        Halves,
+    }
+
+    /// The setting for `VICTORY_HEAP_SYNC_TYPED` (`on`), whether the records
+    /// are kept by thread by the ring of wraps released (`thread2`), and
+    /// `VICTORY_METAL_AB`; and what does nothing, to be said.
+    pub(super) fn typed_rule(on: bool, thread2: bool, ab: Option<&str>) -> (Typed, Option<&'static str>) {
+        let halves = ab.map(str::trim) == Some("typed");
+        match (on, thread2, halves) {
+            (true, true, false) => (Typed::On, None),
+            (true, true, true) => (Typed::Halves, None),
+            (true, false, _) => (Typed::Off, Some("VICTORY_HEAP_SYNC_TYPED=1 does nothing without VICTORY_HEAP_SYNC_CACHE=thread2")),
+            (false, _, true) => (Typed::Off, Some("VICTORY_METAL_AB=typed does nothing: its switch (VICTORY_HEAP_SYNC_TYPED=1) is off")),
+            (false, _, false) => (Typed::Off, None),
+        }
+    }
+
+    /// Tests set the mode for the process (0: the environment's; else 1 off, 2 on).
+    #[cfg(test)]
+    pub(super) static TEST_TYPED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    /// mac: `VICTORY_HEAP_SYNC_TYPED=1` (off by default; only with
+    /// `VICTORY_HEAP_SYNC_CACHE=thread2`): a typed buffer view's slot is kept
+    /// by its view record too, where one wrap holds all of the view and its
+    /// texture buffer is one over that wrap ([`typed::WHOLE`]). About 6,700
+    /// such slots a frame were made the usual way in the runs of 22 December,
+    /// at about 2.4 us each against 0.6 to 0.8 for one written from what was
+    /// kept.
+    ///
+    /// A kept record goes as every other's does. The texture buffer it names
+    /// lives exactly as long as its wrap: `super::wrap_gone` puts the wrap
+    /// into the ring first and only then gives its views back, both under
+    /// `BUILDING` held alone, and a slot is written from a record under
+    /// `BUILDING` held shared. That order must stay: Metal may give the
+    /// number of a view that went to a new one, and a record found past its
+    /// wrap would then show other data, not zeros.
+    pub(super) fn typed_mode() -> Typed {
+        #[cfg(test)]
+        match TEST_TYPED.load(Ordering::Relaxed) {
+            1 => return Typed::Off,
+            2 => return Typed::On,
+            _ => {}
+        }
+        static MODE: OnceLock<Typed> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            let (mode, nothing) =
+                typed_rule(crate::switch::on("VICTORY_HEAP_SYNC_TYPED"), on() && by_thread2(), std::env::var("VICTORY_METAL_AB").ok().as_deref());
+            if let Some(why) = nothing {
+                tracing::warn!("{why}");
+            }
+            if mode != Typed::Off {
+                tracing::info!(
+                    halves = mode == Typed::Halves,
+                    "VICTORY_HEAP_SYNC_TYPED=1: typed buffer views whose bytes one wrap holds are kept by view record too (the \"typed views\" \
+                     part of the \"heap sync cache\" line after the frame summary)"
+                );
+            }
+            mode
+        })
+    }
+
+    /// Whether typed views are kept, and written from what is kept, in the frame now.
+    pub(super) fn typed_now() -> bool {
+        match typed_mode() {
+            Typed::Off => false,
+            Typed::On => true,
+            Typed::Halves => crate::frame::half_b(crate::frame::current()),
+        }
+    }
+
+    /// The counts of typed views: found kept; made and kept; made and not
+    /// kept though they may be (the switch is off, or it is half A); then
+    /// not kept by why ([`typed::SHADOW`] and on).
+    pub(super) const TYPED_FOUND: usize = 0;
+    pub(super) const TYPED_KEPT: usize = 1;
+    pub(super) const TYPED_LEFT: usize = 2;
+    pub(super) const TYPED_COUNTS: usize = TYPED_LEFT + typed::REFUSED as usize;
+
+    /// Since the last [`take_typed`], by half (A, and all without halves; B).
+    static TYPED_SAID: [[AtomicU64; TYPED_COUNTS]; 2] = [const { [const { AtomicU64::new(0) }; TYPED_COUNTS] }; 2];
+
+    thread_local! {
+        /// `VICTORY_SLOT_COUNT_LOCAL=1`: this thread's, not poured out yet.
+        static TYPED_LOCAL: std::cell::Cell<[[u64; TYPED_COUNTS]; 2]> = const { std::cell::Cell::new([[0; TYPED_COUNTS]; 2]) };
+    }
+
+    fn typed_count(at: usize) {
+        let half = usize::from(typed_mode() == Typed::Halves && typed_now());
+        if super::count_local() {
+            TYPED_LOCAL.with(|c| {
+                let mut counts = c.get();
+                counts[half][at] += 1;
+                c.set(counts);
+            });
+        } else {
+            TYPED_SAID[half][at].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A typed view was made the usual way from `what` ([`typed`]), and kept or not.
+    pub(super) fn typed_made(what: u8, kept: bool) {
+        typed_count(match what {
+            typed::WHOLE if kept => TYPED_KEPT,
+            typed::WHOLE => TYPED_LEFT,
+            why => TYPED_LEFT + usize::from(why - typed::WHOLE),
+        });
+    }
+
+    /// The counts by half since the last call, and the frames of each half.
+    pub(super) fn take_typed() -> [(u64, [u64; TYPED_COUNTS]); 2] {
+        static FROM: AtomicU64 = AtomicU64::new(0);
+        let now = crate::frame::current();
+        let frames = crate::list::metal::frames_by_half(FROM.swap(now, Ordering::Relaxed), now);
+        std::array::from_fn(|half| (frames[half], std::array::from_fn(|at| TYPED_SAID[half][at].swap(0, Ordering::Relaxed))))
+    }
+
+    /// What [`super::kept_line`] says of the typed views: over `frames`
+    /// frames, or with halves each half's over its own.
+    pub(super) fn typed_line(frames: f64, mode: Typed, halves: [(u64, [u64; TYPED_COUNTS]); 2]) -> String {
+        let text = |frames: f64, counts: [u64; TYPED_COUNTS]| {
+            let [found, kept, left, shadow, cut, no_wrap, refused] = counts.map(|n| n as f64 / frames);
+            format!(
+                "{found:.0} a frame found kept, {kept:.0} made and kept, {left:.0} made that may be kept and were not; not to be kept: \
+                 {shadow:.0} of a shadow copy, {cut:.0} cut short by their wrap's end, {no_wrap:.0} with no wrap, {refused:.0} refused"
+            )
+        };
+        let [(in_a, a), (in_b, b)] = halves;
+        match mode {
+            Typed::Halves => format!(
+                "; typed views (VICTORY_HEAP_SYNC_TYPED=1, VICTORY_METAL_AB=typed): A, {in_a} frames: {}; B, {in_b} frames: {}",
+                text(in_a.max(1) as f64, a),
+                text(in_b.max(1) as f64, b)
+            ),
+            mode => {
+                let all = std::array::from_fn(|at| a[at] + b[at]);
+                format!("; typed views (VICTORY_HEAP_SYNC_TYPED={}): {}", u8::from(mode == Typed::On), text(frames, all))
+            }
+        }
     }
 
     const SLOTS: usize = 1 << 17;
@@ -493,6 +723,39 @@ mod made {
     /// What the view record `key` was made, if it is kept and still good;
     /// one no longer good is taken out (`stale` then counts it).
     pub(super) fn get(key: u64, stale: &mut u64) -> Option<Made> {
+        // mac (`VICTORY_HEAP_SYNC_CACHE=thread2`): the thread's own, by the wraps released.
+        if by_thread2() {
+            let found = RING_THREAD.with_borrow_mut(|t| {
+                t.sync_now();
+                t.get(key)
+            });
+            // mac (`VICTORY_HEAP_SYNC_TYPED=1`): a typed view's, but in half A of its halves.
+            let found = found.filter(|m| !m.typed || typed_now());
+            if let Some(m) = &found {
+                if m.typed {
+                    typed_count(TYPED_FOUND);
+                }
+                // mac (`VICTORY_SLOT_COUNT_LOCAL=1`): counted by the thread, poured out once a sync.
+                if super::count_local() {
+                    FOUND_LOCAL.with(|c| c.set(c.get() + 1));
+                } else {
+                    THREAD2_SAID[0].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return found;
+        }
+        // mac (`VICTORY_HEAP_SYNC_CACHE=thread`): the thread's own.
+        if by_thread() {
+            let stamp = stamp();
+            let (found, emptied) = THREAD.with_borrow_mut(|t| t.get(key, stamp));
+            if let Some(why) = emptied {
+                THREAD_SAID[1 + why].fetch_add(1, Ordering::Relaxed);
+            }
+            if found.is_some() {
+                THREAD_SAID[0].fetch_add(1, Ordering::Relaxed);
+            }
+            return found;
+        }
         let mut kept = place(key).lock().unwrap_or_else(|e| e.into_inner());
         let made = kept.as_mut().filter(|m| m.key == key)?;
         if made.seq != released() {
@@ -507,13 +770,555 @@ mod made {
         Some(*made)
     }
 
+    /// Wraps pinned at a writing from what was kept that were not pinned
+    /// already, since the last [`take_pinned`] (log only).
+    static PINNED: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn pinned() {
+        PINNED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn take_pinned() -> u64 {
+        PINNED.swap(0, Ordering::Relaxed)
+    }
+
+    /// `memory`'s two epochs at the line before.
+    static EPOCHS_SAID: [AtomicU64; 2] = [const { AtomicU64::new(1) }; 2];
+
+    /// The steps of `memory`'s two epochs since the last call.
+    pub(super) fn take_epochs() -> [u64; 2] {
+        let now = crate::metal::memory::epochs();
+        std::array::from_fn(|i| now[i].saturating_sub(EPOCHS_SAID[i].swap(now[i], Ordering::Relaxed)))
+    }
+
+    /// [`super::kept_line`] from its counts: the wraps pinned, the epochs'
+    /// steps, and with the check what [`take_checked`] gives.
+    pub(super) fn line(frames: f64, pinned: u64, epochs: [u64; 2], checked: Option<[u64; 4]>) -> String {
+        let check = checked.map_or_else(String::new, |[checked, differed, by_another, in_all]| {
+            format!(
+                "; check (VICTORY_HEAP_SYNC_CACHE_CHECK=1): {:.0} slots a frame found kept and made the usual way, {differed} of them not as kept \
+                 ({in_all} since the start), {by_another} the same memory by another span",
+                checked as f64 / frames
+            )
+        });
+        format!(
+            "heap sync cache (VICTORY_HEAP_SYNC_CACHE=1): slots written from what was kept pinned {:.1} wraps a frame that their segment had not pinned; \
+             places may have moved {:.1} times a frame, wraps or spans went {:.1} times a frame{check}",
+            pinned as f64 / frames,
+            epochs[0] as f64 / frames,
+            epochs[1] as f64 / frames,
+        )
+    }
+
+    /// What [`super::kept_line`] ends with for the threads' tables.
+    pub(super) fn thread_line(frames: f64, [found, moved, went, spent, replaced]: [u64; 5]) -> String {
+        let a = |n: u64| n as f64 / frames;
+        format!(
+            "; kept by thread (VICTORY_HEAP_SYNC_CACHE=thread): {:.0} records a frame found; a thread's records let go {:.1} times a frame for \
+             places moved, {:.1} for a wrap or span gone, {:.1} for a view's resource released; {:.0} records a frame took another's place",
+            a(found),
+            a(moved),
+            a(went),
+            a(spent),
+            a(replaced)
+        )
+    }
+
+    /// Tests turn the check on for the process.
+    #[cfg(test)]
+    pub(super) static TEST_CHECK: AtomicBool = AtomicBool::new(false);
+
+    /// mac: `VICTORY_HEAP_SYNC_CACHE_CHECK=1` (off by default; with
+    /// `VICTORY_HEAP_SYNC_CACHE=1`): a slot found kept is not written from
+    /// what was kept but made the usual way, as without the cache, and what
+    /// is made is compared with what was kept (the entry, the address words,
+    /// the stride): the differences are counted for [`super::kept_line`]
+    /// and the first eight said. A range across several wraps may lie in more
+    /// than one span, and a lookup takes the one that begins nearest to it:
+    /// where that came after the record was kept, both name the same memory
+    /// as long as the first is there, and such a slot is counted apart
+    /// ([`same_memory`]). What a run with the cache would have
+    /// written wrong is seen so, with nothing wrong written. A run with it
+    /// measures the check, not the cache.
+    pub(super) fn checking() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        #[cfg(test)]
+        if TEST_CHECK.load(Ordering::Relaxed) {
+            return true;
+        }
+        *ON.get_or_init(|| {
+            let on = crate::switch::on("VICTORY_HEAP_SYNC_CACHE_CHECK");
+            if on {
+                tracing::info!(
+                    "VICTORY_HEAP_SYNC_CACHE_CHECK=1: slots found kept are made the usual way and compared with what was kept \
+                     (the \"heap sync cache\" line after the frame summary)"
+                );
+            }
+            on
+        })
+    }
+
+    thread_local! {
+        /// The check: what this thread found kept for slots it is about to make the usual way.
+        static EXPECTED: std::cell::RefCell<Vec<Made>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The check's counts: slots checked, slots that differed and slots that
+    /// name the same memory by another span ([`same_memory`]) since the last
+    /// [`take_checked`], and those that differed since the start.
+    static CHECKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    pub(super) fn take_checked() -> [u64; 4] {
+        let [checked, differed, by_another, in_all] = &CHECKED;
+        [
+            checked.swap(0, Ordering::Relaxed),
+            differed.swap(0, Ordering::Relaxed),
+            by_another.swap(0, Ordering::Relaxed),
+            in_all.load(Ordering::Relaxed),
+        ]
+    }
+
+    /// Whether `kept` differs from what was made (`entry`, `words`, `stride`)
+    /// only in the span its address goes through, and that span is still
+    /// there: what it names is then the same memory. (Asked under `BUILDING`,
+    /// so none goes meanwhile.) A typed view has a texture buffer of its own
+    /// over each span: the one kept must be of the span it was kept by.
+    fn same_memory(kept: &Made, entry: &Entry, words: &[u32; 4], stride: u32) -> bool {
+        kept.entry.gpu != entry.gpu
+            && (&kept.words, kept.stride, kept.entry.metadata) == (words, stride, entry.metadata)
+            && (kept.entry.view == entry.view || kept.typed && super::typed_view_of(kept.wrap_id, kept.entry.view))
+            && crate::metal::memory::named_by(kept.wrap_id, kept.named.0 as usize, kept.named.1 as usize) == Some(kept.entry.gpu)
+    }
+
+    /// The check: the slot of `kept`'s view record is made the usual way next, on this thread.
+    pub(super) fn expect(kept: Made) {
+        EXPECTED.with_borrow_mut(|e| e.push(kept));
+    }
+
+    fn differed(kept: &Made, made: Option<(&Entry, &[u32; 4], u32)>) {
+        CHECKED[1].fetch_add(1, Ordering::Relaxed);
+        if CHECKED[3].fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(
+                key = format_args!("{:#x}", kept.key),
+                kept = ?(kept.entry, kept.words, kept.stride),
+                made = ?made,
+                wrap_id = kept.wrap_id,
+                named = ?kept.named,
+                "VICTORY_HEAP_SYNC_CACHE_CHECK: a slot made the usual way is not what was kept for its view record"
+            );
+        }
+    }
+
+    /// The check: the slot of view record `key` was just made the usual way
+    /// as `entry`, `words`, `stride`; compared with what was found kept for
+    /// it, if this thread expects it ([`expect`]).
+    pub(super) fn check(key: u64, entry: &Entry, words: &[u32; 4], stride: u32) {
+        if !checking() {
+            return;
+        }
+        let Some(kept) = EXPECTED.with_borrow_mut(|e| e.iter().position(|m| m.key == key).map(|i| e.swap_remove(i))) else { return };
+        CHECKED[0].fetch_add(1, Ordering::Relaxed);
+        if (&kept.entry, &kept.words, kept.stride) != (entry, words, stride) {
+            if same_memory(&kept, entry, words, stride) {
+                CHECKED[2].fetch_add(1, Ordering::Relaxed);
+            } else {
+                differed(&kept, Some((entry, words, stride)));
+            }
+        }
+    }
+
+    /// The check: the slots this thread expected are all made; one that the
+    /// usual way did not come to make counts as differing.
+    pub(super) fn all_made() {
+        if !checking() {
+            return;
+        }
+        for kept in EXPECTED.with_borrow_mut(std::mem::take) {
+            CHECKED[0].fetch_add(1, Ordering::Relaxed);
+            differed(&kept, None);
+        }
+    }
+
     /// Keeps `made` (in the place of whatever record was there).
     pub(super) fn put(made: Made) {
+        // mac (`VICTORY_HEAP_SYNC_CACHE=thread2`): in the thread's own.
+        if by_thread2() {
+            let replaced = RING_THREAD.with_borrow_mut(|t| {
+                t.sync_now();
+                t.put(made)
+            });
+            if replaced {
+                THREAD2_SAID[4].fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        // mac (`VICTORY_HEAP_SYNC_CACHE=thread`): in the thread's own.
+        if by_thread() {
+            let stamp = stamp();
+            let (emptied, replaced) = THREAD.with_borrow_mut(|t| t.put(made, stamp));
+            if let Some(why) = emptied {
+                THREAD_SAID[1 + why].fetch_add(1, Ordering::Relaxed);
+            }
+            if replaced {
+                THREAD_SAID[4].fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
         *place(made.key).lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
+    }
+
+    /// mac: `VICTORY_HEAP_SYNC_CACHE=thread` (off by default; `=1` is the
+    /// one table as before): each thread keeps what the view records it met
+    /// were made in a table of its own ([`ThreadMade`]), read and written
+    /// with no lock; the shared table is not used. Finding a record in the
+    /// shared table cost about what making its slot does (a lock for every
+    /// place of 131,072, and the ring of wraps released), which is why the
+    /// switch gained nothing in its one run. WinMac came to the same and
+    /// keeps its buffer entries by thread (875d165, GPL-3.0).
+    ///
+    /// What a thread keeps counts while three counts are what they were
+    /// when it was kept ([`stamp`]): the places of wraps (`MOVE_EPOCH`), the
+    /// wraps and spans released (`UNMAP_EPOCH`), and the view records spent
+    /// ([`FORGOTTEN`]: a record's resource released, which `forget` took out
+    /// of the shared table by its key and cannot reach in a thread's). They
+    /// are read at every finding and keeping; at another stamp all the
+    /// thread keeps goes. A wrap is released under `BUILDING`'s write lock
+    /// and a slot is written under its read lock, so between a finding and
+    /// the slot's writing no wrap goes.
+    pub(super) fn by_thread() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        #[cfg(test)]
+        if TEST_THREAD.load(Ordering::Relaxed) {
+            return true;
+        }
+        *ON.get_or_init(|| {
+            let on = std::env::var("VICTORY_HEAP_SYNC_CACHE").is_ok_and(|v| v.trim() == "thread");
+            if on {
+                tracing::info!(
+                    "VICTORY_HEAP_SYNC_CACHE=thread: what view records were made is kept by each thread, good while no wrap \
+                     moved or went and no view's resource was released (the \"heap sync cache\" line after the frame summary)"
+                );
+            }
+            on
+        })
+    }
+
+    /// Tests turn the threads' tables on for the process.
+    #[cfg(test)]
+    pub(super) static TEST_THREAD: AtomicBool = AtomicBool::new(false);
+
+    /// mac: `VICTORY_HEAP_SYNC_CACHE=thread2` (off by default; the
+    /// reviewer's specification of 21 December, N-532): the threads' tables
+    /// as `=thread`, but a table lets go only the records of wraps that
+    /// went, as the shared table does by the ring of wraps released
+    /// ([`wrap_gone`]), where `=thread` let everything go at any step of its
+    /// three counts: over a hundred times a frame in session 7, with 41 % of
+    /// the slots written from what was kept. A table knows up to which
+    /// release it is checked ([`ThreadRing::seen`]); at a finding or keeping
+    /// after more releases it takes their wraps from the ring and lets go
+    /// the records made from them, or everything if more went than the ring
+    /// remembers ([`RELEASED`]). It keeps how many of its records are of
+    /// each wrap, so a wrap none of them is of costs one lookup and no walk
+    /// (the specification's mask of 64 bits by the wrap's number would be
+    /// full with the thousands of records a table holds). A table has
+    /// [`RING_SLOTS`] places.
+    ///
+    /// The places of wraps (`MOVE_EPOCH`) are not looked at, as the shared
+    /// table does not: it steps when a wrap or span that was used goes,
+    /// which the ring tells of by the wrap, and when a new wrap lands beside
+    /// a used one, which changes what a range across the two is made of and
+    /// nothing of a record made wholly inside one wrap, the only kind kept.
+    /// A view record spent ([`FORGOTTEN`]) still lets everything go: it is
+    /// rare (under one a frame).
+    pub(super) fn by_thread2() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        #[cfg(test)]
+        if TEST_THREAD2.load(Ordering::Relaxed) {
+            return true;
+        }
+        *ON.get_or_init(|| {
+            let on = std::env::var("VICTORY_HEAP_SYNC_CACHE").is_ok_and(|v| v.trim() == "thread2");
+            if on {
+                tracing::info!(
+                    "VICTORY_HEAP_SYNC_CACHE=thread2: what view records were made is kept by each thread; a wrap that goes takes                      only its own records with it (the \"heap sync cache\" line after the frame summary)"
+                );
+            }
+            on
+        })
+    }
+
+    /// Whether the records are kept by thread, either way.
+    #[cfg(test)]
+    pub(super) fn by_threads() -> bool {
+        by_thread() || by_thread2()
+    }
+
+    #[cfg(test)]
+    pub(super) static TEST_THREAD2: AtomicBool = AtomicBool::new(false);
+
+    /// Places in a thread's table with `=thread2`.
+    pub(super) const RING_SLOTS: usize = 16384;
+
+    /// The wraps released since a table was last checked.
+    pub(super) enum Gone {
+        /// These (at most [`RELEASED`]).
+        Wraps(Vec<u64>),
+        /// More than are remembered.
+        TooMany,
+    }
+
+    /// The wraps released from `seen` on, and the count they are told up to.
+    fn gone_since(seen: u64) -> (Gone, u64) {
+        let now = released();
+        if now.wrapping_sub(seen) > RELEASED as u64 {
+            return (Gone::TooMany, now);
+        }
+        let wraps: Vec<u64> = (seen..now).map(|seq| RING[seq as usize % RELEASED].load(Ordering::Acquire)).collect();
+        // More released meanwhile may have taken the places just read.
+        if released().wrapping_sub(seen) > RELEASED as u64 { (Gone::TooMany, released()) } else { (Gone::Wraps(wraps), now) }
+    }
+
+    /// A thread's kept records with `=thread2` ([`by_thread2`]).
+    pub(super) struct ThreadRing {
+        /// [`released`] up to which the table is checked, and [`FORGOTTEN`] then.
+        seen: u64,
+        forgotten: u64,
+        /// By place: the record's wrap (0: none kept there), and the record.
+        wraps: Vec<u64>,
+        records: Vec<Made>,
+        /// How many of the records are of each wrap.
+        of_wrap: std::collections::HashMap<u64, u32, crate::fast_keys::Keys>,
+    }
+
+    impl ThreadRing {
+        pub(super) fn new() -> Self {
+            Self { seen: 0, forgotten: 0, wraps: Vec::new(), records: Vec::new(), of_wrap: Default::default() }
+        }
+
+        fn place(key: u64) -> usize {
+            (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize & (RING_SLOTS - 1)
+        }
+
+        fn clear(&mut self) {
+            self.wraps.fill(0);
+            self.of_wrap.clear();
+        }
+
+        /// Brings the table up to the releases and spent records of now.
+        fn sync_now(&mut self) {
+            let forgotten = FORGOTTEN.load(Ordering::Acquire);
+            if released() == self.seen && forgotten == self.forgotten {
+                return;
+            }
+            let (gone, now) = gone_since(self.seen);
+            let [all, removed] = self.sync(forgotten, gone, now);
+            THREAD2_SAID[1].fetch_add(all, Ordering::Relaxed);
+            THREAD2_SAID[2].fetch_add(removed, Ordering::Relaxed);
+            THREAD2_SAID[3].fetch_add(u64::from(removed != 0), Ordering::Relaxed);
+        }
+
+        /// At `forgotten` records spent and `gone` wraps released up to
+        /// `now`: whether everything kept went (1) and how many records
+        /// went with their wraps.
+        pub(super) fn sync(&mut self, forgotten: u64, gone: Gone, now: u64) -> [u64; 2] {
+            let kept = !self.of_wrap.is_empty();
+            let spent = std::mem::replace(&mut self.forgotten, forgotten) != forgotten;
+            self.seen = now;
+            let wraps = match gone {
+                Gone::Wraps(wraps) if !spent => wraps,
+                _ => {
+                    self.clear();
+                    return [u64::from(kept), 0];
+                }
+            };
+            // The wraps this table has records of, taken out of the count: the walk lets their records go.
+            let mut ours: Vec<u64> = wraps.into_iter().filter(|w| self.of_wrap.remove(w).is_some()).collect();
+            if ours.is_empty() {
+                return [0, 0];
+            }
+            // A burst can retire 256 wraps while this worker holds a slot stripe.
+            // Sort only the worker's private IDs, retaining the short linear scan
+            // for small batches. Always match the entire wrap ID before eviction.
+            let bounds = if ours.len() > 16 {
+                ours.sort_unstable();
+                Some(ours[0]..=ours[ours.len() - 1])
+            } else {
+                None
+            };
+            let mut removed = 0;
+            for wrap in self.wraps.iter_mut().filter(|w| **w != 0) {
+                let gone = match &bounds {
+                    Some(range) => range.contains(&*wrap) && ours.binary_search(&*wrap).is_ok(),
+                    None => ours.contains(wrap),
+                };
+                if gone {
+                    *wrap = 0;
+                    removed += 1;
+                }
+            }
+            [0, removed]
+        }
+
+        /// What record `key` was made, if this thread keeps it.
+        pub(super) fn get(&self, key: u64) -> Option<Made> {
+            let at = Self::place(key);
+            (*self.wraps.get(at)? != 0).then(|| self.records[at]).filter(|m| m.key == key)
+        }
+
+        /// Keeps `made`; whether another record's place was taken.
+        pub(super) fn put(&mut self, made: Made) -> bool {
+            if self.wraps.is_empty() {
+                self.wraps = vec![0; RING_SLOTS];
+                self.records = vec![made; RING_SLOTS];
+            }
+            let at = Self::place(made.key);
+            let was = std::mem::replace(&mut self.wraps[at], made.wrap_id);
+            let replaced = was != 0 && self.records[at].key != made.key;
+            if was != 0 && was != made.wrap_id {
+                if let Some(n) = self.of_wrap.get_mut(&was) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.of_wrap.remove(&was);
+                    }
+                }
+            }
+            if was != made.wrap_id {
+                *self.of_wrap.entry(made.wrap_id).or_insert(0) += 1;
+            }
+            self.records[at] = made;
+            replaced
+        }
+    }
+
+    thread_local! {
+        static RING_THREAD: std::cell::RefCell<ThreadRing> = std::cell::RefCell::new(ThreadRing::new());
+    }
+
+    /// `=thread2`, all threads, since the last [`take_thread2`]: records
+    /// found; times a thread let everything go; records let go with their
+    /// wraps, and the walks that did it; records that took another's place.
+    static THREAD2_SAID: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    thread_local! {
+        /// `VICTORY_SLOT_COUNT_LOCAL=1`: records this thread found, not poured out yet.
+        static FOUND_LOCAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The thread's count goes into the shared one (`super::CountsPoured`).
+    pub(super) fn pour() {
+        let n = FOUND_LOCAL.with(|c| c.replace(0));
+        if n != 0 {
+            THREAD2_SAID[0].fetch_add(n, Ordering::Relaxed);
+        }
+        let typed = TYPED_LOCAL.with(|c| c.replace([[0; TYPED_COUNTS]; 2]));
+        for (shared, n) in TYPED_SAID.iter().flatten().zip(typed.into_iter().flatten()) {
+            if n != 0 {
+                shared.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn take_thread2() -> [u64; 5] {
+        std::array::from_fn(|i| THREAD2_SAID[i].swap(0, Ordering::Relaxed))
+    }
+
+    /// What [`super::kept_line`] ends with for `=thread2`.
+    pub(super) fn thread2_line(frames: f64, [found, all, removed, walks, replaced]: [u64; 5]) -> String {
+        let a = |n: u64| n as f64 / frames;
+        format!(
+            "; kept by thread (VICTORY_HEAP_SYNC_CACHE=thread2): {:.0} records a frame found; a thread let all its records go {:.2} times a frame \
+             (a view's resource released, or more wraps gone than are remembered); {:.0} records a frame went with their wrap in {:.1} walks; \
+             {:.0} records a frame took another's place",
+            a(found),
+            a(all),
+            a(removed),
+            a(walks),
+            a(replaced)
+        )
+    }
+
+    /// View records spent so far ([`forget`]).
+    static FORGOTTEN: AtomicU64 = AtomicU64::new(1);
+
+    /// What a thread's kept records count under: `MOVE_EPOCH`, `UNMAP_EPOCH`, [`FORGOTTEN`].
+    fn stamp() -> [u64; 3] {
+        let [moved, went] = crate::metal::memory::epochs();
+        [moved, went, FORGOTTEN.load(Ordering::Acquire)]
+    }
+
+    /// Places in a thread's table: a record's place is its key's, and a
+    /// record that comes to a place taken takes it.
+    const THREAD_SLOTS: usize = 4096;
+
+    /// A thread's kept records ([`by_thread`]). A place counts while its
+    /// turn is the table's, which moves on when the stamp is another.
+    pub(super) struct ThreadMade {
+        stamp: [u64; 3],
+        turn: u64,
+        places: Vec<(u64, Made)>,
+    }
+
+    impl ThreadMade {
+        pub(super) const fn new() -> Self {
+            Self { stamp: [0; 3], turn: 0, places: Vec::new() }
+        }
+
+        fn place(key: u64) -> usize {
+            (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize & (THREAD_SLOTS - 1)
+        }
+
+        /// At `stamp`: all that was kept under another goes; which count
+        /// differed (0 the places, 1 a wrap gone, 2 a record spent), if any
+        /// did and something was kept.
+        fn at(&mut self, stamp: [u64; 3]) -> Option<usize> {
+            if self.turn != 0 && self.stamp == stamp {
+                return None;
+            }
+            let why = (self.turn != 0).then(|| (0..3).find(|&i| self.stamp[i] != stamp[i]).unwrap_or(0));
+            self.stamp = stamp;
+            self.turn += 1;
+            why
+        }
+
+        /// What record `key` was made, if this thread kept it under
+        /// `stamp`; and why all it kept went just now, if it did.
+        pub(super) fn get(&mut self, key: u64, stamp: [u64; 3]) -> (Option<Made>, Option<usize>) {
+            let emptied = self.at(stamp);
+            let found = self.places.get(Self::place(key)).filter(|(turn, m)| *turn == self.turn && m.key == key).map(|(_, m)| *m);
+            (found, emptied)
+        }
+
+        /// Keeps `made` under `stamp`; why all that was kept went just now,
+        /// if it did, and whether another record's place was taken.
+        pub(super) fn put(&mut self, made: Made, stamp: [u64; 3]) -> (Option<usize>, bool) {
+            let emptied = self.at(stamp);
+            if self.places.is_empty() {
+                self.places = vec![(0, made); THREAD_SLOTS];
+            }
+            let at = &mut self.places[Self::place(made.key)];
+            let replaced = at.0 == self.turn && at.1.key != made.key;
+            *at = (self.turn, made);
+            (emptied, replaced)
+        }
+    }
+
+    thread_local! {
+        static THREAD: std::cell::RefCell<ThreadMade> = const { std::cell::RefCell::new(ThreadMade::new()) };
+    }
+
+    /// The threads' tables, all threads, since the last [`take_thread`]:
+    /// records found; times a thread's records went for the places moved,
+    /// for a wrap gone, for a record spent; records that took another's place.
+    static THREAD_SAID: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    pub(super) fn take_thread() -> [u64; 5] {
+        std::array::from_fn(|i| THREAD_SAID[i].swap(0, Ordering::Relaxed))
     }
 
     /// The view record `key` is spent (its resource released): not kept.
     pub(super) fn forget(key: u64) {
+        // mac (`VICTORY_HEAP_SYNC_CACHE=thread`): the threads' tables see the step.
+        FORGOTTEN.fetch_add(1, Ordering::AcqRel);
         let mut kept = place(key).lock().unwrap_or_else(|e| e.into_inner());
         if kept.as_ref().is_some_and(|m| m.key == key) {
             *kept = None;
@@ -542,14 +1347,102 @@ mod made {
                 stride: 16,
                 wrap_id,
                 null_view: 9,
+                wrap_handle: 0,
                 named: (0x1000, 64),
                 kind: crate::metal::upload_stats::kind::BUFFER,
+                typed: false,
             }
+        }
+
+        /// `VICTORY_HEAP_SYNC_CACHE=thread`: a record a thread kept is found
+        /// under the stamp it was kept under and under no other, whichever
+        /// of the three counts stepped (after WinMac's
+        /// `buffer_entries_are_kept_only_within_their_move_epoch`); a record
+        /// that comes to a place taken takes it; and the line says them.
+        #[test]
+        fn a_threads_records_are_found_only_under_the_stamp_they_were_kept_under() {
+            let mut t = ThreadMade::new();
+            let (a, b) = (0xfff2_0000_0000_0021u64, 0xfff2_0000_0000_0022u64);
+            let stamp = [5, 9, 3];
+            assert_eq!(t.get(a, stamp), (None, None), "nothing kept, nothing let go");
+            assert_eq!(t.put(made(a, 0xa0), stamp), (None, false));
+            assert_eq!(t.put(made(b, 0xb0), stamp), (None, false));
+            assert_eq!(t.get(a, stamp).0.map(|m| (m.key, m.wrap_id)), Some((a, 0xa0)));
+            assert_eq!(t.get(b, stamp).0.map(|m| m.key), Some(b));
+            for (step, why) in [([6, 9, 3], 0), ([6, 10, 3], 1), ([6, 10, 4], 2)] {
+                assert_eq!(t.put(made(a, 0xa0), stamp_before(step, why)), (None, false));
+                assert!(t.get(a, stamp_before(step, why)).0.is_some());
+                assert_eq!(t.get(a, step), (None, Some(why)), "found past a step of count {why}");
+                assert_eq!(t.get(a, step), (None, None), "let go once");
+                assert_eq!(t.get(b, step).0, None);
+            }
+            // Kept at the stamp's step: what was kept before goes with it.
+            let now = [6, 10, 4];
+            assert_eq!(t.put(made(a, 0xa1), now), (None, false));
+            assert_eq!(t.put(made(b, 0xb1), [6, 11, 4]), (Some(1), false));
+            assert_eq!(t.get(a, [6, 11, 4]).0, None);
+            assert_eq!(t.get(b, [6, 11, 4]).0.map(|m| m.wrap_id), Some(0xb1));
+            // Two records of one place: the one that came later has it.
+            let now = [6, 11, 4];
+            let other = (1u64..).map(|i| 0xfff2_0000_0000_0100 + i).find(|&k| ThreadMade::place(k) == ThreadMade::place(b)).unwrap();
+            assert_eq!(t.put(made(other, 0xc0), now), (None, true));
+            assert_eq!(t.get(b, now).0, None);
+            assert_eq!(t.get(other, now).0.map(|m| m.key), Some(other));
+            assert_eq!(t.put(made(other, 0xc1), now), (None, false), "the same record again takes no other's place");
+            assert_eq!(
+                thread_line(10.0, [400_000, 30, 640, 15, 20]),
+                "; kept by thread (VICTORY_HEAP_SYNC_CACHE=thread): 40000 records a frame found; a thread's records let go 3.0 times a frame \
+                 for places moved, 64.0 for a wrap or span gone, 1.5 for a view's resource released; 2 records a frame took another's place"
+            );
+        }
+
+        /// `VICTORY_HEAP_SYNC_TYPED=1` is on only with `=thread2`, by halves
+        /// with `VICTORY_METAL_AB=typed`, and what does nothing is said; the
+        /// line gives each half's counts over its own frames.
+        #[test]
+        fn typed_views_are_kept_by_the_switch_and_its_halves_and_the_line_says_them() {
+            assert_eq!(typed_rule(false, true, None), (Typed::Off, None));
+            assert_eq!(typed_rule(true, true, None), (Typed::On, None));
+            assert_eq!(typed_rule(true, true, Some("record")), (Typed::On, None));
+            assert_eq!(typed_rule(true, true, Some(" typed ")), (Typed::Halves, None));
+            for (on, thread2, ab, said) in [
+                (true, false, None, "without VICTORY_HEAP_SYNC_CACHE=thread2"),
+                (true, false, Some("typed"), "without VICTORY_HEAP_SYNC_CACHE=thread2"),
+                (false, true, Some("typed"), "its switch (VICTORY_HEAP_SYNC_TYPED=1) is off"),
+            ] {
+                let (mode, why) = typed_rule(on, thread2, ab);
+                assert_eq!(mode, Typed::Off);
+                assert!(why.is_some_and(|why| why.contains(said)), "{why:?}");
+            }
+            let halves = [(4, [0, 0, 26_400, 400, 40, 8, 4]), (2, [12_000, 1_200, 0, 200, 20, 4, 2])];
+            assert_eq!(
+                typed_line(6.0, Typed::Halves, halves),
+                "; typed views (VICTORY_HEAP_SYNC_TYPED=1, VICTORY_METAL_AB=typed): A, 4 frames: 0 a frame found kept, 0 made and kept, \
+                 6600 made that may be kept and were not; not to be kept: 100 of a shadow copy, 10 cut short by their wrap's end, 2 with no \
+                 wrap, 1 refused; B, 2 frames: 6000 a frame found kept, 600 made and kept, 0 made that may be kept and were not; not to be \
+                 kept: 100 of a shadow copy, 10 cut short by their wrap's end, 2 with no wrap, 1 refused"
+            );
+            assert_eq!(
+                typed_line(6.0, Typed::Off, halves),
+                "; typed views (VICTORY_HEAP_SYNC_TYPED=0): 2000 a frame found kept, 200 made and kept, 4400 made that may be kept and were \
+                 not; not to be kept: 100 of a shadow copy, 10 cut short by their wrap's end, 2 with no wrap, 1 refused"
+            );
+        }
+
+        /// The stamp one step of count `why` before `step`.
+        fn stamp_before(mut step: [u64; 3], why: usize) -> [u64; 3] {
+            step[why] -= 1;
+            step
         }
 
         #[test]
         fn a_record_kept_is_found_until_its_resource_or_its_wrap_is_released() {
             let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            // (The shared table's own test: with `VICTORY_HEAP_SYNC_CACHE=thread` for the process it is not used.)
+            if by_threads() {
+                println!("SKIPPED a_record_kept_is_found_until_its_resource_or_its_wrap_is_released: VICTORY_HEAP_SYNC_CACHE=thread keeps the records by thread");
+                return;
+            }
             let (a, b, c) = (0xfff1_0000_0000_0011u64, 0xfff1_0000_0000_0012u64, 0xfff1_0000_0000_0013u64);
             let (wrap_a, wrap_b) = (0xfff1_0000_0000_00a0u64, 0xfff1_0000_0000_00b0u64);
             let mut stale = 0;
@@ -585,6 +1478,11 @@ mod made {
         #[test]
         fn a_record_not_looked_at_while_more_wraps_went_than_are_remembered_goes() {
             let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            // (The shared table's own test: with `VICTORY_HEAP_SYNC_CACHE=thread` for the process it is not used.)
+            if by_thread() {
+                println!("SKIPPED a_record_not_looked_at_while_more_wraps_went_than_are_remembered_goes: VICTORY_HEAP_SYNC_CACHE=thread keeps the records by thread");
+                return;
+            }
             let (d, wrap_d) = (0xfff2_0000_0000_0021u64, 0xfff2_0000_0000_00d0u64);
             let mut stale = 0;
             put(made(d, wrap_d));
@@ -605,6 +1503,11 @@ mod made {
         #[test]
         fn a_wrap_released_before_a_record_was_made_from_its_successor_does_not_take_it() {
             let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            // (The shared table's own test: with `VICTORY_HEAP_SYNC_CACHE=thread` for the process it is not used.)
+            if by_thread() {
+                println!("SKIPPED a_wrap_released_before_a_record_was_made_from_its_successor_does_not_take_it: VICTORY_HEAP_SYNC_CACHE=thread keeps the records by thread");
+                return;
+            }
             let (e, wrap_e) = (0xfff3_0000_0000_0031u64, 0xfff3_0000_0000_00e0u64);
             let mut stale = 0;
             // The count is read before the entry is made (`MetalHeap::write_view_in_stripe`): a wrap
@@ -616,6 +1519,129 @@ mod made {
             put(made(e, wrap_e));
             assert!(get(e, &mut stale).is_some(), "made after it went: another wrap of that id is not the one released");
             forget(e);
+        }
+
+        /// `VICTORY_HEAP_SYNC_CACHE=thread2`: a wrap that goes takes its own
+        /// records with it and no other's; more wraps gone than are
+        /// remembered, or a view record spent, take everything; a record
+        /// that comes to a place taken takes it, and the count of its wrap's
+        /// records follows.
+        #[test]
+        fn a_threads_records_go_with_their_own_wrap_alone() {
+            let mut t = ThreadRing::new();
+            let (a, b, c) = (0xfff5_0000_0000_0011u64, 0xfff5_0000_0000_0012u64, 0xfff5_0000_0000_0013u64);
+            assert_eq!(t.get(a), None);
+            assert_eq!(t.sync(1, Gone::Wraps(vec![]), 10), [0, 0], "nothing kept, nothing let go");
+            assert!(!t.put(made(a, 0xa0)));
+            assert!(!t.put(made(b, 0xb0)));
+            assert!(!t.put(made(c, 0xa0)));
+            // Another's wrap goes: nothing of this table's, and no walk.
+            assert_eq!(t.sync(1, Gone::Wraps(vec![0xd0, 0xd1]), 12), [0, 0]);
+            assert_eq!((t.get(a).map(|m| m.wrap_id), t.get(b).map(|m| m.wrap_id), t.get(c).map(|m| m.wrap_id)), (Some(0xa0), Some(0xb0), Some(0xa0)));
+            // Its own: both its records, and the other wrap's stays.
+            assert_eq!(t.sync(1, Gone::Wraps(vec![0xd2, 0xa0]), 14), [0, 2]);
+            assert_eq!((t.get(a), t.get(c), t.get(b).map(|m| m.key)), (None, None, Some(b)));
+            assert_eq!(t.sync(1, Gone::Wraps(vec![0xa0]), 15), [0, 0], "gone already");
+            // Kept again from the wrap that came.
+            assert!(!t.put(made(a, 0xa1)));
+            assert_eq!(t.get(a).map(|m| m.wrap_id), Some(0xa1));
+            // Two records of one place: the later has it, and the first's wrap has no record here any more.
+            let other = (1u64..).map(|i| 0xfff5_0001_0000_0000 + i).find(|&k| ThreadRing::place(k) == ThreadRing::place(b)).unwrap();
+            assert!(t.put(made(other, 0xc0)));
+            assert_eq!((t.get(b), t.get(other).map(|m| m.key)), (None, Some(other)));
+            assert_eq!(t.sync(1, Gone::Wraps(vec![0xb0]), 16), [0, 0], "no record of the wrap is left to walk for");
+            assert!(!t.put(made(other, 0xc0)), "the same record again takes no other's place");
+            // More gone than are remembered: everything.
+            assert_eq!(t.sync(1, Gone::TooMany, 400), [1, 0]);
+            assert_eq!((t.get(a), t.get(other)), (None, None));
+            assert_eq!(t.sync(1, Gone::TooMany, 800), [0, 0], "nothing was kept");
+            // A view record spent: everything.
+            assert!(!t.put(made(a, 0xa1)));
+            assert_eq!(t.sync(2, Gone::Wraps(vec![]), 800), [1, 0]);
+            assert_eq!(t.get(a), None);
+            assert_eq!(
+                thread2_line(10.0, [400_000, 5, 640, 30, 20]),
+                "; kept by thread (VICTORY_HEAP_SYNC_CACHE=thread2): 40000 records a frame found; a thread let all its records go 0.50 times a frame \
+                 (a view's resource released, or more wraps gone than are remembered); 64 records a frame went with their wrap in 3.0 walks; \
+                 2 records a frame took another's place"
+            );
+        }
+
+        #[test]
+        fn a_burst_of_wrap_releases_matches_the_linear_scan() {
+            let mut t = ThreadRing::new();
+            t.sync(1, Gone::Wraps(Vec::new()), 0);
+            // Two records per released ID. Interleave surviving IDs to
+            // exercise misses inside the sorted range as well as outside it.
+            let mut free = vec![true; RING_SLOTS];
+            let keys: Vec<_> = (1u64..)
+                .filter(|&k| std::mem::take(&mut free[ThreadRing::place(k)]))
+                .take(3 * RELEASED)
+                .collect();
+            let other = (keys[0] + 1..).find(|&k| ThreadRing::place(k) == ThreadRing::place(keys[0])).unwrap();
+            for count in [0, 1, 16, 17, RELEASED] {
+                t.clear();
+                for (i, &key) in keys.iter().enumerate() {
+                    let id = 2 * (i % RELEASED) as u64 + 1 + u64::from(i >= 2 * RELEASED);
+                    t.put(made(key, id));
+                }
+                let ids: Vec<_> = (0..count).rev().map(|i| 2 * i as u64 + 1).collect();
+                let mut expected = t.wraps.clone();
+                let mut counts = t.of_wrap.clone();
+                let ours: Vec<_> = ids.iter().copied().filter(|id| counts.remove(id).is_some()).collect();
+                let mut removed = 0u64;
+                for id in &mut expected {
+                    if *id != 0 && ours.contains(id) {
+                        *id = 0;
+                        removed += 1;
+                    }
+                }
+                assert_eq!(removed, 2 * count as u64);
+                let now = t.seen + count as u64;
+                assert_eq!(t.sync(1, Gone::Wraps(ids.clone()), now), [0, removed]);
+                assert_eq!(t.wraps, expected);
+                assert_eq!(t.of_wrap, counts);
+                assert_eq!(t.get(keys[0]).is_some(), count == 0);
+
+                // Reuse the exact slot, then repeat the releases. The new
+                // record must survive and the old one must never reappear.
+                assert_eq!(t.put(made(other, u64::MAX)), count == 0);
+                assert_eq!(t.sync(1, Gone::Wraps(ids), now + count as u64), [0, 0]);
+                assert_eq!(t.get(keys[0]), None);
+                assert_eq!(t.get(other).map(|m| m.wrap_id), Some(u64::MAX));
+            }
+        }
+
+        /// `=thread2` by the ring itself: a record this thread keeps is found
+        /// while other wraps are released, goes when its own is, and goes
+        /// when more are released than the ring remembers.
+        #[test]
+        fn a_threads_records_follow_the_ring_of_wraps_released() {
+            let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            if checking() || by_thread() {
+                println!("SKIPPED a_threads_records_follow_the_ring_of_wraps_released: another mode of VICTORY_HEAP_SYNC_CACHE is on for the process");
+                return;
+            }
+            // (A thread of its own: the table is the thread's.)
+            std::thread::spawn(|| {
+                TEST_THREAD2.store(true, Ordering::Relaxed);
+                let (a, b) = (0xfff6_0000_0000_0011u64, 0xfff6_0000_0000_0012u64);
+                let (wrap_a, wrap_b) = (0xfff6_0000_0000_00a0u64, 0xfff6_0000_0000_00b0u64);
+                let mut stale = 0;
+                put(made(a, wrap_a));
+                put(made(b, wrap_b));
+                wrap_gone(0xfff6_0000_0000_00c0);
+                assert!(get(a, &mut stale).is_some() && get(b, &mut stale).is_some());
+                wrap_gone(wrap_a);
+                assert_eq!((get(a, &mut stale), get(b, &mut stale).map(|m| m.key)), (None, Some(b)));
+                for i in 0..=RELEASED as u64 {
+                    wrap_gone(0xfff6_0000_0001_0000 + i);
+                }
+                assert_eq!(get(b, &mut stale), None, "more wraps went than are remembered");
+                TEST_THREAD2.store(false, Ordering::Relaxed);
+            })
+            .join()
+            .unwrap();
         }
 
         #[test]
@@ -963,8 +1989,7 @@ impl MetalHeap {
         }
     }
 
-    /// Re-mirrors any slots forgotten by [`forget_uses`] once new wraps have
-    /// arrived since the last check.
+    /// Recheck slots after a wrap arrives or a slot is newly forgotten.
     pub(crate) fn sync_forgotten(&self, start: u64, step: u64) {
         let epoch = crate::metal::memory::wrap_epoch();
         if self.forgotten_epoch.load(Ordering::Acquire) == epoch {
@@ -1161,6 +2186,13 @@ impl MetalHeap {
             if let Some(n) = t.promoted() {
                 t = n;
             }
+            // A grouped transition may be the only visible handover to a
+            // bindless lamp reader. On the first writable depth view, make
+            // the plane before recording that transition, even if another
+            // thread currently holds BUILDING. Subsequent views can wait.
+            if format::has_depth(t.format) && t.twin_newer().is_none() {
+                return Err(crate::put_off::After::Texture);
+            }
         }
         let depth = (format::has_depth(t.format) || format::has_stencil(t.format)).then(|| (t.clone(), unordered));
         let texback = (unordered && crate::texback::wanted(resource)).then_some(resource);
@@ -1259,6 +2291,8 @@ impl MetalHeap {
         // would answer.
         let frame = crate::frame::current();
         let (mut sampled, mut recent) = (0u64, 0u64);
+        // (Only with `VICTORY_HEAP_SYNC_STATS=1`: two exchanges a sampled slot.)
+        let sampling = stats::detail();
         for &(first, last) in ranges {
             let end = last.min(self.count);
             for idx in first..end {
@@ -1275,7 +2309,7 @@ impl MetalHeap {
                 if report && !clears {
                     seen += u64::from(stats::seen_before(key));
                 }
-                if !clears && stats::recent_sampled(key) {
+                if sampling && !clears && stats::recent_sampled(key) {
                     sampled += 1;
                     recent += u64::from(stats::seen_recently(key, frame));
                 }
@@ -1307,6 +2341,8 @@ impl MetalHeap {
         // only), added once when the sync is done.
         use crate::metal::upload_stats::{self as stats, kind};
         let mut kinds = [0u64; kind::COUNT];
+        // mac (`VICTORY_SLOT_COUNT_LOCAL=1`): what this thread counts below is poured out when this sync ends.
+        let _poured = count_local().then_some(CountsPoured);
         // mac (`VICTORY_HEAP_SYNC_CACHE=1`, `made`): a slot whose view record
         // was made before and kept is written from that; asked, found, and
         // found no longer good (its wrap released), counted for the line.
@@ -1341,7 +2377,7 @@ impl MetalHeap {
                         None
                     };
                     let (d, n) = match kept {
-                        Some(kept) => {
+                        Some(kept) if !made::checking() => {
                             found += 1;
                             let written = self.write_kept_in_stripe(&mut stripe, idx, key, &kept, &mut kinds);
                             if let Some(started) = timer {
@@ -1349,9 +2385,16 @@ impl MetalHeap {
                             }
                             written
                         }
-                        None => {
+                        kept => {
+                            // mac (`VICTORY_HEAP_SYNC_CACHE_CHECK=1`): found kept, made the usual way and compared.
+                            if let Some(kept) = kept {
+                                found += 1;
+                                made::expect(kept);
+                            }
                             let view = view_at(i, generation);
-                            self.write_view_in_stripe(&mut stripe, idx, key, view, &mut kinds)
+                            let written = self.write_view_in_stripe(&mut stripe, idx, key, view, &mut kinds);
+                            made::all_made();
+                            written
                         }
                     };
                     drop_item = d;
@@ -1414,7 +2457,15 @@ impl MetalHeap {
                             asked += 1;
                             // mac: every 64th asking of a thread is timed (log only).
                             let timer = stats::kind_timer();
-                            if let Some(kept) = made::get(key, &mut stale) {
+                            if let Some(kept) = made::get(key, &mut stale).filter(|kept| {
+                                // mac (`VICTORY_HEAP_SYNC_CACHE_CHECK=1`): found kept, made the usual way below and compared.
+                                let check = made::checking();
+                                if check {
+                                    found += 1;
+                                    made::expect(*kept);
+                                }
+                                !check
+                            }) {
                                 found += 1;
                                 let (drop_item, use_item) = self.write_kept_in_stripe(&mut stripe, idx, key, &kept, &mut kinds);
                                 if let Some(started) = timer {
@@ -1445,6 +2496,7 @@ impl MetalHeap {
                         }
                     }
                 }
+                made::all_made();
                 pos = end_pos;
             }
             #[cfg(test)]
@@ -1689,6 +2741,11 @@ impl MetalHeap {
         };
         let has_view = view.is_some();
         let words_made = timer.map(|_| std::time::Instant::now());
+        if keeping {
+            // mac (`VICTORY_HEAP_SYNC_CACHE_CHECK=1`; one load without it): against what was found kept.
+            made::check(key, &entry, &words, stride);
+        }
+        let mut kept_now = false;
         if keeping
             && has_view
             && let Some(named) = meta.named
@@ -1706,12 +2763,19 @@ impl MetalHeap {
                 stride,
                 wrap_id: meta.wrap_id,
                 null_view: meta.null_view,
+                wrap_handle: meta.wrap_handle,
                 named,
                 kind: meta.kind,
+                typed: meta.typed != made::typed::NO,
             });
+            kept_now = true;
         } else if keeping && has_view && meta.unkept != 0 {
             // mac (log only): why a buffer view is not kept.
             crate::metal::upload_stats::add_unkept(meta.unkept);
+        }
+        if keeping && meta.typed != made::typed::NO {
+            // mac (log only): what the typed views are made from, with `VICTORY_HEAP_SYNC_TYPED=1` or not.
+            made::typed_made(meta.typed, kept_now);
         }
         let kind = meta.kind;
         let written = self.write_made_in_stripe(stripe, index, key, view, MadeSlot { entry, meta, words, stride, has_view, epoch_before }, kinds);
@@ -1750,6 +2814,13 @@ impl MetalHeap {
         )>,
         Option<(u64, u32)>,
     ) {
+        // The wrap is pinned for the segment being recorded, as the lookup of the slot's first making
+        // pinned it for that one (`memory::translate`): what is kept asks no lookup, and without the pin
+        // a segment whose slot came from here did not hold the wrap it names; released by the title
+        // before the GPU was past that segment, the wrap was buried without waiting for it.
+        if kept.wrap_handle != 0 && crate::metal::memory::pin(kept.wrap_handle) {
+            made::pinned();
+        }
         pages::name_holding(kept.named.0, kept.named.1);
         let meta = SlotMeta { wrap_id: kept.wrap_id, null_view: kept.null_view, kind: kept.kind, ..SlotMeta::default() };
         let slot = MadeSlot { entry: kept.entry, meta, words: kept.words, stride: kept.stride, has_view: true, epoch_before: 0 };
@@ -2158,7 +3229,11 @@ fn forget_uses(wrap_id: u64) {
         }
         if !added.is_empty() {
             FORGOTTEN.fetch_add(added.len() as u64, Ordering::Relaxed);
-            h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&added);
+            let mut slots = h.forgotten.lock().unwrap_or_else(|e| e.into_inner());
+            slots.extend_from_slice(&added);
+            // Removing a wrap does not advance wrap_epoch. Invalidate the
+            // last check while holding the list lock (ZverDVD 0.5.0, 2e45be10).
+            h.forgotten_epoch.store(u64::MAX, Ordering::Release);
         }
     }
 }
@@ -3020,6 +4095,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     let entry = match place {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
+            meta.wrap_handle = p.handle;
             // mac (`made`): kept by its view record if one wrap holds all of
             // it and it is no typed view (those have texture buffers of
             // their own, made and swept apart).
@@ -3042,7 +4118,22 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     let stand = stand_in(desc.map_or(0, |d| d[0])).unwrap_or(0);
     meta.null_view = stand;
     if let Some(d) = typed {
-        match typed_view(place, at + offset, size, d[0], unordered, meta) {
+        let made_typed = typed_view(place, at + offset, size, d[0], unordered, meta);
+        meta.typed = match (&made_typed, &place) {
+            (_, None) => made::typed::NO_WRAP,
+            (Ok(_), Some(_)) if meta.typed == made::typed::SHADOW => made::typed::SHADOW,
+            (Ok(_), Some(p)) if p.wrap_id == 0 => made::typed::NO_WRAP,
+            (Ok(_) | Err(3), Some(p)) if size > p.left as u64 => made::typed::CUT,
+            (Ok(_), Some(_)) => made::typed::WHOLE,
+            (Err(_), Some(_)) => made::typed::REFUSED,
+        };
+        // mac (`VICTORY_HEAP_SYNC_TYPED=1`, [`made::typed_mode`]): a texture buffer over the wrap that
+        // holds all of the view lives as long as the wrap: kept by the view record as other buffer views are.
+        if meta.typed == made::typed::WHOLE && made::typed_now() {
+            meta.named = Some((at + offset, size));
+            meta.unkept = 0;
+        }
+        match made_typed {
             Ok(id) => return Entry { view: id, ..entry },
             // A typed access must find a texture buffer: id 0 faults the GPU
             // where D3D12's null view takes it. A stand-in of the format's
@@ -3103,6 +4194,13 @@ fn typed_shard(wrap_id: u64) -> &'static RwLock<Option<TypedMap>> {
     &TYPED[(wrap_id as usize) & (TYPED_SHARDS - 1)]
 }
 
+/// mac (`VICTORY_HEAP_SYNC_CACHE_CHECK=1`): whether texture buffer `view` (as
+/// an entry names it) was made over wrap or span `wrap_id` and is still there.
+fn typed_view_of(wrap_id: u64, view: u64) -> bool {
+    let views = typed_shard(wrap_id).read().unwrap_or_else(|e| e.into_inner());
+    views.as_ref().and_then(|m| m.get(&wrap_id)).is_some_and(|m| m.values().any(|&(_, id)| id == view))
+}
+
 /// Shadow typed SRV buffers for formats Metal lacks natively (`RGB32` `dxgi=6/7/8`,
 /// widened 12->16 B/element to `RGBA32`) and for unaligned (`offset % 16 != 0`)
 /// typed SRVs. Keyed by `wrap_id` so [`wrap_gone`] releases them in O(1).
@@ -3114,7 +4212,7 @@ struct ShadowTyped {
     stamp: AtomicU64,
     /// mac: its buffer's CPU address, bytes and widening, to fill it again
     /// (`VICTORY_SHADOW_TYPED_REFILL=1`).
-    buf_cpu: usize,
+    buf_cpu: Mutex<usize>,
     alloc_len: u64,
     widen_w: Option<u32>,
 }
@@ -3122,6 +4220,16 @@ struct ShadowTyped {
 /// mac: the typed shadows' sweep count; a shadow looked up takes the current
 /// one, so a sweep leaves alone any looked up since it began.
 static SHADOW_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// A lookup can pause after reading the epoch while another lookup sees
+/// the next sweep. Keep that newer stamp (ZverDVD 0.5.0, bf907a6a).
+#[inline]
+fn mark_shadow_used(stamp: &AtomicU64, epoch: u64) {
+    // Avoid a write on repeated lookups between sweeps.
+    if stamp.load(Ordering::Relaxed) < epoch {
+        stamp.fetch_max(epoch, Ordering::AcqRel);
+    }
+}
 
 /// mac: `VICTORY_SHADOW_TYPED_EVICT=<frames>`: every that many frames, the
 /// typed shadows no slot of any live view heap names any more go (0, the
@@ -3188,6 +4296,15 @@ impl ShadowBuckets {
     }
 }
 
+/// A lone shadow often stays in the same block for many sweeps. This
+/// index owns nothing. A hit requires the usual exact check under the
+/// stripe lock, including pending writes. A stale or busy hint leaves the
+/// entire original scan in order, even for a different heap.
+fn shadow_blocks(count: usize, hint: Option<usize>) -> impl Iterator<Item = (usize, bool)> {
+    let probe = hint.filter(|&at| at < count && at.is_multiple_of(256));
+    probe.into_iter().map(|at| (at, true)).chain((0..count).step_by(256).map(|at| (at, false)))
+}
+
 /// mac: the typed shadows that no slot of any live view heap names, and that
 /// nobody looked up since this sweep began, go (their view and buffer
 /// buried, so work in flight keeps them till it is done); the number gone.
@@ -3211,13 +4328,24 @@ fn sweep_shadows() -> usize {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.iter().flat_map(|m| m.values()).filter_map(Weak::upgrade).collect()
     };
+    static LAST_BLOCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let single = unnamed.len() == 1;
+    let hint = single.then(|| LAST_BLOCK.load(Ordering::Relaxed));
     let mut slots = 0usize;
     for heap in heaps.iter().filter(|h| !h.sampler) {
         let count = heap.count as usize;
-        let mut first = 0;
-        while first < count && !unnamed.is_empty() {
+        for (first, probe) in shadow_blocks(count, hint) {
+            if unnamed.is_empty() {
+                break;
+            }
             let end = (first + 256).min(count);
-            let _stripe = heap.slot_locks[(first >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+            let lock = &heap.slot_locks[(first >> 8) & (SLOT_LOCKS - 1)];
+            let _stripe = if probe {
+                let Ok(guard) = lock.try_lock() else { continue };
+                guard
+            } else {
+                lock.lock().unwrap_or_else(|e| e.into_inner())
+            };
             for idx in first..end {
                 // (And what the GPU is yet to write there, every entry of it: work submitted between
                 // two of them reads the first.)
@@ -3235,7 +4363,9 @@ fn sweep_shadows() -> usize {
                 }
             }
             slots += end - first;
-            first = end;
+            if single && unnamed.is_empty() && !probe {
+                LAST_BLOCK.store(first, Ordering::Relaxed);
+            }
         }
     }
     let (mut gone, mut gone_bytes, mut kept) = (0usize, 0u64, 0usize);
@@ -3329,11 +4459,13 @@ fn shadow_typed_view(
     {
         let guard = SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = guard.as_ref().and_then(|m| m.get(&wrap_id)).and_then(|w| w.get(&key)) {
-            s.stamp.store(SHADOW_EPOCH.load(Ordering::Acquire), Ordering::Release);
+            mark_shadow_used(&s.stamp, SHADOW_EPOCH.load(Ordering::Acquire));
             if shadow_refill() {
-                // The buffer lives while its entry does, and a sweep takes it
-                // out only under the write lock.
-                let _ = fill_shadow_typed(address, src_bytes as usize, s.buf_cpu, s.widen_w, &mut Vec::new());
+                // The table read guard protects the lifetime. Different
+                // slot stripes can refill the same shadow concurrently.
+                // Serialize its CPU writers before taking a mutable slice.
+                let cpu = s.buf_cpu.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = fill_shadow_typed(address, src_bytes as usize, *cpu, s.widen_w, &mut Vec::new());
             }
             return Ok(s.resource_id);
         }
@@ -3351,7 +4483,7 @@ fn shadow_typed_view(
     let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
     let entry = guard.get_or_insert_with(HashMap::new).entry(wrap_id).or_default();
     if let Some(existing) = entry.get(&key) {
-        existing.stamp.store(SHADOW_EPOCH.load(Ordering::Acquire), Ordering::Release);
+        mark_shadow_used(&existing.stamp, SHADOW_EPOCH.load(Ordering::Acquire));
         crate::metal::memory::bury_view(v.handle);
         crate::metal::memory::bury(buf.handle);
         return Ok(existing.resource_id);
@@ -3364,7 +4496,7 @@ fn shadow_typed_view(
             buf_handle: buf.handle,
             resource_id: id,
             stamp: AtomicU64::new(SHADOW_EPOCH.load(Ordering::Acquire)),
-            buf_cpu: buf.cpu,
+            buf_cpu: Mutex::new(buf.cpu),
             alloc_len: alloc_len as u64,
             widen_w,
         },
@@ -3427,6 +4559,7 @@ fn typed_view(
             _ => (format::mtl::RGBA32_SINT, 1u32),
         };
         let texels = effective / 12;
+        meta.typed = made::typed::SHADOW;
         return shadow_typed_view(place.wrap_id, address, texels * 12, dxgi, mtl_fmt, texels, 16, Some(w));
     }
     let format = format::pixel(pc);
@@ -3438,6 +4571,7 @@ fn typed_view(
         if unordered {
             return Err(2);
         }
+        meta.typed = made::typed::SHADOW;
         return shadow_typed_view(place.wrap_id, address, width * bytes, dxgi, format, width, bytes, None);
     }
     let key = (place.handle, place.offset, width, format);
@@ -3474,6 +4608,7 @@ pub(crate) fn forget_made(index: u32, generation: u32) {
 pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
     // mac (`VICTORY_HEAP_SYNC_CACHE=1`): what was kept as made from it is no
     // longer good (remembered whether or not a slot still names the wrap).
+    // (Before its typed views are given back below: a kept typed view's record names one of them, `made::typed_mode`.)
     made::wrap_gone(wrap_id);
     forget_uses(wrap_id);
     let mut views = Vec::new();
@@ -3501,6 +4636,14 @@ pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
     views
 }
 
+/// Tests: whether wrap `wrap_id` has typed views ([`wrap_gone`] would give
+/// some back).
+#[cfg(test)]
+fn wrap_has_views(wrap_id: u64) -> bool {
+    let typed = typed_shard(wrap_id).read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&wrap_id));
+    typed || SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&wrap_id))
+}
+
 /// A buffer entry for `size` bytes of title memory at `address`: its GPU
 /// address and size, or null where no wrap holds it.
 fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
@@ -3508,6 +4651,7 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     match crate::metal::memory::translate(address, size) {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
+            meta.wrap_handle = p.handle;
             meta.null_view = view;
             // mac (`made`): kept by its view record if one wrap holds all of it.
             if p.wrap_id != 0 && size <= p.left as u64 {
@@ -4387,6 +5531,89 @@ mod tests {
         }
     }
 
+    /// `VICTORY_METAL_NOBOUNDS_ALL` (`Options::store_guard_all`): atomics and
+    /// byte and half stores through a raw view of 80 dwords change nothing
+    /// past its end, with the converter's bounds checks and without, and all
+    /// that lies inside; an atomic past it gives 0. Without the checks and
+    /// the guard they do write past it.
+    #[test]
+    fn narrow_writes_and_atomics_without_bounds_checks_stay_inside_their_view() {
+        use victory_shader::emit::root::{Visibility, with_root_signature};
+        use victory_shader::emit::{Options, test_programs, test_programs::Narrow};
+        let name = "narrow_writes_and_atomics_without_bounds_checks_stay_inside_their_view";
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+            return;
+        };
+        if std::env::var("VICTORY_METAL_MSC_FLAGS").is_ok_and(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).is_ok_and(|f| f & 1 == 0)) {
+            println!("SKIPPED {name}: the converter's mask leaves every bounds check out");
+            return;
+        }
+        let mut views = PastViews::new(m);
+        // (R32_TYPELESS, raw, at slot 3 of the heap.)
+        let mut uav = [0u32; 10];
+        (uav[0], uav[1], uav[4], uav[8]) = (39, 1, 80, 1);
+        let entry = buffer_view(views.memory[1], 1 << 16, Some(&uav), true, &mut SlotMeta::default());
+        // SAFETY: the heap's fourth entry, and the view-stride table's.
+        unsafe {
+            (views.memory[3] as *mut Entry).add(3).write(entry);
+            (views.memory[2] as *mut u32).add(3).write(4);
+        }
+        // SAFETY: the GPU is idle when they are looked at; 128 dwords of 64 KiB, and the read view's 16.
+        let (out, xs) = unsafe { (std::slice::from_raw_parts_mut(views.memory[1] as *mut u32, 128), std::slice::from_raw_parts_mut(views.memory[0] as *mut u32, 32)) };
+        for (k, x) in xs.iter_mut().enumerate() {
+            *x = 0x0A0B_0C01 + k as u32;
+        }
+        // (Threads 16 to 31 read past the read view: 0 with the checks, so only the first 16 count there.)
+        let was = |k: usize| 0x1111_1111u32.wrapping_mul(k as u32 % 13 + 1);
+        for which in [Narrow::Add, Narrow::Byte, Narrow::Half] {
+            let mut escaped = 0;
+            for (guard, checked) in [(true, true), (true, false), (false, false)] {
+                let options = Options { store_guard: guard, store_guard_all: guard, ..Options::default() };
+                let host = test_programs::narrow_writes(which, options).expect("translated");
+                let layout = crate::pipeline::layout::layout(&[(&host, Visibility::All)], true, true);
+                let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).expect("root signature");
+                let made = if checked { m.compute_pipeline(&container) } else { m.compute_pipeline_unchecked(&container) };
+                let pipeline = made.expect("pipeline").handle;
+                (views.layout, views.user) = (layout, host.user_data);
+                // Wholly inside, and from dword 72: threads 8 and on past the end.
+                for first in [40usize, 72] {
+                    for (k, v) in out.iter_mut().enumerate() {
+                        *v = was(k);
+                    }
+                    let mut s = crate::metal::Stream::default();
+                    let arguments = views.arguments(3, 2, 0, 4 * first as u32);
+                    s.dispatch(pipeline, views.threads, (views.heap.handle, 0), &arguments, [1, 1, 1]);
+                    let serial = m.submit(&mut s).expect("submit");
+                    assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+                    assert_eq!(m.errors(), 0);
+                    let label = format!("{which:?}, guard {guard}, checks {checked}, from dword {first}");
+                    for t in 0..32usize {
+                        let (at, x) = (first + t, if t < 16 || !checked { 0x0A0B_0C01 + t as u32 } else { 0 });
+                        let written = match which {
+                            Narrow::Add => was(at).wrapping_add(x),
+                            Narrow::Byte => was(at) & !0xFF | x & 0xFF,
+                            Narrow::Half => was(at) & !0xFFFF | x & 0xFFFF,
+                        };
+                        if at < 80 {
+                            assert_eq!(out[at], written, "{label}: thread {t}");
+                        } else if guard {
+                            assert_eq!(out[at], was(at), "{label}: thread {t} wrote past the view");
+                        } else {
+                            escaped += u32::from(out[at] != was(at));
+                        }
+                        if which == Narrow::Add && (guard || at < 80) {
+                            assert_eq!(out[t], if at < 80 { was(at) } else { 0 }, "{label}: what thread {t}'s atomic gave");
+                        }
+                    }
+                }
+                m.release(pipeline);
+            }
+            println!("{name}: {which:?}: with neither checks nor the guard {escaped} of 24 writes past the view were made");
+            assert!(escaped > 0, "{which:?}: nothing to guard against");
+        }
+    }
+
     /// `VICTORY_LOOP_CONSTANTS` (`Options::loop_constants`): a program whose
     /// loop reads constants gives the same with them read once a group: from
     /// the view, from an address read from it, and past its end in a branch
@@ -4468,6 +5695,254 @@ mod tests {
         }
     }
 
+    /// `VICTORY_NOFENCE` (`Options::own_reads`): a program that reads a texture
+    /// it writes gives the same texels with its first read through a
+    /// read-only view of the same descriptor, and its read after the write
+    /// still sees that write.
+    #[test]
+    fn a_texture_read_before_it_is_written_reads_the_same_without_a_fence() {
+        use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+        use victory_shader::emit::test_programs;
+        let name = "a_texture_read_before_it_is_written_reads_the_same_without_a_fence";
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+            return;
+        };
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        let programs = [false, true].map(|own| test_programs::reads_its_own_texture(own));
+        assert!(programs[0] != programs[1], "the read went nowhere else");
+        let pipelines = programs.map(|p| m.compute_pipeline(&with_root_signature(&p, &layout.serialize()).expect("root signature")).expect("pipeline"));
+        const N: usize = 64;
+        // SAFETY: a fresh allocation of ours, of a heap's first entries.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let heap = m.wrap(at as *const u8, 1 << 16).expect("wrap the heap");
+        let (from, out) = (m.new_buffer(1 << 20).expect("buffer"), m.new_buffer(1 << 20).expect("buffer"));
+        // SAFETY: both hold 64 x 64 texels of 16 bytes three times; the GPU is idle when they are looked at.
+        let (given, got) = unsafe { (std::slice::from_raw_parts_mut(from.cpu as *mut f32, N * N * 4), std::slice::from_raw_parts(out.cpu as *const f32, 3 * N * N * 4)) };
+        let textures = [(); 3].map(|_| crate::metal::texture::texture(crate::resource::test_texture_written(N as u64, N as u32, 2)).expect("a texture"));
+        // (The bridge's own converter flags have every 2D texture read as an
+        // array, 0x200; those the title runs with, 0x487, do not.)
+        let flags = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+        let kind = if flags.is_none_or(|f| f & 0x200 != 0) { crate::metal::texture::kind::TWO_ARRAY } else { crate::metal::texture::kind::TWO };
+        for (k, t) in textures.iter().enumerate() {
+            let view = t.view((t.format, kind, 0, 1, 0, 1, 0)).expect("a view");
+            let entry = Entry { gpu: 0, view: view.resource_id, metadata: 0 };
+            // SAFETY: entries 1 to 3 of the heap.
+            unsafe { (at as *mut Entry).add(k + 1).write(entry) };
+        }
+        let mut random = 0x1357_2468u32;
+        for round in 0..20 {
+            for v in given.iter_mut() {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = (random >> 12) as f32 / 64.0;
+            }
+            let results = [0, 1].map(|k: usize| {
+                let mut s = crate::metal::Stream::default();
+                let (row, image, size) = (16 * N as u64, (16 * N * N) as u64, [N as u32, N as u32, 1]);
+                s.upload(from.handle, 0, row, image, textures[1].handle, 0, 0, [0; 3], size);
+                s.dispatch(pipelines[k].handle, pipelines[k].threads, (heap.handle, 0), &[0; 16], [N as u32 / 8, N as u32 / 8, 1]);
+                s.barrier();
+                for (i, t) in textures.iter().enumerate() {
+                    s.download(t.handle, 0, 0, [0; 3], size, out.handle, i as u64 * image, row, image);
+                }
+                let serial = m.submit(&mut s).expect("submit");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "{name}: the GPU did not finish");
+                assert_eq!(m.errors(), 0, "{name}: GPU errors");
+                got.to_vec()
+            });
+            for (i, old) in given.iter().enumerate() {
+                let place = [i / 4 % N, i / 4 / N, i / 4 % N, i / 4 / N][i % 4] as f32;
+                let new = 0.5 * old + place;
+                for (k, r) in results.iter().enumerate() {
+                    let of = |t: usize| r[t * N * N * 4 + i];
+                    assert_eq!([of(0), of(1), of(2)], [place, new, old + new], "round {round}, program {k}, value {i}");
+                }
+            }
+        }
+        for p in pipelines {
+            m.release(p.handle);
+        }
+        for h in [from.handle, out.handle, heap.handle] {
+            m.release(h);
+        }
+    }
+
+    /// What a compute program writes to an R8G8B8A8_UNORM texture is D3D12's:
+    /// a NaN 0, past 1 the most, below 0 nothing. With
+    /// `VICTORY_MSC_STAGE_FLAGS=1` only `VICTORY_MSC_COMPUTE_UNORM=1` asks the
+    /// converter for it; without, this says what the GPU makes of them.
+    #[test]
+    fn what_compute_writes_to_a_normalized_texture_is_held_to_it() {
+        use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+        let name = "what_compute_writes_to_a_normalized_texture_is_held_to_it";
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+            return;
+        };
+        let on = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+        let asked = !on("VICTORY_MSC_STAGE_FLAGS") || on("VICTORY_MSC_COMPUTE_UNORM");
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        let program = victory_shader::emit::test_programs::reads_its_own_texture(false);
+        let pipeline = m.compute_pipeline(&with_root_signature(&program, &layout.serialize()).expect("root signature")).expect("pipeline");
+        // SAFETY: a fresh allocation of ours, of a heap's first entries.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let heap = m.wrap(at as *const u8, 1 << 16).expect("wrap the heap");
+        let (from, out) = (m.new_buffer(1 << 16).expect("buffer"), m.new_buffer(1 << 16).expect("buffer"));
+        const N: u32 = 64;
+        // The third texture, normalized, takes 1.5 of what the second held and
+        // the place (its `old` plus half of it plus (x, y, x, y)).
+        let textures = [2, 2, 28].map(|format| crate::metal::texture::texture(crate::resource::test_texture_written(N.into(), N, format)).expect("a texture"));
+        let flags = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+        let kind = if flags.is_none_or(|f| f & 0x200 != 0) { crate::metal::texture::kind::TWO_ARRAY } else { crate::metal::texture::kind::TWO };
+        for (k, t) in textures.iter().enumerate() {
+            let view = t.view((t.format, kind, 0, 1, 0, 1, 0)).expect("a view");
+            // SAFETY: entries 1 to 3 of the heap.
+            unsafe { (at as *mut Entry).add(k + 1).write(Entry { gpu: 0, view: view.resource_id, metadata: 0 }) };
+        }
+        let cases = [(f32::NAN, 0u8), (-f32::NAN, 0), (4.0 / 3.0, 255), (2.0, 255), (f32::INFINITY, 255), (-1.0, 0), (f32::NEG_INFINITY, 0), (0.0, 0)];
+        // The first row's texels alone: the place is (x, 0).
+        // SAFETY: the GPU is idle; the first row's 64 texels of 16 bytes.
+        let given = unsafe { std::slice::from_raw_parts_mut(from.cpu as *mut [f32; 4], N as usize) };
+        for (x, v) in given.iter_mut().enumerate() {
+            *v = [0.0, cases[x % cases.len()].0, 0.0, cases[x % cases.len()].0];
+        }
+        let (row, size) = (16 * u64::from(N), [N, 1, 1]);
+        let mut s = crate::metal::Stream::default();
+        s.upload(from.handle, 0, row, row, textures[1].handle, 0, 0, [0; 3], size);
+        s.dispatch(pipeline.handle, pipeline.threads, (heap.handle, 0), &[0; 16], [N / 8, 1, 1]);
+        s.barrier();
+        s.download(textures[2].handle, 0, 0, [0; 3], size, out.handle, 0, 256, 256);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "{name}: the GPU did not finish");
+        assert_eq!(m.errors(), 0, "{name}: GPU errors");
+        // SAFETY: the GPU is done; 64 texels of 4 bytes.
+        let got = unsafe { std::slice::from_raw_parts(out.cpu as *const [u8; 4], N as usize) };
+        let wrong: Vec<_> = got.iter().enumerate().filter(|(x, t)| [t[1], t[3]] != [cases[x % cases.len()].1; 2]).map(|(x, t)| (cases[x % cases.len()].0, [t[1], t[3]])).collect();
+        println!("{name}: asked of the converter: {asked}; other than D3D12's: {wrong:?}");
+        assert!(wrong.is_empty() || !asked, "{wrong:?}");
+        m.release(pipeline.handle);
+        for h in [from.handle, out.handle, heap.handle] {
+            m.release(h);
+        }
+    }
+
+    /// `VICTORY_METAL_NOBOUNDS_ALL`: writes to textures are not guarded as
+    /// those to buffers are. A program built without the converter's bounds
+    /// checks, run over more threads than its textures have texels, writes
+    /// through views of a second level: past the level's edge, and past the
+    /// whole texture's. What is asked of Metal: the level is written as far as
+    /// it goes, the level above it and a texture beside it stay as they were,
+    /// and no command buffer fails. (Not promised by a document: this says
+    /// what the GPU here does. Review of 17 December.)
+    #[test]
+    fn texture_writes_past_a_level_without_bounds_checks_change_nothing_else() {
+        use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+        let name = "texture_writes_past_a_level_without_bounds_checks_change_nothing_else";
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+            return;
+        };
+        let flags = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+        if flags.is_some_and(|f| f & 1 == 0) {
+            println!("SKIPPED {name}: the converter's mask leaves every bounds check out");
+            return;
+        }
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        let program = victory_shader::emit::test_programs::reads_its_own_texture(false);
+        let container = with_root_signature(&program, &layout.serialize()).expect("root signature");
+        // SAFETY: a fresh allocation of ours, of a heap's first entries.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let heap = m.wrap(at as *const u8, 1 << 16).expect("wrap the heap");
+        // 64 x 64 and 32 x 32, of RGBA32F: the program's three through their second levels, and one beside them.
+        const N: usize = 64;
+        let (from, out) = (m.new_buffer(1 << 20).expect("buffer"), m.new_buffer(8 << 20).expect("buffer"));
+        let textures = [(); 4].map(|_| crate::metal::texture::texture(crate::resource::test_texture_written_mips(N as u64, N as u32, 2, 2)).expect("a texture"));
+        let kind = if flags.is_none_or(|f| f & 0x200 != 0) { crate::metal::texture::kind::TWO_ARRAY } else { crate::metal::texture::kind::TWO };
+        for (k, t) in textures[..3].iter().enumerate() {
+            let view = t.view((t.format, kind, 1, 1, 0, 1, 0)).expect("a view of the second level");
+            // SAFETY: entries 1 to 3 of the heap.
+            unsafe { (at as *mut Entry).add(k + 1).write(Entry { gpu: 0, view: view.resource_id, metadata: 0 }) };
+        }
+        // What every level holds before: 7 and its place in the buffer.
+        // SAFETY: the GPU is idle when they are looked at; 64 x 64 texels of 16 bytes, and five such images.
+        let (given, got) = unsafe { (std::slice::from_raw_parts_mut(from.cpu as *mut f32, N * N * 4), std::slice::from_raw_parts(out.cpu as *const f32, 8 * N * N * 4)) };
+        for (i, v) in given.iter_mut().enumerate() {
+            *v = 7.0 + (i % 4096) as f32;
+        }
+        let image = |level: u32| (16 * (N as u64 >> level), 16 * ((N * N) as u64 >> (2 * level)), [N as u32 >> level, N as u32 >> level, 1]);
+        for (checked, pipeline) in [(true, m.compute_pipeline(&container)), (false, m.compute_pipeline_unchecked(&container))] {
+            let pipeline = pipeline.expect("pipeline");
+            let mut s = crate::metal::Stream::default();
+            for t in &textures {
+                for level in 0..2 {
+                    let (row, bytes, size) = image(level);
+                    s.upload(from.handle, 0, row, bytes, t.handle, level, 0, [0; 3], size);
+                }
+            }
+            s.barrier();
+            // 80 x 80 threads over levels of 32 x 32, in textures of 64 x 64.
+            s.dispatch(pipeline.handle, pipeline.threads, (heap.handle, 0), &[0; 16], [10, 10, 1]);
+            s.barrier();
+            for (i, t) in textures.iter().enumerate() {
+                for level in 0..2 {
+                    let (row, bytes, size) = image(level);
+                    s.download(t.handle, level, 0, [0; 3], size, out.handle, (2 * i as u64 + u64::from(level)) * image(0).1, row, bytes);
+                }
+            }
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "{name}: the GPU did not finish");
+            let errors = m.errors();
+            let texel = |texture: usize, level: usize, x: usize, y: usize| -> [f32; 4] {
+                let at = (2 * texture + level) * N * N * 4 + (y * (N >> level) + x) * 4;
+                [got[at], got[at + 1], got[at + 2], got[at + 3]]
+            };
+            let before = |level: usize, x: usize, y: usize| -> [f32; 4] { std::array::from_fn(|c| given[(y * (N >> level) + x) * 4 + c]) };
+            // The levels above the written ones, and the texture beside them.
+            let mut changed = 0;
+            for texture in 0..4 {
+                for level in 0..2 {
+                    if texture < 3 && level == 1 {
+                        continue;
+                    }
+                    for y in 0..N >> level {
+                        for x in 0..N >> level {
+                            changed += usize::from(texel(texture, level, x, y) != before(level, x, y));
+                        }
+                    }
+                }
+            }
+            // The written levels, all of them.
+            let mut wrong = 0;
+            for y in 0..N / 2 {
+                for x in 0..N / 2 {
+                    let place = [x as f32, y as f32, x as f32, y as f32];
+                    let old = before(1, x, y);
+                    let new: [f32; 4] = std::array::from_fn(|c| 0.5 * old[c] + place[c]);
+                    let sum: [f32; 4] = std::array::from_fn(|c| old[c] + new[c]);
+                    wrong += usize::from([texel(0, 1, x, y), texel(1, 1, x, y), texel(2, 1, x, y)] != [place, new, sum]);
+                }
+            }
+            println!("{name}: bounds checks {checked}: {changed} texels changed outside the levels written, {wrong} wrong inside them, GPU errors {errors}");
+            assert_eq!((changed, wrong, errors), (0, 0, 0), "bounds checks {checked}");
+            m.release(pipeline.handle);
+        }
+        for h in [from.handle, out.handle, heap.handle] {
+            m.release(h);
+        }
+    }
+
     /// A view the program reads in a branch alone, which no run takes: its
     /// slot is as the title left it, here a texture's, with a least level
     /// above 0, which as a buffer's words are some bytes at address 0. The
@@ -4531,10 +6006,10 @@ mod tests {
         let second = with_root_signature(&host.dxil, &views.layout.root.for_stage(Visibility::All).serialize()).expect("root signature");
         // (Many others in the table, one of them gone.)
         let others: Vec<Handle> = (0..40).map(|_| past_views_program(m, true).2.handle).collect();
-        others.iter().for_each(|&p| m.second_pipeline(&second, p, which, 0xB).expect("a second pipeline"));
+        others.iter().for_each(|&p| m.second_pipeline(&second, p, which, 0xB, false).expect("a second pipeline"));
         let (.., first, _) = past_views_program(m, true);
         m.time_chain(first.handle, 1);
-        m.second_pipeline(&second, first.handle, which, 0xA).expect("a second pipeline");
+        m.second_pipeline(&second, first.handle, which, 0xA, false).expect("a second pipeline");
         m.release(others[7]);
         let alone = past_views_program(m, true).2.handle;
         let mut pulled = crate::metal::pull_merge_tests::Pulled::new(m);
@@ -4560,6 +6035,48 @@ mod tests {
         }
         println!("{steps} steps; halves from (ms): {halves:?}");
         assert!(halves.len() >= 3 && halves[0].0 == 'A', "both changes came");
+    }
+
+    /// `VICTORY_MED3_NAN=1` (`Options::med3_nan`) with the host's own
+    /// medians, as Metal compiles them: of a NaN the least of the others in
+    /// every order, of numbers the median; and 1 over the greater of +0 and
+    /// -0 is +inf, over the lesser -inf.
+    #[test]
+    fn a_median_of_a_nan_is_the_least_and_a_zero_keeps_its_sign() {
+        use victory_shader::emit::root::{Visibility, with_root_signature};
+        use victory_shader::emit::{Options, test_programs, test_programs::Medians};
+        let name = "a_median_of_a_nan_is_the_least_and_a_zero_keeps_its_sign";
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED {name}: no Metal bridge or converter");
+            return;
+        };
+        let views = PastViews::new(m);
+        let xs: [f32; 16] = [
+            f32::NAN, -f32::NAN, 0.0, -0.0, 1.0, -1.0, 65504.0, 1.0e9, -1.0e9, f32::INFINITY, f32::NEG_INFINITY, 12.5, 39.0, 41.0, 100.0, f32::NAN,
+        ];
+        // SAFETY: the GPU is idle; the raw view's 16 dwords.
+        unsafe { std::ptr::copy_nonoverlapping(xs.as_ptr(), views.memory[0] as *mut f32, 16) };
+        let of = |x: f32, a: f32, b: f32| if x.is_nan() { a.min(b) } else { x.clamp(a.min(b), a.max(b)) };
+        for which in [Medians::Between, Medians::BetweenTurned, Medians::Unknown, Medians::Zeros] {
+            let options = Options { host_daz: true, fast_minmax: true, med3_nan: true, store_guard: true, ..Options::default() };
+            let host = test_programs::medians(which, options).expect("translated");
+            let layout = crate::pipeline::layout::layout(&[(&host, Visibility::All)], true, true);
+            assert!(layout == views.layout);
+            let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).expect("root signature");
+            let pipeline = m.compute_pipeline(&container).expect("pipeline").handle;
+            for (t, (&x, [_, got @ ..])) in xs.iter().zip(&views.run(pipeline, 0, 0)).enumerate() {
+                match which {
+                    Medians::Zeros if x == 0.0 => {
+                        let least = if x.is_sign_negative() { f32::NEG_INFINITY } else { f32::INFINITY };
+                        assert_eq!(got[..2], [f32::INFINITY, least], "{x:?}");
+                    }
+                    Medians::Zeros => {}
+                    Medians::Unknown => assert_eq!(*got, [of(x, t as f32, 40.0); 3], "{x:?}, {t} and 40"),
+                    _ => assert_eq!(*got, [of(x, 0.0, 65504.0); 3], "{which:?} of {x:?}"),
+                }
+            }
+            m.release(pipeline);
+        }
     }
 
     /// `VICTORY_RCP_FAST=1` (`Options::rcp_fast`): the reciprocals of a
@@ -4713,6 +6230,17 @@ mod tests {
         }
         // (Its records kept are looked for: not while a test of `made` releases wraps by the hundred.)
         let _alone = made::RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // (With the check on for the process no slot is written from what was kept: what this tells apart
+        // by a mark on what is kept cannot be seen. The check has its part at the end.)
+        if made::checking() {
+            println!("SKIPPED {name}: VICTORY_HEAP_SYNC_CACHE_CHECK=1 makes every slot the usual way");
+            return;
+        }
+        // (And with the threads' tables on for the process its first parts, which are the shared table's.)
+        if made::by_threads() {
+            println!("SKIPPED {name}: VICTORY_HEAP_SYNC_CACHE=thread keeps the records by thread");
+            return;
+        }
         made::TEST_ON.store(true, Ordering::Relaxed);
         // SAFETY: fresh allocations of ours.
         let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
@@ -4748,7 +6276,15 @@ mod tests {
         let marked = Entry { metadata: 128, ..kept.entry };
         made::put(made::Made { entry: marked, ..kept });
         record(1);
-        sync();
+        // (As a list's recording has it: what its lookups pin is collected. The slot written from what
+        // was kept asks no lookup, and pins the wrap all the same.)
+        let wrap = crate::metal::memory::translate(data + 0x100, 1).expect("wrapped").handle;
+        assert_eq!(kept.wrap_handle, wrap);
+        let ((), pins) = crate::metal::memory::collecting(|| {
+            sync();
+        });
+        assert!(pins.holds(wrap), "the wrap of a slot written from what was kept is not pinned");
+        drop(pins);
         assert_eq!(entry_at(1), marked, "not written from what was kept");
         assert_eq!(entry_at(0), first, "an unchanged slot is left alone");
         assert_eq!((words_at(1), stride_at(1)), (words_at(0), stride_at(0)));
@@ -4801,12 +6337,442 @@ mod tests {
         assert_eq!(made::get(of_resource, &mut stale), None);
         assert!(made::get(key, &mut stale).is_some());
 
+        // `VICTORY_HEAP_SYNC_CACHE_CHECK=1`: a slot found kept is made the usual way and compared with
+        // what was kept. What is kept right: no difference. What is kept wrong (the mark): the slot is
+        // right all the same, one difference is counted, and the record is kept anew as made.
+        // (Slots 3 and 4 were written above: emptied first, so that naming the record changes them.)
+        for slot in [3, 4] {
+            // SAFETY: the tag of a record inside `records`.
+            unsafe { ((records + slot * 16) as *mut u32).write(0) };
+        }
+        sync();
+        assert_eq!((heap.keys[3].load(Ordering::Acquire), heap.keys[4].load(Ordering::Acquire)), (0, 0));
+        made::TEST_CHECK.store(true, Ordering::Relaxed);
+        let [.., before] = made::take_checked();
+        record(3);
+        sync();
+        assert_eq!(entry_at(3), again);
+        let [.., same] = made::take_checked();
+        assert_eq!(same, before, "what was kept right differed");
+        made::put(made::Made { entry: Entry { metadata: 64, ..kept.entry }, ..kept });
+        record(4);
+        sync();
+        assert_eq!(entry_at(4), again, "written from what was kept, with the check on");
+        let [.., after] = made::take_checked();
+        assert_eq!(after, before + 1, "the wrong record kept was not counted");
+        assert_eq!(made::get(key, &mut stale).expect("kept anew by the usual way").entry, again);
+        made::TEST_CHECK.store(false, Ordering::Relaxed);
+        let line = made::line(10.0, 25, [30, 640], Some([400, 1, 2, 3]));
+        assert_eq!(
+            line,
+            "heap sync cache (VICTORY_HEAP_SYNC_CACHE=1): slots written from what was kept pinned 2.5 wraps a frame that their segment had \
+             not pinned; places may have moved 3.0 times a frame, wraps or spans went 64.0 times a frame; check \
+             (VICTORY_HEAP_SYNC_CACHE_CHECK=1): 40 slots a frame found kept and made the usual way, 1 of them not as kept (3 since the start), \
+             2 the same memory by another span"
+        );
+        assert!(made::line(10.0, 0, [0, 0], None).ends_with("wraps or spans went 0.0 times a frame"));
+
+        // `VICTORY_HEAP_SYNC_CACHE=thread`: the record is kept by this thread when its slot is made, a
+        // slot that names it again is written from that (the mark), and once a wrap has gone nothing
+        // the thread kept is written: the slot is made from the wrap that came.
+        made::TEST_THREAD.store(true, Ordering::Relaxed);
+        record(5);
+        sync();
+        assert_eq!(entry_at(5), again);
+        let by_thread = made::get(key, &mut stale).expect("kept by the thread that made the slot");
+        // (The wrap that came after the first was released.)
+        let wrap_now = crate::metal::memory::translate(data + 0x100, 1).expect("wrapped").handle;
+        assert_eq!((by_thread.entry, by_thread.wrap_handle), (again, wrap_now));
+        // (Another test's wrap released or resource freed between the keeping and the sync lets go
+        // all this thread keeps, by the switch's own rule: tried again then, in a heap of its own.)
+        let made_in_a_new_heap = || {
+            let heap = MetalHeap::new(false, 8).expect("a view heap");
+            heap.sync_ranges(&[(0, 8)], records, 16);
+            // SAFETY: inside the heap's entries, its first slot.
+            unsafe { heap.entries.read() }
+        };
+        let written_marked = |mark: u64| {
+            (0..8).any(|_| {
+                let mut stale = 0;
+                let Some(kept) = made::get(key, &mut stale) else {
+                    made_in_a_new_heap();
+                    return false;
+                };
+                let marked = Entry { metadata: mark, ..kept.entry };
+                made::put(made::Made { entry: marked, ..kept });
+                made_in_a_new_heap() == marked
+            })
+        };
+        assert!(written_marked(32), "not written from what the thread kept");
+        crate::metal::memory::unwrap(data as usize, 0);
+        crate::metal::memory::wrap(data as usize, 1 << 16);
+        record(7);
+        sync();
+        assert_eq!((entry_at(7).gpu, entry_at(7).metadata), (gpu_now(), 256), "written from what the thread kept of a wrap released");
+        made::TEST_THREAD.store(false, Ordering::Relaxed);
+
+        // `VICTORY_HEAP_SYNC_CACHE=thread2`: the same by the ring of wraps released: kept when the slot
+        // is made, written from what is kept (the mark), and made anew once its own wrap has gone.
+        made::TEST_THREAD2.store(true, Ordering::Relaxed);
+        let usual = made_in_a_new_heap();
+        assert_eq!((usual.gpu, usual.metadata), (gpu_now(), 256));
+        assert!(written_marked(48), "not written from what the thread kept");
+        crate::metal::memory::unwrap(data as usize, 0);
+        crate::metal::memory::wrap(data as usize, 1 << 16);
+        assert_eq!(made::get(key, &mut stale), None, "kept after its wrap was released");
+        let anew = made_in_a_new_heap();
+        assert_eq!((anew.gpu, anew.metadata), (gpu_now(), 256), "written from what the thread kept of a wrap released");
+        made::TEST_THREAD2.store(false, Ordering::Relaxed);
+
         drop(heap);
         crate::metal::memory::unwrap(data as usize, 0);
         for at in [data, records] {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
         }
+    }
+
+    /// The tests of `VICTORY_HEAP_SYNC_TYPED=1`: the records kept by thread by
+    /// the ring of wraps released, typed views too, for the process while
+    /// this lives (and `made::RING_TESTS` held); then as it was. A wrap of
+    /// ours over the first half of `data`'s 128 KiB; `bare` has none.
+    struct TypedRig {
+        _alone: std::sync::MutexGuard<'static, ()>,
+        was_on: bool,
+        data: u64,
+        records: u64,
+        bare: u64,
+    }
+
+    impl TypedRig {
+        fn new(name: &str) -> Option<Self> {
+            if crate::metal::metal().is_none() {
+                println!("SKIPPED {name}: no Metal bridge");
+                return None;
+            }
+            let alone = made::RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            if made::checking() || made::by_thread() {
+                println!("SKIPPED {name}: another mode of VICTORY_HEAP_SYNC_CACHE is on for the process");
+                return None;
+            }
+            // SAFETY: fresh allocations of ours.
+            let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 2 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+            let (data, records, bare) = (alloc(), alloc(), alloc());
+            crate::metal::memory::wrap(data as usize, 1 << 16);
+            let was_on = made::TEST_ON.swap(true, Ordering::Relaxed);
+            made::TEST_THREAD2.store(true, Ordering::Relaxed);
+            made::TEST_TYPED.store(2, Ordering::Relaxed);
+            Some(Self { _alone: alone, was_on, data, records, bare })
+        }
+
+        /// The record of a typed view of `count` texels of `format` from the
+        /// `first` one, of a placed buffer at `at`, written for slot `slot`:
+        /// its key.
+        fn record(&self, slot: u64, at: u64, unordered: bool, format: u32, first: u32, count: u32) -> u64 {
+            let mut resource = [0u32; 14];
+            (resource[0], resource[4]) = (1, 0x8000);
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1]) = (format, 1);
+            if unordered {
+                (desc[2], desc[4]) = (first, count);
+            } else {
+                (desc[2], desc[4], desc[6]) = (0x1688, first, count);
+            }
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            let [i, generation] = super::super::inline::words(&View::Placed(unordered, resource, desc), true).expect("named whole in its record");
+            // SAFETY: inside `records`, 16 bytes a record.
+            unsafe { ((self.records + slot * 16) as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
+            u64::from(generation) << 32 | u64::from(i)
+        }
+
+        /// A new heap whose eight slots are made from the records.
+        fn heap(&self) -> Arc<MetalHeap> {
+            let heap = MetalHeap::new(false, 8).expect("a view heap");
+            heap.sync_ranges(&[(0, 8)], self.records, 16);
+            heap
+        }
+    }
+
+    impl Drop for TypedRig {
+        fn drop(&mut self) {
+            made::TEST_TYPED.store(0, Ordering::Relaxed);
+            made::TEST_THREAD2.store(false, Ordering::Relaxed);
+            made::TEST_CHECK.store(false, Ordering::Relaxed);
+            made::TEST_ON.store(self.was_on, Ordering::Relaxed);
+            crate::metal::memory::unwrap(self.data as usize, 0);
+            for at in [self.data, self.records, self.bare] {
+                // SAFETY: ours, no longer used.
+                unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+            }
+        }
+    }
+
+    /// What is written of slot `slot`: its entry, address words, stride,
+    /// key, wrap and stand-in.
+    fn slot_written(heap: &MetalHeap, slot: usize) -> (Entry, [u32; 4], u32, u64, u64, u64) {
+        // SAFETY: inside the heap's entries and tables, a slot of the eight.
+        unsafe {
+            (
+                heap.entries.add(slot).read(),
+                heap.memory.as_ref().expect("tables").1.at.cast::<[u32; 4]>().add(slot).read(),
+                heap.strides.as_ref().expect("strides").at.cast::<u32>().add(slot).read(),
+                heap.keys[slot].load(Ordering::Acquire),
+                heap.slot_wraps[slot].load(Ordering::Relaxed),
+                heap.slot_nulls[slot].load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    /// `step` until it answers, for up to ten seconds: another test's
+    /// resource released meanwhile lets go all a thread keeps, by the
+    /// switch's own rule.
+    fn until_kept<T>(mut step: impl FnMut() -> Option<T>) -> Option<T> {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(done) = step() {
+                return Some(done);
+            }
+            if std::time::Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    const RGBA32_FLOAT: u32 = 2;
+    const RGBA32_UINT: u32 = 3;
+    const RGB32_FLOAT: u32 = 6;
+    const R32_FLOAT: u32 = 41;
+
+    /// mac (`VICTORY_HEAP_SYNC_TYPED=1`): a typed view all of which one wrap
+    /// holds is kept by its record, and a slot of the same record is written
+    /// from that (told by a mark on what is kept), its wrap pinned and all
+    /// else as the usual way writes it; one address in two formats is two
+    /// records. Once the wrap is released what was kept is found no more,
+    /// and the slot is made from the wrap that came to the same address.
+    #[test]
+    fn a_typed_view_is_written_from_what_its_record_was_made_until_its_wrap_goes() {
+        let name = "a_typed_view_is_written_from_what_its_record_was_made_until_its_wrap_goes";
+        let Some(rig) = TypedRig::new(name) else { return };
+        let keys = [
+            rig.record(0, rig.data + 0x1000, false, RGBA32_FLOAT, 4, 32),
+            rig.record(1, rig.data + 0x1000, false, RGBA32_UINT, 4, 32),
+            rig.record(2, rig.data + 0x2000, true, RGBA32_UINT, 2, 16),
+        ];
+        assert!(keys[0] != keys[1] && keys[1] != keys[2], "{name}: one record for two views");
+        let place = |at: u64| crate::metal::memory::translate(at, 1).expect("wrapped");
+        let mut stale = 0;
+        for (slot, (key, at, bytes)) in keys.into_iter().zip([(0x1040u64, 512u64), (0x1040, 512), (0x2020, 256)]).map(|(k, (a, b))| (k, a, b)).enumerate() {
+            let stand = stand_in(if slot == 0 { RGBA32_FLOAT } else { RGBA32_UINT }).expect("a stand-in");
+            let written = until_kept(|| {
+                let usual = slot_written(&rig.heap(), slot);
+                let kept = made::get(key, &mut stale)?;
+                assert_eq!((usual.0.gpu, usual.0.metadata), (place(rig.data + at).gpu, bytes), "{name}: slot {slot}");
+                assert!(usual.0.view != 0 && usual.0.view != stand, "{name}: slot {slot} has no texture buffer of its own");
+                assert_eq!((kept.entry, kept.words, kept.stride, kept.key, kept.wrap_id, kept.null_view), usual, "{name}: slot {slot}");
+                assert!(kept.typed && kept.wrap_id != 0);
+                assert_eq!((kept.named, kept.wrap_handle), ((rig.data + at, bytes), place(rig.data + at).handle));
+                assert_eq!(kept.null_view, stand, "{name}: slot {slot}: the stand-in of its format's kind");
+                made::put(made::Made { entry: Entry { metadata: 48, ..kept.entry }, ..kept });
+                let (heap, pins) = crate::metal::memory::collecting(|| rig.heap());
+                let marked = slot_written(&heap, slot);
+                if marked.0.metadata != 48 {
+                    return None;
+                }
+                assert!(pins.holds(kept.wrap_handle), "{name}: slot {slot}: the wrap is not pinned");
+                assert_eq!((marked.0.gpu, marked.0.view), (usual.0.gpu, usual.0.view));
+                assert_eq!((marked.1, marked.2, marked.3, marked.4, marked.5), (usual.1, usual.2, usual.3, usual.4, usual.5), "{name}: slot {slot}");
+                Some(usual)
+            });
+            assert!(written.is_some(), "{name}: slot {slot} is not written from what was kept");
+        }
+        // Two formats at one address: two texture buffers.
+        let both = rig.heap();
+        assert_ne!(slot_written(&both, 0).0.view, slot_written(&both, 1).0.view, "{name}: one texture buffer for two formats");
+
+        // The wrap goes, and another comes to the same address: the marked records are found no more.
+        let old = until_kept(|| {
+            rig.heap();
+            let kept = made::get(keys[0], &mut stale)?;
+            made::put(made::Made { entry: Entry { metadata: 48, ..kept.entry }, ..kept });
+            made::get(keys[0], &mut stale)
+        })
+        .expect("kept");
+        crate::metal::memory::unwrap(rig.data as usize, 0);
+        assert_eq!(slot_written(&both, 0).3, FORGOTTEN_KEY, "{name}: a slot still names the wrap released");
+        assert_ne!(slot_written(&both, 0).0.view, old.entry.view, "{name}: a slot names a texture buffer given back");
+        assert!(!wrap_has_views(old.wrap_id), "{name}: the wrap's texture buffers are not given back with it");
+        for key in keys {
+            assert_eq!(made::get(key, &mut stale), None, "{name}: kept after its wrap was released");
+        }
+        // No wrap there: the stand-in, not kept.
+        let none = slot_written(&rig.heap(), 0);
+        assert_eq!((none.0.view, none.4), (stand_in(RGBA32_FLOAT).expect("a stand-in"), 0));
+        assert_eq!(made::get(keys[0], &mut stale), None);
+        crate::metal::memory::wrap(rig.data as usize, 1 << 16);
+        let anew = slot_written(&rig.heap(), 0);
+        assert_eq!((anew.0.gpu, anew.0.metadata), (place(rig.data + 0x1040).gpu, 512), "{name}: written from what was kept of a wrap released");
+        assert_ne!(anew.4, old.wrap_id);
+        assert_ne!(anew.4, 0);
+    }
+
+    /// mac (`VICTORY_HEAP_SYNC_TYPED=1`): a typed view read through a shadow
+    /// copy (three channels, or an offset Metal does not take), one its wrap
+    /// ends inside, one with no wrap and one no texture buffer is made for
+    /// are not kept, and counted by why. A shadow's slot made again copies
+    /// the title's memory again (`VICTORY_SHADOW_TYPED_REFILL=1`).
+    #[test]
+    fn a_typed_view_of_a_shadow_or_part_of_a_wrap_is_not_kept() {
+        let name = "a_typed_view_of_a_shadow_or_part_of_a_wrap_is_not_kept";
+        let Some(rig) = TypedRig::new(name) else { return };
+        let floats = (rig.data + 0x3000) as *mut f32;
+        // SAFETY: inside `data`, twelve floats of ours.
+        let fill = |from: f32| (0..12).for_each(|i| unsafe { floats.add(i).write_volatile(from + i as f32) });
+        fill(100.0);
+        let keys = [
+            rig.record(0, rig.data + 0x3000, false, RGB32_FLOAT, 0, 4),
+            rig.record(1, rig.data + 0x3000, false, R32_FLOAT, 1, 8),
+            rig.record(2, rig.data + 0xff00, false, RGBA32_FLOAT, 0, 32),
+            rig.record(3, rig.bare + 0x1000, false, RGBA32_FLOAT, 0, 32),
+            // (A three-channel format is not taken for a view that is written.)
+            rig.record(4, rig.data + 0x3000, true, RGB32_FLOAT, 0, 4),
+        ];
+        let _ = made::take_typed();
+        let heap = rig.heap();
+        let counts = made::take_typed()[0].1;
+        for (n, least) in [(made::typed::SHADOW, 2), (made::typed::CUT, 1), (made::typed::NO_WRAP, 1), (made::typed::REFUSED, 1)] {
+            // (Other tests' heaps may make slots meanwhile: at least these.)
+            assert!(counts[made::TYPED_LEFT + usize::from(n - made::typed::WHOLE)] >= least, "{name}: why {n}: {counts:?}");
+        }
+        let mut stale = 0;
+        for (slot, key) in keys.into_iter().enumerate() {
+            assert_eq!(slot_written(&heap, slot).3, key, "{name}: slot {slot} is not written");
+            assert_eq!(made::get(key, &mut stale), None, "{name}: slot {slot} is kept");
+        }
+        // What the shaders read of the two shadows: their buffers' memory.
+        let shadow = |slot: usize| {
+            let (view, wrap) = (slot_written(&heap, slot).0.view, slot_written(&heap, slot).4);
+            let guard = SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner());
+            let s = guard.as_ref().and_then(|m| m.get(&wrap)).and_then(|w| w.values().find(|s| s.resource_id == view)).expect("a shadow");
+            let cpu = s.buf_cpu.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: a live shared buffer of at least 64 KiB. Refills are excluded.
+            unsafe { (*cpu as *const [f32; 8]).read_volatile() }
+        };
+        assert_eq!(shadow(0), [100.0, 101.0, 102.0, 1.0, 103.0, 104.0, 105.0, 1.0]);
+        assert_eq!(shadow(1), std::array::from_fn(|i| 101.0 + i as f32));
+        if !shadow_refill() {
+            println!("{name}: VICTORY_SHADOW_TYPED_REFILL is off: the second copy is not looked at");
+            return;
+        }
+        fill(500.0);
+        rig.heap();
+        assert_eq!(shadow(0), [500.0, 501.0, 502.0, 1.0, 503.0, 504.0, 505.0, 1.0], "{name}: old data in a slot made again");
+        assert_eq!(shadow(1), std::array::from_fn(|i| 501.0 + i as f32), "{name}: old data in a slot made again");
+    }
+
+    /// mac (`VICTORY_HEAP_SYNC_TYPED=1` with
+    /// `VICTORY_HEAP_SYNC_CACHE_CHECK=1`): a typed record kept right differs
+    /// in nothing; one kept wrong is told, and the slot is right all the same.
+    #[test]
+    fn the_check_tells_a_typed_view_kept_wrong() {
+        let name = "the_check_tells_a_typed_view_kept_wrong";
+        let Some(rig) = TypedRig::new(name) else { return };
+        let key = rig.record(0, rig.data + 0x1000, false, RGBA32_FLOAT, 4, 32);
+        let mut stale = 0;
+        let told = until_kept(|| {
+            made::TEST_CHECK.store(false, Ordering::Relaxed);
+            let usual = slot_written(&rig.heap(), 0);
+            let kept = made::get(key, &mut stale)?;
+            made::TEST_CHECK.store(true, Ordering::Relaxed);
+            let [.., before] = made::take_checked();
+            assert_eq!(slot_written(&rig.heap(), 0), usual);
+            let [checked, .., same] = made::take_checked();
+            assert_eq!(same, before, "{name}: what was kept right differed");
+            // (Another texture buffer's number, as a record kept past its wrap would have.)
+            made::put(made::Made { entry: Entry { view: kept.null_view, ..kept.entry }, ..kept });
+            assert_eq!(slot_written(&rig.heap(), 0), usual, "{name}: written from what was kept, with the check on");
+            let [.., after] = made::take_checked();
+            (checked >= 1 && after == before + 1).then_some(())
+        });
+        assert!(told.is_some(), "{name}: the wrong record kept was not counted");
+    }
+
+    /// mac (`VICTORY_HEAP_SYNC_CACHE_CHECK=1`): a range across wraps kept by
+    /// one span and found through a nearer one later is the same memory while
+    /// the first is there: counted apart, not as a record kept wrong. With
+    /// the first span its record goes.
+    #[test]
+    fn the_check_counts_another_span_of_the_same_memory_apart() {
+        let name = "the_check_counts_another_span_of_the_same_memory_apart";
+        let Some(rig) = TypedRig::new(name) else { return };
+        const PART: u64 = 1 << 16;
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 4 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        for i in 0..4 {
+            crate::metal::memory::wrap((at + i * PART) as usize, PART as usize);
+        }
+        let place_of = |va: u64, len: u64| crate::metal::memory::translate(va, len).expect("wrapped");
+        // A span over the first three wraps, and 512 bytes across the second and the third.
+        let first = place_of(at, 3 * PART);
+        let (va, len) = (at + 2 * PART - 0x100, 512u32);
+        let [i, generation] = super::super::inline::words(&View::Constant(va, len), false).expect("a constant buffer view named whole");
+        // SAFETY: inside `records`, 16 bytes a record.
+        unsafe { (rig.records as *mut [u32; 3]).write([VIEW_TAG, i, generation]) };
+        let key = u64::from(generation) << 32 | u64::from(i);
+        let mut stale = 0;
+        let kept = until_kept(|| {
+            rig.heap();
+            made::get(key, &mut stale)
+        })
+        .expect("kept");
+        assert_eq!((kept.wrap_id, kept.entry.gpu), (first.wrap_id, first.gpu + (va - at)), "{name}: not by the first span");
+        // One over the last three begins nearer to it, and is what a lookup takes from now on.
+        let nearer = place_of(at + PART, 3 * PART);
+        assert_ne!((nearer.wrap_id, nearer.gpu + (va - at - PART)), (kept.wrap_id, kept.entry.gpu));
+        assert_eq!(place_of(va, u64::from(len)).wrap_id, nearer.wrap_id);
+        made::TEST_CHECK.store(true, Ordering::Relaxed);
+        let apart = until_kept(|| {
+            made::put(kept);
+            let [.., before] = made::take_checked();
+            assert_eq!(slot_written(&rig.heap(), 0).4, nearer.wrap_id);
+            let [_, _, by_another, after] = made::take_checked();
+            assert_eq!(after, before, "{name}: the same memory by another span counted as kept wrong");
+            (by_another >= 1).then_some(())
+        });
+        assert!(apart.is_some(), "{name}: not counted");
+        // The first wrap goes, the first span with it, and what was kept by that.
+        made::put(kept);
+        crate::metal::memory::unwrap(at as usize, PART as usize);
+        assert_eq!(crate::metal::memory::named_by(kept.wrap_id, va as usize, len as usize), None);
+        assert_eq!(made::get(key, &mut stale), None, "{name}: kept after its span went");
+        crate::metal::memory::unwrap(at as usize, 4 << 16);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// mac: without `VICTORY_HEAP_SYNC_TYPED=1` (and in half A of
+    /// `VICTORY_METAL_AB=typed`) a typed view is not kept, one kept before is
+    /// not taken, and the slot is the same.
+    #[test]
+    fn without_the_switch_no_typed_view_is_kept_or_taken() {
+        let name = "without_the_switch_no_typed_view_is_kept_or_taken";
+        let Some(rig) = TypedRig::new(name) else { return };
+        let key = rig.record(0, rig.data + 0x1000, false, RGBA32_FLOAT, 4, 32);
+        let mut stale = 0;
+        let (usual, kept) = until_kept(|| Some((slot_written(&rig.heap(), 0), made::get(key, &mut stale)?))).expect("kept with the switch");
+        made::put(made::Made { entry: Entry { metadata: 48, ..kept.entry }, ..kept });
+        made::TEST_TYPED.store(1, Ordering::Relaxed);
+        assert_eq!(made::get(key, &mut stale), None, "{name}: a record kept before is taken");
+        // (A sync first: what this thread counted for the findings above is poured out at its end.)
+        rig.heap();
+        let _ = made::take_typed();
+        assert_eq!(slot_written(&rig.heap(), 0), usual);
+        let counts = made::take_typed()[0].1;
+        assert_eq!((counts[made::TYPED_FOUND], counts[made::TYPED_KEPT]), (0, 0), "{name}: {counts:?}");
+        assert!(counts[made::TYPED_LEFT] >= 1, "{name}: {counts:?}");
+        // Nothing was kept in the place of the marked one: with the switch again it is still that, or let go.
+        made::TEST_TYPED.store(2, Ordering::Relaxed);
+        assert!(made::get(key, &mut stale).is_none_or(|m| m.entry.metadata == 48), "{name}: kept without the switch");
     }
 
     /// mac (`VICTORY_MIRROR_VIEW_NOLOCK=1`): a mapped view that takes no
@@ -4995,6 +6961,62 @@ mod tests {
         assert_eq!((whole[3].0.gpu, whole[3].0.metadata), (base + 3 * 64, 64));
         assert_eq!((whole[699].0.gpu, whole[699].0.metadata), (base + 699 * 64, 64), "the last piece's last slot");
         assert!(whole.iter().all(|s| s.1 != 0 && s.2 != 0), "every slot has its key and its wrap");
+        crate::metal::memory::unwrap(data as usize, 0);
+        for at in [data, records] {
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// mac (`VICTORY_HEAP_SYNC_STATS=1`): a heap sync makes the same slots with
+    /// its counts of view records made lately and its timings of every 64th
+    /// slot as without; with it it has counted and timed, without it not.
+    #[test]
+    fn a_heap_sync_makes_the_same_slots_with_its_detail_counted_and_without() {
+        use crate::metal::upload_stats::{DETAIL_TEST, kind_timer};
+        let name = "a_heap_sync_makes_the_same_slots_with_its_detail_counted_and_without";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        const SLOTS: u32 = 700;
+        // SAFETY: fresh allocations of ours.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let (data, records) = (alloc(), alloc());
+        crate::metal::memory::wrap(data as usize, 1 << 16);
+        // Constant buffer views, each 64 bytes further in; every seventh slot cleared, every eleventh no view.
+        for slot in 0..u64::from(SLOTS) {
+            let [i, generation] = super::super::inline::words(&View::Constant(data + slot * 64, 64), false).expect("named whole");
+            let record = if slot % 7 == 3 { [VIEW_TAG, 0, 0] } else if slot % 11 == 5 { [0, i, generation] } else { [VIEW_TAG, i, generation] };
+            // SAFETY: inside `records`, 16 bytes a record.
+            unsafe { ((records + slot * 16) as *mut [u32; 3]).write(record) };
+        }
+        // (On a thread of its own: the switch and the count of makings are a thread's.)
+        let made = |detail: bool| {
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    DETAIL_TEST.set(Some(detail));
+                    let heap = MetalHeap::new(false, 1024).expect("a view heap");
+                    // Twice: the second finds every slot as it is.
+                    heap.sync_ranges(&[(0, SLOTS)], records, 16);
+                    heap.sync_ranges(&[(0, SLOTS)], records, 16);
+                    // SAFETY: inside the heap's entries.
+                    let slots: Vec<(Entry, u64, u64)> = (0..SLOTS as usize)
+                        .map(|s| (unsafe { heap.entries.add(s).read() }, heap.keys[s].load(Ordering::Acquire), heap.slot_wraps[s].load(Ordering::Relaxed)))
+                        .collect();
+                    // Whether this thread's makings were counted for the timing: the next 64 have one timed.
+                    (slots, (0..64).any(|_| kind_timer().is_some()))
+                })
+                .join()
+                .unwrap()
+            })
+        };
+        let (with, timed) = made(true);
+        let (without, untimed) = made(false);
+        assert!(timed && !untimed);
+        assert_eq!(with, without);
+        let views = with.iter().filter(|s| s.1 != 0).count();
+        assert!(views > 500 && views < SLOTS as usize, "{views} views, the rest cleared");
         crate::metal::memory::unwrap(data as usize, 0);
         for at in [data, records] {
             // SAFETY: ours, no longer used.
@@ -5325,6 +7347,24 @@ mod tests {
         assert!(h.put_off.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn a_first_depth_writer_cannot_be_put_off_past_its_barrier() {
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED a_first_depth_writer_cannot_be_put_off_past_its_barrier: no Metal bridge");
+            return;
+        }
+        let map = crate::resource::test_texture_flags(16, 16, 55, 1, 6);
+        let tex = crate::metal::texture::texture(map).unwrap();
+        assert!(tex.twin_newer().is_none());
+        assert!(MetalHeap::texture_uses(map, 0, false).is_ok());
+        assert!(matches!(MetalHeap::texture_uses(map, 0, true), Err(crate::put_off::After::Texture)));
+        assert!(tex.twin_newer().is_none(), "no allocation in the busy-lock probe");
+        assert!(tex.depth_twin().is_some());
+        let usage = MetalHeap::texture_uses(map, 0, true).ok().unwrap();
+        let (existing, writes) = usage.depth.unwrap();
+        assert!(writes && Arc::ptr_eq(&tex, &existing));
+    }
+
     /// mac (`crate::put_off`): a heap sync that finds another thread making
     /// the slots put off waits for it to finish before it goes on (to its
     /// submission), and makes what is left after.
@@ -5438,6 +7478,19 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_shadow_lookup_preserves_a_newer_stamp() {
+        let stamp = AtomicU64::new(3);
+        let delayed_epoch = 4;
+        // The slot the newer lookup will write was already scanned.
+        mark_shadow_used(&stamp, 5);
+        mark_shadow_used(&stamp, delayed_epoch);
+        assert_eq!(stamp.load(Ordering::Acquire), 5);
+        mark_shadow_used(&stamp, 5);
+        mark_shadow_used(&stamp, 6);
+        assert_eq!(stamp.load(Ordering::Acquire), 6);
+    }
+
+    #[test]
     fn shadow_buckets_preserve_exact_removals_and_colliding_views() {
         use std::collections::HashSet;
         let ids = (0..20_000u64).map(|n| n << 12).chain([u64::MAX, 1, 7]);
@@ -5451,6 +7504,22 @@ mod tests {
         assert_eq!(expected, actual);
         let empty = ShadowBuckets::from_ids(std::iter::empty());
         assert!(!empty.possible(0));
+    }
+
+    #[test]
+    fn a_shadow_block_hint_never_replaces_the_normal_walk() {
+        for count in [0usize, 1, 255, 256, 257, 513, 327_936, 1_245_184] {
+            for hint in [None, Some(0), Some(1), Some(256), Some(327_680), Some(count), Some(usize::MAX)] {
+                let mut blocks = shadow_blocks(count, hint);
+                if let Some(at) = hint.filter(|&at| at < count && at.is_multiple_of(256)) {
+                    assert_eq!(blocks.next(), Some((at, true)));
+                }
+                // Missing, moved or busy: no gap in the ordinary pass.
+                assert!(blocks.eq((0..count).step_by(256).map(|at| (at, false))));
+            }
+        }
+        let examined = shadow_blocks(1_245_184, Some(327_680)).next();
+        assert_eq!(examined, Some((327_680, true)));
     }
 
     #[test]
@@ -5512,18 +7581,26 @@ mod tests {
         assert_ne!(e.gpu, 0, "a buffer entry");
         assert_ne!(meta.wrap_id, 0, "the wrap it came from");
         // SAFETY: inside the entries.
-        unsafe { h.entries.add(3).write(e) };
+        unsafe { write_entry(h.entries.add(3), e) };
         h.keys[3].store(77, Ordering::Release);
         h.slot_nulls[3].store(5, Ordering::Relaxed);
         h.slot_wraps[3].store(meta.wrap_id, Ordering::Relaxed);
         h.note_use_chunk(meta.wrap_id, 3 >> WRAP_CHUNK_SHIFT);
         let before = forgotten();
+        // Prime this heap's empty-list check. The first 128 bytes of the
+        // allocation are zeroed, separate from the buffer at offset 256.
+        h.sync_forgotten(at, 16);
         crate::metal::memory::unwrap(at as usize, 0);
         // SAFETY: inside the entries.
         let after = unsafe { h.entries.add(3).read() };
         assert_eq!((after.gpu, after.view, after.metadata), (crate::metal::pages::null_gpu(false), 5, 0), "the slot is null, with its stand-in");
         assert_eq!(h.keys[3].load(Ordering::Acquire), FORGOTTEN_KEY, "marked forgotten and made again when next named");
         assert!(forgotten() > before);
+        // Other tests can advance the global wrap epoch. Check the heap's
+        // own invalidation and then let the real sync pick up the clear.
+        assert_eq!(h.forgotten_epoch.load(Ordering::Acquire), u64::MAX);
+        h.sync_forgotten(at, 16);
+        assert_eq!(h.keys[3].load(Ordering::Acquire), 0, "the next sync missed the cleared slot");
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }

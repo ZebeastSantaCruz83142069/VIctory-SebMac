@@ -14,7 +14,7 @@ trap 'rm -rf "$tmp"' EXIT
 OBJC
     sed -n '/^static const char \*UPSCALE_CLEAN_SOURCE =/,/^    "}.*";$/p' "$src"
     cat <<'OBJC'
-enum { W = 17, H = 9 }; // not whole 8x8 groups
+enum { W = 257, H = 257 }; // Every binary16 pattern, plus an incomplete tile on each axis.
 static id<MTLTexture> picture(id<MTLDevice> dev) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
     d.storageMode = MTLStorageModeShared;
@@ -31,10 +31,11 @@ int main(void) {
         if (!l) { NSLog(@"%@", e); return 1; }
         id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"upscale_clean"] error:&e];
         assert(p);
-        const __fp16 odd[8] = { -1e-4f, -0.0f, NAN, INFINITY, -INFINITY, 65504.0f, 6e-8f, -65504.0f };
-        const __fp16 want[8] = { 0, 0, 0, 65504.0f, 0, 65504.0f, 6e-8f, 0 };
-        __fp16 in[W * H * 4], out[W * H * 4];
-        for (int i = 0; i < W * H * 4; i++) in[i] = i % 4 == 3 ? 0.25f : (i % 5 == 0 ? odd[(i / 5) % 8] : (__fp16)(i * 0.37f));
+        static uint16_t in[W * H * 4], out[W * H * 4];
+        for (int i = 0; i < W * H; ++i) {
+            for (int j = 0; j < 3; ++j) in[4*i+j] = (uint16_t)(i + j*21845);
+            in[4*i+3] = (uint16_t)(0x3000u | (i & 1023)); // Independent alpha.
+        }
         id<MTLTexture> a = picture(dev), b = picture(dev);
         [a replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:in bytesPerRow:W * 8];
         id<MTLCommandBuffer> c = [[dev newCommandQueue] commandBuffer];
@@ -50,10 +51,13 @@ int main(void) {
         [b getBytes:out bytesPerRow:W * 8 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
         int fixed = 0;
         for (int i = 0; i < W * H * 4; i++) {
-            const int bad = i % 4 != 3 && i % 5 == 0;
-            const __fp16 w = bad ? want[(i / 5) % 8] : in[i];
+            const int bad = i % 4 != 3 && ((in[i] & 0x8000u) || (in[i] & 0x7c00u) == 0x7c00u);
+            const uint16_t w = bad ? 0 : in[i];
             fixed += bad;
-            if (!(out[i] == w)) { printf("texel %d channel %d: %g in, %g out, %g wanted\n", i / 4, i % 4, (float)in[i], (float)out[i], (float)w); return 1; }
+            if (out[i] != w) {
+                printf("texel %d channel %d got %04x from %04x, expected %04x\n", i / 4, i % 4, out[i], in[i], w);
+                return 1;
+            }
         }
         printf("upscale clean: %d channels made fit, %d left as they were\n", fixed, W * H * 4 - fixed);
     }

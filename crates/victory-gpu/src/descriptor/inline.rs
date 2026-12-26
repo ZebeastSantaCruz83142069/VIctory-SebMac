@@ -21,6 +21,7 @@
 #![cfg_attr(not(any(windows, test)), allow(dead_code))]
 
 use super::View;
+use std::sync::OnceLock;
 
 /// Where the kind sits in a record's `generation` word.
 pub(super) const KIND_SHIFT: u32 = 30;
@@ -49,11 +50,24 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// hold the address (10 and 11).
 type Shape = (bool, [u32; 14], [u32; 14]);
 
+/// Shape numbers never change or get reused. Publish their descriptions
+/// once so parallel heap workers can decode records without taking the
+/// index lock per view. Fixed pages keep the descriptions in place while
+/// a writer adds shapes. No resource references or addresses live here.
+const SHAPES_PER_PAGE: usize = 1024;
+type ShapePage = OnceLock<Box<[OnceLock<Shape>]>>;
+static BY_NUMBER: [ShapePage; SHAPES / SHAPES_PER_PAGE] = [const { OnceLock::new() }; SHAPES / SHAPES_PER_PAGE];
+
+fn shape_at(at: usize) -> Option<&'static Shape> {
+    let page = BY_NUMBER.get(at / SHAPES_PER_PAGE)?.get()?;
+    page[at % SHAPES_PER_PAGE].get()
+}
+
 /// The shapes of placed views named whole, and where each is. A lock of its
 /// own: nearly every placed view has a shape seen before, so it is taken
 /// shared, apart from the table's.
 struct Shapes {
-    list: Vec<Shape>,
+    count: usize,
     index: std::collections::BTreeMap<Shape, u32>,
     /// mac: the same index as a hash map, looked up with
     /// `VICTORY_FAST_KEYS=1` (`crate::fast_keys`); both are kept.
@@ -64,7 +78,7 @@ type ShapeMap =
     std::collections::HashMap<Shape, u32, std::hash::BuildHasherDefault<crate::fast_keys::WordHash>>;
 
 static SHAPE_TABLE: std::sync::RwLock<Shapes> = std::sync::RwLock::new(Shapes {
-    list: Vec::new(),
+    count: 0,
     index: std::collections::BTreeMap::new(),
     hashed: ShapeMap::with_hasher(std::hash::BuildHasherDefault::new()),
 });
@@ -239,12 +253,17 @@ fn shape_number_in(shape: Shape, fast: bool) -> Option<u32> {
     let mut shapes = SHAPE_TABLE.write().unwrap_or_else(|e| e.into_inner());
     let at = match shapes.index.get(&shape) {
         Some(&at) => at,
-        None if shapes.list.len() >= SHAPES => return None,
+        None if shapes.count >= SHAPES => return None,
         None => {
-            let at = shapes.list.len() as u32;
-            shapes.list.push(shape);
+            let at = shapes.count as u32;
+            let page = BY_NUMBER[shapes.count / SHAPES_PER_PAGE]
+                .get_or_init(|| std::iter::repeat_with(OnceLock::new).take(SHAPES_PER_PAGE).collect());
             shapes.index.insert(shape, at);
             shapes.hashed.insert(shape, at);
+            // Only this writer assigns numbers. Publish the complete shape
+            // before the new number can leave the index lock.
+            assert!(page[shapes.count % SHAPES_PER_PAGE].set(shape).is_ok());
+            shapes.count += 1;
             at
         }
     };
@@ -287,8 +306,7 @@ pub(super) fn view_of(i: u32, generation: u32) -> Option<View> {
             let payload = payload(i, generation);
             let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
             let address = if kind == MIP { crate::mips::from_record(address) } else { address };
-            let shapes = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner());
-            let &(unordered, resource, rest) = shapes.list.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+            let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
             let mut desc = [0u32; 16];
             desc[..10].copy_from_slice(&rest[..10]);
             (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -307,7 +325,7 @@ pub(super) fn current(i: u32, generation: u32) -> bool {
         CONSTANT => true,
         PLACED | MIP => {
             let shape = (payload(i, generation) >> PLACED_ADDRESS_BITS) as usize;
-            shape < SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).list.len()
+            shape_at(shape).is_some()
         }
         _ => false,
     }
@@ -316,7 +334,7 @@ pub(super) fn current(i: u32, generation: u32) -> bool {
 /// The shapes of placed views kept (for the views line).
 #[cfg(windows)]
 pub(super) fn shapes() -> usize {
-    SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).list.len()
+    SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).count
 }
 
 #[cfg(test)]
@@ -535,6 +553,29 @@ mod tests {
         // A shape after a cached one is not taken for it.
         assert_eq!(shape_number_in(shape(7, false), true), shape_number_in(shape(7, false), false));
         assert_ne!(shape_number_in(shape(7, false), true), shape_number_in(shape(7, true), true));
+    }
+
+    #[test]
+    fn published_shapes_stay_readable_during_page_growth() {
+        let (send, recv) = std::sync::mpsc::sync_channel(16);
+        let writer = std::thread::spawn(move || {
+            for n in 0..=SHAPES_PER_PAGE as u32 {
+                let shape = (n % 3 == 0, [0x51dd_0000 + n; 14], [n; 14]);
+                let at = shape_number_in(shape, n % 2 == 0).unwrap();
+                send.send((at as usize, shape)).unwrap();
+            }
+        });
+        let mut first = None;
+        for (at, shape) in recv {
+            assert_eq!(shape_at(at), Some(&shape));
+            let (old, expected) = *first.get_or_insert((at, shape));
+            assert_eq!(shape_at(old), Some(&expected));
+            let [i, generation] = kind_words(PLACED, (at as u64) << PLACED_ADDRESS_BITS);
+            assert!(current(i, generation));
+            assert!(matches!(view_of(i, generation), Some(View::Placed(u, r, _)) if (u, r) == (shape.0, shape.1)));
+        }
+        writer.join().unwrap();
+        assert!(shape_at(SHAPES).is_none());
     }
 
     /// Other views are never named whole, and a table record's words read

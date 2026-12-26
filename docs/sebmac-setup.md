@@ -1,12 +1,21 @@
-# Building R7 on Apple Silicon
+# Build R7 for VIctory-SebMac v0.1.4
 
-The CPU tests and the two launcher builds work without game data. Run the [quick checks](../README.md#start-without-a-game) before setting up a full Wine runtime.
+The [release launcher](../launcher/app/README.md) runs on Apple silicon with macOS 26 or later. It opens without a runtime. To play, build R7 on your Mac and select it in **Builds**. The [developer apps](#developer-apps) have separate runtime and save locations.
+
+**Before you build**, check that you have your own compatible game files and an authorized local `bcpack-tables.bin` for packed textures. The v0.1.4 download, source and runtime packer supply neither. If you used R7 before, [check your existing installation](#packed-textures) first. You can run the [source and launcher checks](../README.md#start-without-a-game) without either input.
 
 ## 1. Prepare the Mac
 
-Use macOS 15 or newer on Apple Silicon, Rosetta 2, Homebrew, Git, Xcode Command Line Tools and Python 3. The development profile was tuned on an M1 Max with 64 GiB. Performance on smaller machines is unverified. Allow at least 15 GiB for initial setup plus room for local inputs, caches and copies of test prefixes.
+You need Rosetta 2, Homebrew, Git, Xcode Command Line Tools, Python 3 and your own Apple Game Porting Toolkit disk image. Leave the `Game_Porting_Toolkit*.dmg` in Downloads or set `GPTK_DMG` to its absolute path. Allow at least 15 GiB for initial setup, plus room for your game, the packaged runtime and Wine prefixes. The launcher warns when less than 8 GiB is free for caches.
 
-Read [setup.sh](../setup.sh) before running it. It installs missing packages with Homebrew, configures Rust, creates a shared build alias under the user cache, builds Wine and uses your own Apple Game Porting Toolkit disk image in Downloads. It checks the executable under Wine. Close other Wine sessions before setup.
+Start in a folder with room for a new checkout. The stamped build and packer read Git metadata, so use a clone of the release tag. The source snapshot in the ZIP is suitable for reviewing the code or [rebuilding the Swift app](../launcher/app/README.md#build-the-launcher).
+
+```sh
+git clone --depth 1 --branch v0.1.4 https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac.git VIctory-SebMac-v0.1.4
+cd VIctory-SebMac-v0.1.4
+```
+
+Close other Wine sessions. Review [setup.sh](../setup.sh) before running it. It installs missing Homebrew packages, configures Rust, points a shared cache alias at this checkout, builds Wine, adds Apple’s D3DMetal locally and checks the executable under Wine. Run one setup at a time. Continue in the same checkout for the remaining steps.
 
 ```sh
 ./setup.sh
@@ -15,21 +24,28 @@ cargo fetch --locked --target x86_64-pc-windows-gnullvm
 sh tools/macos/build-stamped.sh
 ```
 
-The stamped build records the checkout state. Start with a clean commit. A source-only cross-check after preparing the toolchain is `cargo check --locked --target x86_64-pc-windows-gnullvm -p victory`.
+Proceed once each command succeeds. **The stamped build is required before staging.** It records the Git revision, source state and SHA-256 hashes of `victory.exe` and both Metal bridge files in `target/build-manifest.txt`. The packer checks the build stamps, checkout and hashes before copying and checks the staged binaries again. If you change revisions, run `sh tools/macos/build-stamped.sh` again. An optional source check is `cargo check --locked --target x86_64-pc-windows-gnullvm -p victory`.
 
-## 2. Supply local inputs
+## 2. Check local inputs
 
-Keep everything below outside the checkout. The default locations work with both dev apps.
+Keep your files outside the checkout. New R7 builds look for `game_scarlett_master.exe` and its matching files in `~/Games/VIctory/game-view`. For a different location, open **Launch options → The game → Choose a folder…** in VIctory Launcher.
 
-| Local input | Expected location |
-| --- | --- |
-| Compatible game directory | `~/Games/VIctory/game-view` containing `game_scarlett_master.exe` and the matching files |
-| Idle seed Wine prefix for the launcher | `~/Library/Application Support/VIctory-SebMac/seed` |
-| Development saves after first launch | `~/Library/Application Support/VIctory-SebMac/R7-dev/wineprefix-play` |
+### Packed textures
 
-You no longer need to supply the BCPack format tables. Since v1.0.2 the file is included as `launcher/app/Resources/bcpack-tables.bin`, 77,982 bytes with SHA-256 `1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b`. The packer puts it into your build. VIctory Launcher 1.1.5 and later also bring a copy for builds staged earlier. The [asset policy](asset-policy.md#the-one-exception) says where it comes from.
+Use only a local copy you have permission to use. The launcher checks the SHA-256 before every start. The compatible file is 77,982 bytes and its digest is `1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b`.
 
-For a new seed, use a separate empty Wine prefix with a local `drive_c`, a `dosdevices/c:` link to that drive, and an ordinary `drive_c/vmdata-zver-launcher` directory. To initialize a fresh test prefix after setup, run the following in the checkout while Wine is idle.
+- **Fresh setup.** In **Launch options → Packed textures**, choose **Choose file…** and select your `bcpack-tables.bin`. The launcher remembers the path and leaves the file in place. Alternatively, the standard lookup location for both release and developer apps is `~/Library/Application Support/VIctory-SebMac/bcpack-tables.bin`.
+- **Upgrade.** Quit the old launcher and keep it in place if it supplies your only copy. Rename the **new** app to `VIctory Launcher 1.1.7.app` before moving it into `~/Applications` so Finder can keep both. Automatic lookup checks `~/Applications/VIctory Launcher.app/Contents/Resources`, local R7 runtimes under `~/Skydive` and `runtime-dev` in the support folder. A v1.0.2 runtime may hold the file at `launcher/app/Resources/bcpack-tables.bin`.
+- **Older app elsewhere.** If the old app has a different name or lives in `/Applications`, use **Show Package Contents** in Finder and locate `Contents/Resources/bcpack-tables.bin`. In the new app, open **Launch options → Packed textures → Choose file…** and press `⇧⌘G` to enter the full path to that folder. Select the file there and keep the old app in place.
+- **If a selected file moves**, choose it again or select **Use automatic lookup**. A manual choice takes priority even if the file is missing or incompatible. Without a compatible file, the launcher stops before starting Wine.
+
+Keep these local inputs private. See the [asset policy](asset-policy.md).
+
+### Wine prefix and saves
+
+A Wine prefix is the folder holding the Windows drive and game saves. **If you have an existing working R7 play prefix, keep it.** Back up your saves before switching builds. All builds selected in VIctory Launcher share `~/Library/Application Support/VIctory-SebMac/1.0.0-R7/wineprefix-play`.
+
+For a first installation, the launcher clones an idle seed prefix once. If you already have a suitable seed, skip this command. To create one from the checkout while Wine is closed, run the following. It refuses to reuse an existing path.
 
 ```sh
 (
@@ -43,9 +59,28 @@ For a new seed, use a separate empty Wine prefix with a local `drive_c`, a `dosd
 )
 ```
 
-The launcher checks the prefix before cloning it once. Later saves stay in the development copy. Back up any existing saves before testing. Legacy menu entries require separate R4–R6 installations and their original prefix under `SEBMAC_LEGACY_ROOT`. They are optional.
+The seed needs a local `drive_c`, a relative `dosdevices/c:` link to `../drive_c` and a `dosdevices/z:` link to `/`. Keep `drive_c/vmdata-zver-launcher` inside the prefix and free of symbolic links and hard-linked files. The launcher checks the copy before using it. Later saves stay in the play prefix.
 
-## 3. Stage and inspect locally
+## 3. Stage the release runtime
+
+**v0.1.4 is the release after v1.0.2.** The launcher keeps a saved choice, then prefers the Installed folder, then the most recently packaged build. It does not compare version numbers. If the Play page shows an older selection, choose **Builds → Refresh**, select **v0.1.4** and use **Verify files**.
+
+Use the explicit destination below so VIctory Launcher can find your build. This creates a **new** folder beside any earlier R7 builds. The packer refuses to replace an existing folder. Keep the output private because it contains local Wine and Apple dependencies.
+
+```sh
+mkdir -p "$HOME/Skydive"
+python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v0.1.4"
+```
+
+1. Open **VIctory Launcher → Builds → Refresh**.
+2. Select **v0.1.4** with its short manifest ID and choose **Verify files**. An earlier selection stays active while its folder remains available. Check the **Selected** badge before playing. To roll back, select your previous build and verify it again. The internal `1.0.0-R7` name preserves the existing folder layout.
+3. Check your game folder and packed textures in **Launch options**, close other Wine sessions and press **Play**. Allow time for [shader preparation](../launcher/app/README.md#shaders-before-the-first-start).
+
+Verification checks files against the package’s own manifest. Use only a runtime you trust and built yourself.
+
+## Developer apps
+
+The two development apps target macOS 15 or later on Apple silicon. To try them after steps 1 and 2, use the default packer destination, `~/Library/Application Support/VIctory-SebMac/runtime-dev`. VIctory Launcher scans `~/Skydive` instead. The developer apps keep a separate play prefix in `~/Library/Application Support/VIctory-SebMac/R7-dev/wineprefix-play`.
 
 ```sh
 python3 -B tools/macos/pack-r7.py
@@ -54,15 +89,16 @@ bash launcher/build.sh target/dev-apps
 "target/dev-apps/VIctory-SebMac.app/Contents/MacOS/VIctory-SebMac" --dry-run R7
 ```
 
-Staging creates a **new** local runtime under `~/Library/Application Support/VIctory-SebMac/runtime-dev`. It includes local Wine and Apple dependencies and must stay private. To stage an additional build, pass an unused absolute destination to the packer and set `SEBMAC_RUNTIME` to that path when invoking the launcher from Terminal. The app checks file digests for accidental changes. Only use a runtime you built yourself.
+A dry run prints local paths and the command. It skips checking your game and texture tables and starts no gameplay. With inputs in place, open the development app, select R7 and press Play. Optional R4–R6 entries need separate installations and their original prefix under `SEBMAC_LEGACY_ROOT`.
 
-A dry run prints local paths and the command. It does not start gameplay, verify your game or exercise streaming. To play after checking your inputs, open the development app, select R7 and press Play. No step replaces an installed launcher.
-
-For a direct shell launch, use `launcher/scripts/ZverR7.sh` with optional absolute macOS paths in `VICTORY_GAME_DIR` and `VICTORY_BCPACK_TABLES`. The GUI clears inherited tuning variables to keep runs reproducible. The Wine wrapper translates the table path to the Windows drive mapping. A manual run of Rust tests outside Wine uses a native path.
+For another local runtime, pass an unused absolute destination to the packer and set `SEBMAC_RUNTIME` to that path when running the developer app from Terminal. To launch directly, `launcher/scripts/ZverR7.sh` also accepts absolute macOS paths in `VICTORY_GAME_DIR` and `VICTORY_BCPACK_TABLES`. The developer GUI clears inherited tuning variables. The Wine wrapper maps the table path to the Windows drive. Rust tests outside Wine use a native path.
 
 ## Troubleshooting
 
-- **Destination exists** — choose a new output directory. Neither builder overwrites the previous result.
-- **Missing or redirected directory** — check the seed or dev prefix. Keep the C drive and save folder inside that prefix.
-- **Another session holds the lock** — wait for the previous run to exit and check active processes before diagnosing a stale lock.
-- **Missing local BCPack tables** — the launcher and the build are both older than v1.0.2. Install the current launcher or stage the build again.
+- **No build found.** Check the destination in step 3. It must be a real folder directly under `~/Skydive` with a `RELEASE.sha256` file and `tools/macos/zver-r7.sh`. Click **Refresh**.
+- **Destination exists.** To keep both builds, choose an unused suffix such as `VIctory-SebMac-1.0.0-R7-v0.1.4-local`. Select the new suffix in **Builds**.
+- **Missing stamp, wrong revision or binary mismatch.** Use a clean checkout of the tag, run `sh tools/macos/build-stamped.sh` and wait for it to finish before packing. Keep the generated files together in that checkout.
+- **Verification failed.** Check the file list and executable permissions. Stage a fresh copy in a new folder if files are missing or damaged.
+- **Missing or incompatible BCPack tables.** Check [the file and its location](#packed-textures). Rebuilding R7 does not create the file.
+- **Wine or another session is running.** Wait for the session and its Wine processes to close. Do not remove a live lock.
+- **Missing or redirected drive or save folder.** Check the [seed and play prefix](#wine-prefix-and-saves). Avoid links to another prefix.

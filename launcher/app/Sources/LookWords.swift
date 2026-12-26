@@ -24,6 +24,8 @@ final class LookState {
 }
 
 enum LookWords {
+    static let missingBuild = "Follow the setup guide to build the R7 runtime in ~/Skydive/\(Builds.installedName)-v0.1.4, then refresh Builds."
+
     /// A value as the player reads it.
     static func label(_ setting: Setting, _ value: String, _ all: Values) -> String {
         switch setting.kind {
@@ -43,20 +45,12 @@ enum LookWords {
         return setting.id == Catalogue.renderID ? Catalogue.fitted(value, to: Catalogue.value(Catalogue.outputID, all)) : value
     }
 
-    /// Follow the same dependency chain for the explanation and its link.
-    /// A disabled parent can itself need a setting on a different page.
-    private static func dependency(_ setting: Setting, _ all: Values) -> (parent: Setting, values: Set<String>)? {
-        guard let needs = setting.needs, let other = Catalogue.byID[needs.id] else { return nil }
-        if needs.values.contains(all[other.id] ?? other.standard) { return dependency(other, all) }
-        return (other, needs.values)
-    }
-
     static func blocking(_ setting: Setting, _ all: Values) -> Setting? {
-        dependency(setting, all)?.parent
+        Catalogue.blocker(setting, all)?.parent
     }
 
     static func idle(_ setting: Setting, _ all: Values) -> String? {
-        guard let needs = dependency(setting, all) else { return nil }
+        guard let needs = Catalogue.blocker(setting, all) else { return nil }
         let other = needs.parent
         if case .toggle = other.kind {
             return needs.values.contains("1") ? "Works only while “\(other.title)” is on." : "Works only while “\(other.title)” is off."
@@ -80,7 +74,8 @@ enum LookWords {
         switch state {
         case .idle: "Ready to play"
         case .starting: "Launching"
-        case .preparing: "Preparing shaders"
+        case .preparing(.shaders, _, _): "Preparing shaders"
+        case .preparing(.pipelines, _, _): "Building shaders for this Mac"
         case .running: "Game running"
         case .stopping: "Closing the game"
         case .failed: "Launch failed"
@@ -92,7 +87,8 @@ enum LookWords {
         switch state {
         case .idle: idle
         case .starting(let what): what
-        case .preparing: "This saves you most of the freezing in a first session. It runs on the first start and after some changes, and the last few take the longest."
+        case .preparing(.shaders, _, _): "Translating shaders can take several minutes. If you skip this step, play may stutter while the remaining shaders load."
+        case .preparing(.pipelines, _, _): "Metal is building pipelines for this Mac. If you skip, the next start will resume preparation."
         case .running(let since): "Since \(clock(since))."
         case .stopping: "This takes a few seconds."
         case .failed(let why): why

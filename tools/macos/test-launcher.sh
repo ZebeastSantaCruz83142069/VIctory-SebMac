@@ -4,7 +4,7 @@
 # builds without a stamp (judged by file times). Usage: tools/macos/test-launcher.sh
 # Everything runs with FORJAVI_DRY_RUN=1 in a temporary clone of this checkout, with this checkout's launchers, a
 # stand-in victory.exe, bridge and Wine: nothing is built and no game starts. The clone is removed at the end.
-set -u
+set -eu
 R=$(cd "$(dirname "$0")/../.." && pwd)
 t=$(mktemp -d "${TMPDIR:-/tmp}/forjavi-launcher-test.XXXXXX")
 trap 'rm -rf "$t"' EXIT
@@ -30,8 +30,8 @@ fails=0
 # `run <name> <expected exit> <text the output must have> [<text it must not have>] [VAR=value ...]`
 run() {
     name=$1; want=$2; has=$3; hasnt=$4; shift 4
-    out=$(cd "$c" && env WINE="$t/wine/bin/wine" FORJAVI_DRY_RUN=1 "$@" sh tools/macos/forjavi-play.sh recomendado X 2>&1)
-    got=$?
+    got=0
+    out=$(cd "$c" && env WINE="$t/wine/bin/wine" FORJAVI_DRY_RUN=1 "$@" sh tools/macos/forjavi-play.sh recomendado X 2>&1) || got=$?
     if [ "$got" -ne "$want" ] || ! printf '%s' "$out" | grep -qF -- "$has" || { [ -n "$hasnt" ] && printf '%s' "$out" | grep -qF -- "$hasnt"; }; then
         echo "FAIL $name: exit $got (wanted $want), wanted \"$has\"${hasnt:+, not \"$hasnt\"}:"
         printf '%s\n' "$out" | grep -v '^VICTORY_\|^WINE\|^ROSETTA\|^DXC\|^/\|^Z:\|^run$\|^--' | sed 's/^/    /'
@@ -54,7 +54,8 @@ echo "// edit" >> "$c/crates/victory-gpu/src/lib.rs"
 run "uncommitted edit: said, still started" 0 "dirty: crates/victory-gpu/src/lib.rs" "NOT STARTED"
 : > "$c/crates/victory-gpu/src/new_module.rs"
 run "an untracked source file counts" 0 "crates/victory-gpu/src/new_module.rs" "NOT STARTED"
-gc add crates/victory-gpu/src/lib.rs crates/victory-gpu/src/new_module.rs && gc commit -qm "a change after the build"
+gc add crates/victory-gpu/src/lib.rs crates/victory-gpu/src/new_module.rs
+gc commit -qm "a change after the build"
 run "sources changed since the build: not started" 3 "its sources changed since: crates/victory-gpu/src/lib.rs" ""
 run "ZV_ALLOW_STALE=1: started, with a WARNING block" 0 "WARNING: STALE BUILD" "NOT STARTED" ZV_ALLOW_STALE=1
 built "$(gc rev-parse HEAD)" "dirty: crates/victory-gpu/src/lib.rs"

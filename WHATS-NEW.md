@@ -1,3 +1,13 @@
+# VIctory-SebMac release history
+
+## v0.1.4 · R7 Visual and VIctory Launcher 1.1.7
+
+This release prepares Metal pipelines before play, revises lighting and interpolation, and adds buffered 48 kHz output for supported audio streams. The launcher can keep an existing runtime selected. Stage v0.1.4 alongside it and switch builds explicitly. Keep any local packed-texture table when upgrading.
+
+[Release notes](docs/changes-v0.1.4.md) · [Measurements](docs/measurements-v0.1.4.md) · [Install and upgrade](launcher/app/README.md) · [Earlier releases](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases)
+
+The entries below document upstream ForjaVI history and its own tests.
+
 # What's new in ForjaVI
 
 ForjaVI builds on ApplePickerVI's `main-mac` branch, which runs VIctory on Apple Silicon. It starts from VIctory for macOS (Wine plus D3DMetal) and adds fixes from the Windows forks that already run the game well. Every change is tested on one MacBook Pro (M4 Pro, 48 GB) with the Xbox Series X profile.

@@ -35,7 +35,8 @@ const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
 
 /// The program (code bytes): its root parameters are four root constants
 /// (`s0..s3`, unused) and a table (`s4`) whose first entry is the raw UAV.
-fn code() -> Vec<u8> {
+/// `soffset` is the load's SOFFSET in bytes, `None` for the null register.
+fn code(soffset: Option<u32>) -> Vec<u8> {
     let mut w = vec![s_mov_b32(5, 0x80)]; // s[4:5]: the table at s4
     w.extend(s_load_dwordx4(8, 4)); // s[8:11]: the result UAV
     w.push(0x3402_0082); // v_lshlrev_b32 v1, 2, v0: dword i of the UAV
@@ -47,7 +48,15 @@ fn code() -> Vec<u8> {
     w.extend([s_mov_b32(15, 0xFF), 0x3101_6FAC]); // s15: raw, OOB_SELECT 3
     w.push(0x3604_0087); // v_and_b32 v2, 7, v0
     w.push(0x3404_0482); // v_lshlrev_b32 v2, 2, v2
-    w.extend([0xE030_1000, 0x8003_0302]); // buffer_load_dword v3, v2, s[12:15], 0 offen
+    match soffset {
+        // buffer_load_dword v3, v2, s[12:15], 0 offen
+        None => w.extend([0xE030_1000, 0x8003_0302]),
+        Some(bytes) => {
+            assert!(bytes <= 64, "an inline constant");
+            w.push(s_mov_b32(16, 0x80 + bytes)); // s16 = soffset
+            w.extend([0xE030_1000, 0x1003_0302]); // buffer_load_dword v3, v2, s[12:15], s16 offen
+        }
+    }
     w.push(0xBF8C_3F70); // s_waitcnt vmcnt(0)
     w.extend([0xE070_1000, 0x8002_0301]); // buffer_store_dword v3, v1, s[8:11], 0 offen
     w.push(S_ENDPGM);
@@ -58,6 +67,10 @@ fn code() -> Vec<u8> {
 }
 
 fn native() -> NativeProgram {
+    native_with(None)
+}
+
+fn native_with(soffset: Option<u32>) -> NativeProgram {
     NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
@@ -94,7 +107,7 @@ fn native() -> NativeProgram {
             rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
             threads: [32, 1, 1],
         }),
-        code: code(),
+        code: code(soffset),
     }
 }
 
@@ -169,10 +182,24 @@ fn a_buffer_load_of_the_code_table_needs_the_setting_and_is_counted() {
 #[cfg(windows)]
 #[test]
 fn a_buffer_load_of_the_code_table_reads_it_on_the_gpu() {
+    run_on_the_gpu(&native(), [11, 22, 33, 44, 0, 0, 0, 0]);
+}
+
+/// SOFFSET is part of the range check (macbox-gdk #367, 808ef1b, GPL-3.0,
+/// measured there on RDNA1 and RDNA2): with 8 in it lane `i` reads dword
+/// `(i & 7) + 2` while `4 * (i & 7) + 8 + 4 <= 16`, and 0 past that.
+#[cfg(windows)]
+#[test]
+fn soffset_counts_in_the_code_tables_range_check_on_the_gpu() {
+    run_on_the_gpu(&native_with(Some(8)), [33, 44, 0, 0, 0, 0, 0, 0]);
+}
+
+/// Runs `program`, whose lane `i` must store `want[i & 7]`.
+#[cfg(windows)]
+fn run_on_the_gpu(program: &NativeProgram, want: [u32; 8]) {
     use super::host::{Dispatch, Host, Root, View};
     use super::{HostShader, validator};
-    let program = native();
-    let l = lowered(&program, true).expect("translated with the setting");
+    let l = lowered(program, true).expect("translated with the setting");
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: l.dxil,
@@ -196,7 +223,7 @@ fn a_buffer_load_of_the_code_table_reads_it_on_the_gpu() {
             .expect("DXIL validation failed");
     }
     let want: Vec<u32> = (0..32)
-        .map(|i| [11, 22, 33, 44, 0, 0, 0, 0][i % 8])
+        .map(|i| want[i % 8])
         .collect();
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()

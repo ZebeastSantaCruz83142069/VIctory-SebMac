@@ -965,17 +965,29 @@ pub(crate) fn metal_keep(
     let Some(rad_view) = t.view((mtl::RG11B10_FLOAT, kind::TWO, 0, 1, 0, 1, 0)) else { return false };
     let (level, tint, follows) = crate::ambient::light_settings();
     let dome = METAL_SKY.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let (sky, floor) = set::floor_of(floor_share(), level, tint, follows, dome.is_some());
+    let amount = floor_share();
+    let (sky, floor) = set::floor_of(amount, level, tint, follows, dome.is_some());
     let dome = dome.filter(|_| sky[0] > 0.0);
     let mut sky_size = [0u32; 2];
     let mut sky_handle = 0u64;
     if let Some(d) = &dome
+        && d.width != 0
+        && d.height != 0
+        && d.samples == 1
         && let Some(sv) = d.view((mtl::RGBA16_FLOAT, kind::TWO, 0, 1, 0, 1, 0))
+        && sv.handle != 0
     {
         sky_size = [d.width, d.height];
         sky_handle = sv.handle;
         keep.push(d.clone());
     }
+    // A cached texture alone cannot supply the dome. Use the same
+    // constant fallback as before the first draw if its view was refused.
+    let (sky, floor) = if dome.is_some() && sky_handle == 0 {
+        set::floor_of(amount, level, tint, follows, false)
+    } else {
+        (sky, floor)
+    };
     let ms = frame_ms();
     let given = set::Pass {
         size: [t.width, t.height],
@@ -1016,10 +1028,16 @@ pub(crate) fn metal_raise(
     let Some(light_view) = lt.view((mtl::R32_UINT, kind::TWO, 0, 1, 0, 1, 0)) else { return false };
     let depth_tex = depth
         .and_then(crate::metal::texture::texture)
-        .filter(|dt| format::has_depth(dt.format) && (dt.width, dt.height) == (lt.width, lt.height));
+        .filter(|dt| {
+            matches!(dt.kind, kind::TWO | kind::TWO_ARRAY)
+                && dt.samples == 1
+                && format::has_depth(dt.format)
+                && (dt.width, dt.height) == (lt.width, lt.height)
+        });
     let depth_view = depth_tex
         .as_ref()
-        .and_then(|dt| dt.view((dt.format, kind::TWO, 0, 1, 0, 1, 0)));
+        .and_then(|dt| dt.view((dt.format, kind::TWO, 0, 1, 0, 1, 0)))
+        .filter(|v| v.handle != 0);
     let given = set::Pass {
         size: [lt.width, lt.height],
         flat: depth_view.is_none(),
@@ -1033,7 +1051,10 @@ pub(crate) fn metal_raise(
     }
     stream.ambient(4, light_view.handle, dh, 0, [lt.width.div_ceil(8), lt.height.div_ceil(8), 1], &bytes);
     keep.push(lt);
-    if let Some(dt) = depth_tex {
+    // Count only actual depth-backed raises. A refused view used flat fill.
+    if let Some(dt) = depth_tex
+        && dh != 0
+    {
         keep.push(dt);
         RAISED.fetch_add(1, Ordering::Relaxed);
     }

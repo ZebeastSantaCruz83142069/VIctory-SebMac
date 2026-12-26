@@ -73,7 +73,7 @@ struct Read {
 
 impl Module {
     /// The `dx.op` name of the call `i`, without the prefix.
-    fn op_name(&self, i: u32) -> Option<&str> {
+    pub(super) fn op_name(&self, i: u32) -> Option<&str> {
         match &self.insts[i as usize].op {
             Op::Call(f, _) => self.funcs[*f as usize].name.strip_prefix("dx.op."),
             _ => None,
@@ -100,7 +100,7 @@ impl Module {
 
     /// The blocks reached from the entry in an order in which a block comes
     /// after every block that dominates it.
-    fn forward(&self) -> Vec<usize> {
+    pub(super) fn forward(&self) -> Vec<usize> {
         let mut seen = vec![false; self.blocks.len()];
         let (mut post, mut stack) = (Vec::new(), vec![(0usize, 0usize)]);
         seen[0] = true;
@@ -124,7 +124,7 @@ impl Module {
     }
 
     /// Per block, whether it can be reached from itself.
-    fn in_loops(&self, forward: &[usize]) -> Vec<bool> {
+    pub(super) fn in_loops(&self, forward: &[usize]) -> Vec<bool> {
         let n = self.blocks.len();
         let mut preds = vec![Vec::new(); n];
         for &b in forward {
@@ -157,7 +157,7 @@ impl Module {
 
     /// Whether every path from the entry to the program's end goes through
     /// block `b`.
-    fn always_runs(&self, b: usize) -> bool {
+    pub(super) fn always_runs(&self, b: usize) -> bool {
         if b == 0 {
             return true;
         }

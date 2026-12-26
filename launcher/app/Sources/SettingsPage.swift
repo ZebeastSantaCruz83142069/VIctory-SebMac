@@ -161,12 +161,15 @@ struct LinkButton: ButtonStyle {
 private struct LauncherPreferences: View {
     @Environment(AppModel.self) private var app
     @State private var choosing = false
+    @State private var choosingTables = false
     @State private var problem: String?
 
     private var folder: URL { app.preferences.gameFolder.isEmpty ? Paths.defaultGame : URL(fileURLWithPath: app.preferences.gameFolder) }
 
     private static func holdsGame(_ folder: URL) -> Bool {
-        FileManager.default.isReadableFile(atPath: (folder / "game_scarlett_master.exe").path)
+        let game = (folder / "game_scarlett_master.exe").resolvingSymlinksInPath()
+        guard let info = try? game.resourceValues(forKeys: [.isRegularFileKey, .isReadableKey, .fileSizeKey]) else { return false }
+        return info.isRegularFile == true && info.isReadable == true && (info.fileSize ?? 0) > 0
     }
 
     var body: some View {
@@ -221,8 +224,29 @@ private struct LauncherPreferences: View {
                 app.preferences.gameFolder = url.path
                 problem = nil
             } else {
-                problem = "“\(url.lastPathComponent)” is missing game_scarlett_master.exe. Select the folder containing that file."
+                problem = "Choose the folder containing a readable, nonempty game_scarlett_master.exe."
             }
+        }
+        Card("Packed textures") {
+            let automatic = app.preferences.tablesFile.isEmpty
+            row("BCPack texture tables", automatic
+                ? "Looks for bcpack-tables.bin in local R7 builds and Application Support. You can also choose your own file."
+                : app.preferences.tablesFile.replacingOccurrences(of: Paths.home.path, with: "~")) {
+                VStack(alignment: .trailing, spacing: 8) {
+                    Button("Choose file…") { choosingTables = true }
+                        .buttonStyle(QuietButton())
+                        .accessibilityLabel("Choose BCPack file")
+                    if !automatic {
+                        Button("Use automatic lookup") { app.preferences.tablesFile = "" }.buttonStyle(LinkButton())
+                    }
+                }
+            }
+            Text("The launcher checks the file before each start and leaves it in place.")
+                .font(.caption).foregroundStyle(Theme.dim)
+                .padding(.horizontal, 20).padding(.bottom, 16)
+        }
+        .fileImporter(isPresented: $choosingTables, allowedContentTypes: [.data]) { answer in
+            if case .success(let url) = answer { app.preferences.tablesFile = url.path }
         }
     }
 

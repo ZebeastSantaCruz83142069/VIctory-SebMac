@@ -686,10 +686,32 @@ impl Lower<'_> {
         })
     }
 
+    /// Mac ([`Mac::site_slots`]): whether IR block `block` lies on a cycle
+    /// of the program being lowered, so that a thread can come to it again.
+    /// Asked of the program itself: `lockstep::Plan::looped` is filled for
+    /// the plans of `emit::lockstep` only (`emit::walk`'s group skips leave
+    /// it all false, a kept branch in a loop too).
+    fn on_a_cycle(&self, block: usize) -> bool {
+        let blocks = &self.x.p.blocks;
+        let mut seen = vec![false; blocks.len()];
+        let mut stack = blocks[block].exit.successors();
+        while let Some(b) = stack.pop() {
+            if b == block {
+                return true;
+            }
+            if !std::mem::replace(&mut seen[b], true) {
+                stack.extend(blocks[b].exit.successors());
+            }
+        }
+        false
+    }
+
     /// Reduces a group-lockstep branch (`emit::lockstep`) across every host
     /// wave of the thread group so all threads take `stay` or `exit` together.
+    /// `block` is the IR block the branch ends.
     pub(super) fn lockstep_stay(
         &mut self,
+        block: usize,
         gb: super::super::lockstep::GroupBranch,
     ) -> Result<V, Why> {
         use super::super::lockstep::GroupCond;
@@ -704,17 +726,31 @@ impl Lower<'_> {
             .product();
         let host_waves = threads.div_ceil(32);
         let i32t = self.s.t.i32;
-        let slots = match self.exchange.lockstep_slots {
-            Some(g) => g,
-            None => {
-                if !self.exchange_takes(host_waves * 4) {
-                    return Err("lockstep branch shared memory exceeds 32 KiB");
+        // Mac ([`Mac::site_slots`], from macbox-gdk a7b3583): a branch in a
+        // block on no cycle is decided once by each thread, so slots of its
+        // own are stored once and nothing stores there after its loads: the
+        // barrier after them is left out. A branch on a cycle, or one whose
+        // slots do not fit, shares the slots below as before.
+        let looped = !self.x.mac.site_slots
+            || self.lockstep.is_none_or(|l| l.looped.get(block).copied().unwrap_or(true))
+            || self.on_a_cycle(block);
+        let (slots, post_barrier) = if !looped && self.exchange_takes(host_waves * 4) {
+            let arr = self.s.m.array(host_waves, i32t);
+            (self.s.m.global(&format!("lockstep_{block}"), arr, 3), false)
+        } else {
+            let g = match self.exchange.lockstep_slots {
+                Some(g) => g,
+                None => {
+                    if !self.exchange_takes(host_waves * 4) {
+                        return Err("lockstep branch shared memory exceeds 32 KiB");
+                    }
+                    let arr = self.s.m.array(host_waves, i32t);
+                    let g = self.s.m.global("lockstep", arr, 3);
+                    self.exchange.lockstep_slots = Some(g);
+                    g
                 }
-                let arr = self.s.m.array(host_waves, i32t);
-                let g = self.s.m.global("lockstep", arr, 3);
-                self.exchange.lockstep_slots = Some(g);
-                g
-            }
+            };
+            (g, true)
         };
         let c = self.cur;
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
@@ -799,8 +835,11 @@ impl Lower<'_> {
                 combined = self.s.m.bin(c, Bin::Or, combined, v);
             }
         }
-        // Finish all loads before the next lockstep branch or loop round stores.
-        self.exchange_barrier(c);
+        // Finish all loads before the next lockstep branch or loop round stores
+        // (nothing stores again to slots that are this branch's own).
+        if post_barrier {
+            self.exchange_barrier(c);
+        }
         let rhs = self.s.m.i32(cmp_rhs);
         Ok(self.s.m.cmp(c, cmp_pred, combined, rhs))
     }

@@ -1344,9 +1344,23 @@ mod tests {
         assert!(unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
     }
 
+    // alias_locked needs a D3D12 shared buffer. Only an explicit Metal
+    // selection disables that host by design.
+    fn d3d_alias_backend(test: &str) -> bool {
+        if crate::metal::on() {
+            println!("SKIPPED {test} (VICTORY_GPU=metal disables the D3D12 host)");
+            return false;
+        }
+        assert!(host().is_some(), "D3D12 host unavailable for {test}");
+        true
+    }
+
     #[test]
     fn aliased_gpu_writes_notify_overlapping_texture_tracker() {
         if !crate::watch::rosetta() || !crate::watch::fault_tracking() {
+            return;
+        }
+        if !d3d_alias_backend("aliased_gpu_writes_notify_overlapping_texture_tracker") {
             return;
         }
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
@@ -1540,7 +1554,7 @@ mod tests {
 
     #[test]
     fn aliased_shadow_refreshes_widened_rgb32_view() {
-        if !crate::watch::rosetta() {
+        if !crate::watch::rosetta() || !d3d_alias_backend("aliased_shadow_refreshes_widened_rgb32_view") {
             return;
         }
         let len = PAGE;

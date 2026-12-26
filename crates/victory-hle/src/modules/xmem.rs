@@ -1347,7 +1347,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
-    victory_gpu::metal_title_mapping(false, pages.is_null(), n);
+    let _timed = victory_gpu::metal_title_mapping(false, pages.is_null(), n);
     map_pages(&mut physical(), address, n, pages)
 }
 
@@ -1446,7 +1446,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
-    victory_gpu::metal_title_mapping(true, pages.is_null(), n);
+    let _timed = victory_gpu::metal_title_mapping(true, pages.is_null(), n);
     if n > 0 && trail::on() {
         // SAFETY: the title passes `n` addresses.
         trail::note(Trail::Scatter, unsafe { *addresses } as u64, n as u64, u32::from(pages.is_null()), 0);
@@ -1532,7 +1532,7 @@ fn scatter_together(addresses: &[*mut c_void], pages: Option<&[usize]>) -> bool 
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
-    victory_gpu::metal_title_mapping_copy(len.div_ceil(PAGE));
+    let _timed = victory_gpu::metal_title_mapping_copy(len.div_ceil(PAGE));
     if trail::on() {
         trail::note(Trail::GpuMapping, to as u64, len as u64, victory_gpu::metal_on_their_way(), from as u64);
         if to >> 30 < 64 {

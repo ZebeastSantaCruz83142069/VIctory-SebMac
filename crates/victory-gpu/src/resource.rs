@@ -2756,6 +2756,7 @@ impl Drop for Resource {
             }
         }
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
@@ -3372,6 +3373,18 @@ pub(crate) fn test_targets_in_one_memory(width: u64, height: u32, format: u32) -
     })
 }
 
+/// A texture a program may write (`D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`).
+#[cfg(all(test, windows))]
+pub(crate) fn test_texture_written(width: u64, height: u32, format: u32) -> This {
+    test_texture_flags(width, height, format, 1, 4)
+}
+
+/// Tests: a texture shaders write, of `mips` levels.
+#[cfg(test)]
+pub(crate) fn test_texture_written_mips(width: u64, height: u32, format: u32, mips: u16) -> This {
+    test_texture_shaped(width, height, format, 1, 4, 1, mips)
+}
+
 /// A depth target (D32_FLOAT).
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture_depth(width: u64, height: u32) -> This {
@@ -3385,12 +3398,12 @@ pub(crate) fn test_target_array(width: u64, height: u32, format: u32, slices: u1
 }
 
 #[cfg(all(test, windows))]
-fn test_texture_flags(width: u64, height: u32, format: u32, layout: u32, flags: u32) -> This {
+pub(crate) fn test_texture_flags(width: u64, height: u32, format: u32, layout: u32, flags: u32) -> This {
     test_texture_shaped(width, height, format, layout, flags, 1, 1)
 }
 
 #[cfg(all(test, windows))]
-fn test_texture_shaped(width: u64, height: u32, format: u32, layout: u32, flags: u32, slices: u16, mips: u16) -> This {
+pub(crate) fn test_texture_shaped(width: u64, height: u32, format: u32, layout: u32, flags: u32, slices: u16, mips: u16) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,

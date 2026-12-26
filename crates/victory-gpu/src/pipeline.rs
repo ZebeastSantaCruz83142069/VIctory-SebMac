@@ -282,12 +282,39 @@ impl Shader {
         if container.is_empty() {
             return Err("its container is gone".into());
         }
-        let mut options = self.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        let mut options = self.options();
         match which {
             crate::mac_switches::Second::Rcp => options.rcp_fast = true,
             crate::mac_switches::Second::Loops => options.loop_constants = true,
+            crate::mac_switches::Second::NoFence => options.own_reads = true,
+            crate::mac_switches::Second::Slots => options.halves_site_slots = true,
+            crate::mac_switches::Second::Bounds => options.store_guard_all = true,
         }
         let made = crate::shader_cache::host_shader_with(&container, options).0?;
+        let first = self.translated().ok_or("it has no first translation")?;
+        Ok((made.dxil != first.host.dxil).then_some(made))
+    }
+
+    /// What it is translated with: its own options or this run's, and with
+    /// what hangs on its stage.
+    fn options(&self) -> victory_shader::emit::Options {
+        let mut options = self.options.unwrap_or_else(crate::translation_options);
+        // mac: a compute program built without bounds checks guards its writes.
+        options.store_guard_all = self.stage == "compute" && crate::mac_switches::nobounds_all_hash(&self.hash);
+        options
+    }
+
+    /// mac (`VICTORY_METAL_RECT_VERTEX=1`): vertex program `self` translated to
+    /// complete rectangle lists by itself
+    /// (`victory_shader::emit::Options::rect_vertices`); `None` where it is not
+    /// a program for that.
+    pub(crate) fn translate_rectangles(&self) -> Result<Option<victory_shader::emit::HostShader>, String> {
+        let container = self.console_container();
+        if container.is_empty() {
+            return Err("its container is gone".into());
+        }
+        let options = self.options();
+        let made = crate::shader_cache::host_shader_with(&container, victory_shader::emit::Options { rect_vertices: true, ..options }).0?;
         let first = self.translated().ok_or("it has no first translation")?;
         Ok((made.dxil != first.host.dxil).then_some(made))
     }
@@ -307,7 +334,7 @@ impl Shader {
                     }
                     let _ = victory_shader::emit::code_table_loads();
                     let _ = victory_shader::emit::halves_order_sites();
-                    let done = translate(&container, self.options);
+                    let done = translate(&container, Some(self.options()));
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
                     // After the translation, not before: if it panics, the
@@ -330,7 +357,10 @@ impl Shader {
                             && done.0.as_ref().is_ok_and(|t| victory_shader::emit::mesh_pullable_with(&t.host.dxil, pull_more().0)))
                         // mac: and a compute shader's translated a second way
                         // for the halves of a run ([`translate_second`]).
-                        || (self.stage == "compute" && crate::mac_switches::ab_second().is_some() && done.0.is_ok());
+                        || (self.stage == "compute" && crate::mac_switches::ab_second().is_some() && done.0.is_ok())
+                        // mac: and a vertex shader's, which may be one of
+                        // rectangle lists ([`Shader::translate_rectangles`]).
+                        || (self.stage == "vertex" && crate::mac_switches::rect_vertex() && done.0.is_ok());
                     if !keep {
                         *container = Vec::new();
                     }
@@ -356,7 +386,7 @@ impl Shader {
                         use victory_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs};
                         if let Some(o) = mesh_outputs(&t.host.dxil)
                             .filter(|o| o.bytes() > METAL_MESH_OUTPUT_BYTES)
-                            .filter(|_| crate::shader_cache::under_wine())
+                            .filter(|_| crate::under_wine())
                         {
                             tracing::warn!(
                                 hash = %self.hash,
@@ -510,7 +540,7 @@ fn link_mesh_outputs() -> bool {
         merge_mesh_rows() != 0
             || match std::env::var_os("VICTORY_LINK_MESH_OUTPUTS") {
                 Some(v) => crate::switch::value_is_on(Some(&v)),
-                None => crate::shader_cache::under_wine(),
+                None => crate::under_wine(),
             }
     })
 }
@@ -541,7 +571,7 @@ pub(crate) fn merge_mesh_rows() -> u8 {
         // in the prison yard, as at level 6). `=7` adds a pixel-shader clip
         // for a pair still over the limit (none now), `=6` is the order
         // alone, `=3` the reorder before the measured rule, `=0` off.
-        let default = if crate::shader_cache::under_wine() { 8 } else { 0 };
+        let default = if crate::under_wine() { 8 } else { 0 };
         std::env::var("VICTORY_MERGE_MESH_ROWS").ok().and_then(|v| v.parse().ok()).filter(|m| *m <= 8).unwrap_or(default)
     })
 }
@@ -571,7 +601,7 @@ pub(crate) fn refuse_over_limit_mesh() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var_os("VICTORY_MESH_OVER_LIMIT") {
         Some(v) => !crate::switch::value_is_on(Some(&v)),
-        None => crate::shader_cache::under_wine(),
+        None => crate::under_wine(),
     })
 }
 
@@ -662,7 +692,7 @@ pub(crate) fn translate_linked(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let options = with_bits(key.options(crate::shader_cache::runtime_options()), ps);
+    let options = with_bits(key.options(crate::translation_options()), ps);
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
         ps.map(|p| &p.full_hash),
@@ -837,6 +867,42 @@ pub(crate) fn lod_pipeline<'a>(this: This) -> Option<&'a (metal::MetalPipeline, 
     lod
 }
 
+/// Tests: a title pipeline of rectangle lists (kept for good) into a depth
+/// target alone, with the vertex program of container `vertex`.
+#[cfg(all(test, windows))]
+pub(crate) fn rectangles_for_test(vertex: &[u8]) -> This {
+    pipeline_for_test("vertex", vertex, Some(host::RECTANGLES), |_| {})
+}
+
+/// Tests: a title pipeline (kept for good) of the one program of container
+/// `bytes`, a vertex program into a depth target alone for primitives of
+/// `topology`, else a compute program, its Metal one as `edit` leaves it.
+#[cfg(all(test, windows))]
+pub(crate) fn pipeline_for_test(stage: &'static str, bytes: &[u8], topology: Option<i32>, edit: impl FnOnce(&mut metal::MetalPipeline)) -> This {
+    let shaders = vec![shader(stage, bytes)];
+    let state = topology.map(|kind| {
+        let mut state = host::GraphicsState::default();
+        state.topology.0 = kind;
+        state.depth_format.0 = 40;
+        state
+    });
+    let mut metal = metal::MetalPipeline::new(&shaders, state.as_ref()).expect("the Metal pipeline");
+    edit(&mut metal);
+    let made = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        host: make::made_for_test(shaders.clone(), metal),
+        builder: false,
+        threads: None,
+        ambient: 0,
+        ray_pass: 0,
+        alpha_light: false,
+        shaders,
+        bound: std::sync::atomic::AtomicBool::new(false),
+    });
+    Box::into_raw(made).cast()
+}
+
 /// The Metal pipeline of a title pipeline (`VICTORY_GPU=metal`).
 #[cfg(windows)]
 pub(crate) fn metal_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline> {
@@ -894,7 +960,7 @@ pub(crate) fn translate_merged(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let mut options = with_bits(crate::shader_cache::runtime_options(), ps);
+    let mut options = with_bits(crate::translation_options(), ps);
     options.merged_draws = true;
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
@@ -1173,7 +1239,7 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
         None
     } else {
         let container = ms.console_container();
-        let mut options = ms.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        let mut options = ms.options.unwrap_or_else(crate::translation_options);
         options.mesh_pull = true;
         options.mesh_pull_clip = clip;
         options.mesh_pull_merged = merged;
@@ -1881,13 +1947,21 @@ impl Prebuild {
     }
 
     /// Makes the host pipeline, or finds it in the library; why not if it
-    /// gets none.
-    pub fn make(&self) -> Result<(), String> {
-        let key = self.key();
-        library::keep_early_list();
+    /// gets none. On Metal: the Metal pipelines a run makes of it, for the
+    /// bridge's cache ([`make::prebuild_metal`]).
+    pub fn make(self) -> Result<(), String> {
         // Without the run's log lines per shader and pipeline: tens of
         // thousands of them would bury the pre-build's own report.
         let quiet = tracing::Dispatch::none();
+        if crate::metal::on() {
+            let shaders = self.shaders.clone();
+            let made = tracing::dispatcher::with_default(&quiet, || {
+                make::prebuild_metal(self.shaders, self.graphics)
+            });
+            return if made { Ok(()) } else { Err(no_pipeline(&shaders)) };
+        }
+        let key = self.key();
+        library::keep_early_list();
         let made = tracing::dispatcher::with_default(&quiet, || {
             host::HostPipeline::new(&self.shaders, self.graphics.as_deref())
         });
@@ -1901,12 +1975,30 @@ impl Prebuild {
         library::save(false);
         match made {
             Some(_) => Ok(()),
-            None => Err(match self.shaders.iter().find(|s| s.translated().is_none()) {
-                Some(s) => format!("{} shader does not translate", s.stage),
-                None => "the host refuses it".into(),
-            }),
+            None => Err(no_pipeline(&self.shaders)),
         }
     }
+}
+
+/// Why the pre-build got no pipeline of `shaders`.
+#[cfg(windows)]
+fn no_pipeline(shaders: &[Arc<Shader>]) -> String {
+    match shaders.iter().find(|s| s.translated().is_none()) {
+        Some(s) => format!("{} shader does not translate", s.stage),
+        None => "the host refuses it".into(),
+    }
+}
+
+/// Whether pipelines are Metal's (`VICTORY_GPU=metal`).
+#[cfg(windows)]
+pub fn on_metal() -> bool {
+    crate::metal::on()
+}
+
+/// Whether Metal pipelines can be made: the bridge loads and has a device.
+#[cfg(windows)]
+pub fn metal_ready() -> bool {
+    crate::metal::metal().is_some()
 }
 
 /// Host pipelines made, and loaded from the library, since the start.
@@ -1923,10 +2015,11 @@ pub fn prebuilt(key: &str) -> bool {
     library::prebuilt(key)
 }
 
-/// Whether an earlier run drew or dispatched with the title pipeline `key`.
+/// The place of the title pipeline `key` in the list of those earlier runs
+/// drew or dispatched with, the ones to make first ahead; none if not on it.
 #[cfg(windows)]
-pub fn wanted_early(key: &str) -> bool {
-    library::wanted_early(key)
+pub fn early_place(key: &str) -> Option<usize> {
+    library::early_place(key)
 }
 
 #[cfg(test)]
@@ -2057,6 +2150,9 @@ mod tests {
     #[test]
     fn builder_dispatches_wait_for_every_builder_pipeline() {
         let _one = builder::test_lock();
+        // Only an enabled builder starts its pipelines eagerly. Use the
+        // same scoped setting as the thread-counted dispatch test.
+        let _on = builder::ForcedOn::new();
         let code = [0xB0u8; 64];
         let create = |code: &[u8]| {
             let desc = ComputeHead {
@@ -2267,7 +2363,7 @@ mod depth_bounds_test;
 #[cfg(all(test, windows))]
 mod mask_tests;
 #[cfg(all(test, windows))]
-mod thread_dispatch_tests;
+pub(crate) mod thread_dispatch_tests;
 
 #[cfg(all(test, windows))]
 mod format_tests {

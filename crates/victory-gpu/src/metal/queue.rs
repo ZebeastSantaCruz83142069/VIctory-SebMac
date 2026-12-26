@@ -15,19 +15,20 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::hold::{Held, Item, World};
+use crate::hold::{Held, HeldFence, Item, World};
 use crate::list::metal::Segment;
 use crate::object::This;
 use crate::queue::Written;
+use super::unpaid::Met;
 
 /// What a serial owes once the GPU has run it.
 #[derive(Default)]
 struct Owed {
     serial: u64,
     writes: Vec<(u64, Written, usize)>,
-    signals: Vec<(usize, u64)>,
+    signals: Vec<(HeldFence, u64)>,
     /// IDs in [`PENDING`] cleared once `pay` has written `writes` and `signals`.
     pending_ids: Vec<u64>,
     /// The segments, kept until then (their streams' argument bytes and
@@ -37,6 +38,37 @@ struct Owed {
     pins: super::memory::Pins,
     /// Staging memory of texture uploads.
     staging: Vec<super::texture::Staging>,
+    since: Since,
+}
+
+/// When work of the title's was on its way (log only, the bridge's "gpu
+/// holes"): its `ExecuteCommandLists` began (none: it waited for a value, and
+/// went when that came), and it was queued for the submit worker.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Since {
+    pub(crate) prepared: Option<std::time::Instant>,
+    pub(crate) queued: Option<std::time::Instant>,
+}
+
+thread_local! {
+    /// When this thread's `ExecuteCommandLists` began, while it runs.
+    static EXECUTING: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`EXECUTING`] until it is dropped.
+struct Executing;
+
+impl Executing {
+    fn now() -> Executing {
+        EXECUTING.set(Some(std::time::Instant::now()));
+        Executing
+    }
+}
+
+impl Drop for Executing {
+    fn drop(&mut self) {
+        EXECUTING.set(None);
+    }
 }
 
 /// Bottom-of-pipe writes and fence signals already submitted to Metal's single
@@ -46,16 +78,113 @@ struct Owed {
 struct PendingEntry {
     id: u64,
     writes: Vec<(u64, Written, usize)>,
-    signals: Vec<(usize, u64)>,
+    /// Title memory its copies are to write (`Segment::copies_to`).
+    copies: Vec<(usize, usize)>,
+    /// One Signal per submission job. Its reference belongs to the job,
+    /// then to the Owed record until after this entry is removed.
+    signal: Option<(usize, u64)>,
+}
+
+impl PendingEntry {
+    fn writes_memory(&self) -> bool {
+        !self.writes.is_empty() || !self.copies.is_empty()
+    }
+
+    /// Its writes to `[lo, hi)`.
+    fn meets(&self, lo: usize, hi: usize) -> Met {
+        let meets = |from: usize, to: usize| from < hi && lo < to;
+        Met {
+            marks: self.writes.iter().filter(|&&(at, _, n)| meets(at as usize, at as usize + n)).count() as u64,
+            copies: self.copies.iter().filter(|&&(from, to)| meets(from, to)).count() as u64,
+        }
+    }
 }
 
 static NEXT_PENDING_ID: AtomicU64 = AtomicU64::new(1);
 static PENDING: Mutex<VecDeque<PendingEntry>> = Mutex::new(VecDeque::new());
+/// Entries of [`PENDING`] that are to write title memory; and told, with its
+/// lock, when one of them goes.
+static UNPAID: AtomicU64 = AtomicU64::new(0);
+static UNPAID_LESS: Condvar = Condvar::new();
 
-fn record_pending(writes: Vec<(u64, Written, usize)>, signals: Vec<(usize, u64)>) -> u64 {
+fn record_pending(writes: Vec<(u64, Written, usize)>, copies: Vec<(usize, usize)>, signal: Option<(usize, u64)>) -> u64 {
+    let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    // (With the lock held: a later one has a greater id.)
     let id = NEXT_PENDING_ID.fetch_add(1, Ordering::Relaxed);
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push_back(PendingEntry { id, writes, signals });
+    let entry = PendingEntry { id, writes, copies, signal };
+    if entry.writes_memory() {
+        UNPAID.fetch_add(1, Ordering::Release);
+    }
+    p.push_back(entry);
     id
+}
+
+/// Our writes still to come to memory being unmapped ([`unpaid_to`]).
+#[must_use]
+pub(super) struct Unpaid {
+    lo: usize,
+    hi: usize,
+    /// The last entry there was: later ones are the memory's after it.
+    last: u64,
+}
+
+/// Whether anything of ours is still to write title memory.
+pub(super) fn any_unpaid() -> bool {
+    UNPAID.load(Ordering::Acquire) != 0
+}
+
+/// Those to `[lo, hi)`, which the title unmaps, if they are to be waited for
+/// (`super::unpaid`). Asked with `BUILDING` held alone, waited for without.
+pub(super) fn unpaid_to(lo: usize, hi: usize) -> Option<Unpaid> {
+    if !any_unpaid() {
+        super::unpaid::looked(Met::default());
+        return None;
+    }
+    let (met, last) = {
+        let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let met = p.iter().map(|e| e.meets(lo, hi)).fold(Met::default(), |a, b| Met { marks: a.marks + b.marks, copies: a.copies + b.copies });
+        (met, p.back().map_or(0, |e| e.id))
+    };
+    super::unpaid::looked(met).then_some(Unpaid { lo, hi, last })
+}
+
+impl Unpaid {
+    /// Returns once they are made, or after `super::unpaid::MOST`.
+    pub(super) fn wait(self) {
+        let started = Instant::now();
+        let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let left = |p: &VecDeque<PendingEntry>| p.iter().any(|e| e.id <= self.last && e.meets(self.lo, self.hi) != Met::default());
+        let mut paid = true;
+        while left(&p) {
+            let Some(more) = super::unpaid::MOST.checked_sub(started.elapsed()).filter(|d| !d.is_zero()) else {
+                paid = false;
+                break;
+            };
+            p = UNPAID_LESS.wait_timeout(p, more).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(p);
+        super::unpaid::waited(started, paid);
+    }
+}
+
+/// Retire a submission once. Ordered completions only touch the front,
+/// even if a long frame has left many more entries behind it. Preserve
+/// unrelated entries if several streams have interleaved their IDs.
+fn retire_pending(p: &mut VecDeque<PendingEntry>, mut ids: &[u64]) -> u64 {
+    let mut writes = 0;
+    while let Some((&id, rest)) = ids.split_first() {
+        if p.front().is_none_or(|e| e.id != id) {
+            p.retain(|e| {
+                let remove = ids.contains(&e.id);
+                writes += u64::from(remove && e.writes_memory());
+                !remove
+            });
+            break;
+        }
+        writes += u64::from(p.pop_front().unwrap().writes_memory());
+        ids = rest;
+    }
+    writes
 }
 
 fn finish_pending(ids: &[u64]) {
@@ -63,7 +192,11 @@ fn finish_pending(ids: &[u64]) {
         return;
     }
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    p.retain(|e| !ids.contains(&e.id));
+    let gone = retire_pending(&mut p, ids);
+    if gone > 0 {
+        UNPAID.fetch_sub(gone, Ordering::Release);
+        UNPAID_LESS.notify_all();
+    }
 }
 
 fn pending_leaves_check(wait: &crate::hold::ValueWait) -> Option<Option<bool>> {
@@ -80,13 +213,13 @@ fn pending_leaves_check(wait: &crate::hold::ValueWait) -> Option<Option<bool>> {
 }
 
 fn pending_fence_value(f: usize) -> u64 {
-    let mut v = crate::fence::value(f as This);
     let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    // A completion stores the value before removing its entry. Read
+    // inside the lock so a concurrent retirement cannot hide both.
+    let mut v = crate::fence::value(f as This);
     for e in p.iter() {
-        for &(pf, pv) in &e.signals {
-            if pf == f && pv > v {
-                v = pv;
-            }
+        if let Some((pf, pv)) = e.signal && pf == f {
+            v = v.max(pv);
         }
     }
     v
@@ -113,7 +246,7 @@ enum SubmitJob {
         staging: Vec<super::texture::Staging>,
     },
     Signal {
-        fence: usize,
+        fence: HeldFence,
         value: u64,
         pending_id: u64,
     },
@@ -248,6 +381,8 @@ pub(crate) fn present(
 ) {
     // mac: the auto-exposure's step (`VICTORY_EXPOSURE_REALTIME`).
     crate::exposure_rate::presented();
+    // mac: the frames' times by half (`VICTORY_METAL_AB=<a switch of ours>`).
+    crate::ab_frames::presented();
     let Some(m) = super::metal() else {
         return;
     };
@@ -274,6 +409,7 @@ pub(crate) fn present(
         *pending += 1;
         drop(pending);
         super::waits::add(super::waits::Wait::PresentQueue, queued.elapsed());
+        super::frame_thread::add(super::frame_thread::Part::PresentQueue, queued.elapsed());
     }
     enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
 }
@@ -329,6 +465,8 @@ pub(crate) fn flush_submits() {
 fn complete() -> bool {
     let Some(m) = super::metal() else { return false };
     advance_finished_tokens();
+    // (What it lets go of may unmap: not to wait for itself.)
+    let _pays = super::unpaid::Pays::begin();
     settle(&PAYING, &COMPLETION, || m.completed(), pay)
 }
 
@@ -375,8 +513,8 @@ fn pay(owed: &mut Owed) {
         crate::crash_trail::note(crate::crash_trail::Kind::BackValue, address, bytes as u64, 0, 0);
         what.write(address as *mut u8, bytes);
     }
-    for (fence, value) in std::mem::take(&mut owed.signals) {
-        crate::fence::set(fence as This, value);
+    for (fence, value) in &owed.signals {
+        crate::fence::set(fence.address() as This, *value);
     }
     finish_pending(&owed.pending_ids);
 }
@@ -415,9 +553,11 @@ fn pump(s: &mut State) {
                     let Some(newer) = u.depth.twin_newer() else { continue };
                     let (to_depth, after) =
                         crate::list::metal::twin_submitted(u.first, u.late, u.last, newer.load(Ordering::Relaxed));
-                    newer.store(after, Ordering::Relaxed);
-                    if let Some(to_depth) = to_depth {
-                        u.depth.record_twin_sync(to_depth, &mut prelude);
+                    let complete = to_depth.is_none_or(|dir| u.depth.record_twin_sync(dir, &mut prelude));
+                    // A failed prelude read leaves the source current for
+                    // the next list. A later write still takes ownership.
+                    if complete || u.last.is_some() {
+                        newer.store(after, Ordering::Relaxed);
                     }
                 }
                 // mac (`VICTORY_METAL_CPU_PICTURES=1`): and the pictures the title's
@@ -456,8 +596,9 @@ fn pump(s: &mut State) {
             }
             o.segments.push(segment);
         }
-        if !o.writes.is_empty() {
-            let pid = record_pending(o.writes.clone(), Vec::new());
+        let copies: Vec<(usize, usize)> = o.segments.iter().flat_map(|s| s.copies_to()).collect();
+        if !o.writes.is_empty() || !copies.is_empty() {
+            let pid = record_pending(o.writes.clone(), copies, None);
             o.pending_ids.push(pid);
         }
         if super::queue_stats::on() {
@@ -467,6 +608,7 @@ fn pump(s: &mut State) {
             let token = pending_token() + 1;
             o.segments.iter().for_each(|s| s.trail_writes(token));
         }
+        o.since = Since { prepared: EXECUTING.get(), queued: Some(std::time::Instant::now()) };
         enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
@@ -521,10 +663,7 @@ fn pump(s: &mut State) {
     };
     let cap = crate::hold::joined::cap();
     let can_join = |piece: &[(Arc<Segment>, bool)], _next: &Arc<Segment>| piece.len() < cap;
-    let mut signal = |f: usize, value: u64| {
-        let pending_id = record_pending(Vec::new(), vec![(f, value)]);
-        enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id });
-    };
+    let mut signal = |f: usize, value: u64| enqueue_signal(HeldFence::from_kept(f), value);
     // Bottom-of-pipe writes come only from finished serials: test again
     // after paying them.
     let mut finished = |_: &[crate::hold::ValueWait], _: &[&Arc<Segment>]| false;
@@ -565,6 +704,9 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 pub(crate) fn execute(queue: This, lists: &[This]) {
     // mac: one begun while another runs is counted (`VICTORY_MIRROR_PUT_OFF=1`).
     let _executing = crate::put_off::Executing::enter();
+    // mac: this thread's time here (`VICTORY_METAL_FRAME_THREAD=1`, log only).
+    let _inside = super::frame_thread::executing();
+    let _began = Executing::now();
     // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`; one load without it).
     crate::debug_delay::here(crate::debug_delay::Place::Execute);
     crate::debug_delay::report();
@@ -572,6 +714,8 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     crate::mirror_cover::report();
     // mac: slots put off from recording to the heap sync (`VICTORY_MIRROR_PUT_OFF=1`).
     crate::put_off::report();
+    // mac: unmappings that met our writes to come (`VICTORY_PAID_BEFORE_UNMAP`).
+    super::unpaid::report();
     workers();
     // mac (`VICTORY_METAL_SEND_REPORT=1`, log only): whether the GPU has
     // nothing of ours to run while this submission is prepared.
@@ -587,10 +731,13 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     let synced = synced.elapsed();
     super::waits::add(super::waits::Wait::HeapSync, synced);
     crate::mirror_cover::heap_synced(synced);
+    super::frame_thread::add(super::frame_thread::Part::HeapSync, synced);
     if let Some(r) = &mut report {
         r.synced();
     }
+    let viewed = std::time::Instant::now();
     upload_viewed(queue);
+    super::frame_thread::add(super::frame_thread::Part::Upload, viewed.elapsed());
     if let Some(r) = &mut report {
         r.uploaded();
     }
@@ -742,6 +889,11 @@ fn upload_viewed(queue: This) {
     }
 }
 
+fn enqueue_signal(fence: HeldFence, value: u64) {
+    let pending_id = record_pending(Vec::new(), Vec::new(), Some((fence.address(), value)));
+    enqueue_submit(SubmitJob::Signal { fence, value, pending_id });
+}
+
 /// A queue's `Signal`: behind what the queue holds, else once what was
 /// submitted has run.
 pub(crate) fn signal(queue: This, fence: This, value: u64) {
@@ -756,8 +908,7 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
         s.held.push(queue as usize, Item::Signal(fence as usize, value));
         pump(&mut s);
     } else {
-        let pending_id = record_pending(Vec::new(), vec![(fence as usize, value)]);
-        enqueue_submit(SubmitJob::Signal { fence: fence as usize, value, pending_id });
+        enqueue_signal(HeldFence::keep(fence), value);
     }
 }
 
@@ -772,7 +923,7 @@ pub(crate) fn wait(queue: This, fence: This, value: u64) {
     }
     complete();
     let mut s = state();
-    s.held.push(queue as usize, Item::FenceWait(fence as usize, value));
+    s.held.push(queue as usize, Item::FenceWait(HeldFence::keep(fence), value));
     pump(&mut s);
 }
 
@@ -786,31 +937,59 @@ pub(crate) fn run_ready() {
 /// `VICTORY_METAL_HIGH_PRIORITY`: `1` runs the submit and completion workers
 /// at Wine's `THREAD_PRIORITY_HIGHEST`; `2` also the global pool that detiles
 /// textures inside the title's submission (one thread a CPU, more than the
-/// performance cores). On Apple silicon a Wine thread's core kind follows its
+/// performance cores). `submit`: as `1`, but the submit worker at
+/// `THREAD_PRIORITY_TIME_CRITICAL`. It alone gives the GPU its work and the
+/// display its frames, and with `VICTORY_THREAD_PRIORITY=record_high` the
+/// title's recording threads are at highest as well, more threads than there
+/// are cores. On Apple silicon a Wine thread's core kind follows its
 /// Mach priority (a QoS class is refused with EPERM). Off (0) by default.
-fn priority_level() -> u8 {
-    static LEVEL: OnceLock<u8> = OnceLock::new();
-    *LEVEL.get_or_init(|| {
-        let level = std::env::var("VICTORY_METAL_HIGH_PRIORITY").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0).min(2);
-        if level > 0 {
-            tracing::info!(level, "metal: submit and completion threads (2: and the texture pool) at THREAD_PRIORITY_HIGHEST (VICTORY_METAL_HIGH_PRIORITY)");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Priorities {
+    level: u8,
+    /// The submit worker goes before every other thread of the process.
+    submit_first: bool,
+}
+
+impl Priorities {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("submit") => Self { level: 1, submit_first: true },
+            value => Self { level: value.and_then(|v| v.parse::<u8>().ok()).unwrap_or(0).min(2), submit_first: false },
         }
-        level
+    }
+}
+
+fn priorities() -> Priorities {
+    static ASKED: OnceLock<Priorities> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = Priorities::parse(std::env::var("VICTORY_METAL_HIGH_PRIORITY").ok().as_deref());
+        if asked.level > 0 {
+            tracing::info!(
+                level = asked.level,
+                submit_first = asked.submit_first,
+                "metal: submit and completion threads (2: and the texture pool) at THREAD_PRIORITY_HIGHEST, submit_first: the submit thread at \
+                 THREAD_PRIORITY_TIME_CRITICAL (VICTORY_METAL_HIGH_PRIORITY)"
+            );
+        }
+        asked
     })
 }
 
-fn high_priority() -> bool {
-    priority_level() > 0
-}
-
-/// Raises the calling thread to `THREAD_PRIORITY_HIGHEST` when [`high_priority`].
-fn raise_priority() {
-    if high_priority() {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+/// Raises the calling thread to `THREAD_PRIORITY_HIGHEST`, or with `first` to
+/// `THREAD_PRIORITY_TIME_CRITICAL`, when [`priorities`] ask for it.
+fn raise_priority(first: bool) {
+    if priorities().level > 0 {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        let to = if first { THREAD_PRIORITY_TIME_CRITICAL } else { THREAD_PRIORITY_HIGHEST };
         // SAFETY: a plain call on our own thread.
-        let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+        let ok = unsafe { SetThreadPriority(GetCurrentThread(), to) };
         if ok == 0 {
-            tracing::warn!("metal: SetThreadPriority(THREAD_PRIORITY_HIGHEST) failed");
+            tracing::warn!(to, "metal: SetThreadPriority failed");
+        }
+        if first {
+            tracing::info!(mac = ?crate::metal_thread_mac_priority(), "metal: the submit thread goes first (VICTORY_METAL_HIGH_PRIORITY=submit)");
         }
     }
 }
@@ -821,12 +1000,14 @@ fn workers() {
     STARTED.get_or_init(|| {
         // The pool's size, for the log (`RAYON_NUM_THREADS` from outside shows here).
         tracing::info!(threads = rayon::current_num_threads(), "metal: rayon's global pool");
-        if priority_level() >= 2 {
+        if priorities().level >= 2 {
             // The global pool detiles viewed textures (`texture::refresh_viewed`) while the title's submission waits.
-            rayon::broadcast(|_| raise_priority());
+            rayon::broadcast(|_| raise_priority(false));
         }
         let _ = std::thread::Builder::new().name("victory metal submit".into()).spawn(|| {
-            raise_priority();
+            raise_priority(priorities().submit_first);
+            // (Never waits for what it is itself to do.)
+            let _pays = super::unpaid::Pays::begin();
             let Some(m) = super::metal() else { return };
             loop {
                 let job = {
@@ -906,7 +1087,7 @@ fn workers() {
                             }
                             continue;
                         }
-                        let res = m.submit_words(&words);
+                        let res = m.submit_words_since(&words, owed.since);
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {
@@ -967,7 +1148,7 @@ fn workers() {
                         let immediate = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             if can_pay_immediately(&c, m.completed()) {
-                                true
+                                Some(fence)
                             } else {
                                 let last = c.last;
                                 owe(
@@ -980,11 +1161,11 @@ fn workers() {
                                     },
                                 );
                                 OWING.notify_one();
-                                false
+                                None
                             }
                         };
-                        if immediate {
-                            crate::fence::set(fence as This, value);
+                        if let Some(fence) = immediate {
+                            crate::fence::set(fence.address() as This, value);
                             finish_pending(&[pending_id]);
                         }
                     }
@@ -1009,7 +1190,9 @@ fn workers() {
             }
         });
         let _ = std::thread::Builder::new().name("victory metal completion".into()).spawn(|| {
-            raise_priority();
+            raise_priority(false);
+            // (Never waits for what it is itself to do.)
+            let _pays = super::unpaid::Pays::begin();
             let Some(m) = super::metal() else { return };
             loop {
                 let next = {
@@ -1068,6 +1251,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_submit_worker_alone_goes_first_when_asked() {
+        let asked = |value| {
+            let p = Priorities::parse(value);
+            (p.level, p.submit_first)
+        };
+        assert_eq!([None, Some(""), Some("0"), Some("on")].map(asked), [(0, false); 4]);
+        assert_eq!([Some("1"), Some("2"), Some("7")].map(asked), [(1, false), (2, false), (2, false)]);
+        assert_eq!(asked(Some(" submit ")), (1, true));
+    }
+
+    #[test]
+    fn retiring_a_batch_counts_only_its_memory_writers() {
+        let mut entries: VecDeque<_> = (1..=6).map(|id| PendingEntry {
+            id,
+            writes: if id == 1 { vec![(64, Written::Value(1), 4)] } else { Vec::new() },
+            copies: if id == 3 || id == 6 { vec![(128, 256)] } else { Vec::new() },
+            signal: (id % 2 == 0).then_some((1, id)),
+        }).collect();
+        let ids = |p: &VecDeque<PendingEntry>| p.iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(retire_pending(&mut entries, &[1, 2]), 1);
+        assert_eq!(ids(&entries), [3, 4, 5, 6]);
+        // The first is at the front, but later IDs can be interleaved.
+        assert_eq!(retire_pending(&mut entries, &[3, 6, 6]), 2);
+        assert_eq!(ids(&entries), [4, 5]);
+        assert_eq!(retire_pending(&mut entries, &[1, 5]), 0);
+        assert_eq!(ids(&entries), [4]);
+        assert_eq!(retire_pending(&mut entries, &[4]), 0);
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn merged_signals_keep_their_fence_until_the_serial_is_paid() {
+        let owner = HeldFence::for_test();
+        let f = owner.address() as This;
+        let mut owed = VecDeque::new();
+        for value in [7, 9] {
+            let id = record_pending(Vec::new(), Vec::new(), Some((owner.address(), value)));
+            owe(&mut owed, 5, Owed {
+                signals: vec![(HeldFence::keep(f), value)],
+                pending_ids: vec![id],
+                ..Default::default()
+            });
+        }
+        assert_eq!(owed.len(), 1);
+        assert_eq!(crate::object::refs(f), 3);
+        assert_eq!(pending_fence_value(owner.address()), 9);
+        assert_eq!(crate::fence::value(f), 0, "only the GPU may see a pending signal");
+        pay(&mut owed.front_mut().unwrap().1);
+        owed.clear();
+        assert_eq!(crate::object::refs(f), 1);
+        assert_eq!(crate::fence::value(f), 9);
+        crate::fence::set(f, 1);
+        assert_eq!(pending_fence_value(owner.address()), 1, "no old signal left in the FIFO");
+    }
+
+    #[test]
     fn empty_segment_carries_barrier_to_next_non_empty_segment() {
         let mut any_commands = false;
         let mut pending = false;
@@ -1093,6 +1332,137 @@ mod tests {
         assert!(!step_barrier(any_commands, &mut pending, false, true));
     }
 
+    /// `VICTORY_PAID_BEFORE_UNMAP`: an unmapping meets the marks and the copies
+    /// to come to its own memory alone, and none once they are paid. (From
+    /// macbox-gdk #268, cfec6bc, GPL-3.0.)
+    #[test]
+    fn an_unmapping_meets_our_writes_to_its_memory_alone() {
+        super::super::unpaid::TEST.set(Some(true));
+        // (Addresses no other test's writes have.)
+        const AT: usize = 0x7000_0000_0000;
+        let marks = record_pending(vec![((AT + 0x10004) as u64, Written::Value(0x200c), 4)], Vec::new(), None);
+        let copies = record_pending(Vec::new(), vec![(AT + 0x30000, AT + 0x31000)], None);
+        let signal = record_pending(Vec::new(), Vec::new(), Some((1, 2)));
+        let meets = |lo: usize, hi: usize| unpaid_to(AT + lo, AT + hi).is_some();
+        assert!(any_unpaid());
+        assert!(!meets(0x20000, 0x21000) && !meets(0x10008, 0x20000) && !meets(0x10000, 0x10004), "beside them");
+        assert!(meets(0x10000, 0x20000) && meets(0x10007, 0x10008) && meets(0x30fff, 0x40000));
+        finish_pending(&[marks]);
+        assert!(!meets(0x10000, 0x20000) && meets(0x30000, 0x30001));
+        // One that comes after the unmapping looked is the new memory's.
+        let unpaid = unpaid_to(AT + 0x30000, AT + 0x40000).expect("the copy");
+        let later = record_pending(Vec::new(), vec![(AT + 0x30000, AT + 0x31000)], None);
+        finish_pending(&[copies]);
+        let started = Instant::now();
+        unpaid.wait();
+        assert!(started.elapsed() < Duration::from_millis(500), "waited for a later one");
+        finish_pending(&[later, signal]);
+        assert!(!meets(0, 0x40000));
+        super::super::unpaid::TEST.set(None);
+    }
+
+    /// The same, by another thread's payment: an unmapping returns only after
+    /// it, however long it takes; a thread that pays does not wait for itself.
+    #[test]
+    fn an_unmapping_waits_for_another_threads_payment() {
+        super::super::unpaid::TEST.set(Some(true));
+        const AT: usize = 0x7000_1000_0000;
+        let id = record_pending(vec![(AT as u64, Written::Value(1), 8)], Vec::new(), None);
+        {
+            let _pays = super::super::unpaid::Pays::begin();
+            assert!(unpaid_to(AT, AT + 4096).is_none(), "a thread that pays");
+        }
+        let unpaid = unpaid_to(AT, AT + 4096).expect("the mark");
+        let paid = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                paid.store(true, Ordering::Release);
+                finish_pending(&[id]);
+            });
+            unpaid.wait();
+            assert!(paid.load(Ordering::Acquire), "went on before the payment");
+        });
+        super::super::unpaid::TEST.set(None);
+    }
+
+    /// And through the queue, as the title does it: a page of a heap is
+    /// unmapped and another mapped at its address with a mark, or a copy, of
+    /// ours still to come. Waited for, it lands in the first page; with the
+    /// switch at 0 in the second, over the title's data. (From macbox-gdk
+    /// #268, cfec6bc, GPL-3.0.)
+    #[test]
+    fn a_remapping_does_not_send_our_write_to_the_next_page() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let name = "a_remapping_does_not_send_our_write_to_the_next_page";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        const PAGE: usize = 64 << 10;
+        const DATA: u64 = 0x1234_5678_9abc_def0;
+        static COPY: [u8; 8] = [0x0c, 0x20, 0, 0, 0x0c, 0x20, 0, 0];
+        for (copied, waits) in [(false, true), (true, true), (false, false), (true, false)] {
+            let heap = crate::alias::MetalPhysicalHeap::new(2 * PAGE).expect("a heap");
+            // SAFETY: a reservation of ours; both physical pages outlive the view.
+            let base = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+            assert_ne!(base, 0);
+            // SAFETY: committed, and inside the heap.
+            unsafe {
+                assert!(heap.alias_view(base, 0, PAGE));
+                ((heap.cpu_address() + PAGE) as *mut u64).write(DATA);
+            }
+            let (handle, offset, gpu) = heap.slice(0);
+            super::super::memory::wrap_slice(base, PAGE, handle, offset, gpu);
+            // The submit worker stands still, a list that only writes behind it.
+            let pause = Arc::new((Mutex::new(false), Condvar::new()));
+            let held = pause.0.lock().unwrap();
+            enqueue_submit(SubmitJob::Sync(pause.clone()));
+            let segment = if copied {
+                Segment::copying(base, &COPY)
+            } else {
+                let mut s = Segment::default();
+                s.after.push((base as u64, Written::Value(0x200c_0000_200c), 8));
+                s
+            };
+            {
+                let mut s = state();
+                s.held.push(base, Item::Segment(Arc::new(segment), Vec::new()));
+                pump(&mut s);
+            }
+            let (tell, told) = std::sync::mpsc::channel();
+            std::thread::scope(|s| {
+                let heap = &heap;
+                s.spawn(move || {
+                    super::super::unpaid::TEST.set(Some(waits));
+                    super::super::memory::unwrap_deferred(base, PAGE);
+                    // SAFETY: the view's other physical page.
+                    assert!(unsafe { heap.alias_view(base, PAGE, PAGE) });
+                    tell.send(()).unwrap();
+                });
+                // Time for a remapping that waits for nothing to be done first.
+                let early = told.recv_timeout(Duration::from_millis(300)).is_ok();
+                assert_eq!(early, !waits, "copied {copied}: whether it waited");
+                drop(held);
+            });
+            flush_submits();
+            // (Nothing left for the GPU: the completion thread's writes.)
+            let until = Instant::now() + Duration::from_secs(5);
+            while PENDING.lock().unwrap().iter().any(|e| e.meets(base, base + PAGE) != Met::default()) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // SAFETY: both pages are live, and nothing writes them now.
+            let (first, second) = unsafe { ((heap.cpu_address() as *const u64).read(), (base as *const u64).read()) };
+            if waits {
+                assert_eq!((first, second), (0x200c_0000_200c, DATA), "copied {copied}: in the first page, the title's data as it was");
+            } else {
+                assert_eq!(second, 0x200c_0000_200c, "copied {copied}: without the wait it went to the next page");
+            }
+            // SAFETY: ours, no longer used.
+            unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
     #[test]
     fn fifo_completion_waits_while_earlier_owed_entries_remain_unpaid() {
         let mut c = CompletionState { owed: VecDeque::new(), last: 5, paying: 0 };
@@ -1100,7 +1470,7 @@ mod tests {
         assert!(!can_pay_immediately(&c, 4));
 
         // Even once GPU completed >= last, queued unpaid writes/signals must go first.
-        owe(&mut c.owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
+        owe(&mut c.owed, 5, Owed { signals: vec![(HeldFence::for_test(), 10)], ..Default::default() });
         assert!(!can_pay_immediately(&c, 5));
         assert!(!can_pay_immediately(&c, 99));
 

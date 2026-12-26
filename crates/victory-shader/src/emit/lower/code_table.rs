@@ -54,7 +54,7 @@ impl Lower<'_> {
     /// table's dwords, and 0 for a dword past `records`, as the console's
     /// range check gives. `byte` is the access's byte in the code (the
     /// descriptor's base included), `in_view` the part of it the range check
-    /// covers (all but SOFFSET).
+    /// covers (all but that base).
     // shortcut: every OOB_SELECT mode is taken as a check of each dword's
     // end (mode 3, the one the console compiler's tables use); an index
     // (`idxen`) is refused.

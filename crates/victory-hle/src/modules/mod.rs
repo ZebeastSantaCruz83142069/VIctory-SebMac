@@ -10,6 +10,8 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
+#[cfg(any(windows, test))]
+mod audio_pacing;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
@@ -73,6 +75,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     all.push(audio::silent::module());
     #[cfg(windows)]
+    all.extend(audio_pacing::module());
+    #[cfg(windows)]
     all.push(media::module());
     #[cfg(windows)]
     all.push(dstorage::module());
@@ -101,5 +105,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     if victory_loader::amd::wake_mode() {
         victory_gpu::fence::on_moved(victory_loader::amd::fence_moved);
     }
+    // `VICTORY_METAL_FRAME_THREAD=1` (log only): those waits by thread.
+    #[cfg(windows)]
+    victory_gpu::fence::waits_by_thread(victory_loader::amd::thread_waits);
     all
 }

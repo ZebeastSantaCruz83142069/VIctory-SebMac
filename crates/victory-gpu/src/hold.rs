@@ -78,6 +78,40 @@ impl ValueWait {
     }
 }
 
+/// One reference owned by a queued fence operation. The title may release
+/// its reference as soon as the queue call returns.
+pub(crate) struct HeldFence(usize);
+
+impl HeldFence {
+    pub(crate) fn keep(fence: crate::object::This) -> Self {
+        crate::fence::keep(fence);
+        Self(fence as usize)
+    }
+
+    /// Receives the reference already held by an Item::Signal.
+    pub(crate) fn from_kept(fence: usize) -> Self {
+        Self(fence)
+    }
+
+    pub(crate) fn address(&self) -> usize {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        let mut f = std::ptr::null();
+        let hr = crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f);
+        assert_eq!(hr, crate::object::S_OK);
+        Self(f as usize)
+    }
+}
+
+impl Drop for HeldFence {
+    fn drop(&mut self) {
+        crate::fence::let_go(self.0 as crate::object::This);
+    }
+}
+
 /// What a queue holds, in its order.
 pub(crate) enum Item<S> {
     /// A list segment and the waits at its start.
@@ -85,7 +119,7 @@ pub(crate) enum Item<S> {
     /// A fence Signal: the fence and its value.
     Signal(usize, u64),
     /// A fence Wait: until the fence reaches the value.
-    FenceWait(usize, u64),
+    FenceWait(HeldFence, u64),
 }
 
 /// What a pump did, for the frame's accounting.
@@ -265,7 +299,7 @@ impl<S> Held<S> {
                             true
                         }
                         Some((Item::FenceWait(fence, value), _, fresh)) => {
-                            let ok = (w.fence)(*fence) >= *value;
+                            let ok = (w.fence)(fence.address()) >= *value;
                             if !ok {
                                 *fresh = false;
                             }
@@ -618,13 +652,17 @@ mod tests {
     fn a_fence_wait_holds_its_queue() {
         let fake = RefCell::new(Fake::default());
         let mut held = Held::default();
-        held.push(2, Item::FenceWait(5, 2));
+        let owner = HeldFence::for_test();
+        let f = owner.address() as crate::object::This;
+        held.push(2, Item::FenceWait(HeldFence::keep(f), 2));
         held.push(2, Item::Segment("after", vec![]));
         pump(&mut held, &fake);
         assert!(fake.borrow().log.is_empty());
-        held.push(1, Item::Signal(5, 2));
+        assert_eq!(crate::object::refs(f), 2, "the pending wait keeps the fence alive");
+        held.push(1, Item::Signal(owner.address(), 2));
         pump(&mut held, &fake);
-        assert_eq!(fake.borrow().log, ["signal 5 2", "q2: after"]);
+        assert_eq!(fake.borrow().log, [format!("signal {} 2", owner.address()), "q2: after".to_owned()]);
+        assert_eq!(crate::object::refs(f), 1, "the wait released its reference");
     }
 
     /// The frame ends with work held: it stays held (and is reported), and

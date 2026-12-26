@@ -4029,7 +4029,7 @@ mod tests {
     #[test]
     fn relay_uploads_while_a_flight_with_uploads_is_in_the_air_go_ahead_in_order() {
         use crate::host::lander::{Why, waits};
-        use crate::host::relay::uploads;
+        use crate::host::relay::{UPLOAD_WAIT, uploads};
         let Some(host) = host() else {
             return; // no host GPU here
         };
@@ -4043,6 +4043,8 @@ mod tests {
             let (b, b_copy) = texture_over(host, memory[1]);
             let before = (waits(Why::Uploads), uploads::counts());
             let landed = std::sync::Arc::new(AtomicU64::new(0));
+            let confirmed = std::sync::Arc::new(AtomicU64::new(0));
+            let mut next_wait = None;
             let hold = hold_queue(host, 500);
             let started = Instant::now();
             let (mut backs, mut reads, mut quick) = (Vec::new(), Vec::new(), Vec::new());
@@ -4063,10 +4065,26 @@ mod tests {
                         landed.store(1, Release);
                     });
                 }
+                // Without slots a fast landing can finish before the next
+                // upload checks it. Hold it until that check commits to a
+                // wait. Never block the relay indefinitely on a regression.
+                let this_wait = next_wait.take();
+                if slots == 0 && n < 2 {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    next_wait = Some(tx);
+                    let confirmed = confirmed.clone();
+                    list.defer_after(move || {
+                        if rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                            confirmed.fetch_add(1, Release);
+                        }
+                    });
+                }
                 list.close();
+                UPLOAD_WAIT.set(this_wait);
                 let giving = Instant::now();
                 backs.push(host.execute_title(1, vec![list]));
                 quick.push(giving.elapsed() < Duration::from_millis(250));
+                UPLOAD_WAIT.set(None);
             }
             let (given, first_landed) = (started.elapsed(), landed.load(Acquire) == 1);
             hold.join().unwrap();
@@ -4079,6 +4097,9 @@ mod tests {
             }
             drop(backs);
             drop(take_done());
+            if slots == 0 {
+                assert_eq!(confirmed.load(Acquire), 2, "each landing observed its successor enter the upload wait");
+            }
             let d = (
                 after.0 - before.0,
                 after.1.0 - before.1.0,

@@ -7,6 +7,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
+
+if not __debug__:
+    raise SystemExit("Packaging tests require Python assertions. Remove -O and unset PYTHONOPTIMIZE.")
 
 ROOT = Path(__file__).resolve().parents[3]
 pack = runpy.run_path(str(ROOT / "tools/macos/pack-r7.py"))
@@ -15,7 +19,85 @@ launcher = ROOT / "launcher/scripts/ZverR7.sh"
 
 def reject(command, env, message):
     result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
-    assert result.returncode and message in result.stdout + result.stderr, result
+    assert result.returncode > 0 and message in result.stdout + result.stderr, result
+
+
+def staged_build(src, runtime, env):
+    # Exercise the same checkout, stamp and artifact checks as the CLI.
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "user.name=fixture", "-c", "user.email=test@invalid",
+                                        "-c", "core.hooksPath=/dev/null", *args], cwd=src, env=env,
+                                       text=True).strip()
+
+    def refused(reason):
+        try:
+            pack["stage"](src, runtime)
+        except ValueError as error:
+            assert reason in str(error), error
+        else:
+            raise AssertionError(f"staged despite {reason}")
+        assert not runtime.exists() and not list(runtime.parent.glob(".r7-*"))
+
+    manifest = src / "target/build-manifest.txt"
+    exe_stamp = src / (pack["BINARY"] + ".stamp")
+    bridge_stamp = src / "target/metal-forja/build.stamp"
+
+    def stamp(revision, previous=None):
+        exe_stamp.write_text(f"commit={previous or revision}\ntree=clean\nbuilt=fixture\n")
+        bridge_stamp.write_text(f"commit={revision}\ntree=clean\nbuilt=fixture\n")
+        unchanged = f", unchanged since it was built from {previous}" if previous else ""
+        manifest.write_text(f"commit={revision}\nvictory.exe sources: clean{unchanged}\n"
+                            "bridge sources: clean\nbuilt=fixture\nrustc=fixture\n" +
+                            "".join(f"{pack['digest'](src / name)}  {name}\n" for name in pack["BINARIES"]))
+
+    git("init", "-q")
+    (src / ".gitignore").write_text("/target/\n")
+    (src / "tools/macos/metal-bridge.sh").write_text("# fixture\n")
+    (src / "Cargo.lock").write_text("# fixture\n")
+    git("add", ".gitignore", "tools", "Cargo.lock")
+    git("commit", "-qm", "fixture")
+    original = git("rev-parse", "HEAD")
+    refused("build-manifest.txt")
+    stamp(original)
+    valid = manifest.read_text()
+    manifest.write_text(valid.replace("bridge sources: clean", "bridge sources: dirty"))
+    refused("clean executable and bridge")
+    manifest.write_text(valid.replace(pack["BINARIES"][2], pack["BINARIES"][1]))
+    refused("Invalid binary hashes")
+    manifest.write_text(valid)
+    for path in (exe_stamp, bridge_stamp):
+        content = path.read_text()
+        path.write_text(content.replace("tree=clean", "tree=dirty"))
+        refused(path.name)
+        path.write_text(content)
+    for name in pack["BINARIES"]:
+        path = src / name
+        content = path.read_bytes()
+        path.write_bytes(content + b"stale")
+        refused(name)
+        path.write_bytes(content)
+    (src / "Cargo.lock").write_text("# changed\n")
+    refused("uncommitted changes")
+    git("commit", "-qam", "change exe source")
+    revised = git("rev-parse", "HEAD")
+    refused("wrong checkout revision")
+    stamp(revised, original)
+    refused("Executable sources changed")
+    stamp(revised)
+
+    def race(folder):
+        pack["freeze"](folder)
+        (folder.parents[1] / pack["BINARY"]).write_text("replaced after preflight\n")
+
+    with patch.dict(pack["stage"].__globals__, freeze=race):
+        refused("Binary changed during staging")
+    # A bridge-only rebuild may use an older executable with identical sources.
+    (src / "tools/macos/metal-bridge.sh").write_text("# revised bridge\n")
+    git("commit", "-qam", "bridge only")
+    head = git("rev-parse", "HEAD")
+    stamp(head, revised)
+    pack["stage"](src, runtime)
+    assert f"Checkout at staging {head} clean" in (runtime / "PROVENANCE.txt").read_text()
 
 
 with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
@@ -43,7 +125,7 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
             p.write_text("synthetic fixture\n")
         if rel in pack["EXECUTABLES"]:
             p.chmod(0o755)
-    for rel in (pack["BINARY"], pack["TABLES"], "target/wine-cx/bin/wineserver",
+    for rel in (pack["BINARY"], "target/wine-cx/bin/wineserver",
                 "target/wine-cx/lib/wine/x86_64-unix/winemac.so",
                 pack["FRAMEWORK"] + "/Resources/libmetalirconverter.dylib"):
         missing = src / rel
@@ -56,25 +138,30 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
             raise AssertionError(f"staged without {rel}")
         assert not runtime.exists()
         parked.rename(missing)
-    # An existing, readable dependency must still resolve inside the Wine tree.
+    # Required files need their own checksum entry, even for internal links.
     driver = src / "target/wine-cx/lib/wine/x86_64-unix/winemac.so"
-    outside = driver.rename(home / "external-driver")
-    driver.symlink_to(outside)
-    try:
-        pack["stage"](src, runtime)
-    except ValueError as error:
-        assert "Wine dependency outside the packaged tree" in str(error), error
-    else:
-        raise AssertionError("staged a Wine dependency outside the package")
-    assert not runtime.exists()
-    outside.replace(driver)
-    pack["stage"](src, runtime)
+    for target, problem in ((home / "external-driver", "Wine dependency outside the packaged tree"),
+                            (driver.with_name("internal-driver"), "Required Wine dependency uses a link")):
+        driver.rename(target)
+        driver.symlink_to(os.path.relpath(target, driver.parent))
+        try:
+            pack["stage"](src, runtime)
+        except ValueError as error:
+            assert problem in str(error), error
+        else:
+            raise AssertionError("staged a linked Wine dependency")
+        assert not runtime.exists()
+        target.replace(driver)
+    with patch.dict(os.environ, env, clear=True):
+        staged_build(src, runtime, env)
     try:
         pack["stage"](src, runtime)
     except FileExistsError:
         pass
     else:
         raise AssertionError("overwrote an existing runtime")
+    assert "Runtime release v0.1.4" in (runtime / "PROVENANCE.txt").read_text().splitlines()
+    assert not list(runtime.rglob("bcpack-tables.bin"))
     commands = [[*launch, "--dry-run"]]
     if len(sys.argv) > 1:
         bundles = Path(sys.argv[1]).resolve()
@@ -82,10 +169,19 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
             commands.append([bundles / (name + ".app") / "Contents/MacOS" / exe, "--dry-run", "R7"])
     for command in commands:
         output = subprocess.check_output(command, env=env, text=True)
-        for marker in ("VICTORY_OUTPUT=1920x1080", "VICTORY_FRAMEGEN=mvfg", "VICTORY_CPU_LOAD=0",
-                       "VICTORY_BCPACK_TABLES=Z:", r"\launcher\app\Resources\bcpack-tables.bin", "verified SHA-256", "game_scarlett_master.exe"):
+        for profiler in ("METAL_GPU_TIMES", "METAL_CPU_TIMES", "METAL_QUEUE_STATS",
+                         "METAL_SEND_REPORT", "METAL_DELIVERY_LOG", "DSTORAGE_STATS"):
+            assert f"VICTORY_{profiler}=" not in output, profiler
+        for marker in ("VICTORY_INPUT_WATCH=0", "VICTORY_CRASH_TRAIL=0", "VICTORY_OUTPUT=1920x1080", "VICTORY_FRAMEGEN=mvfg", "VICTORY_CPU_LOAD=0",
+                       "VICTORY_BCPACK_TABLES=Z:", "verified SHA-256", "game_scarlett_master.exe"):
             assert marker in output, (marker, output)
     assert not play.parent.exists() and not lock.exists()
+    for value in ("0", "1"):
+        supplied = dict(env, VICTORY_METAL_CPU_TIMES=value, VICTORY_METAL_GPU_TIMES=value)
+        output = subprocess.check_output(["sh", "tools/macos/victory.sh", "--help"], cwd=runtime,
+                                         env=dict(supplied, FORJAVI_DRY_RUN="1"), text=True)
+        for label in ("CPU", "GPU"):
+            assert (f"VICTORY_METAL_{label}_TIMES=" in output) == (value == "1"), value
     manifest = (runtime / "RELEASE.sha256").rename(home / "manifest")
     reject(launch, env, "Missing RELEASE.sha256")
     manifest.rename(runtime / "RELEASE.sha256")
@@ -95,13 +191,11 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
     server.chmod(0o755)
     for key in ("SEBMAC_RUNTIME", "VICTORY_GAME_DIR", "VICTORY_BCPACK_TABLES"):
         reject(launch, {**env, key: "relative/path"}, f"{key} must be an absolute macOS path")
-    # A build brings its tables. The launcher wants exactly those of this repository.
-    assert pack["digest"](ROOT / pack["TABLES"]) in launcher.read_text()
-    tables = runtime / pack["TABLES"]
+    reject(launch, env, "Missing local BCPack tables")
     support.mkdir(parents=True, exist_ok=True)
-    other = support / "bcpack-tables.bin"
-    for path in (support, other):
-        reject(launch, dict(env, VICTORY_BCPACK_TABLES=str(path)), "Missing local BCPack tables")
+    reject(launch, dict(env, VICTORY_BCPACK_TABLES=str(support)), "Missing local BCPack tables")
+    tables = support / "bcpack-tables.bin"
+    tables.write_text("synthetic tables\n")
     game = home / "Games/VIctory/game-view/game_scarlett_master.exe"
     reject(launch, env, "game executable is missing")
     game.mkdir(parents=True)
@@ -114,9 +208,8 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
     reject(launch, env, "game executable is missing or empty")
     game.write_text("synthetic executable\n")
     reject(launch, env, "Incompatible BCPack tables")
-    other.write_bytes(bytes(77_982))  # Correct length, wrong digest.
-    reject(launch, dict(env, VICTORY_BCPACK_TABLES=str(other)), "Incompatible BCPack tables")
-    other.unlink()
+    tables.write_bytes(bytes(77_982))  # Correct length, wrong digest.
+    reject(launch, env, "Incompatible BCPack tables")
     assert not play.parent.exists() and not lock.parent.exists()
     assert not (home / "WINE_STARTED").exists() and not (home / "PLAYED").exists()
 

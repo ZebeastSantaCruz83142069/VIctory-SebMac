@@ -642,12 +642,29 @@ pub(crate) enum Call {
 
 static W_CALLS: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
 
-/// A title call of `kind` over `pages` pages.
-pub(crate) fn title_call(kind: Call, pages: usize) {
+/// The time those calls took in the window: all of them, and the longest (ns).
+static W_CALL_NS: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+
+/// A title call of `kind` over `pages` pages: counted, and timed until what
+/// this returns is dropped (its waits for our locks with it).
+pub(crate) fn title_call(kind: Call, pages: usize) -> TitleCall {
     let [calls, all, most] = &W_CALLS[kind as usize];
     calls.fetch_add(1, Relaxed);
     all.fetch_add(pages as u64, Relaxed);
     most.fetch_max(pages as u64, Relaxed);
+    TitleCall(kind, Instant::now())
+}
+
+/// A title call of [`title_call`] on its way.
+pub struct TitleCall(Call, Instant);
+
+impl Drop for TitleCall {
+    fn drop(&mut self) {
+        let ns = self.1.elapsed().as_nanos() as u64;
+        let [all, longest] = &W_CALL_NS[self.0 as usize];
+        all.fetch_add(ns, Relaxed);
+        longest.fetch_max(ns, Relaxed);
+    }
 }
 
 /// The window's lines of the mapping path: views released together, the
@@ -658,14 +675,18 @@ fn say_mapping() {
     let (spans, longest) = crate::metal::memory::spans();
     let calls: Vec<String> = ["map", "unmap", "scatter", "gpu copy"]
         .iter()
-        .zip(&W_CALLS)
-        .map(|(name, c)| format!("{name} {}/{}/{}", c[0].swap(0, Relaxed), c[1].swap(0, Relaxed), c[2].swap(0, Relaxed)))
+        .zip(W_CALLS.iter().zip(&W_CALL_NS))
+        .map(|(name, (c, ns))| {
+            let ms = |at: usize| ns[at].swap(0, Relaxed) as f64 / 1e6;
+            let [calls, pages, most] = [0, 1, 2].map(|at: usize| c[at].swap(0, Relaxed));
+            format!("{name} {calls}/{pages}/{most} in {:.1} ms, the longest {:.2}", ms(0), ms(1))
+        })
         .collect();
     tracing::info!(
         "building releases (5 s): {views} views released together in {takes} takes (VICTORY_RELEASE_TOGETHER=1); spans {spans}, \
          the longest ever {} KiB; released with GPU work on its way {}, with address ids {}; \
          texture pages kept past their release {} (VICTORY_METAL_PARTIAL_UNMAP=1); \
-         the title's calls/pages/most in one: {}",
+         the title's calls/pages/most in one, and their time: {}",
         longest >> 10,
         W_IN_FLIGHT[0].swap(0, Relaxed),
         W_IN_FLIGHT[1].swap(0, Relaxed),
@@ -898,19 +919,33 @@ mod tests {
         assert!(F_X_HOLD_NS[Why::Unwrap as usize].load(Relaxed) >= before.1 + 2_000_000, "its hold is timed");
 
         // A shared holder, then an exclusive take that waits behind it.
-        let shared = LOCK.read().unwrap();
-        let waited = F_X_WAIT_NS[Why::Wrap as usize].load(Relaxed);
-        std::thread::scope(|s| {
-            s.spawn(|| drop(write(&LOCK, Why::Wrap)));
-            while WAITING[Why::Wrap as usize].load(Relaxed) == 0 {
-                std::thread::yield_now();
+        // (The counts are the process's: another test's submission folds them
+        // away when its frame has changed, and another's wrap may wait just
+        // then. So this is looked at again if the count went down meanwhile.)
+        let mut timed = false;
+        for _ in 0..20 {
+            let shared = LOCK.read().unwrap();
+            let waited = F_X_WAIT_NS[Why::Wrap as usize].load(Relaxed);
+            let begun = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    begun.wait();
+                    drop(write(&LOCK, Why::Wrap))
+                });
+                begun.wait();
+                while WAITING[Why::Wrap as usize].load(Relaxed) == 0 {
+                    std::thread::yield_now();
+                }
+                assert!(matches!(met(), Met::Waiting(_)), "none holds, one waits");
+                std::thread::sleep(Duration::from_millis(4));
+                drop(shared);
+            });
+            timed = F_X_WAIT_NS[Why::Wrap as usize].load(Relaxed) >= waited + 2_000_000;
+            if timed {
+                break;
             }
-            assert_eq!(met(), Met::Waiting(Why::Wrap as usize), "none holds, one waits");
-            std::thread::sleep(Duration::from_millis(2));
-            drop(shared);
-        });
-        assert!(F_X_WAIT_NS[Why::Wrap as usize].load(Relaxed) >= waited + 2_000_000, "its wait is timed");
-        assert_eq!(WAITING[Why::Wrap as usize].load(Relaxed), 0);
+        }
+        assert!(timed, "its wait is timed");
 
         let mut excl = Excl::default();
         excl.takes[Why::Wrap as usize] = 8;

@@ -92,7 +92,7 @@ mod tests {
     fn strict_policy_reports_missing() {
         let r = HleResolver::new(HostPolicy::none());
         assert_eq!(
-            r.classify("api-ms-win-core-synch-l1-1-0.dll", &name("Sleep")),
+            r.classify("api-ms-win-core-synch-l1-1-0.dll", &name("SleepEx")),
             None
         );
     }
@@ -102,13 +102,33 @@ mod tests {
     fn shared_api_sets_pass_through_to_host() {
         let r = HleResolver::default();
         assert_eq!(
-            r.classify("api-ms-win-core-synch-l1-2-0.dll", &name("Sleep")),
+            r.classify("api-ms-win-core-synch-l1-2-0.dll", &name("SleepEx")),
             Some(Provenance::Host)
         );
         // Console-only DLLs never pass through.
         assert_eq!(
             r.classify("xmem.dll", &name("XMemSetAllocationHooks")),
             None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_audio_pacing_overrides_the_titles_sleep() {
+        let enabled = std::env::var("VICTORY_AUDIO_PACING").as_deref() == Ok("1");
+        let strict = HleResolver::new(HostPolicy::none());
+        for dll in [
+            "kernel32.dll",
+            "kernelbase.dll",
+            "api-ms-win-core-synch-l1-1-0.dll",
+            "api-ms-win-core-synch-l1-2-0.dll",
+        ] {
+            assert_eq!(strict.classify(dll, &name("Sleep")), enabled.then_some(Provenance::Hle));
+            assert_eq!(strict.classify(dll, &name("SleepEx")), None);
+        }
+        assert_eq!(
+            HleResolver::default().classify("api-ms-win-core-synch-l1-2-0.dll", &name("Sleep")),
+            Some(if enabled { Provenance::Hle } else { Provenance::Host })
         );
     }
 

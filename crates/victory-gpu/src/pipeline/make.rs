@@ -213,7 +213,7 @@ impl Pending {
         if let Some(ps) = shaders.iter_mut().find(|s| s.stage == "pixel") {
             let bytes = ps.console_container();
             if bytes.is_empty() { return None; }
-            let mut options = crate::shader_cache::runtime_options();
+            let mut options = crate::translation_options();
             options.lod_mask = true;
             *ps = Shader::own("pixel", &bytes, options);
         } else {
@@ -231,6 +231,22 @@ impl Pending {
         tracing::info!(?shaders, "metal quad coverage ready");
         self.lod.set((base, pull)).ok()
     }
+}
+
+/// The pre-build on Metal: what a run makes of `shaders` and `graphics`
+/// ([`Pending::make`], the variants included), and lets go again. The bridge
+/// keeps on disk what the converter and Metal's compiler made
+/// (`VICTORY_METAL_CACHE`), and a run finds it there. Whether there is one.
+pub(crate) fn prebuild_metal(
+    shaders: Vec<Arc<Shader>>,
+    graphics: Option<Box<GraphicsState>>,
+) -> bool {
+    let p = Pending::new(shaders, graphics, super::skip_hashes());
+    p.make();
+    let made = p.metal.get().is_some_and(Option::is_some);
+    drop(p);
+    crate::metal::memory::release_buried();
+    made
 }
 
 /// Whether a pipeline is a pass over the screen (see [`screen`]): a vertex
@@ -357,6 +373,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
     let _ = ready(p);
     p.metal.get()?.as_ref()
+}
+
+/// Tests: a pipeline whose Metal pipeline is `metal`, made already.
+#[cfg(test)]
+pub(super) fn made_for_test(shaders: Vec<Arc<Shader>>, metal: super::metal::MetalPipeline) -> Arc<Pending> {
+    let p = Pending::new(shaders, None, &[]);
+    let _ = (p.made.set(None), p.metal.set(Some(metal)));
+    Arc::new(p)
 }
 
 /// `p`'s merged-draw variant (`VICTORY_MERGE_DRAWS`), once made.

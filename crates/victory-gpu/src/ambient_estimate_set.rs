@@ -22,6 +22,30 @@ pub(crate) fn share(value: Option<&str>) -> Option<f32> {
     Some(share.filter(|s: &f32| s.is_finite() && *s > 0.0).unwrap_or(1.0))
 }
 
+/// Whether all light of the title's ray chain is replaced or left out: the
+/// estimate stands in for it, and the light volume of see-through surfaces is
+/// cleared (`VICTORY_ALPHA_LIGHT=0`). Only then may the chain's programs stay
+/// out (`crate::mac_switches::skip_dispatch`).
+pub(crate) fn light_replaced() -> bool {
+    let settings = [
+        "VICTORY_AMBIENT",
+        "VICTORY_ALPHA_LIGHT",
+        "VICTORY_AMBIENT_LEFT",
+        "VICTORY_AMBIENT_PROBE",
+    ].map(|name| std::env::var(name).ok());
+    replaced_by(settings.each_ref().map(|s| s.as_deref()))
+}
+
+fn replaced_by([ambient, alpha, residual, diagnostic]: [Option<&str>; 4]) -> bool {
+    use crate::alpha_light_set::{Mode, mode};
+    // A nonzero residual mixes in the original resolve. The probe leaves
+    // that resolve on screen during its steps without the replacement.
+    share(ambient).is_some()
+        && mode(alpha).0 == Some(Mode::Clear)
+        && left(residual) == 0.0
+        && probe(diagnostic).is_none()
+}
+
 /// `VICTORY_AMBIENT_LEFT=<multiple>`: how much of what the title's resolve
 /// left in the light image counts, as a multiple of the estimate's
 /// luminance there; the written light is the larger of the two. 0 (the
@@ -1185,6 +1209,27 @@ pub(crate) mod reference {
 mod tests {
     use super::reference::{Scene, V3, keep, luma, mean, pack, unpack};
     use super::*;
+
+    /// The ray chain's programs are left out only where all their light is
+    /// replaced: not with the player's even light, with none, or with the
+    /// title's own light on see-through surfaces.
+    #[test]
+    fn the_light_programs_are_left_out_only_with_our_own_light() {
+        assert!(super::replaced_by([Some("estimate"), Some("0"), None, None]));
+        assert!(super::replaced_by([Some(" Estimate:0.5 "), Some("0"), Some("0"), Some("0")]));
+        assert!(!super::replaced_by([Some("estimate"), Some("0"), Some("0.5"), None]));
+        assert!(!super::replaced_by([Some("estimate"), Some("0"), None, Some("1")]));
+        for (ambient, alpha) in [
+            (Some("1"), Some("0")),
+            (Some("0"), Some("0")),
+            (None, Some("0")),
+            (Some("estimate"), None),
+            (Some("estimate"), Some("1")),
+            (Some("estimate"), Some("0.25")),
+        ] {
+            assert!(!super::replaced_by([ambient, alpha, None, None]), "{ambient:?} {alpha:?}");
+        }
+    }
 
     /// `estimate` and `estimate:<share>` ask for the estimate; everything
     /// else is left to the constant stand-in.

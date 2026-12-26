@@ -26,6 +26,13 @@ use victory_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+static NOT_STORED: AtomicU64 = AtomicU64::new(0);
+
+/// Translations returned without a readable cache entry. In a run we can
+/// use the in-memory result. A separate warm-up process must retry later.
+pub fn not_stored() -> u64 {
+    NOT_STORED.load(Ordering::Relaxed)
+}
 
 /// Keeps translated shaders in a folder of `dir` from now on: the folder
 /// of this translator, `None` if it cannot be opened.
@@ -747,6 +754,26 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And that with the median of a NaN and the sign of a zero before a
+    // reciprocal as the console has them (`VICTORY_MED3_NAN=1`); off, nothing.
+    let key = if options.fast_minmax && options.med3_nan {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"med3 nan 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And gathers at a level that read inside it alone
+    // (`VICTORY_GATHER_CLAMP=1`); off, nothing.
+    let key = if options.gather_clamp {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"gather clamp 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And reciprocals the host may take its own for (mac,
     // `VICTORY_RCP_FAST=1`); off, nothing.
     let key = if options.rcp_fast {
@@ -763,6 +790,26 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"loop constants 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And a compute program's first reads of the textures it writes through
+    // read-only views (mac, `VICTORY_NOFENCE`); off, nothing.
+    let key = if options.own_reads {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"own reads 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And a vertex program that completes rectangle lists by itself (mac,
+    // `VICTORY_METAL_RECT_VERTEX=1`, its second translation); else nothing.
+    let key = if options.rect_vertices {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"rect vertices 1");
         *h.finalize().as_bytes()
     } else {
         key
@@ -843,6 +890,26 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the writes that guard leaves out (`VICTORY_METAL_NOBOUNDS_ALL`,
+    // compute programs); off, nothing.
+    let key = if options.store_guard && options.store_guard_all {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"store guard all 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And a lockstep branch outside a loop with slots of its own
+    // (`VICTORY_HALVES_SITE_SLOTS=1`); off, nothing.
+    let key = if options.halves_site_slots {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves site slots");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `VICTORY_READ_MARKS=0|host|verify`, `VICTORY_WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -885,7 +952,7 @@ pub(crate) fn exact_options(thread_counts: bool) -> victory_shader::emit::Option
         // read marks stay in the shader.
         host_read_marks: false,
         read_marks_verify: false,
-        ..runtime_options()
+        ..crate::translation_options()
     }
 }
 
@@ -963,8 +1030,14 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         mesh_pull: false,
         mesh_pull_clip: false,
         mesh_pull_merged: false,
+        // Only for a rectangle list's second vertex program
+        // (`crate::pipeline::Shader::translate_rectangles`).
+        rect_vertices: false,
         // Per program (`host_shader_with`, `VICTORY_METAL_NOBOUNDS`).
         store_guard: false,
+        // Per compute program (`crate::pipeline::Shader::options`,
+        // `VICTORY_METAL_NOBOUNDS_ALL`).
+        store_guard_all: false,
         plain_legacy_mul: crate::mac_switches::plain_legacy_mul(),
         min_legacy_mul: crate::mac_switches::min_legacy_mul(),
         plain_float: crate::mac_switches::plain_float(),
@@ -977,6 +1050,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         host_daz: crate::mac_switches::host_daz(),
         // mac: `VICTORY_FAST_MINMAX`.
         fast_minmax: crate::mac_switches::fast_minmax(),
+        gather_clamp: crate::mac_switches::gather_clamp(),
+        med3_nan: crate::mac_switches::med3_nan(),
         // mac: `VICTORY_RCP_FAST`.
         rcp_fast: crate::mac_switches::rcp_fast() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::Rcp),
         // mac: `VICTORY_LOOP_CONSTANTS`.
@@ -989,6 +1064,10 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         water_fix: false,
         // Per program (`options_of`, `VICTORY_METAL_NARROW_OR`).
         narrow_or: false,
+        // mac: `VICTORY_HALVES_SITE_SLOTS`.
+        halves_site_slots: crate::mac_switches::site_slots() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::Slots),
+        // mac: `VICTORY_NOFENCE`.
+        own_reads: crate::mac_switches::nofence() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::NoFence),
     }
 }
 
@@ -1006,7 +1085,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
 /// reduction sampler would do it, but D3DMetal ignores this static
 /// sampler's reduction, the WinMac port measured.) From the WinMac port
 /// (GPL-3.0).
-fn conservative_hiz(container: &[u8]) -> bool {
+fn conservative_hiz(hash: &str) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| {
         let on = crate::switch::on("VICTORY_CONSERVATIVE_HIZ");
@@ -1015,13 +1094,15 @@ fn conservative_hiz(container: &[u8]) -> bool {
         }
         on
     });
-    on && blake3::hash(container).to_hex().starts_with("2dc602192abf6288")
+    on && hash == "2dc602192abf6288"
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there.
 pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
-    host_shader_with(container, runtime_options())
+    // Share the run's options instead of querying Wine for every container
+    // during preparation. Per-program changes remain local to options_of.
+    host_shader_with(container, crate::translation_options())
 }
 
 /// [`host_shader`] made from `options` instead of this run's (cached under
@@ -1043,20 +1124,25 @@ pub(crate) fn host_shader_with(
 /// `options` for the program in `container`: with what the switches say of it
 /// by its hash.
 fn options_of(container: &[u8], options: victory_shader::emit::Options) -> victory_shader::emit::Options {
+    use crate::mac_switches::{Second, second_asked};
+
     let mut options = options;
+    // The same program may match several rules. Hash its bytes just once.
+    let digest = blake3::hash(container).to_hex();
+    let hash = &digest[..16];
     // The fog classifier alone (mac, `VICTORY_FOG_FIX=1`).
-    options.fog_fix = crate::mac_switches::fog_fix() && victory_shader::emit::fog_fix_for(&blake3::hash(container).to_hex());
+    options.fog_fix = crate::mac_switches::fog_fix() && victory_shader::emit::fog_fix_for(&digest);
     // Seven of the water's programs (mac, `VICTORY_WATER_FIX=1`).
-    options.water_fix = crate::mac_switches::water_fix() && victory_shader::emit::water_fix_for(&blake3::hash(container).to_hex());
+    options.water_fix = crate::mac_switches::water_fix() && victory_shader::emit::water_fix_for(&digest);
     // The programs that set bits of 2D pictures (mac, `VICTORY_METAL_NARROW_OR=1`).
     options.narrow_or = crate::mac_switches::narrow_or() && victory_shader::emit::sets_bits_in_pictures(container);
     // One program at a time, if the switch lists hashes (mac).
-    options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
+    options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(hash);
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =
-        options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
+        options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(hash);
     // The depth pyramid's first level from minimum gathers (`VICTORY_CONSERVATIVE_HIZ`).
-    options.min_gather_samples = conservative_hiz(container);
+    options.min_gather_samples = conservative_hiz(hash);
     // Only the transition variant asks for this. Ordinary draws retain
     // their original pipeline, early depth tests and cache entry.
     options.lod_mask = options.lod_mask && crate::mask_count::covers(container);
@@ -1081,28 +1167,48 @@ fn options_of(container: &[u8], options: victory_shader::emit::Options) -> victo
     } else {
         0
     };
-    // Stores kept inside their views in the programs built without bounds checks.
-    options.store_guard = crate::mac_switches::nobounds_for(container);
+    // Every compute program's, where all are built without them
+    // (`VICTORY_METAL_NOBOUNDS_ALL=1`): said here too, or what is translated
+    // ahead of a run ([`host_shader`]) has a key no run asks for.
+    // Parse the native stage only for rules that still need it. A live
+    // pipeline may already have requested its compute guard.
+    let needs_guard = !options.store_guard_all && crate::mac_switches::nobounds_all_hash(hash);
+    let compute_f16 = crate::mac_switches::f16_native() == crate::mac_switches::F16Native::Compute;
+    if (needs_guard || compute_f16) && victory_shader::emit::is_compute(container) {
+        options.store_guard_all |= needs_guard;
+        if compute_f16 {
+            options.native_f16 = true;
+            options.f16_lean = true;
+        }
+    }
+    unchecked(&mut options, crate::mac_switches::nobounds_hash(hash));
     // Reciprocals left exact where the host's own cost registers (mac).
-    options.rcp_fast &= !crate::mac_switches::rcp_exact_for(container);
+    options.rcp_fast &= !crate::mac_switches::rcp_exact_for(hash);
     // Loops' constants shared in the programs asked for, and in none built
     // without bounds checks: its reads no longer wait for their branches.
-    options.loop_constants &= crate::mac_switches::loop_constants_for(container) && !options.store_guard;
-    // Build 404's native f16, for the compute programs only
-    // (`VICTORY_F16_NATIVE=compute`, mac): the others keep their keys.
-    if crate::mac_switches::f16_native() == crate::mac_switches::F16Native::Compute
-        && victory_shader::emit::is_compute(container)
-    {
-        options.native_f16 = true;
-        options.f16_lean = true;
-    }
+    options.loop_constants &= second_asked(Second::Loops, hash) && !options.store_guard;
+    // Lockstep slots of their own, and first reads of written textures without
+    // a fence, in the programs asked for.
+    options.halves_site_slots &= second_asked(Second::Slots, hash);
+    options.own_reads &= second_asked(Second::NoFence, hash);
     // The auto-exposure's step from the host's clock (mac, only that program).
     let rule = crate::exposure_rate::rule();
     if rule != crate::exposure_rate::Rule::Off {
-        options.frame_seconds_at =
-            crate::exposure_rate::step_byte_for(rule, &blake3::hash(container).to_hex()[..16]);
+        options.frame_seconds_at = crate::exposure_rate::step_byte_for(rule, hash);
     }
     options
+}
+
+/// What a program built without the converter's bounds checks (`listed` by
+/// `VICTORY_METAL_NOBOUNDS`, or `Options::store_guard_all`) checks itself:
+/// its stores to buffer views of the heap stay inside them, and an access of
+/// title memory that no page holds goes to byte 0 of the null pair's view.
+/// That view has no length, so with the checks such a store is dropped;
+/// without them it went as far behind the null pair's 1 MiB as the low dword
+/// of its address says, over whatever lies there.
+fn unchecked(options: &mut victory_shader::emit::Options, listed: bool) {
+    options.store_guard = listed || options.store_guard_all;
+    options.memory_guard |= options.store_guard;
 }
 
 /// Linked translation of a mesh shader and optional paired pixel shader,
@@ -1300,6 +1406,7 @@ fn cached(
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
+    NOT_STORED.fetch_add(1, Ordering::Relaxed);
     // A translation whose entry could not be written is not made again.
     (
         made().unwrap_or_else(|| (converter.translate)(container)),
@@ -1587,7 +1694,8 @@ mod tests {
 
     /// Writes the translations (this run's settings) of the programs
     /// `VICTORY_TEST_DUMP_LIST` names (16-digit hashes, commas), from
-    /// `VICTORY_TEST_DUMP_DIR` (`<hash>.compute.cdxil`), to
+    /// `VICTORY_TEST_DUMP_DIR` (`<hash>.<stage>.cdxil`,
+    /// `VICTORY_TEST_DUMP_STAGE`, else compute), to
     /// `VICTORY_TEST_DUMP_OUT` as bitcode for `llvm-dis`.
     #[cfg(windows)]
     #[test]
@@ -1595,8 +1703,9 @@ mod tests {
     fn dump_translations() {
         let Ok(list) = std::env::var("VICTORY_TEST_DUMP_LIST") else { return };
         let [from, to] = ["DIR", "OUT"].map(|n| std::env::var(format!("VICTORY_TEST_DUMP_{n}")).expect(n));
+        let stage = std::env::var("VICTORY_TEST_DUMP_STAGE").unwrap_or("compute".into());
         for hash in list.split(',') {
-            let c = std::fs::read(std::path::Path::new(&from).join(format!("{hash}.compute.cdxil"))).expect(hash);
+            let c = std::fs::read(std::path::Path::new(&from).join(format!("{hash}.{stage}.cdxil"))).expect(hash);
             assert_eq!(&blake3::hash(&c).to_hex()[..16], hash, "the title's hash");
             let host = host_shader_with(&c, runtime_options()).0.expect(hash);
             let at = host.dxil.windows(4).position(|w| w == b"BC\xC0\xDE").expect("bitcode");
@@ -1608,7 +1717,10 @@ mod tests {
     /// Writes the translations (this run's settings) of every program of
     /// `VICTORY_TEST_DUMP_DIR` of stage `VICTORY_TEST_DUMP_STAGE` (compute)
     /// that `VICTORY_TEST_DUMP_WHICH` changes (`rcp`: `Options::rcp_fast`;
-    /// `loops`: `Options::loop_constants`), without it to
+    /// `loops`: `Options::loop_constants`; `nofence`: `Options::own_reads`;
+    /// `slots`: `Options::halves_site_slots`; `med3`: `Options::med3_nan`;
+    /// `gather`: `Options::gather_clamp`; `guard_all`:
+    /// `Options::store_guard_all`), without it to
     /// `VICTORY_TEST_DUMP_OUT`\0 and with it to \1, for `codesize.m`: the
     /// list of `crate::mac_switches::RCP_EXACT` is made from what they compile
     /// to.
@@ -1617,7 +1729,7 @@ mod tests {
     #[ignore = "a tool: needs VICTORY_TEST_DUMP_DIR, _OUT"]
     fn dump_both_ways() {
         let ending = format!(".{}.cdxil", std::env::var("VICTORY_TEST_DUMP_STAGE").unwrap_or("compute".into()));
-        let loops = std::env::var("VICTORY_TEST_DUMP_WHICH").is_ok_and(|w| w == "loops");
+        let which = std::env::var("VICTORY_TEST_DUMP_WHICH").unwrap_or("rcp".into());
         let only = std::env::var("VICTORY_TEST_DUMP_LIST").ok();
         // (One takes minutes: f133e35efed2a48a, 93 s on every core in a run.)
         let skip = std::env::var("VICTORY_TEST_DUMP_SKIP").unwrap_or_default();
@@ -1638,9 +1750,16 @@ mod tests {
                             println!("{name} {with}");
                             // (Its own switches too, but the lists of these two.)
                             let base = options_of(&c, runtime_options());
-                            let options = match loops {
-                                true => victory_shader::emit::Options { loop_constants: with && !base.store_guard, ..base },
-                                false => victory_shader::emit::Options { rcp_fast: with, ..base },
+                            let options = match which.as_str() {
+                                "loops" => victory_shader::emit::Options { loop_constants: with && !base.store_guard, ..base },
+                                "nofence" => victory_shader::emit::Options { own_reads: with, ..base },
+                                "slots" => victory_shader::emit::Options { halves_site_slots: with, ..base },
+                                "rcp" => victory_shader::emit::Options { rcp_fast: with, ..base },
+                                "med3" => victory_shader::emit::Options { med3_nan: with, ..base },
+                                "gather" => victory_shader::emit::Options { gather_clamp: with, ..base },
+                                // (`VICTORY_METAL_NOBOUNDS_ALL`'s translation; the second is built without bounds checks.)
+                                "guard_all" => victory_shader::emit::Options { store_guard: with || base.store_guard, store_guard_all: with, ..base },
+                                other => panic!("VICTORY_TEST_DUMP_WHICH={other}"),
                             };
                             victory_shader::emit::translate_with(&c, options).map(|h| h.dxil)
                         });
@@ -1663,6 +1782,36 @@ mod tests {
             }
         });
         println!("dump_both_ways: of {} programs {} change, {} are not translated", files.len(), changed.into_inner(), failed.into_inner());
+    }
+
+    /// The vertex programs of rectangle lists `VICTORY_TEST_DUMP_LIST` names,
+    /// of `VICTORY_TEST_DUMP_DIR`, translated both ways of
+    /// `VICTORY_METAL_RECT_VERTEX` and drawn over made-up tiles: each picture
+    /// by the geometry program and by the vertex program, to the bit
+    /// (`crate::metal::tests::rectangles_drawn_both_ways`).
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a tool: needs VICTORY_TEST_DUMP_LIST, _DIR"]
+    fn rectangle_programs_draw_the_same_both_ways() {
+        let [list, from] = ["LIST", "DIR"].map(|n| std::env::var(format!("VICTORY_TEST_DUMP_{n}")).expect(n));
+        let (mut same, mut left) = (0, Vec::new());
+        for hash in list.split(',') {
+            let c = std::fs::read(std::path::Path::new(&from).join(format!("{hash}.vertex.cdxil"))).expect(hash);
+            let [plain, whole] = [false, true].map(|rect_vertices| {
+                let options = victory_shader::emit::Options { rect_vertices, ..options_of(&c, runtime_options()) };
+                victory_shader::emit::translate_with(&c, options).expect("translated")
+            });
+            if plain.dxil == whole.dxil {
+                println!("{hash}: not a program for it");
+                left.push(hash);
+                continue;
+            }
+            let drawn = crate::metal::tests::rectangles_drawn_both_ways(hash, &plain, &whole);
+            println!("{hash}: the same, pixels drawn {drawn:?}");
+            assert!(drawn.iter().any(|&n| n > 1000), "{hash}: nothing to compare");
+            same += 1;
+        }
+        println!("rectangle programs: {same} draw the same both ways, left as they are {left:?}");
     }
 
     /// The rounds are on wherever the locks are, `VICTORY_ATOMIC_LOCK_ROUNDS=0`
@@ -1727,6 +1876,64 @@ mod tests {
         println!("by stage, the same and changed: {changed:?}");
         assert!(changed["compute"][1] > 0 && changed["pixel"][1] > 0);
         assert!(changed["mesh"][0] > 0 && changed["mesh"][1] + changed["vertex"][1] == 0);
+    }
+
+    /// Preparation starts from the run's switches. A live pipeline already
+    /// knows the stage and may have set the compute guard. Both must land
+    /// on the same translation, including compute-only f16.
+    #[test]
+    fn preparation_and_live_programs_share_translation_keys() {
+        use crate::mac_switches as switches;
+        use victory_shader::emit::{Options, is_compute};
+        let cs = crate::pipeline::thread_dispatch_tests::texel_per_thread_container();
+        assert!(is_compute(&cs));
+        let run = crate::translation_options();
+        assert_eq!(run, runtime_options());
+        for container in [cs.as_slice(), b"not a compute program", b""] {
+            let digest = blake3::hash(container).to_hex();
+            let hash = &digest[..16];
+            let compute = is_compute(container);
+            let guard = compute && switches::nobounds_all_hash(hash);
+            let f16 = compute && switches::f16_native() == switches::F16Native::Compute;
+            let live = options_of(container, Options { store_guard_all: guard, ..run });
+            let prepared = options_of(container, run);
+            assert_eq!(prepared, live);
+            assert_eq!(translation_build(prepared), translation_build(live));
+            assert_eq!(prepared.store_guard_all, guard);
+            assert_eq!(prepared.store_guard, guard || switches::nobounds_hash(hash));
+            assert_eq!(prepared.native_f16, f16 || run.native_f16);
+            assert_eq!(prepared.f16_lean, f16 || run.f16_lean);
+            assert_eq!(prepared.uav_size_level0, switches::uav_size_level0_for(hash));
+            assert_eq!(prepared.halves_whole_wave_no_lds, run.halves_whole_wave && !switches::whole_wave_lds_for(hash));
+            assert_eq!(prepared.rcp_fast, run.rcp_fast && !switches::rcp_exact_for(hash));
+        }
+    }
+
+    #[test]
+    fn visual_corrections_only_share_keys_when_they_have_no_effect() {
+        use victory_shader::emit::Options;
+        let off = Options::default();
+        let fast = Options { fast_minmax: true, ..off };
+        let exact_nan = Options { med3_nan: true, ..fast };
+        assert_eq!(translation_build(off), translation_build(Options { med3_nan: true, ..off }));
+        assert_ne!(translation_build(fast), translation_build(exact_nan));
+        for base in [off, fast, exact_nan] {
+            assert_ne!(translation_build(base), translation_build(Options { gather_clamp: true, ..base }));
+        }
+        assert_eq!(conservative_hiz("2dc602192abf6288"), crate::switch::on("VICTORY_CONSERVATIVE_HIZ"));
+        assert!(!conservative_hiz("2dc602192abf6289"));
+    }
+
+    /// `VICTORY_NOFENCE` changes translations, so the cache keys on it; off,
+    /// the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_first_reads_of_written_textures() {
+        use victory_shader::emit::Options;
+        let off = Options::default();
+        assert_ne!(translation_build(off), translation_build(Options { own_reads: true, ..off }));
+        assert_eq!(translation_build(off), translation_build(Options { own_reads: false, ..off }));
+        // And `VICTORY_METAL_RECT_VERTEX`.
+        assert_ne!(translation_build(off), translation_build(Options { rect_vertices: true, ..off }));
     }
 
     /// `VICTORY_RCP_FAST` and `VICTORY_LOOP_CONSTANTS` change translations, so
@@ -1812,6 +2019,26 @@ mod tests {
         let on = victory_shader::emit::Options { store_guard: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { store_guard: false, ..off }));
+    }
+
+    /// A program built without the converter's bounds checks, by the list or
+    /// with every compute program, guards what it stores through the heap and
+    /// what misses in title memory; one built with them keeps its options,
+    /// and with them its place in the cache.
+    #[test]
+    fn a_program_without_bounds_checks_guards_its_stores_and_its_misses() {
+        let off = victory_shader::emit::Options::default();
+        let of = |all: bool, listed: bool| {
+            let mut options = victory_shader::emit::Options { store_guard_all: all, ..off };
+            unchecked(&mut options, listed);
+            options
+        };
+        assert_eq!(translation_build(of(false, false)), translation_build(off));
+        for (all, listed) in [(true, false), (false, true), (true, true)] {
+            let options = of(all, listed);
+            assert!(options.store_guard && options.memory_guard, "every program: {all}, listed: {listed}");
+            assert_eq!(options.store_guard_all, all);
+        }
     }
 
     /// Title-memory reads across a page (`Options::cross_page_reads`) change
@@ -1926,6 +2153,19 @@ mod tests {
         let ordered = victory_shader::emit::Options { halves_order: true, ..off };
         assert_ne!(translation_build(ordered), translation_build(victory_shader::emit::Options { fast_math: true, ..ordered }));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { fast_math: false, ..off }));
+    }
+
+    /// A lockstep branch's own slots (`Options::halves_site_slots`) change
+    /// translations, so the cache keys on them; off, the key is the one
+    /// without them.
+    #[test]
+    fn the_cache_keys_on_halves_site_slots() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { halves_site_slots: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let first = victory_shader::emit::Options { halves_fast_first: true, ..off };
+        assert_ne!(translation_build(first), translation_build(victory_shader::emit::Options { halves_site_slots: true, ..first }));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { halves_site_slots: false, ..off }));
     }
 
     /// The first lane handed over at one barrier
@@ -2112,11 +2352,13 @@ mod tests {
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(shader())
         };
+        let before = not_stored();
         assert_eq!(
             cached(&cache, &[7; 32], b"a container", translate),
             (Ok(shader()), false)
         );
         assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert!(not_stored() > before);
     }
 
     /// The key's parts: a change to any of them (the translator's sources,

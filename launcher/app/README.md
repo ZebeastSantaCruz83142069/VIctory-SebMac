@@ -1,38 +1,45 @@
-# VIctory Launcher 1.1.5 (build 9)
+# VIctory Launcher 1.1.7 (build 11)
 
-The [VIctory-SebMac v1.0.2 ZIP](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v1.0.2/VIctory-SebMac-v1.0.2-macOS-arm64.zip) includes this native SwiftUI app for macOS 26 or later on Apple silicon, its artwork, setup guide, checksums and matching source. The app opens on its own and reuses existing R7 build and save locations. Play needs a separate local build of the experimental R7 Visual runtime, Rosetta 2 and the inputs below.
+The [VIctory-SebMac v0.1.4 ZIP](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.4/VIctory-SebMac-v0.1.4-macOS-arm64.zip) contains the SwiftUI launcher for Apple silicon on macOS 26 or later, original artwork, instructions, checksums and matching source. You can open the app and explore profiles without game files.
 
-The [M1 Max manual run](../../docs/BENCHMARKS-M1MAX.md) with v1.00 averaged 14.56 rendered and 28.55 displayed FPS with 2× frame generation. The automated drive logged a GPU error.
+**Play requires a local R7 Visual runtime.** Build it on your Mac with Rosetta 2 and Apple tooling. You also need your own compatible game files, an authorized local `bcpack-tables.bin` for packed textures and an idle Wine prefix for the first start. Check [which local inputs you need](../../docs/sebmac-setup.md#2-check-local-inputs) before starting a build.
 
 ## First launch
 
-1. Download **VIctory-SebMac-v1.0.2-macOS-arm64.zip** and its SHA-256 file from [GitHub Releases](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v1.0.2). In the download folder, run `shasum -a 256 -c VIctory-SebMac-v1.0.2-macOS-arm64.zip.sha256`. Once it reports OK, extract the ZIP. Keep a copy of any existing launcher and move **VIctory Launcher.app** into your user Applications folder.
-2. This build is ad hoc signed and has no Apple notarization. If macOS blocks it, you can build the app locally from the reviewed source below.
-3. If you already have a compatible build under `~/Skydive`, open **Builds**, select it and choose **Verify files**. Existing preferences take priority. The original measured build appears as **v1.00 · Visual**. Locally rebuilt runtimes have their own manifest IDs.
-4. For a fresh runtime, follow steps 1 and 2 of [Building R7](../../docs/sebmac-setup.md) in a clean checkout of tag `v1.0.2`. Use your own compatible files, Apple tooling and a separate seed prefix. The BCPack tables come with the launcher and the source. Then stage a new folder from the checkout root.
+1. Download **VIctory-SebMac-v0.1.4-macOS-arm64.zip** and its [SHA-256 file](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.4/VIctory-SebMac-v0.1.4-macOS-arm64.zip.sha256) from the [v0.1.4 release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.4). In the download folder, run `shasum -a 256 -c VIctory-SebMac-v0.1.4-macOS-arm64.zip.sha256`. Extract the ZIP once the check reports `OK`.
+2. **If you already have a launcher, quit it and rename the new app to VIctory Launcher 1.1.7.app before moving it.** Move the new app into `~/Applications`. Keep both copies. Choosing **Replace** can delete your only [compatible texture tables](#upgrade-an-existing-installation). This build is ad hoc signed and has no Apple notarization. If macOS blocks it, you can [build the app locally](#build-the-launcher) from the reviewed source.
+3. Complete **steps 1 and 2** of [Build R7 for v0.1.4](../../docs/sebmac-setup.md) for the Git checkout, local inputs and one-time seed. The **Setup guide** button on an empty Play or Builds page opens the same instructions. Staging requires a successful `sh tools/macos/build-stamped.sh` in that checkout. Run the following command once, skipping it if you already completed step 3 of the setup guide.
 
 ```sh
-mkdir -p "$HOME/Skydive"
-python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v1.0.2"
+python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v0.1.4"
 ```
 
-The packer refuses to replace a folder. Keep its output private. Open **Builds → Refresh**, select the new build and verify its files. Use **Launch options** to choose another game folder. The launcher uses the selected build’s own default when no override is set. It keeps its play prefix in `~/Library/Application Support/VIctory-SebMac/1.0.0-R7/wineprefix-play`. Builds in this launcher share that prefix. Back up important saves before switching versions.
+4. Open the new app in Finder. Check **About VIctory Launcher** for version **1.1.7** (build 11). Open **Builds → Refresh**, select **v0.1.4** with its short manifest ID and choose **Verify files**. The folder name keeps `1.0.0-R7` for compatibility. Running the packer without a destination stages a different runtime for the developer apps.
+5. In **Launch options**, choose the folder containing `game_scarlett_master.exe` if it differs from the selected build’s default. New R7 builds use `~/Games/VIctory/game-view`. Under **Packed textures**, choose your local file or leave automatic lookup enabled if a [compatible file is already present](../../docs/sebmac-setup.md#packed-textures).
+6. Close other Wine sessions and press **Play**. Leave at least 8 GiB free for caches and allow time for [shader preparation](#shaders-before-the-first-start).
+
+## Upgrade an existing installation
+
+**v0.1.4 is the release after v1.0.2.** The launcher keeps a saved choice, then prefers the Installed folder, then the most recently packaged build. It does not compare version numbers. If the Play page shows an older selection, choose **Builds → Refresh**, select **v0.1.4** and use **Verify files**.
+
+- **Back up important saves first.** Builds in this app share `~/Library/Application Support/VIctory-SebMac/1.0.0-R7/wineprefix-play`. Keep your existing play prefix, preferences, saves and caches. A working installation does not need a fresh seed.
+- **Keep your compatible texture tables.** The v0.1.4 app, source and packer omit `bcpack-tables.bin`. Automatic lookup checks the older app at `~/Applications/VIctory Launcher.app`, local R7 installations and `~/Library/Application Support/VIctory-SebMac/bcpack-tables.bin`. If your only file is in a renamed app or one under `/Applications`, keep that app and [select the file in place](../../docs/sebmac-setup.md#packed-textures). A manual choice stays active until you select **Use automatic lookup**.
+- **Choose the runtime explicitly.** The launcher remembers the previous build by folder name. If that folder is missing, it falls back to the original **Installed** folder or the newest available build. For the v0.1.4 runtime changes, stage that tag in a fresh folder, select it in **Builds** and check the **Selected** badge. The original measured build is labeled **v1.00 · Visual**. To roll back, select and verify your previous build in the same list.
+- **Keep your profile edits.** Switching builds leaves your current profile in place. To keep edits when switching profiles, choose **Profiles → Save as new…** first.
+- **Keep staged runtimes private.** They contain local Wine and Apple dependencies. Verification detects accidental file changes relative to the runtime’s own manifest. Use only trusted builds.
 
 ## Shaders before the first start
 
-The first time you press Play, the launcher translates the game’s shaders before the game starts. Up to v1.00 the game did this while you played and stood still for the slow ones. The Play page shows how many are done. The last few take the longest.
+**Preparing shaders** translates the game’s shaders. **Building shaders for this Mac** asks Metal to compile matching pipelines in advance. The second step needs a v0.1.4 runtime. Older releases that reject `--listed` fall back to shader translation alone. Pipelines that cannot be prepared ahead of time may still cause pauses during loading or play.
 
-- **Skip** starts the game right away. It may stutter while it builds the rest, and the next start continues where this one stopped. **Cancel** calls the start off and keeps what is done.
-- Once it has finished, the step runs again only when the runtime build, the game’s shader files or a setting that can change shaders is different, or when the cache was emptied. Shaders that are still in the cache are not translated again.
-- On the M1 Max the translator needed 99 to 134 seconds for 25,770 shaders, which take 897 MB on the disk. A changed effect such as the vignette needs a set of its own: about the same time and space again. Other Macs are unmeasured.
-- The first start also gets `first-pipelines.txt`, a list of 4,615 Metal pipelines that earlier sessions used, so the runtime makes them while the game loads. Its lines are hashes and hold nothing of the game. The runtime then keeps the list up to date by itself.
-- Metal still makes those pipelines after the game has started. When the world loads for the first time, the picture can stop for about 15 seconds. Let it finish.
-- With all caches empty, the M1 Max stood still for 18.9 seconds in the first two minutes, in three freezes of a second or more. With v1.00 it was 52.5 seconds in six. That is one run each, with other apps open.
-- If something goes wrong, the game starts anyway and the launcher says so. The details are in `prepare-shaders.log` in the build’s folder for translated shaders, `~/Library/Caches/VIctory-SebMac/translated-…`.
+- **Skip** continues to the game. **Cancel** stops this launch. Completed cache entries remain available. The next start retries unfinished preparation.
+- After an upgrade, expect a preparation pass even with existing caches. Changes to the runtime, Metal bridge, Apple converter, macOS, game files, pipeline list or relevant settings may trigger another pass. A missing cache can also trigger a retry.
+- The launcher seeds `pipelines/early-pipelines.txt` from `first-pipelines.txt`, a list of 4,615 hashes. It keeps valid recent entries first when repairing a short or damaged list. The runtime updates the list as you play. Which pipelines can be built depends on the local files.
+- If preparation fails, the launcher warns you and can continue to the game. Check `prepare-shaders.log` beside `prepared.txt` in the build’s translation cache. For a new build the default is `~/Library/Caches/VIctory-SebMac/translated-dev-r7`. A failed or interrupted pass does not receive a completion marker. Missing game inputs, a failed runtime check or an unsafe save location stop the launch.
 
 ## Build the launcher
 
-With Command Line Tools and the macOS 26 SDK, run these commands at the repository root. The first command builds a self-contained launcher app in a fresh folder. The optional original illustration is in the release app only. To include it in a rebuild, set `VICTORY_LAUNCHER_ART` to the path of its `Contents/Resources/Causeway.jpg`.
+With Command Line Tools and the macOS 26 SDK, run these commands from the repository root. The first command creates an app in a fresh folder. The original illustration is optional and ships in the release app. To include it in a rebuild, set `VICTORY_LAUNCHER_ART` to the path of its `Contents/Resources/Causeway.jpg`.
 
 ```sh
 bash launcher/app/build.sh target/launcher
@@ -40,72 +47,75 @@ bash launcher/app/build.sh test target/launcher
 bash launcher/app/tests/start-script.sh "target/launcher/VIctory Launcher.app/Contents/MacOS/VIctoryLauncher" target/launcher/shell-fixture
 ```
 
-The Swift checks use an off-screen window and a temporary home. The shell checks use an empty output folder and a synthetic build. Run them one at a time with Wine idle. Neither suite needs game data. The shell checks also cover the shader step with a stand-in translator: a first and a repeated start, changed settings and game files, an emptied cache, a failed pass, Skip and Cancel. The optional Swift test groups are `catalogue`, `start`, `page`, `session`, `save` and `click`.
+## Running the checks
 
-## Getting around in 1.1.5
+Run the test commands one at a time with Wine idle. The start script looks for other game sessions across the Mac, so a dry run in another test can appear to be a live session. Neither suite needs game data or real texture tables.
 
-- On Play, choose the active profile next to the Play button. Quick settings opens the exact control for output resolution, render resolution or frame generation. Last session opens the corresponding session in the history, even during another run.
-- The 2× setting requests one generated frame per pair. Real FPS measures frames rendered by the game. Displayed FPS includes generated frames that reached the screen. Sessions includes the slowest 30 seconds and a graph of real FPS. The graph leaves gaps where the log has no continuous samples.
-- Select Refresh in Builds after adding a new R7 folder. New packages without built-in notes use the folder suffix or a short manifest ID to distinguish builds from the same day. If the launcher can’t find a build, select Check builds to open the list and scan again.
-- Use Profiles to preview the changes in each of the six presets before applying one. Sidebar counts show where your active settings differ from Standard. If a control depends on another setting, follow its link to see what to change first.
-- Press `⌘F` to search. Use the up and down arrows to select a match, Return to open it and Escape to clear the search. If no setting matches, Return looks for the term in All switches. Press `⌘1` to return to Play.
-- **GitHub** opens the public project. **Buy me a coffee** opens [the creator’s page](https://buymeacoffee.com/sebastianletamendi) in your default browser. Both links open only when clicked. The launcher never processes payments.
+The Swift checks use an off-screen window and a temporary home. Optional test groups are `catalogue`, `start`, `page`, `session`, `save` and `click`. The shell checks need a fresh output folder. They use a synthetic runtime and translator to exercise first and repeat starts, changed inputs, local table lookup, save isolation, missing caches, incomplete pipeline builds, Skip and Cancel.
+
+## Getting around in 1.1.7
+
+- On **Play**, choose the active profile next to the Play button. **Quick settings** opens the exact control for output resolution, render resolution or frame generation. **Last session** opens the corresponding entry in the history, even during another run.
+- The **2×** setting requests one generated frame per pair. **Real FPS** measures frames rendered by the game. **Displayed FPS** includes generated frames delivered to the display. **Sessions** uses medians of qualifying log samples and shows the slowest continuous 30 seconds when enough samples exist. The graph leaves gaps for missing data. These summaries can miss short stalls.
+- Use **Profiles** to preview the changes in each of the six presets before applying one. Sidebar counts show differences from Standard. Follow a disabled control’s link to see what to change first.
+- Press `⌘F` to search. Use the up and down arrows to select a match, Return to open it and Escape to clear the search. If no setting matches, Return looks for the term in **All switches**. Press `⌘1` to return to Play.
+- **GitHub** opens the public project, **Setup guide** opens the tagged instructions and **Buy me a coffee** opens [the creator’s page](https://buymeacoffee.com/sebastianletamendi). Each opens in your browser only when clicked. The launcher never processes payments.
 - The window supports 1040 × 700 points and up. The launcher respects the macOS Reduce Motion setting.
 
 ## How a start works
 
-1. A profile holds only what differs from the standard: setting id and value, and the player's own lines.
-2. `Compose` turns it into two lists: switches of the layer (`NAME=value`, or `-NAME` to take one away) and keys of the game's own `settings.xml`. A setting that cannot act now is left out, and a picture size that does not fit the output is replaced by the nearest one. The Play page says so.
-3. If the player wants it, the saves are backed up when they changed since the last backup.
-4. `start.sh BUILD OPTIONS GAME_SETTINGS` checks the options and every file of the build against its `RELEASE.sha256`, reads the build's own profile (`tools/macos/zver-r7.sh`) and puts the options on top. Then it takes the lock, makes sure that no Wine and no game runs, and checks the free disk space and the folder the game plays in.
-5. If the build has not prepared the shaders for these switches yet, it runs `victory.exe translate --cache` on the `.exe`, `.dll` and `.rpf` files beside the game’s program, with the surroundings the game would get: a translation only fits the switches it was made with. Before that, a cache without `pipelines/early-pipelines.txt` gets the launcher’s own list. Skip sends the script the signal USR1, which ends this step alone. `prepared.txt` in the cache says what was prepared. A pass that failed or was cut off is not noted there, so the next start goes on with it.
-6. Just before the game starts it calls the app back (`--game-settings`), which edits `settings.xml` in the play prefix. It remembers the original of each key it changes, and puts it back when the key is no longer wanted. A key that the game or the player changed since stays as it is.
-7. It hands over to the build's `forjavi-play.sh`. The script and the game do not belong to the app: closing the launcher does not end them, and a launcher opened later finds them again.
-
-8. If the game ends itself, the page Play says whether that was while loading (`Sessions.read` finds no picture of the world in the log) and how many settings were changed. "Start once with the tested settings" then starts it without them; the player's profile stays as it is.
-
-With the profile Standard no switch is changed. The start is then the same as the old launcher's, except that the shaders are prepared first and the file `render-size` is not read (`VICTORY_PLAYER_OPTIONS=0`).
+1. A profile stores changes from Standard and the player’s own lines. `Compose` turns these into runtime switches (`NAME=value` or `-NAME`) and keys for `settings.xml`. It omits inactive settings and picks the nearest compatible render size for the output. Play shows any adjustment. Standard applies the selected build’s defaults and ignores the older `render-size` file (`VICTORY_PLAYER_OPTIONS=0`).
+2. If automatic backups are enabled and the saves changed, the launcher backs them up.
+3. `start.sh BUILD OPTIONS GAME_SETTINGS` validates options, required files, executable permissions and the checksums in `RELEASE.sha256`. It loads `tools/macos/zver-r7.sh`, applies the options and validates local inputs. It takes the Wine lock, checks for active sessions and checks disk space and the play prefix.
+4. When preparation is due, the launcher runs `victory.exe translate --cache --pipelines --listed` on the top-level `.exe`, `.dll` and `.rpf` files with the game’s launch settings. It retries with `translate --cache` if an older runtime rejects `--listed`. Skip sends `USR1` to stop preparation.
+5. With the game closed and the lock held, `--game-settings` updates `settings.xml` in the play prefix. It remembers the original value of each changed key and restores it when no longer requested, unless the player or game changed it in the meantime.
+6. The build’s `forjavi-play.sh` starts the game. Closing the launcher leaves the game running. A launcher opened later can find it again.
+7. After an early error, Play reports whether the log contained gameplay samples and how many settings changed. **Start once with the tested settings** can retry without those changes while preserving the profile. If it fails again, check **Builds → Verify files** and the log in **Sessions**.
 
 ## Rules
 
-- The standard of a setting is the value the build was tested with. A value nobody tried in the game says so in the launcher (`Setting.tried`). Add a value there only after a run showed it.
-- No 3D picture above 1280x720 is offered: as a Series S the game keeps a fixed 1,277 MiB for its picture buffers, and at 1600x900 it stopped itself while loading, twice of two starts. The outputs 2560x1440 (it stopped the same way in a second area, one of one start) and 3840x2160 are left out too.
-- Saves and caches cannot be redirected by a setting or an own line (`OwnLine.kept`; `start.sh` refuses the same names). Choose the game folder in Launch options.
-- Nothing is started, stopped or restored without a click. The one exception: a restore that was cut off, by a power cut for example, is finished or taken back when the launcher opens, when the page Saves opens, and before every backup, restore and start.
-- Save backups are clones in the launcher's own folder. Automatic ones beyond the chosen number are removed; the player's own go to the Trash, and only by hand.
-- A restore holds the same lock as a start of the game. A lock of somebody else is never touched.
-- Tests set `VICTORY_LAUNCHER_HOME` to a folder of copies. The launcher then takes that folder for the home folder and looks for saves, builds, logs and caches only there.
-
-## Running the checks
-
-Run the two test commands in sequence. The start script checks for other game sessions across the Mac. A dry run in one test can look like an active session to another test even if they have separate home folders.
+- The launcher labels untried settings. Add a value to `Setting.tried` only after a run using it.
+- The display controls cap render size at 1280 × 720 and output at 1920 × 1080 to stay within the Series S picture buffer limits.
+- Profile settings and custom lines cannot redirect saves or caches. `OwnLine.kept` and `start.sh` enforce the same exclusions. Use **Launch options** for game and texture table paths.
+- A restore takes the same lock as a launch. The app checks for an interrupted restore on opening, on visiting **Saves** and before backups, restores and starts. It completes or rolls back any interrupted restore.
+- Backups include `saves` and `storage`. Restore replaces only `saves`. The app removes older automatic backups beyond the selected limit. Manual backups go to the Trash only at the player’s request.
+- Tests use `VICTORY_LAUNCHER_HOME` to point the launcher at an isolated home containing copies of builds, saves, logs and caches.
 
 ## What it writes
 
-In `~/Library/Application Support/VIctory-SebMac/Launcher`: `profiles/`, `current.json` (what the next start uses), `preferences.json`, `save-backups/`, `run/` (options and output of the last start), `starts.json`, `sessions.json` (what was read from the logs), `game-settings.json` and `game-settings-before/` (originals of `settings.xml`). Outside of it: `settings.xml` in the play prefix, `saves` in a restore, the lock, the translated shaders with `prepared.txt` and `prepare-shaders.log` beside them, and the folder `runs` of a build that has none.
+The app uses `~/Library/Application Support/VIctory-SebMac/Launcher` for the following files.
+
+| Files | Purpose |
+| --- | --- |
+| `profiles/`, `current.json`, `preferences.json` | Saved profiles, active settings, selected build and local file choices |
+| `save-backups/` | Local backups |
+| `run/`, `starts.json`, `sessions.json` | Last launch options and output, start records and log summaries |
+| `game-settings.json`, `game-settings-before/` | Tracked settings and originals of `settings.xml` |
+
+The app also writes settings and restored saves in the play prefix, a session lock, local shader and Metal caches, preparation logs and the selected build’s `runs` folder. Logs can contain private paths. Review them before sharing.
 
 ## Command line
 
-| | |
-|---|---|
-| `--print-options PROFILE.json` | what a start with this profile is given |
-| `--game-settings WANTED SETTINGS.XML MEMORY.json` | used by `start.sh` with the game closed |
-| `--snapshot DIR [page …]` | render pages without a visible window at 1180 × 780 points by default. Use `SNAPSHOT_WIDTH` and `SNAPSHOT_HEIGHT` to check other sizes |
-| `--play PROFILE.json` | does what the Play button does, prints each state and which program is in front, and stops the game on the signal USR1 as the Stop button does; only with `VICTORY_LAUNCHER_HOME`, for tests |
-| `--restore BACKUP` | does what "Restore" on the page Saves does with the backup of that folder name; only with `VICTORY_LAUNCHER_HOME`, for tests |
-| `--presets DIR` | every preset as a file, for tests that start the game with it |
-| `--icon DIR` | the icon in all sizes, used by `build.sh` |
+| Option | Purpose |
+| --- | --- |
+| `--print-options PROFILE.json` | Show what a start with this profile would use |
+| `--game-settings WANTED SETTINGS.XML MEMORY.json` | Update settings while the game is closed, called by `start.sh` |
+| `--snapshot DIR [page …]` | Render pages off-screen at 1180 × 780 points by default. Set `SNAPSHOT_WIDTH` and `SNAPSHOT_HEIGHT` to check other sizes |
+| `--play PROFILE.json` | Test Play with `VICTORY_LAUNCHER_HOME`. Print states and the foreground app. Send `USR1` to stop |
+| `--restore BACKUP` | Test Restore by backup folder name with `VICTORY_LAUNCHER_HOME` |
+| `--presets DIR` | Write every preset to a file for tests |
+| `--icon DIR` | Generate icon sizes for `build.sh` |
 
-With `VICTORY_LAUNCHER_HOME` the window too takes USR1 for its Stop button, and `VICTORY_LAUNCHER_PLAY=1` presses Play as soon as it is there.
+With `VICTORY_LAUNCHER_HOME` set, the window also accepts `USR1` for Stop. Setting `VICTORY_LAUNCHER_PLAY=1` in this mode presses Play when the window opens.
 
 ## Files
 
-| | |
-|---|---|
-| `Core.swift`, `Main.swift` | places, setting and profile types, the app's state, rules for own lines; the window, the menus and the modes above |
-| `Catalogue.swift`, `Compose.swift`, `Presets.swift` | the settings, from profile to options, the presets |
-| `Runner.swift`, `GameSettings.swift`, `Resources/start.sh` | start, follow and stop; the game's own settings |
-| `Saves.swift`, `ProfileStore.swift`, `Builds.swift`, `Sessions.swift` | backups, profiles, builds, past sessions |
-| `Switches.swift`, `Resources/switches.json` | every switch, made from the source by `tests/make-switches.py` |
-| `Theme.swift`, `RootView.swift`, `Look*.swift`, `*Page.swift`, `Icon.swift` | SwiftUI pages, controls, monochrome sidebar mark and full-colour Dock icon |
-| `VICTORY_LAUNCHER_ART` | optional original illustration, shown as a muted detail in the Play panel while ready |
+| Source | Purpose |
+| --- | --- |
+| `Core.swift`, `Main.swift` | Paths, settings, profile types, app state, custom lines, window, menus and command line |
+| `Catalogue.swift`, `Compose.swift`, `Presets.swift` | Settings, option generation and presets |
+| `Runner.swift`, `GameSettings.swift`, `Resources/start.sh` | Launch, monitor, stop and manage game settings |
+| `Saves.swift`, `ProfileStore.swift`, `Builds.swift`, `Sessions.swift` | Backups, profiles, builds and session history |
+| `Switches.swift`, `Resources/switches.json` | Switch catalogue generated by `tests/make-switches.py` |
+| `Theme.swift`, `RootView.swift`, `Look*.swift`, `*Page.swift`, `Icon.swift` | SwiftUI pages, controls, sidebar mark and Dock icon |
+| `VICTORY_LAUNCHER_ART` | Optional original illustration on Play when ready |

@@ -7,6 +7,13 @@ cargo run --locked -q -p xtask -- policy
 cargo test --locked -p xtask
 cargo test --locked -p victory-formats --lib
 cargo test --locked -p victory-loader --lib
+(
+    # The standalone PCM tests exercise the worker policy without audio hardware.
+    tmp=$(mktemp -d)
+    trap 'rm -f "$tmp/pcm"; rmdir "$tmp"' EXIT
+    rustc --test --edition=2024 crates/victory-hle/tests/pcm.rs -o "$tmp/pcm"
+    "$tmp/pcm"
+)
 for script in tools/macos/{forjavi-play,play-main-mac,victory,metal-bridge,zver-r[4567]}.sh launcher/scripts/*.sh; do
     sh -n "$script"
 done
@@ -18,3 +25,8 @@ for path in Path("tools/macos").rglob("*.py"):
     ast.parse(path.read_text(), filename=str(path))
 PY
 sh tools/macos/tests/cull-cut.sh
+sh tools/macos/tests/fg-slots.sh
+sh tools/macos/tests/residency-keep.sh
+sh tools/macos/tests/gpu-gaps.sh
+sh tools/macos/tests/pull-in-title.sh
+python3 -B tools/macos/tests/frame-pacing.py

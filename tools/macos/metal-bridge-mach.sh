@@ -289,4 +289,23 @@ static NTSTATUS mach_name(void *p)
     a->ok = 1;
     return 0;
 }
+
+// The calling thread's processor time so far, in nanoseconds (as macOS counts it for the thread the PE thread runs on).
+// Wine's GetThreadTimes gives the whole process's for the calling thread and nothing for another (17 December 2026).
+// And its priority as macOS has it: the base one (what Wine's server made of the Windows priority) and the one it
+// is scheduled at now, each plus 1 (0: not known).
+struct thread_cpu_args { u64 ns, base, current; };
+static NTSTATUS thread_cpu(void *p)
+{
+    struct thread_cpu_args *a = p;
+    // (Not clock_gettime(CLOCK_THREAD_CPUTIME_ID): under Rosetta it answered in the processor's ticks, 41.67 ns each.)
+    mach_port_t me = mach_thread_self();
+    thread_extended_info_data_t ex; mach_msg_type_number_t c = THREAD_EXTENDED_INFO_COUNT;
+    const int known = !thread_info(me, THREAD_EXTENDED_INFO, (thread_info_t)&ex, &c);
+    a->ns = known ? ex.pth_user_time + ex.pth_system_time : 0;
+    a->base = known ? (u64)ex.pth_priority + 1 : 0;
+    a->current = known ? (u64)ex.pth_curpri + 1 : 0;
+    mach_port_deallocate(mach_task_self(), me);
+    return 0;
+}
 OBJC

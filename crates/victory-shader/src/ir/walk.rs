@@ -33,7 +33,7 @@
 //!   region's, and nothing after can tell.
 //!
 //! Only the skips around the blocks asked for are left out
-//! ([`walked`]): every other region is still gone round, so a lane walks no
+//! ([`walked_with`]): every other region is still gone round, so a lane walks no
 //! more than the way to the hand-overs.
 //!
 //! What the caller still has to check, with the lane masks of the new
@@ -44,13 +44,13 @@
 //!
 //! The idea is hyphennn's (fxceless/victory-fork 578d459, `without_early_outs`
 //! and `without_skips`) with avatarmanz 4fd34fdd's far early-out; the code
-//! here is new: chosen skips only, the stricter rule for a region (no
-//! scalar followed through copies, no join left unread), and the EXEC
-//! values a caller needs for the check.
+//! here chooses skips and gives the caller the EXEC values for its check.
+//! The scalar proof follows WinMac a8574df / 69070bf (GPL-3.0-or-later).
 
 use super::*;
+use crate::structure::Map;
 
-/// A branch [`walked`] left out.
+/// A branch [`walked_with`] left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Skip {
     /// The block that ended in it.
@@ -119,10 +119,117 @@ fn far_jump_to_end(p: &Program, b: usize) -> bool {
         })
 }
 
+/// A tiled shadow program can move a scalar out of the way and put it
+/// back inside a skip. Its new SSA name still denotes the same dword.
+/// Build this table once per program, only on the first name mismatch.
+/// Only ordinary SGPRs take part. EXEC, VCC and SCC keep their own rules.
+#[derive(Default)]
+struct Copies(Map<Value, Value>);
+
+fn sgpr(reg: Reg) -> bool {
+    matches!(reg, Reg::S(c) if c < VCC)
+}
+
+impl Copies {
+    fn new(p: &Program, restored: &Map<Value, Value>) -> Self {
+        let mut copies = Self::default();
+        let mut joins = Vec::new();
+        let mut spilled = std::collections::HashSet::new();
+        if !restored.is_empty() {
+            for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+                if inst.name() == "v_writelane_b32" {
+                    for &(r, v) in &inst.reads {
+                        if sgpr(r) {
+                            spilled.insert(v);
+                        }
+                    }
+                }
+            }
+        }
+        for block in &p.blocks {
+            joins.extend(block.phis.iter().filter(|f| sgpr(f.reg)));
+            for i in &block.insts {
+                let width = match i.name() {
+                    "s_mov_b32" => 1,
+                    "s_mov_b64" => 2,
+                    // The structure pass proved the same SGPR was parked
+                    // in this fixed VGPR lane on every incoming path.
+                    "v_readlane_b32" => {
+                        if let &[(r, v)] = i.writes.as_slice()
+                            && sgpr(r)
+                            && let Some(&source) = restored.get(&v)
+                            && spilled.contains(&source)
+                        {
+                            copies.0.insert(v, source);
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if i.reads.len() == width
+                    && i.writes.len() == width
+                    && i.reads.iter().chain(&i.writes).all(|&(r, _)| sgpr(r))
+                {
+                    for (&(_, dst), &(_, src)) in i.writes.iter().zip(&i.reads) {
+                        copies.0.insert(dst, src);
+                    }
+                }
+            }
+        }
+        // A loop may carry the incoming value around unchanged. A join
+        // still needs an actual input, and every other path must agree.
+        // Bound both searches. A missed proof leaves the branch in place.
+        for _ in 0..8 {
+            let mut changed = false;
+            for &f in &joins {
+                if !copies.0.contains_key(&f.value)
+                    && let Some(v) = copies.join(f)
+                {
+                    copies.0.insert(f.value, v);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        copies
+    }
+
+    fn root(&self, mut v: Value) -> Option<Value> {
+        for _ in 0..64 {
+            let Some(&next) = self.0.get(&v) else {
+                return Some(v);
+            };
+            v = next;
+        }
+        None
+    }
+
+    fn join(&self, f: &Phi) -> Option<Value> {
+        let mut input = None;
+        for &arg in &f.args {
+            let v = self.root(arg)?;
+            if v != f.value {
+                if input.is_some_and(|old| old != v) {
+                    return None;
+                }
+                input = Some(v);
+            }
+        }
+        input
+    }
+}
+
 /// The skip block `b` ends in, if it is one that can be left out (the
 /// module notes): where the code goes on, the region, and the region's join
 /// (none for an early-out).
-fn skip(p: &Program, b: usize) -> Option<(usize, Vec<bool>, Option<usize>)> {
+fn skip(
+    p: &Program,
+    b: usize,
+    restored: &Map<Value, Value>,
+    copies: &mut Option<Copies>,
+) -> Option<(usize, Vec<bool>, Option<usize>)> {
     let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
         return None;
     };
@@ -175,8 +282,17 @@ fn skip(p: &Program, b: usize) -> Option<(usize, Vec<bool>, Option<usize>)> {
         }
         let args = || join.preds.iter().zip(&phi.args);
         let before: Vec<Value> = args().filter(|a| *a.0 == b).map(|a| *a.1).collect();
-        if args().any(|(q, a)| inside[*q] && !before.contains(a)) {
-            return None;
+        for (q, a) in args() {
+            if inside[*q] && !before.contains(a) {
+                if !sgpr(phi.reg) {
+                    return None;
+                }
+                let proof = copies.get_or_insert_with(|| Copies::new(p, restored));
+                let root = proof.root(*a)?;
+                if !before.iter().any(|&v| proof.root(v) == Some(root)) {
+                    return None;
+                }
+            }
         }
     }
     Some((next, inside, Some(j)))
@@ -185,11 +301,13 @@ fn skip(p: &Program, b: usize) -> Option<(usize, Vec<bool>, Option<usize>)> {
 /// `p` without the skips ([`skip`]) that go round a block of `wanted`, and
 /// those skips; `None` if there is none, or the control flow that is left
 /// would need blocks copied.
+#[cfg(test)]
 pub(crate) fn walked(p: &Program, wanted: &[bool]) -> Option<(Program, Vec<Skip>)> {
-    walked_with(p, wanted, false)
+    walked_with(p, wanted, false, &Map::default())
 }
 
-/// [`walked`], or with `keep` (mac, `emit::Options::halves_group_skip`):
+/// Open the requested regions using the restored spills of this SSA form.
+/// With `keep` (mac, `emit::Options::halves_group_skip`):
 /// the same skips found and checked, but each branch kept where it is, so
 /// that the caller can lower it as one the whole thread group takes
 /// together (`emit::walk`, "Group skips"): the program is then `p` with
@@ -199,12 +317,14 @@ pub(crate) fn walked_with(
     p: &Program,
     wanted: &[bool],
     keep: bool,
+    restored: &Map<Value, Value>,
 ) -> Option<(Program, Vec<Skip>)> {
     let n = p.blocks.len();
     let mut blocks = p.blocks.clone();
     let mut left = Vec::new();
+    let mut copies = None;
     for b in 0..n {
-        if let Some((next, inside, join)) = skip(p, b)
+        if let Some((next, inside, join)) = skip(p, b, restored, &mut copies)
             && inside.iter().zip(wanted).any(|(i, w)| *i && *w)
         {
             // (the branch instruction stays until its EXEC has its new name)
@@ -479,6 +599,72 @@ mod tests {
         // Set and used inside only: walked.
         let p = build_words(&an_if(&[0xBE84_0380, 0x7E02_0204]));
         assert!(walked(&p, &all(&p)).is_some());
+    }
+
+    /// The scalar at this join is read after EXEC has been restored.
+    fn scalar_if(body: &[u32]) -> Program {
+        let mut words = vec![
+            0xBE84_0381, // s_mov_b32 s4, 1
+            0xBE85_0382, // s_mov_b32 s5, 2
+            SAVE,
+            CMPX,
+            execz(body.len() as u32),
+        ];
+        words.extend_from_slice(body);
+        words.extend([RESTORE, 0x7E04_0204, S_ENDPGM]); // v_mov_b32 v2, s4
+        let p = build_words(&words);
+        assert!(p.blocks.last().unwrap().phis.iter().any(|f| f.reg == Reg::S(4)));
+        p
+    }
+
+    #[test]
+    fn scalar_copy_must_restore_the_original_on_every_path() {
+        for keep in [false, true] {
+            for (body, ok) in [
+                // Save s4 in s6, clobber s4 and copy it back.
+                (&[0xBE86_0304u32, 0xBE84_0380, 0xBE84_0306] as &[u32], true),
+                // The same for s[4:5] via s[6:7].
+                (&[0xBE86_0404, 0xBE84_0380, 0xBE84_0406], true),
+                // A skip on VCC leaves either of two copies in s6.
+                (&[0xBE86_0304, 0xBF86_0001, 0xBE86_0304, 0xBE84_0306], true),
+                // One predecessor supplies s5 instead.
+                (&[0xBE86_0304, 0xBF86_0001, 0xBE86_0305, 0xBE84_0306], false),
+                (&[0xBE84_0305], false), // another SGPR
+                (&[0xBE84_0381], false), // an immediate, even the same literal
+                (&[0xBE84_037E], false), // EXEC
+            ] {
+                let p = scalar_if(body);
+                let result = walked_with(&p, &all(&p), keep, &Map::default());
+                assert_eq!(result.is_some(), ok, "body={body:x?} keep={keep}");
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_copy_requires_a_proven_lane_restore() {
+        let p = scalar_if(&[
+            0xD761_0005, 0x0001_5004, // v_writelane_b32 v5, s4, 40
+            0xBE84_0380,              // s_mov_b32 s4, 0
+            0xD760_0004, 0x0001_5105, // v_readlane_b32 s4, v5, 40
+        ]);
+        let st = crate::structure::structure(&p).unwrap();
+        assert_eq!(st.restored.len(), 1);
+        for keep in [false, true] {
+            assert!(walked_with(&p, &all(&p), keep, &Map::default()).is_none());
+            assert!(walked_with(&p, &all(&p), keep, &st.restored).is_some());
+        }
+    }
+
+    #[test]
+    fn scalar_copy_loops_need_one_unchanged_input() {
+        let mut proof = Copies::default();
+        let phi = |args| Phi { reg: Reg::S(4), value: Value(4), args };
+        assert_eq!(proof.join(&phi(vec![Value(4)])), None);
+        assert_eq!(proof.join(&phi(vec![Value(5), Value(4)])), Some(Value(5)));
+        assert_eq!(proof.join(&phi(vec![Value(5), Value(4), Value(6)])), None);
+        proof.0.insert(Value(5), Value(6));
+        proof.0.insert(Value(6), Value(5));
+        assert_eq!(proof.join(&phi(vec![Value(5), Value(4)])), None);
     }
 
     /// The early-out: the branch to the end is left out and the lanes that

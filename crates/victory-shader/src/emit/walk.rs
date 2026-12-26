@@ -258,11 +258,11 @@ pub(super) fn open_with<T>(
                 for (a, w) in asked.iter_mut().zip(&around) {
                     *a |= *w;
                 }
-                if let Some(made) = group_skipped(native, start.0, &asked, whole_wave, &mut lower) {
+                if let Some(made) = group_skipped(native, start, &asked, whole_wave, &mut lower) {
                     return Some(made);
                 }
             }
-            let (p, skips) = ir::walk::walked(cur.0, &around)?;
+            let (p, skips) = ir::walk::walked_with(cur.0, &around, false, &cur.1.restored)?;
             let st = structure::structure(&p).ok()?;
             if !idle(&p, &st, &skips, whole_wave) {
                 return None;
@@ -287,15 +287,16 @@ pub(super) fn open_with<T>(
 /// caller then walks.
 fn group_skipped<T>(
     native: &NativeProgram,
-    p: &ir::Program,
+    start: Stages<'_>,
     asked: &[bool],
     whole_wave: bool,
     lower: &mut impl FnMut(Stages<'_>, bool, Option<&lockstep::Plan>) -> Result<T, ShaderError>,
 ) -> Option<T> {
     // The walked program: the graph every thread follows when each kept
     // branch goes into its region.
-    let (walked, _) = ir::walk::walked(p, asked)?;
-    let (q, skips) = ir::walk::walked_with(p, asked, true)?;
+    let (p, original, ..) = start;
+    let (walked, _) = ir::walk::walked_with(p, asked, false, &original.restored)?;
+    let (q, skips) = ir::walk::walked_with(p, asked, true, &original.restored)?;
     let n = q.blocks.len();
     if walked.blocks.len() != n || skips.is_empty() {
         return None;
@@ -359,7 +360,7 @@ fn group_skipped<T>(
     Some(made)
 }
 
-/// Whether, in the program `p` that [`ir::walk::walked`] made, a lane
+/// Whether, in the program `p` that [`ir::walk::walked_with`] made, a lane
 /// outside the EXEC a left-out skip tested does nothing in the skip's
 /// region (the module notes, 2).
 ///
@@ -399,13 +400,16 @@ pub(super) fn idle(p: &ir::Program, st: &Structured, skips: &[Skip], whole_wave:
                     continue;
                 }
                 if inst.read(Reg::S(EXEC)).is_none() {
-                    // (`v_writelane_b32` writes its lane whatever EXEC is)
                     if inst.writes.iter().any(|w| matches!(w.0, Reg::V(_))) {
                         return false;
                     }
                     continue;
                 }
-                if outside(x, st.guards[x][i].unwrap_or(Bool::TRUE)) {
+                // IR attaches an EXEC read to all vector operations, but
+                // v_writelane writes one lane even when EXEC is empty.
+                if inst.name() == "v_writelane_b32"
+                    || outside(x, st.guards[x][i].unwrap_or(Bool::TRUE))
+                {
                     // Only arithmetic: no memory, no LDS.
                     if !(whole_wave && matches!(inst.fields, Fields::Valu(_))) {
                         return false;
@@ -516,11 +520,19 @@ fn unread_after(p: &ir::Program, st: &Structured, join: usize, written: &Vgprs) 
             let Some(operands) = ir::walk::operand_vgprs(inst, p.wave64) else {
                 return false;
             };
-            let guard = st.guards[b][i].filter(|g| *g != Bool::TRUE);
+            // A named lane can be outside the guard of a preceding write.
+            let guard = match inst.name() {
+                "v_readlane_b32" => None,
+                _ => st.guards[b][i].filter(|g| *g != Bool::TRUE),
+            };
             for v in operands {
                 if !ends[b].contains(v) && (guard.is_none() || by.get(&v) != guard.as_ref()) {
                     uses[b].insert(v);
                 }
+            }
+            // A single-lane overwrite leaves the other lanes live.
+            if inst.name() == "v_writelane_b32" {
+                continue;
             }
             for &(reg, _) in &inst.writes {
                 if let Reg::V(v) = reg {

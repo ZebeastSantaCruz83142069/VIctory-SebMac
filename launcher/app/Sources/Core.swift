@@ -125,8 +125,9 @@ struct Setting: Identifiable {
     var tried: Set<String> = []
     /// One more line: what it costs or needs. Empty: none.
     var note = ""
-    /// It acts only while this other setting has one of these values.
+    /// Both requirements must hold when a setting has two independent parents.
     var needs: (id: String, values: Set<String>)?
+    var alsoNeeds: (id: String, values: Set<String>)?
     /// What a value changes. Called only for a value that is not the standard one.
     let emit: (_ value: String, _ all: Values) -> [Change]
 
@@ -153,6 +154,8 @@ struct Preferences: Codable, Equatable {
     var keepBackups = 10
     /// The folder that holds game_scarlett_master.exe. Empty: the usual place.
     var gameFolder = ""
+    /// Local BCPack input. Empty lets start.sh check the support folder and older builds.
+    var tablesFile = ""
     /// The folder name of the chosen build. Empty: the installed one.
     var build = ""
     var lastPage = Page.play
@@ -178,6 +181,12 @@ final class AppModel {
         builds.first { $0.name == preferences.build } ?? builds.first { $0.installed } ?? builds.first
     }
 
+    // The new tag sorts below v1.0.2. Keep an explicit choice or Installed
+    // and make a staged update visible without switching behind the player's back.
+    var otherReleaseAvailable: Bool {
+        build?.currentRelease == false && builds.contains { $0.currentRelease }
+    }
+
     func value(_ setting: Setting) -> String { profile.values[setting.id] ?? setting.standard }
     func isChanged(_ setting: Setting) -> Bool { value(setting) != setting.standard }
 
@@ -193,8 +202,7 @@ final class AppModel {
 
     /// Whether another setting keeps this one from acting.
     func isIdle(_ setting: Setting) -> Bool {
-        guard let needs = setting.needs, let other = Catalogue.byID[needs.id] else { return false }
-        return !needs.values.contains(value(other)) || isIdle(other)
+        !Catalogue.acts(setting, profile.values)
     }
 
     /// Whether the game of this session still runs: its log is there from the first second on.

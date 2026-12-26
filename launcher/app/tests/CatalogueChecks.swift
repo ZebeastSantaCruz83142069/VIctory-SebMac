@@ -110,6 +110,11 @@ private func layerTakes(_ size: String, _ output: String) -> Bool {
     t.expect(Compose.optionsFile(moved).contains("VICTORY_RENDER_SIZE=960x540\nVICTORY_METAL_CONSERVATIVE_GRID=30x17\n") && moved.notes.count == 1, "a size too small for the output is moved, with a note")
 
     // What cannot act is not passed on.
+    t.equal(options(["frames.light": "0"]), "VICTORY_FRAMEGEN_LIGHT=0\n", "Standard supports car shadow repair")
+    t.equal(options(["frames.camera": "0", "frames.light": "0"]), "VICTORY_FRAMEGEN_CAMERA=0\n", "repair requires camera tracking")
+    t.equal(options(["frames.plane": "0", "frames.light": "0"]), "VICTORY_FRAMEGEN_PLANE=0\n", "repair requires the separate HUD")
+    t.equal(options(["frames.plane": "0", "frames.camera": "0", "frames.light": "0"]),
+            "VICTORY_FRAMEGEN_CAMERA=0\nVICTORY_FRAMEGEN_PLANE=0\n", "camera and HUD are independent")
     t.equal(options(["frames.mode": "0", "frames.rhythm": "0.80", "frames.light": "0"]), "VICTORY_FRAMEGEN=0\n", "no repairs without generated frames")
     t.equal(options(["graphics.console": "series-x", "frames.mode": "0", "display.sharpen": "0.50"]), "VICTORY_CONSOLE=series-x\n", "no MetalFX settings on a Series X")
     t.equal(options(["controls.psrumble": "1"]), "", "nothing for a PlayStation controller that is not switched on")

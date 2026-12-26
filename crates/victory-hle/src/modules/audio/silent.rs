@@ -538,8 +538,9 @@ impl IMMDeviceEnumerator_Impl for SilentEnumerator_Impl {
 }
 
 /// The enumerator the title gets for the host's `native`: the same one when
-/// Windows has an active render endpoint, else one with a silent endpoint.
-fn route(native: IMMDeviceEnumerator, mute: bool) -> IMMDeviceEnumerator {
+/// Windows has an active render endpoint (wrapped by `super::steady` when
+/// `steady`), else one with a silent endpoint.
+fn route(native: IMMDeviceEnumerator, mute: bool, steady: bool) -> IMMDeviceEnumerator {
     // SAFETY: plain COM calls on a live enumerator. An enumerator that fails
     // to count is the host's problem: the title gets it as it is.
     let active = unsafe {
@@ -548,7 +549,8 @@ fn route(native: IMMDeviceEnumerator, mute: bool) -> IMMDeviceEnumerator {
             .and_then(|devices| devices.GetCount())
     };
     if !mute && active != Ok(0) {
-        return native;
+        // mac (`VICTORY_AUDIO_STEADY`): the host's spatial stream, kept from failing on a full buffer.
+        return if steady { super::steady::wrap(native) } else { native };
     }
     tracing::info!(mute, "title uses a silent audio endpoint");
     SilentEnumerator {
@@ -580,7 +582,7 @@ extern "system" fn CoCreateInstance(
         // SAFETY: the host stored an owned IMMDeviceEnumerator.
         let native = unsafe { IMMDeviceEnumerator::from_raw(*out) };
         let mute = std::env::var("VICTORY_SILENT_AUDIO").as_deref() == Ok("1");
-        let routed = route(native, mute);
+        let routed = route(native, mute, super::steady::on());
         // SAFETY: as above.
         unsafe { *out = routed.into_raw() };
     }
@@ -636,7 +638,7 @@ mod tests {
     #[test]
     fn an_explicit_mute_routes_playback_to_the_silent_device() {
         let native: IMMDeviceEnumerator = Fake(1).into();
-        let routed = route(native, true);
+        let routed = route(native, true, false);
         // SAFETY: the enumerator owns a live playback device.
         let device = unsafe { routed.GetDefaultAudioEndpoint(eRender, ERole(0)).unwrap() };
         assert_eq!(device_id(&device), DEVICE_ID);
@@ -645,14 +647,31 @@ mod tests {
     #[test]
     fn a_host_with_an_output_keeps_its_enumerator() {
         let native: IMMDeviceEnumerator = Fake(1).into();
-        let routed = route(native.clone(), false);
+        let routed = route(native.clone(), false, false);
         assert_eq!(routed.as_raw(), native.as_raw());
+    }
+
+    #[test]
+    fn a_steady_host_enumerator_shows_the_hosts_endpoints() {
+        let native: IMMDeviceEnumerator = Fake(1).into();
+        let routed = route(native.clone(), false, true);
+        assert_ne!(routed.as_raw(), native.as_raw());
+        // SAFETY: COM calls on our own objects.
+        unsafe {
+            let active = routed.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).unwrap();
+            assert_eq!(active.GetCount().unwrap(), 1);
+            // The listed device is the host's, wrapped as the default one is.
+            let listed = active.Item(0).unwrap();
+            let host = native.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).unwrap().Item(0).unwrap();
+            assert_ne!(listed.as_raw(), host.as_raw());
+            assert_eq!(listed.GetId().unwrap().to_string().unwrap(), host.GetId().unwrap().to_string().unwrap());
+        }
     }
 
     #[test]
     fn a_host_without_one_gets_the_silent_endpoint() {
         let native: IMMDeviceEnumerator = Fake(0).into();
-        let routed = route(native.clone(), false);
+        let routed = route(native.clone(), false, false);
         assert_ne!(routed.as_raw(), native.as_raw());
         // SAFETY: COM calls on our own objects.
         unsafe {
