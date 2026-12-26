@@ -10,20 +10,26 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 # The launcher (Builds.releases) and its start.sh tell a runtime by this name.
-RELEASE = "V1.05"
+RELEASE = "v0.1.6"
 DEFAULT_DEST = Path.home() / "Library/Application Support/VIctory-SebMac/runtime-dev"
 BINARY = "target/x86_64-pc-windows-gnullvm/release/victory.exe"
 BINARIES = (BINARY, "target/metal-forja/x86_64-windows/victory_metal.dll",
             "target/metal-forja/x86_64-unix/victory_metal.so")
 # Keep in sync with the stamp inputs in build-stamped.sh.
 EXE_SOURCES = ("crates", "apps", "Cargo.toml", "Cargo.lock", ":(exclude,glob)crates/*/examples/**")
-BRIDGE_SOURCES = ("tools/macos/metal-bridge.sh", "tools/macos/gnullvm-cc.sh")
+BRIDGE_SOURCES = ("tools/macos/metal-bridge.sh", "tools/macos/metal-bridge-mach.sh", "tools/macos/gnullvm-cc.sh")
 WINE = "target/wine-cx"
 FRAMEWORK = f"{WINE}/lib/external/D3DMetal.framework/Versions/A"
+WINE_STAMP = f"{WINE}/.victory-patches"
+WINE_BUILD = "tools/macos/build-crossover-wine.sh"
+WINE_SOURCES = (WINE_BUILD, "tools/macos/patches", "tools/macos/patches-optional")
+WINE_UPGRADE = (
+    WINE_STAMP, f"{WINE}/bin/wineserver", f"{WINE}/lib/libSDL2-2.0.0.dylib",
+    *(f"{WINE}/lib/wine/x86_64-unix/{name}.so" for name in ("ntdll", "winemac", "winebus")),
+    *(f"{WINE}/lib/wine/x86_64-windows/{name}.dll" for name in ("ntdll", "setupapi", "mmdevapi")),
+)
 WINE_FILES = (
-    f"{WINE}/bin/wine", f"{WINE}/bin/wineserver",
-    f"{WINE}/lib/wine/x86_64-unix/ntdll.so",
-    f"{WINE}/lib/wine/x86_64-unix/winemac.so",
+    *WINE_UPGRADE, f"{WINE}/bin/wine",
     f"{WINE}/lib/wine/x86_64-windows/winemac.drv",
     f"{FRAMEWORK}/D3DMetal", f"{FRAMEWORK}/Resources/libmetalirconverter.dylib",
 )
@@ -137,8 +143,23 @@ def build_identity(source):
     ).returncode:
         raise ValueError("Executable sources changed since the previous build")
     if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--",
-                                *EXE_SOURCES, *BRIDGE_SOURCES], cwd=source):
-        raise ValueError("Executable or bridge sources have uncommitted changes")
+                                *EXE_SOURCES, *BRIDGE_SOURCES, *WINE_SOURCES], cwd=source):
+        raise ValueError("Executable, bridge or Wine sources have uncommitted changes")
+
+    # Check the stamp written by setup.sh. Accept either supported controller
+    # build even if the build-time option is no longer set in the packer's shell.
+    stamp = metadata(WINE_STAMP)
+    for ble in ("0", "1"):
+        if ble == "1" and not (source / "tools/macos/patches-optional/winebus-xbox-ble.patch").is_file():
+            continue
+        want = subprocess.check_output(
+            ["zsh", "-f", WINE_BUILD, "--stamp"], cwd=source, text=True,
+            env=dict(os.environ, VICTORY_WINE_XBOX_BLE=ble),
+        ).strip()
+        if re.fullmatch("[0-9a-f]{64}", want) and stamp == [want]:
+            break
+    else:
+        raise ValueError("Wine patch set differs from this checkout. Rebuild Wine with setup.sh")
 
     expected = {}
     for line in lines[5:]:
@@ -146,6 +167,8 @@ def build_identity(source):
         if name not in BINARIES or name in expected or not re.fullmatch("[0-9a-f]{64}", value):
             raise ValueError("Invalid binary hashes in target/build-manifest.txt")
         expected[name] = value
+    # Pin the upgraded components across the copy, including the stamp.
+    expected.update((name, digest(source / name)) for name in WINE_UPGRADE)
     return commit, expected
 
 
@@ -161,7 +184,8 @@ def copy_runtime(source, dest, commit, expected):
         print("VIctory-SebMac R7", RELEASE, datetime.datetime.now(datetime.timezone.utc).isoformat(), file=f)
         print("Checkout at staging", commit, "dirty" if dirty else "clean", file=f)
         print("Runtime release", RELEASE, file=f)
-        for name in ["Cargo.lock", "tools/macos/metal-bridge.sh", "tools/macos/zver-r7.sh"]:
+        print("Wine patch set", (dest / WINE_STAMP).read_text().strip(), file=f)
+        for name in ["Cargo.lock", *BRIDGE_SOURCES, "tools/macos/zver-r7.sh"]:
             print(digest(source / name), name, file=f)
     # Compare exactly the bytes used for RELEASE.sha256 with the *original*
     # build manifest, even if another build finished while Wine was copied.

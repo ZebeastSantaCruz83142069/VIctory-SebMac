@@ -106,6 +106,25 @@
 //!   and the main one (any recording thread the title set above normal) goes
 //!   with the workers: 36 in half A, 40 in half B, reading back above normal.
 //!
+//! - mac: `record_fixed` (from ZverDVD M1 Max v0.5.0: 736a0b03, f2e1bb6e):
+//!   `record_high`, and the title's recording threads have macOS's priority
+//!   41 and are not timeshared. At 40 and timeshared, as Wine's server sets
+//!   highest, macOS lowers a thread for the time it runs: upstream saw them
+//!   at 32 to 39 in 39 to 46 % of its looks, level with or under the title's
+//!   own pool (40, timeshared, never above it). And our DirectStorage
+//!   workers run highest too (40, not 36), so that a read is not what waits
+//!   for a core. Set through the thread's Mach port by the Metal bridge
+//!   (`victory_gpu::MetalThreadPort`), on top of highest, which is what
+//!   Windows has for it and the title reads back as normal. Wine's server
+//!   puts it back at every `SetThreadPriority` of the thread, so each
+//!   recording thread looks every 64 lists and is set again where it is not
+//!   at its level; the 5 s line counts those. By halves
+//!   (`VICTORY_METAL_AB=record`) half A is 40, timeshared, and half B 41;
+//!   the thread that turns them does it through the ports alone. A thread
+//!   the title sets itself has what it asked. Without the bridge it is
+//!   `record_high`, and that is said. `record_fixed_alone`: the workers stay
+//!   at 36.
+//!
 //! With record_high, an idle thread can be the first reader. Until it
 //! orders a read, macOS priority zero can keep it from reaching the code
 //! that promotes it. Give those candidates LOWEST during startup only.
@@ -159,6 +178,11 @@ pub struct Mode {
     /// With `high`: and so does a recording thread the title set above
     /// normal itself (the main one).
     pub main: bool,
+    /// With `high`: and so do our DirectStorage workers.
+    pub reads: bool,
+    /// With `high`: the recording threads have macOS's 41, not timeshared,
+    /// not 40.
+    pub fixed: bool,
 }
 
 pub(crate) const BELOW_NORMAL: i32 = -1;
@@ -171,12 +195,12 @@ pub(crate) const IDLE: i32 = -15;
 pub(crate) const LOWEST: i32 = -2;
 
 const fn mode_of(title: bool, streaming: bool) -> Mode {
-    Mode { title, streaming, log: false, idle: false, record: false, frame: false, feed: false, pool: false, high: false, main: false }
+    Mode { title, streaming, log: false, idle: false, record: false, frame: false, feed: false, pool: false, high: false, main: false, reads: false, fixed: false }
 }
 
 /// The switch's value: `title`, `title_ds`, `ds`, `log`, `idle`, `record`,
 /// `record_frame`, `record_feed`, `record_all`, the last two with `_pool`,
-/// `record_high` or `record_high_main`; anything else is off.
+/// `record_high`, `record_high_main`, `record_fixed` or `record_fixed_alone`; anything else is off.
 pub(crate) fn parse(value: Option<&str>) -> Mode {
     match value.map(str::trim) {
         Some("title") => mode_of(true, false),
@@ -193,6 +217,8 @@ pub(crate) fn parse(value: Option<&str>) -> Mode {
         Some("record_all_pool") => Mode { record: true, frame: true, feed: true, pool: true, ..Mode::default() },
         Some("record_high") => Mode { record: true, frame: true, feed: true, pool: true, high: true, ..Mode::default() },
         Some("record_high_main") => Mode { main: true, ..parse(Some("record_high")) },
+        Some("record_fixed") => Mode { reads: true, ..parse(Some("record_fixed_alone")) },
+        Some("record_fixed_alone") => Mode { fixed: true, ..parse(Some("record_high")) },
         _ => Mode::default(),
     }
 }
@@ -200,10 +226,12 @@ pub(crate) fn parse(value: Option<&str>) -> Mode {
 /// The priority a recording thread of the title's runs at under `record` and
 /// its kin (`lifted`: in half B, or always without halves). In half A it has
 /// what it has in the run it is measured against: normal, and with
-/// `record_high` above normal (`record_all_pool`).
+/// `record_high` above normal (`record_all_pool`). With `record_fixed`
+/// highest in both: what differs is macOS's own ([`record_mac`]).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn record_level(mode: Mode, lifted: bool) -> i32 {
     match (mode.high, lifted) {
+        _ if mode.fixed => HIGHEST,
         (true, true) => HIGHEST,
         (true, false) | (false, true) => ABOVE_NORMAL,
         (false, false) => NORMAL,
@@ -219,6 +247,14 @@ fn mac_base(normal: u32, priority: i32) -> u32 {
         ABOVE_NORMAL => 5,
         _ => 0,
     }
+}
+
+/// The base priority macOS is to have for a recording thread
+/// ([`record_level`]; `lifted` as there): with `record_fixed` 41 in half B
+/// and 40, `record_high`'s, in half A (in a process whose normal is 31).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn record_mac(mode: Mode, normal: u32, lifted: bool) -> u32 {
+    mac_base(normal, record_level(mode, lifted)) + u32::from(mode.fixed && lifted)
 }
 
 /// The initial read precedes the lift. The main recording thread can
@@ -260,8 +296,8 @@ fn level_words(mode: Mode, normal: u32, mut threads: Vec<(u32, [Levels; 2])>) ->
     let each: Vec<String> = threads.iter().map(|(id, [a, b])| format!("{id} A {} B {}", one(a), one(b))).collect();
     format!(
         "; recording threads by half (A {}, B {}): {}",
-        mac_base(normal, record_level(mode, false)),
-        mac_base(normal, record_level(mode, true)),
+        record_mac(mode, normal, false),
+        record_mac(mode, normal, true),
         each.join(", ")
     )
 }
@@ -270,6 +306,8 @@ fn level_words(mode: Mode, normal: u32, mut threads: Vec<(u32, [Levels; 2])>) ->
 #[cfg_attr(not(windows), allow(dead_code))]
 fn value_name(mode: Mode) -> &'static str {
     match (mode.frame, mode.feed, mode.pool) {
+        _ if mode.fixed && mode.reads => "record_fixed",
+        _ if mode.fixed => "record_fixed_alone",
         _ if mode.main => "record_high_main",
         _ if mode.high => "record_high",
         (true, true, true) => "record_all_pool",
@@ -346,6 +384,8 @@ pub(crate) fn mode() -> Mode {
                 pool = mode.pool,
                 high = mode.high,
                 main = mode.main,
+                reads = mode.reads,
+                fixed = mode.fixed,
                 halves = halves_of(mode).is_some(),
                 "VICTORY_THREAD_PRIORITY: title = the title's below-normal threads at above normal; \
                  streaming = dstorage workers at above normal; idle = the title's idle threads (-15) at lowest (-2); \
@@ -353,7 +393,9 @@ pub(crate) fn mode() -> Mode {
                  frame = the title's frame thread at highest; feed = our streaming workers and XMA decoder at above normal, \
                  the title's idle thread that orders reads at normal; pool = rayon's global pool at above normal; \
                  high = the recording threads at highest, not above normal (by halves: above normal in half A, highest in half B); \
-                 main = with them the recording thread the title set above normal itself"
+                 main = with them the recording thread the title set above normal itself; \
+                 reads = with them our streaming workers; \
+                 fixed = the recording threads at macOS's 41, not timeshared, not at 40 (by halves: 40 in half A, 41 in half B)"
             );
         }
         #[cfg(windows)]
@@ -523,7 +565,7 @@ pub(crate) fn dstorage_worker() {
     if mode.streaming {
         host::raise_current();
     } else if mode.feed {
-        host::raise_ours("dstorage");
+        host::raise_ours("dstorage", if mode.reads { HIGHEST } else { ABOVE_NORMAL });
     }
 }
 
@@ -541,7 +583,7 @@ pub(crate) fn feed_tick() {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn feed_thread(part: &'static str) {
     if mode().feed {
-        host::raise_ours(part);
+        host::raise_ours(part, ABOVE_NORMAL);
     }
 }
 
@@ -564,7 +606,7 @@ mod host {
 
     use super::{
         ABOVE_NORMAL, Floor, HIGHEST, Halves, IDLE, LOWEST, Levels, Mode, NORMAL, floor, given_in, half_words, halves, level_words, mac_base, mode, read_back,
-        record_level, normal_from, startup_over, value_name,
+        record_level, record_mac, normal_from, startup_over, value_name,
     };
 
     /// What a thread is listed for.
@@ -610,7 +652,15 @@ mod host {
         /// By halves, a recording thread's reads of it in half A and in B
         /// since the last line (`record_high`).
         by_half: [Levels; 2],
+        /// `record_fixed`: a recording thread's Mach port, and whether 41 not
+        /// timeshared was the last it was given through it (else 40,
+        /// timeshared). Changed under the list's lock alone.
+        port: Option<(victory_gpu::MetalThreadPort, bool)>,
     }
+
+    /// `record_fixed`: recording threads found at another priority than they
+    /// were given and set again, since the last line; and those macOS refused.
+    static SET_AGAIN: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
     impl Lifted {
         /// What the thread has in half B (`half_b`) or A.
@@ -623,6 +673,19 @@ mod host {
                 Part::Frame => HIGHEST,
                 Part::Orderer => NORMAL,
             }
+        }
+
+        /// `record_fixed`: gives the thread its level in half B (`half_b`; or
+        /// always without the halves) or A through its port; its priority
+        /// then as macOS has it.
+        fn fix(&mut self, half_b: bool) -> Option<[u32; 2]> {
+            let (port, fixed) = self.port.as_mut()?;
+            *fixed = half_b || halves() != Some(NORMAL);
+            let mac = port.set(*fixed);
+            if mac.is_none() {
+                SET_AGAIN[1].fetch_add(1, Ordering::Relaxed);
+            }
+            mac
         }
     }
 
@@ -703,7 +766,7 @@ mod host {
         let handle = handle_of(id);
         // If we cannot retain the exact thread to restore it, leave it alone.
         (handle != 0).then_some(Lifted {
-            id, asked, handle, part: Part::Startup, mac: None, normal: 31, by_half: Default::default(),
+            id, asked, handle, part: Part::Startup, mac: None, normal: 31, by_half: Default::default(), port: None,
         })
     }
 
@@ -797,7 +860,16 @@ mod host {
                 if mode().high && unsafe { set(GetCurrentThread(), HIGHEST) } == 0 {
                     tracing::warn!("VICTORY_THREAD_PRIORITY=record_high: the thread that turns the halves was not raised; the turns may be late");
                 }
+                // `record_fixed`: level with them in half B, or its turn to half A would wait behind them. (Its port is kept: it does not end.)
+                let own = if mode().fixed { victory_gpu::metal_thread_port() } else { None };
+                if mode().fixed && own.as_ref().and_then(|port| port.set(true)).is_none() {
+                    tracing::warn!("VICTORY_THREAD_PRIORITY=record_fixed: the thread that turns the halves is not at 41; the turns may be late");
+                }
                 let mut was = victory_gpu::ab_half_b();
+                if mode().fixed {
+                    // (A recording thread listed before this thread looked may have the other half's.)
+                    turn_listed(was);
+                }
                 loop {
                     std::thread::sleep(Duration::from_millis(20));
                     let now = victory_gpu::ab_half_b();
@@ -830,7 +902,15 @@ mod host {
             }
             !gone
         });
-        for t in list.iter().filter(|t| t.handle != 0 && t.part != Part::Startup) {
+        for t in list.iter_mut().filter(|t| t.part != Part::Startup) {
+            // `record_fixed`: through its port alone; `SetThreadPriority` would have Wine's server undo half B.
+            if t.port.is_some() {
+                t.fix(half_b);
+                continue;
+            }
+            if t.handle == 0 {
+                continue;
+            }
             // SAFETY: a handle of ours to a living thread.
             let ok = unsafe { set(t.handle as *mut c_void, t.given(half_b)) };
             if ok == 0 && matches!(t.part, Part::Record | Part::Main) {
@@ -870,7 +950,7 @@ mod host {
                 if turned && handle == 0 {
                     tracing::warn!(thread = id, asked, "VICTORY_METAL_AB (idle, title): no handle to the thread; it stays as set now");
                 }
-                list.push(Lifted { id, asked, handle, part: Part::Asked, mac: None, normal: 31, by_half: Default::default() });
+                list.push(Lifted { id, asked, handle, part: Part::Asked, mac: None, normal: 31, by_half: Default::default(), port: None });
             }
             if turned {
                 turn_with_the_halves();
@@ -939,9 +1019,19 @@ mod host {
             }
             // (A thread that ended and whose number this one has is listed no more.)
             list.retain(|t| t.id != id);
-            let mac = victory_gpu::metal_thread_mac_priority();
             let normal = normal_from(asked, was);
-            list.push(Lifted { id, asked, handle, part, mac, normal, by_half: Default::default() });
+            let mac = victory_gpu::metal_thread_mac_priority();
+            let mut thread = Lifted { id, asked, handle, part, mac, normal, by_half: Default::default(), port: None };
+            // `record_fixed`: over what Wine's server has just set.
+            if mode().fixed && part == Part::Record {
+                thread.port = victory_gpu::metal_thread_port().map(|port| (port, false));
+                if thread.port.is_none() {
+                    tracing::warn!(thread = id, "VICTORY_THREAD_PRIORITY=record_fixed: no port of a recording thread (no Metal bridge?); it stays as record_high has it");
+                }
+                thread.mac = thread.fix(lifted_now(NORMAL)).or(thread.mac);
+            }
+            let mac = thread.mac;
+            list.push(thread);
             drop(list);
             if by_halves {
                 turn_with_the_halves();
@@ -955,7 +1045,8 @@ mod host {
                 if mode().high {
                     // SAFETY: as above.
                     let has = unsafe { get(me) };
-                    let taken = has == given && mac.is_some_and(|m| m[0] == mac_base(normal, given));
+                    // (A turn of the halves since is said as not taken: the 5 s line has what it is later.)
+                    let taken = has == given && mac.is_some_and(|m| m[0] == record_mac(mode(), normal, lifted_now(NORMAL)));
                     tracing::info!(
                         thread = id,
                         ?part,
@@ -978,6 +1069,10 @@ mod host {
     /// The calling thread `id`, listed for `part`, reads its priority as
     /// macOS has it, for the line.
     fn note_mac(id: u32, part: Part) {
+        if mode().fixed && part == Part::Record {
+            note_fixed(id);
+            return;
+        }
         let mac = victory_gpu::metal_thread_mac_priority();
         if let Some(t) = lifted().iter_mut().find(|t| t.id == id && t.part == part) {
             t.mac = mac;
@@ -986,6 +1081,29 @@ mod host {
                 let base = mac_base(t.normal, t.given(half_b));
                 t.by_half[usize::from(half_b)].read(mac, base);
             }
+        }
+    }
+
+    /// `record_fixed`: [`note_mac`] of a recording thread, and it is set
+    /// again where macOS has another priority for it than it was last given
+    /// (Wine's server sets its own at every `SetThreadPriority`). All under
+    /// the list's lock, as the halves' turn is: what it was given and what
+    /// it has are then of the same half, and nothing is set back wrongly
+    /// between the frame's half and the turn, which is up to 20 ms later.
+    fn note_fixed(id: u32) {
+        let mut list = lifted();
+        let Some(t) = list.iter_mut().find(|t| t.id == id && t.part == Part::Record) else { return };
+        let Some((port, fixed)) = &t.port else {
+            t.mac = victory_gpu::metal_thread_mac_priority();
+            return;
+        };
+        let (mac, fixed) = (port.look(), *fixed);
+        let want = record_mac(mode(), t.normal, fixed);
+        t.by_half[usize::from(fixed)].read(mac, want);
+        t.mac = mac;
+        if mac.is_some_and(|m| m[0] != want) {
+            SET_AGAIN[0].fetch_add(1, Ordering::Relaxed);
+            t.mac = t.fix(fixed).or(mac);
         }
     }
 
@@ -1057,7 +1175,7 @@ mod host {
             return;
         }
         list.retain(|t| t.id != id);
-        list.push(Lifted { id, asked, handle, part, mac, normal: 31, by_half: Default::default() });
+        list.push(Lifted { id, asked, handle, part, mac, normal: 31, by_half: Default::default(), port: None });
         if part == Part::Orderer && mode().high && floor() == Floor::Order {
             finish_startup(&mut list, "first order");
         }
@@ -1136,7 +1254,7 @@ mod host {
     /// `record_feed_pool`, `record_all_pool`: every thread of rayon's global
     /// pool runs above normal, and is in the line as "rayon".
     pub(super) fn raise_pool() {
-        victory_gpu::pool_threads(|| raise_ours("rayon"));
+        victory_gpu::pool_threads(|| raise_ours("rayon", ABOVE_NORMAL));
     }
 
     /// The pool's threads read their priority as macOS has it again (the
@@ -1152,11 +1270,12 @@ mod host {
         });
     }
 
-    /// `record_feed`: the calling thread, one of ours (`part`), runs above
-    /// normal from its start on, and is said in the line.
-    pub(super) fn raise_ours(part: &'static str) {
+    /// `record_feed`: the calling thread, one of ours (`part`), runs at `to`
+    /// (above normal; a DirectStorage worker with `record_fixed` highest)
+    /// from its start on, and is said in the line.
+    pub(super) fn raise_ours(part: &'static str, to: i32) {
         // SAFETY: plain calls on our own thread.
-        let (ok, id) = unsafe { (set(GetCurrentThread(), ABOVE_NORMAL), GetCurrentThreadId()) };
+        let (ok, id) = unsafe { (set(GetCurrentThread(), to), GetCurrentThreadId()) };
         if ok == 0 {
             tracing::warn!(part, "VICTORY_THREAD_PRIORITY: a thread of ours was not raised");
             return;
@@ -1240,6 +1359,10 @@ mod host {
                     let mut words = record_words(value_name(mode()), threads, &others, &ours, &left);
                     if let Some(levels) = levels.filter(|l| !l.is_empty()) {
                         words += &level_words(mode(), normal, levels);
+                    }
+                    if mode().fixed {
+                        let [again, refused] = SET_AGAIN.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                        words += &format!("; recording threads not at their level and set again (5 s): {again}, refused by macOS {refused}");
                     }
                     if again != [0; 2] {
                         words += &format!("; lifted again after the title set them since (5 s): frame threads {}, read orderers {}", again[0], again[1]);
@@ -1408,7 +1531,7 @@ mod host {
     pub(super) fn note_ours() {}
 
     #[allow(dead_code)]
-    pub(super) fn raise_ours(_: &'static str) {}
+    pub(super) fn raise_ours(_: &'static str, _: i32) {}
 }
 
 #[cfg(test)]
@@ -1830,6 +1953,10 @@ mod tests {
             println!("SKIPPED {name}: needs VICTORY_THREAD_PRIORITY=record_high (and VICTORY_METAL_AB=record for the halves)");
             return;
         }
+        if mode().fixed {
+            println!("SKIPPED {name}: record_fixed's levels are another test's (a_recording_thread_is_fixed_at_41_and_turns_while_it_sleeps)");
+            return;
+        }
         let by_halves = halves() == Some(NORMAL);
         std::thread::spawn(move || {
             // SAFETY: the pseudo-handle of this thread; plain calls, here and below.
@@ -1878,6 +2005,78 @@ mod tests {
         .join()
         .unwrap();
         println!("RAN {name}: by halves {by_halves}, macOS's priority read {}", victory_gpu::metal_thread_mac_priority().is_some());
+    }
+
+    /// `record_fixed` is `record_high` with the recording threads at macOS's
+    /// 41 and our DirectStorage workers highest; by halves half A is
+    /// `record_high`'s 40, not 36; Windows has highest for them in both.
+    #[test]
+    fn record_fixed_is_record_high_with_the_recording_threads_at_41() {
+        let (high, fixed, alone) = (parse(Some("record_high")), parse(Some(" record_fixed ")), parse(Some("record_fixed_alone")));
+        assert_eq!(fixed, Mode { fixed: true, reads: true, ..high });
+        assert_eq!(alone, Mode { fixed: true, ..high });
+        assert_eq!([value_name(fixed), value_name(alone), value_name(high)], ["record_fixed", "record_fixed_alone", "record_high"]);
+        assert_eq!([record_level(fixed, false), record_level(fixed, true)], [HIGHEST; 2]);
+        let macs = |mode| [record_mac(mode, 31, false), record_mac(mode, 31, true)];
+        assert_eq!([macs(fixed), macs(high), macs(parse(Some("record")))], [[40, 41], [36, 40], [31, 36]]);
+        assert_eq!([record_mac(fixed, 26, false), record_mac(fixed, 26, true)], [35, 36], "a process started in the background");
+        assert_eq!(halves_named(fixed, Some("record")), Some(NORMAL));
+        assert_eq!(level_words(fixed, 31, vec![(3, Default::default())]), "; recording threads by half (A 40, B 41): 3 A not read B not read");
+    }
+
+    /// `record_fixed` as a run has it: a thread at normal that starts
+    /// recording is 10 over normal on macOS (by halves: 9 in half A), turns
+    /// while it sleeps, and reads back normal; Wine's server puts it back at
+    /// a `SetThreadPriority` that is not the title's, and its next look sets
+    /// it again; what the title asks itself is what it has.
+    #[test]
+    #[cfg(windows)]
+    fn a_recording_thread_is_fixed_at_41_and_turns_while_it_sleeps() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority as real, SetThreadPriority};
+        let name = "a_recording_thread_is_fixed_at_41_and_turns_while_it_sleeps";
+        if !mode().fixed || victory_gpu::metal_thread_port().is_none() {
+            println!("SKIPPED {name}: needs VICTORY_THREAD_PRIORITY=record_fixed (and VICTORY_METAL_AB=record for the halves) and the Metal bridge");
+            return;
+        }
+        let by_halves = halves() == Some(NORMAL);
+        // What the thread is told to do, and then what macOS has for it.
+        let (tell, told) = std::sync::mpsc::channel::<fn()>();
+        let (say, said) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            for what in told {
+                what();
+                // SAFETY: the pseudo-handle of this thread; plain calls.
+                let (has, reads) = unsafe { (real(GetCurrentThread()), host::get_priority(GetCurrentThread())) };
+                say.send((victory_gpu::metal_thread_mac_priority().unwrap()[0], has, reads)).unwrap();
+            }
+        });
+        let after = |what: fn()| {
+            tell.send(what).unwrap();
+            said.recv().unwrap()
+        };
+        let (normal, ..) = after(|| ());
+        let level = move |half_b: bool| normal + if half_b || !by_halves { 10 } else { 9 };
+        // (No frame is presented here: by halves the run is in half A.)
+        assert_eq!(after(|| host::recording(true)), (level(false), HIGHEST, NORMAL), "{name}: at its first recording");
+        // (The halves' own thread sees half A as it starts and turns nothing after.)
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        for half_b in [true, false, true, false, true] {
+            host::turn_listed(half_b);
+            assert_eq!(after(|| ()), (level(half_b), HIGHEST, NORMAL), "{name}: turned asleep, half B {half_b}");
+            assert_eq!(after(|| host::recording(false)), (level(half_b), HIGHEST, NORMAL), "{name}: a look changes nothing");
+        }
+        // SAFETY: the pseudo-handle of the thread that calls.
+        let undone = after(|| assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), HIGHEST) }, 0));
+        assert_eq!(undone, (normal + 9, HIGHEST, NORMAL), "{name}: Wine's server sets its own");
+        assert_eq!(after(|| host::recording(false)), (normal + 10, HIGHEST, NORMAL), "{name}: set again at the next look");
+        // SAFETY: as above.
+        let asked = after(|| assert_ne!(host::set_priority(mode(), unsafe { GetCurrentThread() }, ABOVE_NORMAL), 0));
+        assert_eq!(asked, (normal + 5, ABOVE_NORMAL, ABOVE_NORMAL), "{name}: the title's own ask");
+        host::turn_listed(true);
+        assert_eq!(after(|| host::recording(false)), (normal + 5, ABOVE_NORMAL, ABOVE_NORMAL), "{name}: and it is turned and set no more");
+        drop(tell);
+        thread.join().unwrap();
+        println!("RAN {name}: by halves {by_halves}, normal {normal}");
     }
 
     /// `record`: a thread at normal that starts recording runs above normal
@@ -1996,7 +2195,7 @@ mod tests {
             host::ordering();
             // SAFETY: as above.
             assert_eq!((unsafe { real(me) }, host::get_priority(me)), (NORMAL, NORMAL), "left");
-            host::raise_ours("test");
+            host::raise_ours("test", ABOVE_NORMAL);
             assert_eq!(unsafe { real(me) }, ABOVE_NORMAL, "one of ours");
         })
         .join()

@@ -96,6 +96,36 @@ enum LookWords {
         }
     }
 
+    /// What the card "Updates" says: a heading, and a line below it.
+    static func update(_ state: Updates.State) -> (title: String, detail: String) {
+        let own = "VIctory-SebMac \(Updates.installed)"
+        return switch state {
+        case .idle: (own, "Check GitHub for a newer release.")
+        case .checking: (own, "Asking GitHub…")
+        case .current: ("You’re up to date", "There is no release after \(Updates.installed).")
+        case .available(let release):
+            ("\(release.tag) is available", release.download == nil
+                ? "The release page opens in your browser. Your saves and current build stay as they are."
+                : "The download opens in your browser. Your saves and current build stay as they are.")
+        case .failed(let problem): ("Couldn’t check for updates", why(problem))
+        }
+    }
+
+    private static func why(_ problem: Updates.Problem) -> String {
+        switch problem {
+        case .offline: "GitHub didn’t answer. Check your connection and try again."
+        case .busy: "GitHub is limiting requests from this network. Try again in an hour."
+        case .missing: "The project’s releases weren’t found on GitHub."
+        case .unreadable: "GitHub’s answer couldn’t be read. Try again later."
+        }
+    }
+
+    /// "3 January 2027 · 9.2 MB"
+    static func facts(_ release: Release) -> String {
+        [release.published.map { $0.formatted(date: .long, time: .omitted) }, release.bytes.map { $0.formatted(.byteCount(style: .file)) }]
+            .compactMap { $0 }.joined(separator: "  ·  ")
+    }
+
     static func clock(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
 
     static func length(_ seconds: TimeInterval) -> String {

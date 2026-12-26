@@ -1,0 +1,58 @@
+ntdll: limit protection scans for VIctory streaming destinations.
+
+A short buffer can belong to a multi-gigabyte allocation. Querying its
+full extent walks protection bytes unrelated to this read while holding
+virtual_mutex. Class 0x56494301 requests the same information for up to
+1 MiB of a mapped view at a time. It is local to this process. Callers
+must loop to cover the full destination, as with VirtualQuery.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -5740,7 +5740,7 @@
+ }
+
+
+-static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFORMATION *info )
++static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFORMATION *info, SIZE_T limit )
+ {
+     char *base, *alloc_base, *alloc_end;
+     struct file_view *view;
+@@ -5785,7 +5785,7 @@
+         BYTE vprot;
+
+         info->AllocationBase = alloc_base;
+-        info->RegionSize = get_committed_size( view, base, ~(size_t)0, &vprot, ~VPROT_WRITEWATCH );
++        info->RegionSize = get_committed_size( view, base, limit, &vprot, ~VPROT_WRITEWATCH );
+         info->State = (vprot & VPROT_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
+         info->Protect = (vprot & VPROT_COMMITTED) ? get_win32_prot( vprot, view->protect ) : 0;
+         info->AllocationProtect = get_win32_prot( view->protect, view->protect );
+@@ -5836,7 +5836,7 @@
+         return result.virtual_query.status;
+     }
+
+-    if ((status = fill_basic_memory_info( addr, info ))) return status;
++    if ((status = fill_basic_memory_info( addr, info, ~(SIZE_T)0 ))) return status;
+
+     if (res_len) *res_len = sizeof(*info);
+     return STATUS_SUCCESS;
+@@ -6210,6 +6210,18 @@
+
+     TRACE("(%p, %p, info_class=%d, %p, %ld, %p)\n",
+           process, addr, info_class, buffer, len, res_len);
++
++    /* VIctory: the caller advances by RegionSize until it covers its
++     * buffer. Only bound the protection scan for this private query.
++     * Ordinary queries still describe the entire region. */
++    if ((unsigned int)info_class == 0x56494301)
++    {
++        if (process != NtCurrentProcess()) return STATUS_INVALID_HANDLE;
++        if (len != sizeof(MEMORY_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
++        status = fill_basic_memory_info( addr, buffer, 1024 * 1024 );
++        if (!status && res_len) *res_len = sizeof(MEMORY_BASIC_INFORMATION);
++        return status;
++    }
+
+     switch(info_class)
+     {

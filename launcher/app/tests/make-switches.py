@@ -124,6 +124,8 @@ ONE_PAD | 1;0 | Keyboard, mouse and controller count as one controller, so that 
 HOST_PADS | 0 | 0 leaves controllers out. Only keyboard and mouse then count. |
 INPUT_LATCH | 1;0 | A short press between two frames is not lost. |
 INPUT_REFOCUS | 1;0 | Keys that are held while the game's window comes to the front do not count until you let go. |
+HIDE_CURSOR | 1;0 | Hides the mouse pointer over the game's picture, and leaves the mouse alone while a controller is connected. |
+SKIP_INTRO | 1;0 | Skips the studio's 15-second film before the loading screen. Every other film plays whole. |
 INPUT_WATCH | 1;0 | Writes to the log what the controller reports while something is pressed. |
 PAD_REARM | 1;0 | Wakes a controller whose readings have stopped. |
 PAD_STALE_REST | seconds, from 5 | Lets go of everything on a controller that has reported nothing new for this long. |
@@ -152,8 +154,8 @@ PAUSE_WATCH | 1;0 | Notes in the log when the game holds the world still while t
 STEP_OVER | pool;addresses | Steps over a stop the game makes on purpose when one of its lists is full. |
 CRASH_TRAIL | 1;0 | Keeps about the last minute in memory and writes it to a file if the game crashes. | Measured cost: 0.02 ms a frame.
 CPU_LOAD | 1;0 | Writes a line a minute on how busy the processor is. |
-THREAD_PRIORITY | record_high;ds;title | Which threads go first: those that record the frame's drawing (record_high), those that load files (ds) or the game's own background threads (title). |
-STARTUP_FLOOR | world;always | The game's background threads can run while macOS is busy, until the world is there (world) or in play too (always). | It goes with VICTORY_THREAD_PRIORITY=record_high.
+THREAD_PRIORITY | record_fixed;record_high;record_fixed_alone;ds;title | Give priority to drawing at a fixed level (record_fixed), drawing at a high level (record_high), loading files (ds) or background work (title). | Fixed priority requires v0.1.6.
+STARTUP_FLOOR | world;always | The game's background threads can run while macOS is busy, until the world is there (world) or in play too (always). | Use with record_fixed or record_high.
 STARTUP_REPORT | 1;0 | Notes in the log what a start waits for when it stands still before the menu. |
 QOS | 1;app;0 | Starts the game with the system's highest priority. |
 METAL_HIGH_PRIORITY | 0;1;2;submit | The threads that hand work to the GPU go first (1), and those that prepare textures as well (2). submit puts the one that sends the work before all others. |
@@ -174,7 +176,13 @@ METAL_BOUNDS_KEEP | list of programs | These programs keep their memory checks. 
 METAL_SKIP_DISPATCH | list of programs | The programs in this list are not run, because the layer replaces their light with its own. | Requires VICTORY_AMBIENT=estimate, VICTORY_ALPHA_LIGHT=0, no original light mixed in and no ambient probe. Counter clears always run.
 METAL_RECT_VERTEX | 1;0 | Rectangles of light and weather are drawn as plain triangles. The same picture, faster. |
 METAL_COPIES_IN_COMPUTE | 1;0 | Small copies are made between calculations, so that the GPU does not stop for them. |
-METAL_PULL_IN_TITLE | 1;0 | Experimental. Lets a geometry pull use an open concurrent compute encoder when the required barriers and fences allow it. |
+METAL_PULL_IN_TITLE | 1;0 | Reuse the current compute encoder for mesh work when barriers and fences allow it. |
+METAL_PULL_ONCE | 1;0 | Write the geometry for each primitive once during mesh processing. |
+METAL_R8_ATOMICS | 1;0 | Use wider storage for single-channel textures written by atomic operations. |
+TYPED_VIEW_SWEEP | 1200;hold;count | Release unused texture views after the specified number of frames. | The standard delay is 1,200 frames.
+SLOT_NULLS | 1;0;check | Reuse the recorded values for empty resource slots. |
+FAULT_PRIORITY | 1;0;log | Prioritize the thread that handles memory faults under Rosetta. |
+ARGS_PLAN | 1;0;check | Prepare each pipeline’s argument layout once and reuse it when encoding draws. |
 METAL_PULL_ONE_ENC | 1;0 | The preparations for a drawing step are handed to the GPU in one piece. |
 METAL_LIGHT_EVERY | 2 | The estimate of indirect light is made for every second frame. The light is then a frame late half the time. |
 METAL_UNORM_CLEARS | 1;0 | Clears some textures to the exact values the console would. |
@@ -186,7 +194,13 @@ GPU_BUDGET_MB | megabytes | How much memory textures may take. |
 RAM_LOW | 0 to 0.5 | From which share of free memory on textures are given up. It goes with VICTORY_RAM_FREE. |
 RAM_FREE | 0 to 0.5 | How much memory is freed when it gets tight. It goes with VICTORY_RAM_LOW. |
 SKIP_PIPELINES | list of programs | Leaves out everything these programs draw. |
-NO_DEPTH_WRITE | list of programs | The programs in this list do not write depth. It mends a fault in the picture. |
+NO_DEPTH_WRITE | edc1cad8ffb79bc9 | Suppress depth writes for the letterbox shader. | May reduce edge blur but cause indoor glare.
+SHADER_CLEAN | 1;0 | Run extra shader optimization passes before translation. | Experimental. Changing this requires new translations.
+SHADER_CLEAN_PASSES | 31;223 | Use the five original passes (31) or include guarded values and thread-group barriers (223). | Requires VICTORY_SHADER_CLEAN=1.
+ROAD_NORMAL_BIAS | 0;1;2;3;4 | Soften grooves in concrete bridge decks to reduce rings in headlights. | Experimental. Zero preserves full detail.
+VM_REGION_SHORT | 1;0 | Check memory permissions without counting resident pages during storage reads and Metal buffer creation. |
+DSTORAGE_CHECK | 1;0 | Check storage read destinations before copying. | Enabled by default to protect the streaming worker.
+DSTORAGE_LIMIT | 1;0 | Reduce the time spent checking memory during streaming. | Checks every section of the destination. Older Wine builds use the regular query.
 UAV_SIZE_LEVEL0 | list of programs | Mends the size of a texture that these programs ask for. |
 SPILL_SHADERS | 1;0 | Keeps programs that are not needed yet on the disk. For Macs with little memory. |
 SHADER_HASH_PIN | 16 digits | Uses the translated programs of an earlier build when they are the same. |
@@ -397,7 +411,7 @@ def sentences(text):
     return [s.strip() for s in re.split(r"(?<=[a-z0-9)\"%][.;])\s+(?=[A-Z0-9\"(])", text) if s.strip()]
 
 
-LEAD = re.compile(r"^(Off by default|Unset by default|Not set by default)\b[^.]*[.]\s*")
+LEAD = re.compile(r"^(Off by default|Unset by default|Not set by default)\b.*?[.](?:\s+|$)")
 
 
 def shorten(text, most=300):

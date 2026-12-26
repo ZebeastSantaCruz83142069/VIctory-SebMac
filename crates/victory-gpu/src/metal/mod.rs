@@ -42,6 +42,8 @@ mod touched_tests;
 #[cfg(test)]
 mod grid_tests;
 pub(crate) mod waits;
+// mac (`VICTORY_METAL_R8_ATOMICS=1`): R8Uint textures programs write, kept as R32Uint.
+pub(crate) mod wide_r8;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -98,6 +100,59 @@ pub(crate) fn process_exit(code: u32) {
 pub fn thread_mac_priority() -> Option<[u32; 2]> {
     let [_, base, current] = metal()?.bridge.thread_cpu();
     (base != 0 && current != 0).then(|| [base as u32 - 1, current as u32 - 1])
+}
+
+/// `crate::memory_writable` with Metal on.
+pub(crate) fn memory_writable(at: usize, len: usize) -> Option<bool> {
+    let mut args = bridge::MemoryWritable { at: at as u64, len: len as u64, answer: 2, tag: 0 };
+    // SAFETY: `MemoryWritable` is `struct memory_writable_args`; the entry
+    // only looks at the process's map.
+    let status = unsafe { metal()?.bridge.call(bridge::Call::MemoryWritable, &mut args) };
+    match (status, args.answer) {
+        (0, 1) => Some(true),
+        (0, 0) => Some(false),
+        _ => None,
+    }
+}
+
+/// mac (`VICTORY_THREAD_PRIORITY=record_fixed`): a thread's Mach port, with a
+/// right of ours to it: while this lives its name is not given to another
+/// thread, and after the thread's end macOS refuses what is asked of it.
+#[derive(Debug)]
+pub struct ThreadPort(u64);
+
+impl ThreadPort {
+    /// The calling thread's; `None` without the Metal bridge.
+    pub fn of_this_thread() -> Option<ThreadPort> {
+        let port = metal()?.bridge.thread_level(0, 0).port;
+        (port != 0).then_some(ThreadPort(port))
+    }
+
+    fn ask(&self, how: u64) -> Option<[u32; 2]> {
+        let a = metal()?.bridge.thread_level(self.0, how);
+        (a.error == 0 && a.base != 0 && a.current != 0).then(|| [a.base as u32 - 1, a.current as u32 - 1])
+    }
+
+    /// Sets the thread to 10 over normal, not timeshared (`fixed`), or to 9
+    /// over normal, timeshared, as Wine's server sets
+    /// `THREAD_PRIORITY_HIGHEST`; its priority then as macOS has it, base
+    /// and current. `None`: refused.
+    pub fn set(&self, fixed: bool) -> Option<[u32; 2]> {
+        self.ask(if fixed { 1 } else { 2 })
+    }
+
+    /// The thread's priority as macOS has it, base and current.
+    pub fn look(&self) -> Option<[u32; 2]> {
+        self.ask(3)
+    }
+}
+
+impl Drop for ThreadPort {
+    fn drop(&mut self) {
+        if let Some(m) = metal() {
+            m.bridge.thread_level(self.0, 4);
+        }
+    }
 }
 
 /// mac: the calling thread stands where a frame's threads do, until dropped
@@ -734,8 +789,16 @@ impl Metal {
             if let Some(line) = crate::sync_caller::line(frames as f64) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_ARGS_PLAN`): the calls whose arguments were made by their pipeline's plan.
+            if let Some(line) = crate::list::metal::plan::line(frames) {
+                tracing::info!("metal: {line}");
+            }
             // mac (`VICTORY_HEAP_SYNC_CACHE=1`, log only): what the slots written from what was kept did besides.
             if let Some(line) = crate::descriptor::metal::kept_line(frames) {
+                tracing::info!("metal: {line}");
+            }
+            // mac (`VICTORY_SLOT_NULLS`): the slots of empty references written from what their records gave once.
+            if let Some(line) = crate::descriptor::metal::nulls::line(frames) {
                 tracing::info!("metal: {line}");
             }
             if crate::pipeline::mesh_pull() {

@@ -83,6 +83,9 @@ pub(crate) struct MetalPipeline {
     /// A compute program every dispatch of which a barrier follows
     /// (`crate::mac_switches::barrier_after`).
     pub(crate) barrier_after: bool,
+    /// mac (`VICTORY_ARGS_PLAN`): what binding each stage takes (in `stages`' order), each worked out at
+    /// its first draw or dispatch.
+    pub(crate) plans: Vec<std::sync::OnceLock<crate::list::metal::plan::StagePlan>>,
 }
 
 /// An input layout as the bridge takes it, its slots, and per-vertex
@@ -391,6 +394,7 @@ impl MetalPipeline {
                     depth: 0,
                     raster: Raster::default(),
                     layout,
+                    plans: crate::list::metal::plan::unplanned(stages.len()),
                     stages,
                     geometry: None,
                     grid_plain: 0,
@@ -533,6 +537,7 @@ impl MetalPipeline {
             depth,
             raster,
             layout,
+            plans: crate::list::metal::plan::unplanned(stages.len()),
             stages,
             geometry,
             grid_plain,
@@ -845,6 +850,7 @@ impl PullPipeline {
             raster: Raster::default(),
             layout,
             stages: vec![(pull, Visibility::All)],
+            plans: crate::list::metal::plan::unplanned(1),
             geometry: None,
             grid_plain: 0,
             rect_vertex: None,
@@ -940,6 +946,7 @@ fn pull_compute(name: &str, pulled: &super::Pulled, m: &crate::metal::Metal) -> 
         raster: Raster::default(),
         layout,
         stages: vec![(pulled.compute.clone(), Visibility::All)],
+        plans: crate::list::metal::plan::unplanned(1),
         geometry: None,
         grid_plain: 0,
         rect_vertex: None,

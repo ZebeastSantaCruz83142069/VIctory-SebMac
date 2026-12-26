@@ -129,7 +129,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         // container is kept beside its captures, so that a replay can
         // translate it again (one look at a flag without it).
         crate::replay::record::container(&full.to_hex()[..16], bytes);
-        spill(&shader, full.as_bytes());
+        spill(&shader, &shader.full_hash);
     }
     #[cfg(not(windows))]
     let _ = created;
@@ -189,14 +189,25 @@ impl Shader {
     }
 
     fn with_hash(stage: &'static str, bytes: &[u8], digest: blake3::Hash) -> Shader {
+        // mac: the one program `VICTORY_ROAD_NORMAL_BIAS` changes keeps its
+        // changed container and that one's full hash (what is translated, cached
+        // and spilled goes by it) under the title's short one.
+        #[cfg(any(windows, test))]
+        let kept = crate::road_normals::container(bytes, &digest);
         Shader {
             stage,
             hash: digest.to_hex()[..16].to_owned(),
             #[cfg(windows)]
-            full_hash: *digest.as_bytes(),
+            full_hash: match &kept {
+                std::borrow::Cow::Borrowed(_) => *digest.as_bytes(),
+                std::borrow::Cow::Owned(changed) => *blake3::hash(changed).as_bytes(),
+            },
+            #[cfg(any(windows, test))]
+            size: kept.len(),
+            #[cfg(not(any(windows, test)))]
             size: bytes.len(),
             #[cfg(any(windows, test))]
-            container: Mutex::new(bytes.to_vec()),
+            container: Mutex::new(kept.into_owned()),
             #[cfg(windows)]
             spilled: OnceLock::new(),
             #[cfg(windows)]
@@ -1084,6 +1095,25 @@ pub(crate) fn pull_more() -> (bool, bool) {
     })
 }
 
+/// `VICTORY_METAL_PULL_ONCE=1` (with `VICTORY_METAL_MESH_PULL=1`; off by
+/// default until measured): a pull variant's compute form writes each
+/// thread's primitive to the ring once, not an empty one first
+/// (`victory_shader::emit::Options::mesh_pull_once`).
+#[cfg(windows)]
+pub(crate) fn pull_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_PULL_ONCE").is_ok_and(|v| v.trim() == "1");
+        let on = asked && mesh_pull();
+        if on {
+            tracing::info!("VICTORY_METAL_PULL_ONCE: pull variants' compute forms write each primitive to the ring once, not an empty one first");
+        } else if asked {
+            tracing::warn!("VICTORY_METAL_PULL_ONCE changes nothing without VICTORY_METAL_MESH_PULL=1");
+        }
+        on
+    })
+}
+
 /// `VICTORY_METAL_PULL_MERGE=1` (with `VICTORY_METAL_MESH_PULL=1`; off by
 /// default until measured): each pull variant also gets its compute form for
 /// a run of draws (`victory_shader::emit::Options::mesh_pull_merged`), and
@@ -1243,6 +1273,7 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
         options.mesh_pull = true;
         options.mesh_pull_clip = clip;
         options.mesh_pull_merged = merged;
+        options.mesh_pull_once = pull_once();
         if container.is_empty() {
             tracing::info!(mesh = %ms.hash, "mesh pull: the container is gone; no pull variant");
             None

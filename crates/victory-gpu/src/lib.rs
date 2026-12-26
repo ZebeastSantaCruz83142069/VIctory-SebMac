@@ -103,6 +103,10 @@ pub mod frame;
 /// mac (`VICTORY_HAIR_TABLES=1`, off by default; from vodka-macos 31c12b6).
 #[cfg(windows)]
 mod hairtables;
+// mac: the concrete road's normal maps read softer (`VICTORY_ROAD_NORMAL_BIAS=<n>`, off by default;
+// after vodka-macos 1951ae2 and 31f7b40).
+#[cfg(any(windows, test))]
+mod road_normals;
 mod hold;
 #[cfg(windows)]
 mod host;
@@ -486,6 +490,25 @@ pub fn pool_threads(each: impl Fn() + Sync) {
 #[cfg(windows)]
 pub fn metal_thread_mac_priority() -> Option<[u32; 2]> {
     if metal::on() { metal::thread_mac_priority() } else { None }
+}
+
+#[cfg(windows)]
+pub use metal::ThreadPort as MetalThreadPort;
+
+/// mac (`victory_hle`'s `VICTORY_DSTORAGE_CHECK`): whether `len` bytes from
+/// `at` are mapped and writable, asked of the kernel and not of Wine, whose
+/// `VirtualQuery` holds its process-wide memory lock. `None`: no bridge, or
+/// memory Wine did not map; ask Wine.
+#[cfg(windows)]
+pub fn memory_writable(at: usize, len: usize) -> Option<bool> {
+    if metal::on() { metal::memory_writable(at, len) } else { None }
+}
+
+/// mac (`victory_hle`'s `VICTORY_THREAD_PRIORITY=record_fixed`): the calling
+/// thread's Mach port (`None` without the Metal bridge).
+#[cfg(windows)]
+pub fn metal_thread_port() -> Option<MetalThreadPort> {
+    if metal::on() { MetalThreadPort::of_this_thread() } else { None }
 }
 
 /// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).

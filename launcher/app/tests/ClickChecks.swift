@@ -117,6 +117,8 @@ final class Hand {
     let controls = ["AXButton", "AXCheckBox", "AXRadioButton", "AXSlider", "AXTextField", "AXPopUpButton", "AXMenuButton", "AXDisclosureTriangle"]
 
     // Capture the real button actions without launching a browser or making network requests.
+    let github = GitHub()
+    app.updates.fetch = { try await github.fetch($0) }
     var expectedURLs: [URL] = []
     t.equal(hand.openedURLs, expectedURLs, "no site opens on launch")
     for link in ProjectLink.allCases {
@@ -172,6 +174,37 @@ final class Hand {
         }
     }
     t.expect(app.changed.isEmpty, "nothing is left changed: \(app.changed.map(\.id))")
+
+    // The update check: a press asks once, and what is found opens in the browser.
+    t.expect(github.requests.isEmpty, "no page asks GitHub by itself")
+    app.page = .builds
+    await hand.settle()
+    func says(_ words: String) -> Bool { hand.things().contains { $0.value.contains(words) || $0.label.contains(words) } }
+    t.expect(says("VIctory-SebMac \(Builds.releases[0])"), "Builds names the release that is there")
+    t.expect(await hand.press("Check for updates", "AXButton"), "Builds has a button for updates")
+    for _ in 0..<50 where app.updates.state == .checking { await hand.settle(20) }
+    await hand.settle()
+    t.equal(github.requests.count, 1, "one press, one request")
+    t.expect(says("You’re up to date"), "without a later release it says so")
+    github.fail()
+    await hand.press("Check for updates", "AXButton")
+    await hand.settle(150)
+    t.expect(says("Couldn’t check for updates") && says("Check your connection"), "without a connection it says why")
+    t.expect(hand.find("Check for updates", "AXButton") != nil, "and can be asked again")
+    github.say("[\(GitHub.entry("v9.0.0", assets: GitHub.zip("v9.0.0")))]")
+    await hand.press("Check for updates", "AXButton")
+    await hand.settle(150)
+    t.expect(says("v9.0.0 is available"), "a later release is named")
+    t.equal(hand.openedURLs, expectedURLs, "nothing opens by itself")
+    t.expect(await hand.press("Release notes", "AXButton"), "its notes can be read")
+    t.expect(await hand.press("Download", "AXButton"), "it can be downloaded")
+    let release = ProjectLink.github.url.absoluteString + "/releases"
+    expectedURLs += [URL(string: "\(release)/tag/v9.0.0")!, URL(string: "\(release)/download/v9.0.0/VIctory-SebMac-v9.0.0-macOS-arm64.zip")!]
+    t.equal(hand.openedURLs, expectedURLs, "both in the browser, at the project's own address")
+    t.expect(await hand.press("Display", "AXButton"), "to another page")
+    t.expect(await hand.press("Builds", "AXButton"), "and back")
+    t.expect(says("v9.0.0 is available"), "the answer is still there")
+    t.equal(github.requests.count, 3, "without asking again")
 
     // One change, and the way back that stands beside it.
     app.page = .display
@@ -293,7 +326,7 @@ final class Hand {
     t.expect(hand.find("Review changes", "AXButton") == nil, "a clean profile needs no review action")
     app.builds = []
     await hand.settle(250)
-    let guide = "https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/V1.05/docs/sebmac-setup.md"
+    let guide = "https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.6/docs/sebmac-setup.md"
     t.expect(hand.openedURLs.isEmpty, "an empty installation opens no site by itself")
     t.expect(await hand.press("Setup guide", "AXButton"), "the empty Play page offers setup")
     t.equal(hand.openedURLs.map(\.absoluteString), [guide], "the guide matches the release tag")

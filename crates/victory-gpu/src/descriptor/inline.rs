@@ -155,6 +155,14 @@ fn padding_level() -> u8 {
     })
 }
 
+/// mac (`VICTORY_SLOT_NULLS`): whether the title's placed views have few
+/// shapes, as with `VICTORY_VIEW_SHAPE_PADDING=2`; without it nearly every
+/// view of a buffer is a shape of its own.
+#[cfg(windows)]
+pub(super) fn shapes_are_few() -> bool {
+    padding_level() >= 2
+}
+
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     shape_of_as(unordered, resource, desc, padding_level())
@@ -315,6 +323,30 @@ pub(super) fn view_of(i: u32, generation: u32) -> Option<View> {
         }
         _ => None,
     }
+}
+
+/// mac (`VICTORY_SLOT_NULLS`): the address and the shape's number of the
+/// placed view the record words name, if they are of kind [`PLACED`] (a
+/// view of a mip handle, [`MIP`], is not).
+#[cfg(windows)]
+pub(super) fn placed(i: u32, generation: u32) -> Option<(u64, usize)> {
+    (kind(generation) == PLACED).then(|| {
+        let payload = payload(i, generation);
+        (payload & ((1 << PLACED_ADDRESS_BITS) - 1), (payload >> PLACED_ADDRESS_BITS) as usize)
+    })
+}
+
+/// mac (`VICTORY_SLOT_NULLS`): shape number `number` as a placed view at
+/// `address` (what [`view_of`] makes of a [`PLACED`] record), if there is
+/// such a shape.
+#[cfg(windows)]
+pub(super) fn placed_view(number: usize, address: u64) -> Option<View> {
+    let &(unordered, resource, rest) = shape_at(number)?;
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    Some(View::Placed(unordered, resource, desc))
 }
 
 /// Whether the record words of an inline kind name a view (what

@@ -34,7 +34,7 @@ enum Main {
         // `build.sh test OUT_DIR page click` runs these parts alone.
         let chosen = Set(CommandLine.arguments.dropFirst())
         let parts: [(String, @MainActor (Checks) async throws -> Void)] = [
-            ("catalogue", catalogueChecks), ("start", startChecks), ("page", pageChecks), ("session", sessionChecks), ("save", saveChecks), ("click", clickChecks),
+            ("catalogue", catalogueChecks), ("start", startChecks), ("page", pageChecks), ("session", sessionChecks), ("save", saveChecks), ("update", updateChecks), ("click", clickChecks),
         ]
         let unknown = chosen.subtracting(parts.map { $0.0 })
         guard unknown.isEmpty else { stop("Unknown test group(s) \(unknown.sorted().joined(separator: ", "))") }

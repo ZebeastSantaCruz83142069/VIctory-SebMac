@@ -39,6 +39,8 @@ use crate::queue::Written;
 use victory_shader::emit::root::{ParamKind, Visibility};
 use victory_shader::native::RootType;
 
+pub(crate) mod plan;
+
 /// Expanded vertex buffer for a rectangle-list draw with an input layout:
 /// filled at submission time via `crate::primitive::expand_rects` so updates
 /// written by the title between recording and submission are seen.
@@ -407,6 +409,13 @@ pub(crate) struct Recording {
     /// `VICTORY_METAL_WAVE_DRY_RUN=1` (log only): the compute waves a planner
     /// would form ([`Recording::wave_dry_dispatch`]).
     wave_dry: crate::metal::barrier_stats::DryRun,
+    /// mac (`VICTORY_ARGS_PLAN`, [`plan`]): how this list makes its arguments, taken at its start; the
+    /// calls it made by the plan; and, kept between calls, the slots of the view heap and of the sampler
+    /// heap a call found changed and the places of a call's root views.
+    plan_now: plan::Now,
+    planned: u32,
+    plan_changed: [Vec<(u32, u64)>; 2],
+    plan_places: Vec<(u64, Option<crate::metal::memory::Place>)>,
     /// mac (`VICTORY_METAL_CLEAR_PAST_BARRIER=1`): a barrier with no
     /// resource is owed. The clears pending were recorded before it and are
     /// not emitted yet; nothing was recorded since. The next pass takes
@@ -565,7 +574,7 @@ impl Recording {
     /// A new or reset list's recording: `Default`, but for the blend factor
     /// with `VICTORY_METAL_BLEND_ONES=1`.
     fn new_list() -> Recording {
-        Recording { blend: first_blend(blend_ones()), ..Recording::default() }
+        Recording { blend: first_blend(blend_ones()), plan_now: plan::now(), ..Recording::default() }
     }
 }
 
@@ -854,6 +863,8 @@ impl Recording {
     fn clear_target(&mut self, record: &RtvRecord, colour: [f32; 4], rects: &[super::Rect]) {
         self.end_pass();
         if let Some((a, t, size, slice_count, view_format)) = attachment(record, false) {
+            // mac (`VICTORY_METAL_R8_ATOMICS`): what the title's 8 bits would hold.
+            let colour = if t.wide_r8() { crate::metal::wide_r8::clear_colour(colour) } else { colour };
             let full_clear = rects.is_empty()
                 || (rects.len() == 1
                     && rects[0].left <= 0
@@ -1552,6 +1563,39 @@ impl Recording {
         out: &mut Vec<u8>,
         arg_fixes: &mut ArgFixes,
     ) -> bool {
+        // mac (`VICTORY_ARGS_PLAN`, [`plan`]): the list's way, taken at its start.
+        if self.plan_now == plan::Now::Plan
+            && let Some(ok) = self.arguments_by_plan(p, stage, compute, out, arg_fixes, true)
+        {
+            self.planned += 1;
+            // (Tests compare each call with the usual way's.)
+            #[cfg(test)]
+            {
+                let noted = self.pending_twin_uses.len();
+                let (mut usual, mut usual_fixes) = (Vec::new(), ArgFixes::new());
+                let usual_ok = self.arguments_as_usual(p, stage, compute, &mut usual, &mut usual_fixes);
+                self.pending_twin_uses.truncate(noted);
+                self.check_plan(p, stage, compute, (usual_ok, &usual, &usual_fixes));
+                assert_eq!((ok, &out[..]), (usual_ok, &usual[..]), "VICTORY_ARGS_PLAN: a call's arguments differ");
+            }
+            return ok;
+        }
+        let ok = self.arguments_as_usual(p, stage, compute, out, arg_fixes);
+        if self.plan_now == plan::Now::Check {
+            self.check_plan(p, stage, compute, (ok, out, arg_fixes));
+        }
+        ok
+    }
+
+    /// [`Recording::arguments_into`] without a plan: the root signature and the stage's bindings walked.
+    fn arguments_as_usual(
+        &mut self,
+        p: &crate::pipeline::metal::MetalPipeline,
+        stage: usize,
+        compute: bool,
+        out: &mut Vec<u8>,
+        arg_fixes: &mut ArgFixes,
+    ) -> bool {
         use crate::metal::stream::ArgFix;
         out.clear();
         arg_fixes.clear();
@@ -1952,6 +1996,9 @@ impl Recording {
                     layers = layers.min(eff_layers);
                     t.written.store(crate::frame::current(), Ordering::Relaxed);
                     crate::metal::texture::note_target(&t);
+                    if t.wide_r8() {
+                        crate::metal::wide_r8::note(crate::metal::wide_r8::Left::Drawn, u64::from(t.width), u64::from(t.height));
+                    }
                     if crate::texback::wanted(res) {
                         back_colors.push(res);
                     }
@@ -2693,6 +2740,8 @@ fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTextur
     } else {
         t.format
     };
+    // mac (`VICTORY_METAL_R8_ATOMICS`): the format a target kept wide has.
+    let view_format = if t.wide_r8() { crate::metal::wide_r8::view_format(view_format)? } else { view_format };
     let texture = if view_format == t.format {
         t.handle
     } else {
@@ -2742,6 +2791,8 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
     let mut put_off = false;
     with_state(this, |r| {
         put_off = std::mem::take(&mut r.put_off_any);
+        // mac (`VICTORY_ARGS_PLAN`, log only): the list's calls made by the plan.
+        plan::count(std::mem::take(&mut r.planned));
         r.close_with(uploads);
     });
     // mac: the slots put off are made here when nothing holds them up, outside the list's lock (`VICTORY_MIRROR_PUT_OFF=1`).
@@ -2762,7 +2813,8 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
-        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, ..Recording::new_list() };
+        let (plan_changed, plan_places) = (std::mem::take(&mut r.plan_changed), std::mem::take(&mut r.plan_places));
+        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, plan_changed, plan_places, ..Recording::new_list() };
     });
     // mac: `VICTORY_MASK_COUNT=1` (`crate::mask_count`): the list's mask is
     // full again, as the D3D12 host's reset says (the WinMac port's #77).
@@ -4001,6 +4053,11 @@ impl Recording {
         self.flush_clears_for(dst.resource, ClearWhy::Copy);
         const FOOTPRINT: u32 = 1;
         let plain = |t: &MetalTexture| !format::has_depth(t.format) && !format::has_stencil(t.format);
+        // mac (`VICTORY_METAL_R8_ATOMICS`, `crate::metal::wide_r8`): a copy between texels of 8 and of 32 bits, said and counted.
+        let left_out = |t: &MetalTexture, what| {
+            crate::metal::wide_r8::note(what, u64::from(t.width), u64::from(t.height));
+            false
+        };
         match (src.kind == FOOTPRINT, dst.kind == FOOTPRINT) {
             (false, false) => {
                 let (Some((from, level, slice, from_format)), Some((to, to_level, to_slice, to_format))) =
@@ -4008,6 +4065,9 @@ impl Recording {
                 else {
                     return false;
                 };
+                if from.wide_r8() != to.wide_r8() {
+                    return left_out(&to, crate::metal::wide_r8::Left::CopyTexture);
+                }
                 let from_elem = crate::resource::element(from_format);
                 let to_elem = crate::resource::element(to_format);
                 // Block-size-matched uncompressed <-> BC copy (e.g. RGBA32_UINT -> BC3):
@@ -4116,6 +4176,9 @@ impl Recording {
             }
             (true, false) => {
                 let Some((to, level, slice, _)) = texture_at(dst.resource, dst.footprint.offset as u32) else { return false };
+                if to.wide_r8() {
+                    return left_out(&to, crate::metal::wide_r8::Left::CopyFromBuffer);
+                }
                 let f = &src.footprint;
                 let Some((base, _)) = crate::resource::buffer_bytes(src.resource) else { return false };
                 let extent = [f.width, f.height, f.depth];
@@ -4175,6 +4238,9 @@ impl Recording {
             }
             (false, true) => {
                 let Some((from, level, slice, _)) = texture_at(src.resource, src.footprint.offset as u32) else { return false };
+                if from.wide_r8() {
+                    return left_out(&from, crate::metal::wide_r8::Left::CopyToBuffer);
+                }
                 let f = &dst.footprint;
                 let Some((base, _)) = crate::resource::buffer_bytes(dst.resource) else { return false };
                 let whole = level_size(&from, level);
@@ -4519,6 +4585,9 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             uint_clear_words(view_format, vals)
         } else if !float && int_kind.is_none() {
             vals.map(|u| (u as f32).to_bits())
+        } else if dst_tex.wide_r8() {
+            // mac (`VICTORY_METAL_R8_ATOMICS`): what the title's 8 bits would hold.
+            crate::metal::wide_r8::clear_words(vals)
         } else {
             vals
         };
@@ -5855,6 +5924,169 @@ mod tests {
         assert!(bytes[512..1536].iter().all(|&v| v == 0), "{name}: the range");
         assert!(bytes[1536..].iter().all(|&v| v == 0x5a), "{name}: after the range");
         crate::metal::memory::unwrap(at as usize, 0);
+    }
+
+    #[cfg(victory_dxc_metal)]
+    const ATOMIC_MARK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-atomic-mark.dxil"));
+    #[cfg(victory_dxc_metal)]
+    const ATOMIC_READ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-atomic-read.dxil"));
+
+    /// `VICTORY_METAL_R8_ATOMICS=1`: a program's atomic operations on an
+    /// R8Uint texture keep every bit, seen through a read-only view of the
+    /// title's format, and change none of the textures beside it; the
+    /// texture's clears are those of 8 bits, as a target and through an
+    /// unordered view; a copy between two such textures is made, one with a
+    /// texture or a buffer of 8 bits is left out and counted; a view in
+    /// another format there is none. Without the switch the texture is made
+    /// as before (what its bits become is said: the GPU's own affair, on an
+    /// M1 Max most are lost).
+    #[cfg(victory_dxc_metal)]
+    #[test]
+    fn atomic_operations_on_r8_textures_keep_their_bits_in_wide_ones() {
+        use crate::metal::format::mtl;
+        use crate::metal::wide_r8::{FORCED, Left, counted};
+        use victory_shader::emit::root::{Param, ParamKind, RootLayout, with_root_signature};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let name = "atomic_operations_on_r8_textures_keep_their_bits_in_wide_ones";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        let mut made = Vec::new();
+        for program in [ATOMIC_MARK, ATOMIC_READ] {
+            match m.compute_pipeline(&with_root_signature(program, &layout.serialize()).expect("container")) {
+                Ok(p) => made.push(p),
+                Err(e) if e.contains("VICTORY_MSC_LIB") => {
+                    println!("SKIPPED {name}: {e}");
+                    return;
+                }
+                Err(e) => panic!("pipeline: {e}"),
+            }
+        }
+        const W: u32 = 320;
+        const H: u32 = 180;
+        const TEXELS: usize = (W * H) as usize;
+        const R8_UINT: u32 = 62;
+        const R8_UNORM: u32 = 61;
+        const R32_UINT: u32 = 42;
+        // SAFETY: a fresh allocation of ours, of a heap's first entries.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let heap = m.wrap(at as *const u8, 1 << 16).expect("wrap the heap");
+        let out = m.new_buffer((8 * TEXELS * 4).next_multiple_of(1 << 16)).expect("buffer");
+        // SAFETY: eight textures of 4 bytes a texel; the GPU is idle when they are looked at.
+        let got = unsafe { std::slice::from_raw_parts(out.cpu as *const u32, 8 * TEXELS) };
+        // Views of whole textures as arrays of one, which the converter's own flags read a 2D texture as.
+        let flags = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+        let array = flags.is_none_or(|f| f & 0x200 != 0);
+        let written = |format| if array { [format, 5, 0, 0, 1, 0, 0, 0, 0, 0] } else { [format, 4, 0, 0, 0, 0, 0, 0, 0, 0] };
+        let read = |format| if array { [format, 5, 0x1688, 0, 0, 1, 0, 1, 0, 0] } else { [format, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0] };
+        let entry = |resource, desc: [u32; 10], unordered| crate::descriptor::metal::texture_entry_for_test(resource, &desc, unordered);
+        for on in [false, true] {
+            FORCED.set(Some(on));
+            // Made one after another: 1, 3 and 5 are marked, those around them keep what they were cleared to.
+            let masks = [(); 7].map(|_| crate::resource::test_target_written(W.into(), H, R8_UINT));
+            let kept = masks.map(|t| crate::metal::texture::texture(t).expect("a texture"));
+            let read_out = crate::resource::test_texture_written(W.into(), H, R32_UINT);
+            let texels = crate::metal::texture::texture(read_out).expect("a texture");
+            assert_eq!(kept.each_ref().map(|t| t.format), [if on { mtl::R32_UINT } else { mtl::R8_UINT }; 7], "{name}: {on}");
+            assert!(kept.iter().all(|t| t.wide_r8() == on) && !texels.wide_r8(), "{name}: {on}");
+            let set = |slot: usize, e: Option<[u64; 3]>| {
+                // SAFETY: a slot of the heap above; the GPU is idle.
+                unsafe { (at as *mut [u64; 3]).add(slot).write(e.expect("a view")) }
+            };
+            for (i, &mask) in masks.iter().enumerate() {
+                set(1 + i, entry(mask, written(R8_UINT), true));
+                set(11 + i, entry(mask, read(R8_UINT), false));
+            }
+            set(20, entry(read_out, written(R32_UINT), true));
+            let mut r = Recording::default();
+            for (i, &mask) in masks.iter().enumerate() {
+                r.clear_target(&RtvRecord::whole(mask), if i % 2 == 1 { [0.0, 0.0, 0.0, 1.0] } else { [85.0; 4] }, &[]);
+            }
+            r.flush_pending_clears(ClearWhy::Close);
+            r.end_pass();
+            let s = &mut r.current.stream;
+            s.barrier();
+            let groups = [W.div_ceil(8), H.div_ceil(8), 1];
+            let run = |s: &mut Stream, which: usize, ud: [u32; 4]| {
+                let arguments: Vec<u8> = ud.iter().flat_map(|v| v.to_le_bytes()).collect();
+                s.dispatch(made[which].handle, made[which].threads, (heap.handle, 0), &arguments, groups);
+                s.barrier();
+            };
+            for i in [1, 3, 5] {
+                run(s, 0, [1 + i, 0, 0, 0]);
+            }
+            let (row, image) = (u64::from(W) * 4, TEXELS as u64 * 4);
+            for i in 0..7 {
+                run(s, 1, [0, 11 + i, 20, 0]);
+                s.download(texels.handle, 0, 0, [0; 3], [W, H, 1], out.handle, u64::from(i) * image, row, image);
+                s.barrier();
+            }
+            r.close();
+            let submit = |r: &Recording| {
+                for segment in &r.done {
+                    let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+                    assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "{name}: the GPU did not finish");
+                }
+                assert_eq!(m.errors(), 0, "{name}: a command buffer ended in an error");
+            };
+            submit(&r);
+            let of = |i: usize| &got[i * TEXELS..][..TEXELS];
+            let lost = [1, 3, 5].map(|i| of(i).iter().enumerate().filter(|&(k, &v)| v != 1 << (k as u32 % W % 8)).count());
+            let beside = [0, 2, 4, 6].map(|i| of(i).iter().filter(|&&v| v != 85).count());
+            println!("{name}: switch {on}: of {TEXELS} texels wrong in the marked textures {lost:?}, changed in those beside them {beside:?}");
+            if !on {
+                continue;
+            }
+            assert_eq!((lost, beside), ([0; 3], [0; 4]), "{name}");
+
+            // Clears past 8 bits, as a target and by an unordered view; a copy between two kept wide.
+            let mut r = Recording::default();
+            r.clear_target(&RtvRecord::whole(masks[0]), [300.0; 4], &[]);
+            r.flush_pending_clears(ClearWhy::Close);
+            r.end_pass();
+            let view = kept[1].view((mtl::R8_UINT, crate::metal::texture::kind::TWO, 0, 1, 0, 1, 0)).expect("a view");
+            r.current.stream.clear_uav(2, view.handle, 0, u64::from(W) | u64::from(H) << 32, 1, crate::metal::wide_r8::clear_words([0x1_0007, 0, 0, 0]));
+            r.current.stream.barrier();
+            assert!(r.copy_region(&CopyLocation::whole(masks[2]), [0; 3], &CopyLocation::whole(masks[3]), None), "{name}: both are kept wide");
+            let s = &mut r.current.stream;
+            for i in 0..3 {
+                run(s, 1, [0, 11 + i, 20, 0]);
+                s.download(texels.handle, 0, 0, [0; 3], [W, H, 1], out.handle, u64::from(i) * image, row, image);
+                s.barrier();
+            }
+            r.close();
+            submit(&r);
+            assert!(of(0).iter().all(|&v| v == 255) && of(1).iter().all(|&v| v == 7), "{name}: clears of 8 bits: {} {}", of(0)[0], of(1)[0]);
+            assert!(of(2).iter().enumerate().all(|(k, &v)| v == 1 << (k as u32 % W % 8)), "{name}: the copy");
+
+            // What is not translated: left out and counted, nothing recorded.
+            let left = [Left::CopyTexture, Left::CopyFromBuffer, Left::CopyToBuffer, Left::View];
+            let before = left.map(counted);
+            let mut r = Recording::default();
+            let narrow = test_texture(W.into(), H, R8_UINT, 1);
+            let rows = CopyLocation::placed(test_buffer(1 << 16), PlacedFootprint { offset: 0, format: R8_UINT, width: W, height: H, depth: 1, row_pitch: 512 });
+            assert!(!r.copy_region(&CopyLocation::whole(narrow), [0; 3], &CopyLocation::whole(masks[0]), None));
+            assert!(!r.copy_region(&CopyLocation::whole(masks[0]), [0; 3], &CopyLocation::whole(narrow), None));
+            assert!(!r.copy_region(&CopyLocation::whole(masks[0]), [0; 3], &rows, None));
+            assert!(!r.copy_region(&rows, [0; 3], &CopyLocation::whole(masks[0]), None));
+            assert!(r.current.stream.is_empty(), "{name}: something was recorded");
+            assert!(entry(masks[0], read(R8_UNORM), false).is_none(), "{name}: a view Metal would stop at");
+            let after = left.map(counted);
+            assert!(std::array::from_fn::<_, 4, _>(|i| after[i] - before[i]).iter().zip([2, 1, 1, 1]).all(|(&n, least)| n >= least), "{name}: {before:?} {after:?}");
+        }
+        FORCED.set(None);
+        for p in made {
+            m.release(p.handle);
+        }
+        for h in [heap.handle, out.handle] {
+            m.release(h);
+        }
     }
 
     #[test]

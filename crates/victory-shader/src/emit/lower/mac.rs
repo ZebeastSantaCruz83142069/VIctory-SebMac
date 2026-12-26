@@ -298,6 +298,9 @@ pub(crate) struct Mac {
     pub mesh_pull_clip: bool,
     /// And one that runs once for a run of draws (`emit::Options::mesh_pull_merged`).
     pub mesh_pull_merged: bool,
+    /// And one that writes each thread's primitive once where it can
+    /// (`emit::Options::mesh_pull_once`).
+    pub mesh_pull_once: bool,
     /// A store to a heap's buffer view only where it lies inside it
     /// (`emit::Options::store_guard`).
     pub store_guard: bool,

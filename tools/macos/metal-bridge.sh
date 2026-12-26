@@ -82,7 +82,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 48
+#define ABI 50
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1338,6 +1338,58 @@ static void make_resident_now(id<MTLAllocation> allocation)
     os_unfair_lock_unlock(&residency_lock);
 }
 
+// fault priority: begin (tools/macos/tests/fault-priority.sh compiles what is between these two lines)
+// VICTORY_FAULT_PRIORITY=1 (off by default; from WinMac's #625, mattvicemusic, GPL-3.0): under Rosetta macOS hands
+// every page fault of the process to one thread of Apple's runtime, com.apple.rosetta.exceptionserver, and only then
+// does Wine's handler run in the thread that made it. That thread has macOS's ordinary priority, 31, below the title's
+// recording threads (40) and its frame thread (63): while those fill the cores, a write to a page we guard
+// (crates/victory-gpu/src/watch.rs) waits for one of them to give its core up. With the switch it runs at 63, the
+// highest that is not real-time, and fixed; it sleeps between faults. `log`: only says what priority it has.
+// The priority of that thread (0: there is none, no Rosetta), and with `raise` the one it had before; `now`: after it.
+static int fault_thread_priority(int raise, int *now)
+{
+    thread_act_array_t list = NULL;
+    mach_msg_type_number_t n = 0;
+    int was = 0;
+    if (task_threads(mach_task_self(), &list, &n) != KERN_SUCCESS) return 0;
+    for (mach_msg_type_number_t i = 0; i < n; i++) {
+        thread_extended_info_data_t who;
+        mach_msg_type_number_t size = THREAD_EXTENDED_INFO_COUNT;
+        if (thread_info(list[i], THREAD_EXTENDED_INFO, (thread_info_t)&who, &size) == KERN_SUCCESS
+            && !strncmp(who.pth_name, "com.apple.rosetta.exceptionserver", sizeof who.pth_name)) {
+            was = *now = who.pth_priority;
+            if (raise) {
+                thread_extended_policy_data_t fixed = { .timeshare = 0 };
+                thread_precedence_policy_data_t ahead = { .importance = 63 }; // from 31: macOS stops at 63
+                thread_policy_set(list[i], THREAD_EXTENDED_POLICY, (thread_policy_t)&fixed, THREAD_EXTENDED_POLICY_COUNT);
+                thread_policy_set(list[i], THREAD_PRECEDENCE_POLICY, (thread_policy_t)&ahead, THREAD_PRECEDENCE_POLICY_COUNT);
+                // (What macOS made of it, not what was asked for.)
+                size = THREAD_EXTENDED_INFO_COUNT;
+                if (thread_info(list[i], THREAD_EXTENDED_INFO, (thread_info_t)&who, &size) == KERN_SUCCESS) *now = who.pth_priority;
+            }
+        }
+        mach_port_deallocate(mach_task_self(), list[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)list, n * sizeof *list);
+    return was;
+}
+
+static void fault_priority(void)
+{
+    const char *asked = getenv("VICTORY_FAULT_PRIORITY");
+    if (!asked || !*asked || !strcmp(asked, "0")) return;
+    const int raise = !strcmp(asked, "1");
+    if (!raise && strcmp(asked, "log")) {
+        fprintf(stderr, "victory_metal: VICTORY_FAULT_PRIORITY=%s: neither 1 nor log: off\n", asked);
+        return;
+    }
+    int now = 0;
+    const int was = fault_thread_priority(raise, &now);
+    if (!was) fprintf(stderr, "victory_metal: VICTORY_FAULT_PRIORITY=%s: no thread of Rosetta's for page faults found: nothing changed\n", asked);
+    else fprintf(stderr, "victory_metal: VICTORY_FAULT_PRIORITY=%s: Rosetta's page-fault thread had priority %d, has %d\n", asked, was, now);
+}
+// fault priority: end
+
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
 struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; };
@@ -1352,6 +1404,7 @@ static NTSTATUS init(void *p)
         }
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
+            fault_priority();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             atomic_store(&queue_raw, (__bridge void *)queue);
             event = [device newSharedEvent];
@@ -6932,6 +6985,49 @@ static NTSTATUS present(void *p)
 // Diagnostics, off unless VICTORY_METAL_WRAP_CHECK=1: right before Metal wraps a range, the
 // bytes in it that are not writable (the GPU's writes there are dropped with no error on an
 // M2 Pro, measured: only the protection at wrap time counts), by kind, and the lifts that failed.
+// BEGIN region permissions
+// Full Mach region info counts resident and dirty pages across the whole mapping.
+// Wrapping a buffer and checking a storage destination need only permissions,
+// submap traversal and ownership. The short ABI lays out is_submap differently
+// so copy the requested fields by name and pair each struct with its own count.
+struct region_access { vm_prot_t protection, max_protection; unsigned int user_tag; boolean_t is_submap; };
+
+static int vm_region_short_on(void)
+{
+    static _Atomic int cached = -1;
+    int on = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (on < 0) {
+        const char *v = getenv("VICTORY_VM_REGION_SHORT");
+        on = v && !strcmp(v, "1");
+        atomic_store_explicit(&cached, on, memory_order_relaxed);
+    }
+    return on;
+}
+
+static kern_return_t region_permissions(mach_vm_address_t *address, mach_vm_size_t *size,
+                                        natural_t *depth, struct region_access *out)
+{
+    if (vm_region_short_on()) {
+        vm_region_submap_short_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+        kern_return_t kr = mach_vm_region_recurse(mach_task_self(), address, size, depth,
+                                                  (vm_region_recurse_info_t)&info, &count);
+        if (kr != KERN_SUCCESS) return kr;
+        if (count < VM_REGION_SUBMAP_SHORT_INFO_COUNT_64) return KERN_FAILURE;
+        *out = (struct region_access){info.protection, info.max_protection, info.user_tag, info.is_submap};
+    } else {
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        kern_return_t kr = mach_vm_region_recurse(mach_task_self(), address, size, depth,
+                                                  (vm_region_recurse_info_t)&info, &count);
+        if (kr != KERN_SUCCESS) return kr;
+        if (count < VM_REGION_SUBMAP_INFO_V0_COUNT_64) return KERN_FAILURE;
+        *out = (struct region_access){info.protection, info.max_protection, info.user_tag, info.is_submap};
+    }
+    return KERN_SUCCESS;
+}
+// END region permissions
+
 static _Atomic u64 wc_protect_failed, wc_wraps, wc_bad, wc_ro, wc_ro_fixed_max, wc_none, wc_hole;
 static int wrap_check_on(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_METAL_WRAP_CHECK"); on = v && strcmp(v, "1") == 0; } return on; }
 static void wrap_check(u64 va, u64 len)
@@ -6942,9 +7038,8 @@ static void wrap_check(u64 va, u64 len)
     while (cur < end) {
         mach_vm_address_t reg_addr = cur;
         mach_vm_size_t reg_size = 0;
-        vm_region_submap_info_data_64_t info;
-        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-        if (mach_vm_region_recurse(mach_task_self(), &reg_addr, &reg_size, &depth, (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS || reg_size == 0) { hole += end - cur; break; }
+        struct region_access info;
+        if (region_permissions(&reg_addr, &reg_size, &depth, &info) != KERN_SUCCESS || reg_size == 0) { hole += end - cur; break; }
         if (info.is_submap) { depth++; continue; }
         if (reg_addr >= end) { hole += end - cur; break; }
         if (reg_addr > cur) { hole += reg_addr - cur; cur = reg_addr; }
@@ -7025,10 +7120,8 @@ static NTSTATUS wrap(void *p)
         while (cur < end) {
             mach_vm_address_t reg_addr = cur;
             mach_vm_size_t reg_size = 0;
-            vm_region_submap_info_data_64_t info;
-            mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-            kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &reg_addr, &reg_size, &depth,
-                                                      (vm_region_recurse_info_t)&info, &count);
+            struct region_access info;
+            kern_return_t kr = region_permissions(&reg_addr, &reg_size, &depth, &info);
             if (kr != KERN_SUCCESS || reg_size == 0) break;
             if (info.is_submap) {
                 depth++;
@@ -15285,9 +15378,11 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     skip_test,
     process_exit,
     thread_rank,
+    thread_level,
+    memory_writable,
 };
 OBJC
-} | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+} | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/victory_metal.so -o "$so" \
     -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework ImageIO -framework CoreGraphics -framework AppKit
 codesign -s - -f "$so" 2>/dev/null

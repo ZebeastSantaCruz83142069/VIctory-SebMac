@@ -349,6 +349,7 @@ fn group_skipped<T>(
                 cond: lockstep::GroupCond::AnyTrueUnmasked(tested),
                 stay,
                 exit,
+                skip: true,
             },
         );
     }

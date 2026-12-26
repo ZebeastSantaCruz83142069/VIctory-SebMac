@@ -823,6 +823,12 @@ impl Lower<'_> {
             if let Some(why) = pull_refused(&self.s.outputs, &self.s.prims, self.x.mac.mesh_pull_clip) {
                 return Err(why);
             }
+            #[cfg(test)]
+            super::pull_once::STORES.set(0);
+            if self.pull_once_begin() {
+                // Mac (`Mac::mesh_pull_once`): the one store is made later.
+                return Ok(());
+            }
             let first = self.pull_base().3;
             self.pull_indices([first; 3]);
             return Ok(());
@@ -893,6 +899,8 @@ impl Lower<'_> {
     /// Mac (`Mac::mesh_pull`): this thread's primitive's indices to the
     /// scratch ring, in the current block.
     pub(super) fn pull_indices(&mut self, indices: [V; 3]) {
+        #[cfg(test)]
+        super::pull_once::STORES.set(super::pull_once::STORES.get() + 1);
         let (ring, _, at, _) = self.pull_base();
         self.pull_store(ring, at, &indices);
     }

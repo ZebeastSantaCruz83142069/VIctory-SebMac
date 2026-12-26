@@ -1128,6 +1128,13 @@ pub struct Options {
     /// Cull distances and the other system values are refused as before.
     /// The shader cache keys on it.
     pub mesh_pull_clip: bool,
+    /// Mac (`VICTORY_METAL_PULL_ONCE=1`), with `mesh_pull`: the compute form writes each thread's primitive to the ring once. As it
+    /// is, every thread first writes the group's first vertex thrice, for a
+    /// thread that exports none, and the export writes over it; here the
+    /// thread keeps what it exports and stores it where no export is ahead
+    /// of it any more (`lower::pull_once`). What the ring holds after the
+    /// program is the same. The shader cache keys on it.
+    pub mesh_pull_once: bool,
     /// Mac (`VICTORY_METAL_PULL_MERGE=1`), with `mesh_pull`: the compute form
     /// runs once for a run of 2 to 128 draws whose root arguments differ in
     /// their user data alone; each draw's place in the ring, and so what is
@@ -1326,6 +1333,10 @@ pub mod clean {
     /// Within a block, a read of a place read before gives that read's
     /// value while nothing is stored between.
     pub const LOADS: u32 = super::bitcode::opt::LOADS;
+    /// Old register values nothing reads are not kept.
+    pub const NEED: u32 = super::bitcode::opt::NEED;
+    /// Meetings of a thread group at a barrier that nothing needs are left out.
+    pub const MEET: u32 = super::bitcode::opt::MEET;
     /// Every pass.
     pub const ALL: u32 = super::bitcode::opt::ALL;
 }
@@ -1970,6 +1981,7 @@ fn emit_form_with(
             mesh_pull: options.mesh_pull,
             mesh_pull_clip: options.mesh_pull && options.mesh_pull_clip,
             mesh_pull_merged: options.mesh_pull && options.mesh_pull_merged,
+            mesh_pull_once: options.mesh_pull && options.mesh_pull_once,
             store_guard: options.store_guard,
             plain_legacy_mul: options.plain_legacy_mul,
             min_legacy_mul: options.min_legacy_mul,

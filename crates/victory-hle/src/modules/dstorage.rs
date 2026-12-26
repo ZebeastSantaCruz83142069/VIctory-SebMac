@@ -35,6 +35,7 @@ use crate::{HleModule, hle_export};
 
 // mac: `VICTORY_DSTORAGE_INFLATE_CACHE=<MiB>`, inflated zlib requests kept.
 mod inflate_cache;
+mod query;
 mod stats;
 
 /// The factory interface the title asks for.
@@ -1763,6 +1764,143 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     result
 }
 
+/// What a destination address range is, as the host's protection has it.
+enum Destination {
+    Writable,
+    /// Some page is not committed (freed, or never given): writing would fault.
+    Missing,
+    /// Committed, but some region is not writable: the regions (base, size, protection) to open.
+    ReadOnly(Vec<(usize, usize, u32)>),
+}
+
+static MISSING_WARNED: AtomicU32 = AtomicU32::new(0);
+static READ_ONLY_WARNED: AtomicU32 = AtomicU32::new(0);
+static PROTECTION_WARNED: AtomicU32 = AtomicU32::new(0);
+
+/// The first few of a kind are logged, the rest counted (in the last line's `seen`).
+fn warn_once(count: &AtomicU32, at: usize, len: usize, what: &'static str) {
+    let seen = count.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen <= 8 || seen.is_power_of_two() {
+        tracing::warn!(at = format_args!("{at:#x}"), len, seen, "{what}");
+    }
+}
+
+fn writable_protection(protect: u32) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_READWRITE, PAGE_WRITECOPY};
+    let base = protect & 0xff;
+    protect & 0x100 == 0 // PAGE_GUARD
+        && matches!(base, PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+}
+
+/// `VICTORY_DSTORAGE_CHECK`: whether each destination is looked at before it is written. Unset or `1` asks the kernel
+/// (`victory_gpu::memory_writable`), and Wine only when the kernel says no or does not know: Wine answers under its
+/// process-wide memory lock, where the workers would wait for each other and hold up the title's own memory calls.
+/// `wine` asks Wine alone, `verify` asks both and counts where they differ, `0` looks at nothing, as before.
+fn check_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DSTORAGE_CHECK").unwrap_or_default().trim() {
+        "0" => 3,
+        "wine" => 0,
+        "verify" => 2,
+        _ => 1,
+    })
+}
+
+fn destination_state(at: usize, len: usize) -> Destination {
+    if at == 0 || at.checked_add(len.max(1)).is_none() {
+        return Destination::Missing;
+    }
+    static FAST: AtomicU64 = AtomicU64::new(0);
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static DIFFER: AtomicU64 = AtomicU64::new(0);
+    let mode = check_mode();
+    if mode == 3 {
+        return Destination::Writable;
+    }
+    if mode == 0 {
+        return queried_state(at, len);
+    }
+    let known = victory_gpu::memory_writable(at, len) == Some(true);
+    if known {
+        FAST.fetch_add(1, Ordering::Relaxed);
+    }
+    let state = if known && mode == 1 { Destination::Writable } else { queried_state(at, len) };
+    if known && !matches!(state, Destination::Writable) {
+        DIFFER.fetch_add(1, Ordering::Relaxed);
+    }
+    let asked = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
+    if asked >= 1024 && asked.is_power_of_two() {
+        tracing::info!(
+            asked,
+            without_wine = FAST.load(Ordering::Relaxed),
+            differ = DIFFER.load(Ordering::Relaxed),
+            "dstorage: destination checks (VICTORY_DSTORAGE_CHECK)"
+        );
+    }
+    state
+}
+
+/// [`destination_state`] as Wine has it.
+fn queried_state(at: usize, len: usize) -> Destination {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION};
+    let end = at.saturating_add(len.max(1));
+    let (mut cursor, mut closed) = (at, Vec::new());
+    while cursor < end {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // Wine may return only a prefix of a large region. Keep checking
+        // until all bytes are covered, including a partial last page.
+        if !query::region(cursor, &mut info) {
+            return Destination::Missing;
+        }
+        let (base, size) = (info.BaseAddress as usize, info.RegionSize);
+        if info.State != MEM_COMMIT || size == 0 {
+            return Destination::Missing;
+        }
+        let region_end = base.saturating_add(size).min(end);
+        if base > cursor || region_end <= cursor {
+            return Destination::Missing;
+        }
+        if !writable_protection(info.Protect) {
+            closed.push((cursor, region_end - cursor, info.Protect));
+        }
+        cursor = region_end;
+    }
+    if closed.is_empty() { Destination::Writable } else { Destination::ReadOnly(closed) }
+}
+
+/// The destination was checked before decoding. A region may have gone away
+/// in the meantime. If one cannot be opened, undo every successful change
+/// and fail just this request, without attempting the copy.
+fn open_for_write(regions: &[(usize, usize, u32)]) -> Result<Vec<(usize, usize, u32)>, HRESULT> {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    let mut restore = Vec::with_capacity(regions.len());
+    for &(at, len, protect) in regions {
+        let mut old = 0;
+        // SAFETY: VirtualProtect validates the address range. The old protection is a local word.
+        if unsafe { VirtualProtect(at as *const c_void, len, PAGE_READWRITE, &mut old) } == 0 {
+            warn_once(&PROTECTION_WARNED, at, len, "dstorage: cannot open a destination for writing");
+            close_after_write(restore)?;
+            return Err(INVALID_DATA);
+        }
+        restore.push((at, len, if old != 0 { old } else { protect }));
+    }
+    Ok(restore)
+}
+
+fn close_after_write(restore: Vec<(usize, usize, u32)>) -> Result<(), HRESULT> {
+    use windows_sys::Win32::System::Memory::VirtualProtect;
+    let mut result = Ok(());
+    for (at, len, protect) in restore.into_iter().rev() {
+        let mut old = 0;
+        // SAFETY: these are the changes successfully made by open_for_write.
+        if unsafe { VirtualProtect(at as *const c_void, len, protect, &mut old) } == 0 {
+            warn_once(&PROTECTION_WARNED, at, len, "dstorage: cannot restore a destination's protection");
+            result = Err(INVALID_DATA);
+        }
+    }
+    result
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
@@ -1803,15 +1941,45 @@ fn into_destination_with(
     };
     if request.options & PAGE_DESTINATION == 0 {
         note(0);
+        // Raw reads land through the kernel, which does not fault into the
+        // GPU side's guard on title buffers; open them first.
+        let _writing = victory_gpu::kernel_will_write(request.destination as usize, len);
+        // mac: what it goes to must take a write (`VICTORY_DSTORAGE_CHECK`,
+        // from WinMac 038a342).
+        let at = request.destination as usize;
+        match destination_state(at, len) {
+            Destination::Writable => {}
+            Destination::Missing => {
+                warn_once(&MISSING_WARNED, at, len, "dstorage: a destination is not committed memory; the request fails");
+                note(2);
+                return Err(INVALID_DATA);
+            }
+            Destination::ReadOnly(regions) => {
+                // The console's DMA writes past CPU protection. A decoder that faults here takes its worker thread
+                // down, and the world stops streaming. Decode aside, open the pages, copy, put them back.
+                let copied = (|| {
+                    let mut data = vec![0; len];
+                    let n = fill(&mut data)?;
+                    if n > data.len() {
+                        return Err(INVALID_DATA);
+                    }
+                    let restore = open_for_write(&regions)?;
+                    // SAFETY: all regions opened and the count fits the decoded buffer and destination.
+                    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, n) };
+                    close_after_write(restore)?;
+                    warn_once(&READ_ONLY_WARNED, at, len, "dstorage: copied into a read-only destination and restored protection");
+                    Ok(())
+                })();
+                note(if copied.is_ok() { 1 } else { 2 });
+                return copied;
+            }
+        }
         // mac: the pages it goes to are summed when it has ended (lab runs).
         let targets = (super::page_check::every().is_some() || super::page_find::on())
             .then(|| super::xmem::read_targets(request.destination as usize, len));
         if let Some(targets) = targets.as_ref().filter(|_| super::page_check::every().is_some()) {
             super::page_check::begins(targets);
         }
-        // Raw reads land through the kernel, which does not fault into the
-        // GPU side's guard on title buffers; open them first.
-        let _writing = victory_gpu::kernel_will_write(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
@@ -1962,6 +2130,128 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    /// `len` bytes of fresh committed memory of Wine's.
+    fn committed(len: usize) -> usize {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: a fresh allocation.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        at
+    }
+
+    /// The kernel's answer never says writable where Wine says otherwise. Needs the bridge (`VICTORY_METAL_DLL`).
+    #[test]
+    fn the_kernel_knows_a_writable_destination() {
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE, PAGE_READONLY, VirtualFree, VirtualProtect};
+        let at = committed(16 * PAGE);
+        let Some(fresh) = victory_gpu::memory_writable(at, 16 * PAGE) else {
+            assert!(std::env::var_os("VICTORY_METAL_DLL").is_none(), "the bridge gave no answer for Wine's memory");
+            println!("no bridge: skipped");
+            return;
+        };
+        assert!(fresh);
+        let known = |at, len| victory_gpu::memory_writable(at, len);
+        let mut old = 0;
+        // SAFETY: our own allocation, changed and freed here.
+        unsafe {
+            assert_ne!(VirtualProtect((at + 4 * PAGE) as *const c_void, PAGE, PAGE_READONLY, &mut old), 0);
+            assert_eq!(known(at, 4 * PAGE), Some(true));
+            assert_eq!(known(at, 4 * PAGE + 1), Some(false), "one byte into the read-only page");
+            assert_eq!(known(at + 4 * PAGE, 8), Some(false));
+            assert_eq!(known(at + 5 * PAGE, 11 * PAGE), Some(true));
+            assert!(matches!(destination_state(at + 3 * PAGE, 3 * PAGE), Destination::ReadOnly(r) if r[0].0 == at + 4 * PAGE));
+            assert_ne!(VirtualFree((at + 8 * PAGE) as *mut c_void, PAGE, MEM_DECOMMIT), 0);
+            assert_ne!(known(at + 8 * PAGE, 8), Some(true), "decommitted");
+            assert!(matches!(destination_state(at + 7 * PAGE, 2 * PAGE), Destination::Missing));
+            assert_ne!(VirtualFree(at as *mut c_void, 0, MEM_RELEASE), 0);
+            assert_ne!(known(at, 8), Some(true), "freed");
+        }
+    }
+
+    #[test]
+    fn a_failed_destination_open_rolls_back_and_the_next_copy_works() {
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE, PAGE_READONLY, VirtualFree, VirtualProtect};
+        assert_ne!(check_mode(), 3, "this test needs destination checks enabled");
+        let at = committed(3 * PAGE);
+        let mut old = 0;
+        let last = at + 2 * PAGE;
+        // SAFETY: all three pages belong to this test. Decommit only the last one.
+        unsafe {
+            assert_ne!(VirtualProtect(at as *const c_void, PAGE, PAGE_READONLY, &mut old), 0);
+            assert_ne!(VirtualProtect(last as *const c_void, PAGE, PAGE_READONLY, &mut old), 0);
+        }
+        let req = request(MEMORY_SOURCE, at as *mut c_void, 3 * PAGE, std::ptr::null(), 0, 0);
+        assert!(matches!(queried_state(at, 3 * PAGE), Destination::ReadOnly(r) if r.len() == 2));
+        let result = into_destination(&req, 3 * PAGE, |data| {
+            data.fill(7);
+            // SAFETY: simulate the last page going away while the read is in flight.
+            assert_ne!(unsafe { VirtualFree(last as *mut c_void, PAGE, MEM_DECOMMIT) }, 0);
+            Ok(data.len())
+        });
+        assert_eq!(result, Err(INVALID_DATA));
+        assert!(matches!(queried_state(at, PAGE), Destination::ReadOnly(_)));
+        // SAFETY: the first two pages are still committed and readable.
+        assert_eq!(unsafe { *(at as *const u8) }, 0);
+        let next = into_destination(&req, PAGE, |data| {
+            data[0] = 42;
+            Ok(1)
+        });
+        assert_eq!(next, Ok(()));
+        assert!(matches!(queried_state(at, PAGE), Destination::ReadOnly(_)));
+        // SAFETY: check the first byte before releasing our reservation.
+        unsafe {
+            assert_eq!(*(at as *const u8), 42);
+            assert_ne!(VirtualFree(at as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn a_destination_must_have_a_representable_range() {
+        assert!(matches!(destination_state(0, 1), Destination::Missing));
+        assert!(matches!(destination_state(usize::MAX - 1, 4), Destination::Missing));
+    }
+
+    /// The time of a check by ten threads at once, of small destinations at the start of a 4 GiB block, as Wine
+    /// answers and as the kernel does. `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn checks_side_by_side() {
+        const BLOCK: usize = 4 << 30;
+        let at = committed(BLOCK);
+        for (name, ask) in [
+            (
+                if query::enabled() { "limit" } else { "wine" },
+                (|at, len| matches!(queried_state(at, len), Destination::Writable)) as fn(usize, usize) -> bool,
+            ),
+            ("kernel", |at, len| victory_gpu::memory_writable(at, len) == Some(true)),
+        ] {
+            for threads in [1usize, 10] {
+                let (mut all, started) = (Vec::new(), Instant::now());
+                std::thread::scope(|s| {
+                    let hands: Vec<_> = (0..threads)
+                        .map(|t| {
+                            s.spawn(move || {
+                                (0..400usize)
+                                    .map(|i| {
+                                        let begun = Instant::now();
+                                        assert!(ask(at + (t * 400 + i) * PAGE, 48 << 10));
+                                        begun.elapsed()
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    hands.into_iter().for_each(|h| all.extend(h.join().unwrap()));
+                });
+                let wall = started.elapsed();
+                all.sort();
+                println!("{name:6} {threads:2} threads: median {:?}, 99 % {:?}, longest {:?}, all {wall:?}", all[all.len() / 2], all[all.len() * 99 / 100], all[all.len() - 1]);
+            }
+        }
+        // SAFETY: our own allocation.
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(at as *mut c_void, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.

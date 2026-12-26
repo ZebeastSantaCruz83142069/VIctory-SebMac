@@ -35,8 +35,15 @@ struct Form {
 /// The options of the runtime's Metal translation that bear on a compute
 /// form: no view marks; `merged` for the form for a run.
 fn form(m: &Metal, z: f32, merged: bool) -> Form {
-    let options = Options { mesh_pull: true, mesh_pull_merged: merged, ..Options::default() };
-    let host: HostShader = test_programs::mesh(z, options).expect("translated");
+    form_with(m, test_programs::mesh, z, Options { mesh_pull: true, mesh_pull_merged: merged, ..Options::default() })
+}
+
+/// A mesh program as [`form`]'s.
+type MeshProgram = fn(f32, Options) -> Result<HostShader, victory_shader::ShaderError>;
+
+/// [`form`] of `program` as `options` say.
+fn form_with(m: &Metal, program: MeshProgram, z: f32, options: Options) -> Form {
+    let host: HostShader = program(z, options).expect("translated");
     let (stride, vertex, dxil) = emit::pull_parts(&host.dxil).expect("a compute form");
     assert_eq!(u64::from(stride), STRIDE);
     let layout = layout(&[(&host, Visibility::All)], true, true);
@@ -215,6 +222,43 @@ impl Bench {
         s.end_pass();
     }
 
+    /// One pass of `draws` indirect draws of `groups` thread groups of the
+    /// compute form `f` ([`Bench::run`] of the bench's own). The first byte
+    /// taken.
+    fn run_form(&mut self, draws: usize, groups: u32, f: &Form, own_ring: bool) -> u64 {
+        let args = self.args.cpu as *mut [u32; 4];
+        let attachment = Attachment { texture: self.target.handle, load: 1, ..Default::default() };
+        let mut s = Stream::default();
+        s.pass(&[(attachment, [0.0; 4])], None, None, (SIDE, SIDE), 1, 1);
+        s.render_pipeline(self.render, 0);
+        s.raster(0, 0, 0, [0.0; 3], 0);
+        s.viewports(&[[0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0]]);
+        s.scissors(&[[0, 0, SIDE, SIDE]]);
+        for i in 0..draws {
+            let mut bytes = vec![0u8; f.bytes + 16];
+            for (k, v) in user(i).iter().enumerate() {
+                bytes[f.user_at + 4 * k..][..4].copy_from_slice(&v.to_le_bytes());
+            }
+            let mut ring_at = f.ring_at;
+            if !own_ring {
+                bytes[f.ring_at..][..8].copy_from_slice(&self.ring.gpu.to_le_bytes());
+                ring_at = f.bytes;
+            }
+            s.pull_args((0, 0), &bytes, f.record_at as u64, ring_at as u64, f.pipeline, STRIDE, f.threads, 0, (f.user_at as u64, 4), false);
+            // SAFETY: the GPU is idle; the buffer holds 4096 records.
+            unsafe { args.add(i).write([groups, 1, 1, 0]) };
+            s.indirect(Indirect::Mesh { threads: f.threads }, (self.args.handle, 16 * i as u64), 16, 1, None, 1 << 20);
+        }
+        s.end_pass();
+        self.finish(s, draws as u64 * need(u64::from(groups)))
+    }
+
+    /// The target as [`Bench::run_form`] left it.
+    fn texels(&self) -> Vec<[u32; 4]> {
+        // SAFETY: the GPU finished; the buffer holds the texels.
+        unsafe { std::slice::from_raw_parts(self.texels.cpu as *const [u32; 4], (SIDE * SIDE) as usize) }.to_vec()
+    }
+
     /// Runs `draws` in one pass, each pulled, with `merged` as the pipeline
     /// for runs (0: none). `own_ring`: the kernels write to the bridge's
     /// ring and the pass draws them; else they write to `self.ring`. The
@@ -222,6 +266,12 @@ impl Bench {
     fn run(&mut self, draws: &[Draw], merged: Handle, own_ring: bool) -> u64 {
         let mut s = Stream::default();
         self.record(&mut s, draws, merged, own_ring);
+        self.finish(s, draws.iter().map(|d| need(u64::from(d.groups))).sum::<u64>())
+    }
+
+    /// Runs `s`, whose draws take `total` bytes of the ring, and brings the
+    /// target back. The first byte taken.
+    fn finish(&mut self, mut s: Stream, total: u64) -> u64 {
         s.download(
             self.target.handle,
             0,
@@ -233,7 +283,6 @@ impl Bench {
             u64::from(SIDE) * 16,
             u64::from(SIDE * SIDE) * 16,
         );
-        let total = draws.iter().map(|d| need(u64::from(d.groups))).sum::<u64>();
         let from = *self.cursor;
         assert!(from + total <= RING, "the test's draws fit the ring without starting again");
         *self.cursor += total;
@@ -387,6 +436,87 @@ fn pulled_draws_in_runs_write_what_they_write_one_by_one() {
     let merging = is("VICTORY_METAL_PULL_MERGE", "1") && !is("VICTORY_METAL_AB", "merge");
     println!("pulled draws: runs merged: {merging}");
     cases(merging);
+}
+
+/// `VICTORY_METAL_PULL_ONCE`: the compute form that writes each primitive
+/// once (`Options::mesh_pull_once`) leaves in the ring, byte for byte, what
+/// the plain form does, and draws its picture, for programs whose threads
+/// all export one, whose odd threads branch past the export or stand
+/// outside EXEC at it (theirs is the group's first vertex thrice) or have an
+/// export of their own, with a loop before it and with it in a loop. (The
+/// ring is filled with other bytes before each run, so a primitive no way
+/// writes would show.)
+#[test]
+fn a_form_that_writes_each_primitive_once_leaves_the_plain_forms_ring() {
+    if metal().is_none() || std::env::var_os("VICTORY_MSC_LIB").is_none() {
+        println!("SKIPPED a_form_that_writes_each_primitive_once_leaves_the_plain_forms_ring: no Metal bridge or converter");
+        return;
+    }
+    let m = metal().expect("the bridge");
+    let mut b = Bench::new(m);
+    const GROUPS: u32 = 3;
+    const DRAWS: usize = 8;
+    let slots = u64::from(GROUPS) * THREADS;
+    // Of each draw: the first vertex's number in the ring, the vertices'
+    // bits less it, and the indices less it.
+    let ring = |b: &Bench, from: u64| -> Vec<(Vec<u32>, Vec<[u32; 3]>)> {
+        (0..DRAWS as u64)
+            .map(|i| {
+                let first = (from + i * need(u64::from(GROUPS))).div_ceil(STRIDE);
+                let vertices = b.ring.cpu + (first * STRIDE) as usize;
+                let indices = b.ring.cpu + ((first + slots) * STRIDE) as usize;
+                // SAFETY: the GPU finished; the ranges are the draw's vertices and indices in the buffer.
+                let (vertices, indices) = unsafe {
+                    (
+                        std::slice::from_raw_parts(vertices as *const u32, (slots * STRIDE / 4) as usize),
+                        std::slice::from_raw_parts(indices as *const [u32; 3], slots as usize),
+                    )
+                };
+                (vertices.to_vec(), indices.iter().map(|t| t.map(|k| k.wrapping_sub(first as u32))).collect())
+            })
+            .collect()
+    };
+    // With the odd threads' last two indices; none: they export nothing.
+    for (name, program, odd) in [
+        ("all", test_programs::mesh as MeshProgram, Some([1, 2])),
+        ("a branch", test_programs::mesh_branching_past_the_primitive, None),
+        ("a guard", test_programs::mesh_guarding_the_primitive, None),
+        ("either side", test_programs::mesh_with_a_primitive_on_either_side, Some([2, 1])),
+        ("a far branch", test_programs::mesh_branching_far_past_the_primitive, None),
+        ("after a loop", test_programs::mesh_looping_before_the_primitive, Some([1, 2])),
+        ("in a loop", test_programs::mesh_looping_over_the_primitive, Some([1, 2])),
+    ] {
+        let plain_options = Options { mesh_pull: true, ..Options::default() };
+        let plain = form_with(m, program, PLAIN_Z, plain_options);
+        let once = form_with(m, program, PLAIN_Z, Options { mesh_pull_once: true, ..plain_options });
+        assert_eq!(
+            (once.bytes, once.user_at, once.record_at, once.ring_at, once.threads, &once.vertex),
+            (plain.bytes, plain.user_at, plain.record_at, plain.ring_at, plain.threads, &plain.vertex),
+            "{name}: the plain form's arguments and vertex program fit it"
+        );
+        // 1. The pictures, from the bridge's ring.
+        b.run_form(DRAWS, GROUPS, &plain, true);
+        let want = b.texels();
+        b.run_form(DRAWS, GROUPS, &once, true);
+        assert!(want == b.texels(), "{name}: the picture");
+        assert!(want.iter().filter(|t| t[0] != 0).count() > 100, "{name}: something is drawn");
+        // 2. The bytes, in a ring of ours.
+        let from = b.run_form(DRAWS, GROUPS, &plain, false);
+        let want = ring(&b, from);
+        let from = b.run_form(DRAWS, GROUPS, &once, false);
+        let got = ring(&b, from);
+        for (i, (want, got)) in want.iter().zip(&got).enumerate() {
+            assert!(want.0 == got.0, "{name}, draw {i}: the vertices");
+            for (t, (want, got)) in want.1.iter().zip(&got.1).enumerate() {
+                let group = (t as u64 / THREADS * THREADS) as u32;
+                let says = match if t % 2 == 1 { odd } else { Some([1, 2]) } {
+                    Some([b, c]) => [group + t as u32 % THREADS as u32, group + b, group + c],
+                    None => [group; 3],
+                };
+                assert_eq!((want, got), (&says, &says), "{name}, draw {i}, thread {t}: plain and once");
+            }
+        }
+    }
 }
 
 /// Copies beside compute work and pulled draws, one after another in one

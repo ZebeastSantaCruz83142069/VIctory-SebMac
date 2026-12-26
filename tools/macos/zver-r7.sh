@@ -55,8 +55,9 @@ export VICTORY_METAL_TILE16=1
 export VICTORY_DSTORAGE_INFLATE=libdeflate
 export VICTORY_DSTORAGE_INFLATE_CACHE=512
 export VICTORY_DSTORAGE_BATCH=1
-# The title's threads that record a frame's draws run first, and file delivery right below them (ds: file delivery alone).
-export VICTORY_THREAD_PRIORITY=record_high
+# The title's threads that record a frame's draws run first and are not turned down for the time they run; file delivery
+# right below them (ds: file delivery alone).
+export VICTORY_THREAD_PRIORITY=record_fixed
 # The title's idle threads can run while macOS fills the efficiency cores (Spotlight after a restart), until its world is drawn.
 export VICTORY_STARTUP_FLOOR=world
 # A start that stands still before its menu writes down what it waits for (log only).
@@ -100,6 +101,15 @@ export VICTORY_FRAMEGEN_STABLE=1
 export VICTORY_FRAMEGEN_FILL=1
 # Full screen at the first picture (docs/macos.md), the 16:9 picture kept in proportion on a 16:10 display, below the notch.
 export VICTORY_METAL_FULLSCREEN=1
+export VICTORY_HIDE_CURSOR=1  # no mouse pointer over the picture; a connected controller leaves the mouse alone
+# v0.1.6. Leave cutscene depth alone unless the player asks for the bar workaround.
+export VICTORY_NO_DEPTH_WRITE=''
+export VICTORY_VM_REGION_SHORT=1  # query mapping bounds and protection without scanning resident pages
+export VICTORY_DSTORAGE_CHECK=1
+export VICTORY_DSTORAGE_LIMIT=1  # ask Wine about shorter sections of large allocations
+export VICTORY_SHADER_CLEAN=0  # experimental on Apple family 7
+export VICTORY_ROAD_NORMAL_BIAS=0  # optional softer bridge deck normals
+export VICTORY_SKIP_INTRO=1  # the studio's film ends with its first frame: straight on to the loading screen
 export VICTORY_METAL_PRESENT_ASPECT=fit
 
 # Only the observed transition programs need the quad mask. Keep full
@@ -166,6 +176,15 @@ export VICTORY_METAL_PULL_ONE_ENC=1  # the work before a pass goes into one enco
 export VICTORY_HEAP_SYNC_CACHE=thread2  # what a view was made is kept by thread
 export VICTORY_HEAP_SYNC_TYPED=1  # and so are typed buffer views
 export VICTORY_SLOT_COUNT_LOCAL=1  # counters are added up by thread
+# From ZverDVD 0.5.0 (NOTICE.md). VICTORY_THREAD_PRIORITY above is one of them.
+export VICTORY_METAL_R8_ATOMICS=1  # on an M1 Max the marks of see-through things wrote past their texture's end, into its neighbours
+export VICTORY_FAULT_PRIORITY=1  # Rosetta's page-fault thread runs before the title's: a fault no longer waits behind busy threads
+export VICTORY_HAIR_TABLES=1  # hair no longer flashes in another character's colour
+export VICTORY_TYPED_VIEW_SWEEP=1200  # views of buffers that nothing names any more are let go: less memory in a long session
+export VICTORY_ARGS_PLAN=1  # a program's arguments are filled in by a plan made once
+export VICTORY_SLOT_NULLS=1  # empty references are written from what their records gave once
+export VICTORY_METAL_PULL_ONCE=1  # pulled geometry writes each primitive once
+export VICTORY_METAL_PULL_IN_TITLE=1  # and goes into the title's open compute encoder
 # Corrections from there.
 export VICTORY_RANGE_ALLOCATOR_FIX=1  # two of the title's threads no longer get the same piece of memory
 export VICTORY_AUDIO_STEADY=1  # sound does not stop when its buffer is full for a moment

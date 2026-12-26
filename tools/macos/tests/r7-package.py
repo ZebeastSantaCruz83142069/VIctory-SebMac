@@ -19,8 +19,13 @@ launcher = ROOT / "launcher/scripts/ZverR7.sh"
 # The launcher and its start script must know the release that the packer writes, and call it the newest.
 app = ROOT / "launcher/app"
 assert f'static let releases = ["{pack["RELEASE"]}", ' in (app / "Sources/Builds.swift").read_text()
-known = re.search(r"grep -Eqx 'Runtime release (\(.*\))'", (app / "Resources/start.sh").read_text())
-assert known and re.fullmatch(known.group(1), pack["RELEASE"]), known
+start_sh = (app / "Resources/start.sh").read_text()
+assert 'elif [ "$archive_tag_required" = 1 ]; then' in start_sh
+known = re.search(
+    r"grep -Fqx ((?:-e 'Runtime release [^']+'\s+)+)\"\$rt/PROVENANCE\.txt\"; then\s+track_segments=1 archive_tag_required=1",
+    start_sh,
+)
+assert known and pack["RELEASE"] in re.findall(r"-e 'Runtime release ([^']+)'", known.group(1)), known
 
 
 def reject(command, env, message):
@@ -58,13 +63,36 @@ def staged_build(src, runtime, env):
 
     git("init", "-q")
     (src / ".gitignore").write_text("/target/\n")
-    (src / "tools/macos/metal-bridge.sh").write_text("# fixture\n")
+    for item in pack["BRIDGE_SOURCES"]:
+        (src / item).write_text("# fixture\n")
+    shutil.copy2(ROOT / pack["WINE_BUILD"], src / pack["WINE_BUILD"])
+    for folder in pack["WINE_SOURCES"][1:]:
+        shutil.copytree(ROOT / folder, src / folder)
+    wine_stamp = src / pack["WINE_STAMP"]
+
+    def wine_id(ble):
+        return subprocess.check_output(
+            ["zsh", "-f", pack["WINE_BUILD"], "--stamp"], cwd=src,
+            env=dict(env, VICTORY_WINE_XBOX_BLE=ble), text=True,
+        )
+
+    regular, optional = wine_id("0"), wine_id("1")
+    assert regular != optional
+    wine_stamp.write_text(regular)
     (src / "Cargo.lock").write_text("# fixture\n")
     git("add", ".gitignore", "tools", "Cargo.lock")
     git("commit", "-qm", "fixture")
     original = git("rev-parse", "HEAD")
     refused("build-manifest.txt")
     stamp(original)
+    wine_stamp.write_text("0" * 64 + "\n")
+    refused("Wine patch set differs")
+    wine_stamp.write_text(regular)
+    changed_patch = src / "tools/macos/patches/ntdll-storage-region.patch"
+    saved = changed_patch.read_bytes()
+    changed_patch.write_bytes(saved + b"changed")
+    refused("uncommitted changes")
+    changed_patch.write_bytes(saved)
     valid = manifest.read_text()
     manifest.write_text(valid.replace("bridge sources: clean", "bridge sources: dirty"))
     refused("clean executable and bridge")
@@ -82,6 +110,11 @@ def staged_build(src, runtime, env):
         path.write_bytes(content + b"stale")
         refused(name)
         path.write_bytes(content)
+    # The Mach source is compiled into the same shared library as the main bridge.
+    part = src / "tools/macos/metal-bridge-mach.sh"
+    part.write_text("# changed\n")
+    refused("uncommitted changes")
+    part.write_text("# fixture\n")
     (src / "Cargo.lock").write_text("# changed\n")
     refused("uncommitted changes")
     git("commit", "-qam", "change exe source")
@@ -97,13 +130,24 @@ def staged_build(src, runtime, env):
 
     with patch.dict(pack["stage"].__globals__, freeze=race):
         refused("Binary changed during staging")
+    def replace_wine(folder):
+        pack["freeze"](folder)
+        (folder.parents[1] / "target/wine-cx/lib/wine/x86_64-windows/setupapi.dll").write_text("stale")
+
+    with patch.dict(pack["stage"].__globals__, freeze=replace_wine):
+        refused("Binary changed during staging")
+    wine_stamp.write_text(optional)
     # A bridge-only rebuild may use an older executable with identical sources.
     (src / "tools/macos/metal-bridge.sh").write_text("# revised bridge\n")
     git("commit", "-qam", "bridge only")
     head = git("rev-parse", "HEAD")
     stamp(head, revised)
     pack["stage"](src, runtime)
-    assert f"Checkout at staging {head} clean" in (runtime / "PROVENANCE.txt").read_text()
+    provenance = (runtime / "PROVENANCE.txt").read_text()
+    assert f"Checkout at staging {head} clean" in provenance
+    assert f"Wine patch set {optional.strip()}" in provenance
+    for item in pack["BRIDGE_SOURCES"]:
+        assert f"{pack['digest'](src / item)} {item}" in provenance.splitlines()
 
 
 with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
@@ -131,8 +175,7 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
             p.write_text("synthetic fixture\n")
         if rel in pack["EXECUTABLES"]:
             p.chmod(0o755)
-    for rel in (pack["BINARY"], "target/wine-cx/bin/wineserver",
-                "target/wine-cx/lib/wine/x86_64-unix/winemac.so",
+    for rel in (pack["BINARY"], *pack["WINE_UPGRADE"],
                 pack["FRAMEWORK"] + "/Resources/libmetalirconverter.dylib"):
         missing = src / rel
         parked = missing.rename(home / "parked")

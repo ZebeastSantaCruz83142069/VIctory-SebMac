@@ -165,10 +165,10 @@ enum Catalogue {
             help: "Sets the 3D picture size before upscaling. Lower resolutions trade sharpness for higher FPS. The memory limit is 1280 × 720.",
             kind: .choice(renderSizes.map { size in
                 let notes = [
-                    "960x540": "21.0 real frames a second at our test spot. Clearly softer.",
-                    "1024x576": "About 20 real frames a second at our test spot.",
-                    "1152x648": "19.4 real frames a second at our test spot.",
-                    "1280x720": "18.2 real frames a second at our test spot.",
+                    "960x540": "Lowest rendering cost and softest picture.",
+                    "1024x576": "Used by the More frames profile.",
+                    "1152x648": "19% fewer pixels than Standard.",
+                    "1280x720": "Standard render size.",
                 ]
                 return Option(value: size, label: size.replacingOccurrences(of: "x", with: " × "), note: notes[size] ?? "")
             }),
@@ -460,6 +460,10 @@ enum Catalogue {
             help: "Blur the background during cutscenes and while aiming.",
             kind: .toggle, standard: "1", note: translates, emit: env("VICTORY_POSTFX_DOF")),
         Setting(
+            id: "effects.letterbox", page: .effects, group: "Camera", title: "Reduce blur along cutscene bars",
+            help: "Try this if the black bars blur the edges of the picture. It can cause glare in indoor scenes.",
+            kind: .toggle, standard: "0", emit: { _, _ in [.env("VICTORY_NO_DEPTH_WRITE", "edc1cad8ffb79bc9")] }),
+        Setting(
             id: "effects.vignette", page: .effects, group: "Camera", title: "Vignette",
             help: "Darken the corners of the picture.",
             kind: .toggle, standard: "1", note: translates, emit: env("VICTORY_POSTFX_VIGNETTE")),
@@ -586,6 +590,10 @@ enum Catalogue {
             id: "controls.refocus", page: .controls, group: "Mouse and keyboard", title: "Ignore keys held while you switch back",
             help: "Keys that are down when you return to the game wait until you let go of them.",
             kind: .toggle, standard: "1", emit: env("VICTORY_INPUT_REFOCUS")),
+        Setting(
+            id: "controls.hidepointer", page: .controls, group: "Mouse and keyboard", title: "Hide the mouse pointer",
+            help: "No arrow in the middle of the picture while you play. With a controller connected, the game also leaves the mouse alone.",
+            kind: .toggle, standard: "1", emit: env("VICTORY_HIDE_CURSOR")),
 
         Setting(
             id: "controls.playstation", page: .controls, group: "PlayStation controller", title: "Play with a DualSense or DualShock 4",
@@ -644,7 +652,7 @@ enum Catalogue {
     private static let performance: [Setting] = [
         Setting(
             id: "performance.limit", page: .performance, group: "Frame rate", title: "Real FPS limit",
-            help: "Limit the frame rate before frame generation. At the test location this Mac rendered around 18 FPS, below both limits.",
+            help: "Limit the frame rate before frame generation. Raising the limit helps only when the game can already reach it.",
             kind: .choice([Option(value: "30", label: "30", note: "As on the console."), Option(value: "60", label: "60")]),
             standard: "30", note: own,
             emit: { value, _ in [.xml("frameRateLimit", value), .xml("desiredFPS", value), .xml("vSync", "1")] }),
@@ -695,13 +703,14 @@ enum Catalogue {
             id: "performance.first", page: .performance, group: "Task priority", title: "Inside the game",
             help: "Which work gets the processor first when there is too much of it.",
             kind: .choice([
-                Option(value: "record_high", label: "Drawing the picture"),
+                Option(value: "record_fixed", label: "Drawing at fixed priority", note: "Requires v0.1.6 or later."),
+                Option(value: "record_high", label: "Drawing at high priority"),
                 Option(value: "ds", label: "Loading the world"),
                 Option(value: "title_ds", label: "Loading and the game's own work"),
                 Option(value: "title", label: "The game's own work"),
                 Option(value: "off", label: "No order"),
             ]),
-            standard: "record_high", tried: ["ds"], emit: env("VICTORY_THREAD_PRIORITY")),
+            standard: "record_fixed", tried: ["record_high", "ds"], emit: env("VICTORY_THREAD_PRIORITY")),
         Setting(
             id: "performance.picture", page: .performance, group: "Task priority", title: "GPU submission priority",
             help: "Choose how the processor prioritizes sending work to the graphics chip.",
@@ -760,5 +769,9 @@ enum Catalogue {
             standard: "3",
             // Empty, not taken away: a later script would otherwise set presses at fixed times.
             emit: { value, _ in [.env("VICTORY_KEYS", value == "off" ? "" : "menu:Enter:\(value)")] }),
+        Setting(
+            id: "start.skipintro", page: .start, group: "Startup", title: "Skip the studio intro",
+            help: "Goes straight to the loading screen. Off plays the 15-second film first.",
+            kind: .toggle, standard: "1", emit: env("VICTORY_SKIP_INTRO")),
     ]
 }

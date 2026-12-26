@@ -176,6 +176,7 @@ final class AppModel {
     var builds: [Build] = []
     var sessions: [Session] = []
     let runner = Runner()
+    let updates = Updates()
 
     var build: Build? {
         builds.first { $0.name == preferences.build } ?? builds.first { $0.installed } ?? builds.first

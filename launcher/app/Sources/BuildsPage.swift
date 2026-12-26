@@ -6,7 +6,7 @@ import SwiftUI
 /// Use the guide at this release tag even when main moves on.
 struct RuntimeSetupButton: View {
     @Environment(\.openURL) private var open
-    private static let guide = ProjectLink.github.url.appending(path: "blob/V1.05/docs/sebmac-setup.md")
+    private static let guide = ProjectLink.github.url.appending(path: "blob/v0.1.6/docs/sebmac-setup.md")
 
     var body: some View {
         Button { open(Self.guide) } label: {
@@ -15,7 +15,72 @@ struct RuntimeSetupButton: View {
         .buttonStyle(QuietButton())
         .help(Self.guide.absoluteString)
         .accessibilityLabel("Setup guide")
-        .accessibilityHint("Opens the V1.05 runtime instructions on GitHub in your browser")
+        .accessibilityHint("Opens the v0.1.6 runtime instructions on GitHub in your browser")
+    }
+}
+
+/// Asks GitHub for a newer release when the player wants to know, never by itself.
+struct UpdateCard: View {
+    @Environment(\.openURL) private var open
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        let state = app.updates.state
+        let words = LookWords.update(state)
+        Card("Updates") {
+            HStack(alignment: .center, spacing: 14) {
+                sign(state).font(.system(size: 17)).frame(width: 20).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(words.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.text)
+                    Text(words.detail).font(.system(size: 13)).foregroundStyle(Theme.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if case .available(let release) = state, !LookWords.facts(release).isEmpty {
+                        Text(LookWords.facts(release)).font(.system(size: 12)).monospacedDigit().foregroundStyle(Theme.faint)
+                    }
+                }
+                Spacer(minLength: 12)
+                buttons(state).fixedSize()
+            }
+            .padding(18)
+        }
+    }
+
+    @ViewBuilder private func sign(_ state: Updates.State) -> some View {
+        switch state {
+        case .idle, .checking: Image(systemName: "shippingbox").foregroundStyle(Theme.faint)
+        case .current: Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.good)
+        case .available: Image(systemName: "arrow.down.circle.fill").foregroundStyle(Theme.accent)
+        case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.warn)
+        }
+    }
+
+    @ViewBuilder private func buttons(_ state: Updates.State) -> some View {
+        if case .available(let release) = state {
+            HStack(spacing: 8) {
+                Button("Release notes") { open(release.page) }
+                    .buttonStyle(QuietButton())
+                    .help(release.page.absoluteString)
+                    .accessibilityHint("Opens the release on GitHub in your browser")
+                if let file = release.download {
+                    Button("Download") { open(file) }
+                        .buttonStyle(PrimaryButton())
+                        .help(file.absoluteString)
+                        .accessibilityHint("Downloads \(release.tag) from GitHub in your browser")
+                }
+            }
+        } else {
+            Button { Task { await app.updates.check() } } label: {
+                HStack(spacing: 6) {
+                    if state == .checking { ProgressView().controlSize(.small) }
+                    Text(state == .checking ? "Checking…" : "Check for updates")
+                }
+                .frame(minWidth: 122)
+            }
+            .buttonStyle(QuietButton())
+            .disabled(state == .checking)
+            .accessibilityLabel("Check for updates")
+            .help("Ask GitHub for a release after \(Updates.installed)")
+        }
     }
 }
 
@@ -45,6 +110,7 @@ struct BuildsPage: View {
                 if !Task.isCancelled { refreshed = false }
             }
         } content: {
+            UpdateCard()
             if app.builds.isEmpty {
                 Card {
                     VStack(alignment: .leading, spacing: 6) {
