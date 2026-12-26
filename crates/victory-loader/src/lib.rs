@@ -29,6 +29,7 @@ pub mod map_budget;
 pub mod map_evict;
 pub mod aim_vignette;
 pub mod masked;
+pub mod movies;
 /// mac (`VICTORY_PAUSE_WATCH=1`, off by default; log only): the title's
 /// pauses of the world, one line each.
 pub mod pause_watch;

@@ -519,7 +519,10 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // macOS port: the executable opens its films through us when asked
+    // (victory_loader::movies).
+    let movies = victory_loader::movies::Movies::new(&with_dlls, victory_loader::movies::wanted());
+    show(&exe_name, image.bind_imports(&movies, policy)?);
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(0);
