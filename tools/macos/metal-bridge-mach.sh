@@ -379,15 +379,15 @@ static NTSTATUS memory_writable(void *p)
     mach_vm_address_t cur = (mach_vm_address_t)a->at, end = cur + (mach_vm_address_t)(a->len ? a->len : 1);
     a->answer = 0;
     a->tag = 0;
+    if (end <= cur) return 0; // wrapped address range
     natural_t depth = 0;
     while (cur < end) {
         mach_vm_address_t start = cur;
         mach_vm_size_t size = 0;
-        vm_region_submap_info_data_64_t info;
-        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-        if (mach_vm_region_recurse(mach_task_self(), &start, &size, &depth, (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS)
+        struct region_access info;
+        if (region_permissions(&start, &size, &depth, &info) != KERN_SUCCESS)
             return 0;
-        if (start > cur || size == 0) return 0; // a hole
+        if (start > cur || start + size <= cur) return 0; // a hole or no forward progress
         if (info.is_submap) { depth++; continue; }
         if (!(info.protection & VM_PROT_WRITE)) return 0;
         if (info.user_tag != 0) { a->answer = 2; a->tag = info.user_tag; return 0; }

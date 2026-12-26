@@ -104,6 +104,7 @@ export VICTORY_METAL_FULLSCREEN=1
 export VICTORY_HIDE_CURSOR=1  # no mouse pointer over the picture; a connected controller leaves the mouse alone
 # v1.0.6. Leave cutscene depth alone unless the player asks for the bar workaround.
 export VICTORY_NO_DEPTH_WRITE=''
+export VICTORY_VM_REGION_SHORT=1  # query mapping bounds and protection without scanning resident pages
 export VICTORY_DSTORAGE_CHECK=1
 export VICTORY_SHADER_CLEAN=0  # experimental on Apple family 7
 export VICTORY_ROAD_NORMAL_BIAS=0  # optional softer bridge deck normals

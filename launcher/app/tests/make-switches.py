@@ -198,6 +198,7 @@ NO_DEPTH_WRITE | edc1cad8ffb79bc9 | Suppress depth writes for the letterbox shad
 SHADER_CLEAN | 1;0 | Run extra shader optimization passes before translation. | Experimental. Changing this requires new translations.
 SHADER_CLEAN_PASSES | 31;223 | Use the five original passes (31) or include guarded values and thread-group barriers (223). | Requires VICTORY_SHADER_CLEAN=1.
 ROAD_NORMAL_BIAS | 0;1;2;3;4 | Soften grooves in concrete bridge decks to reduce rings in headlights. | Experimental. Zero preserves full detail.
+VM_REGION_SHORT | 1;0 | Check memory permissions without counting resident pages during storage reads and Metal buffer creation. |
 DSTORAGE_CHECK | 1;0 | Check storage read destinations before copying. | Enabled by default to protect the streaming worker.
 UAV_SIZE_LEVEL0 | list of programs | Mends the size of a texture that these programs ask for. |
 SPILL_SHADERS | 1;0 | Keeps programs that are not needed yet on the disk. For Macs with little memory. |
