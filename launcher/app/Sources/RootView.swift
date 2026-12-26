@@ -103,7 +103,8 @@ private struct Sidebar: View {
         .background(Theme.sidebar)
     }
 
-    /// Below the pages and always in view. They open in the browser; the launcher itself sends nothing.
+    /// Below the pages and always in view. They open in the browser. The launcher itself goes online for one thing only,
+    /// and only when asked: the update check on the page Builds.
     private var links: some View {
         VStack(alignment: .leading, spacing: 1) {
             ForEach(ProjectLink.allCases) { LinkRow(link: $0) }
