@@ -306,7 +306,7 @@ prepared() {
         if LC_ALL=C grep -Eq 'pipeline archive: .*(add failed|saves [0-9]+, failed) [1-9]' "$record"; then return 1; fi
         tag=$(LC_ALL=C sed -nE 's/^victory_metal: archive directory (metal-cache-v[a-z0-9-]+)[[:space:]]*$/\1/p' "$record" | tail -1)
         if [ -n "$tag" ]; then set -- "$metal/$tag"/pipelines*.metallib
-        elif [ -f "$rt/PROVENANCE.txt" ] && LC_ALL=C grep -Eqx 'Runtime release (v1\.0\.6|V1\.05|v0\.1\.4)' "$rt/PROVENANCE.txt"; then
+        elif [ "$archive_tag_required" = 1 ]; then
             # This bridge announces the active directory after initialization.
             # A failed setup must not borrow an archive from an earlier converter.
             return 1
@@ -348,8 +348,16 @@ prepare_shaders() {
         stat -L -f '%N %i %z %m' "$VICTORY_GAME_DIR"/*.exe "$VICTORY_GAME_DIR"/*.dll "$VICTORY_GAME_DIR"/*.rpf 2>/dev/null || true
     } | /usr/bin/shasum -a 256 | cut -c1-64)
     metal=${VICTORY_METAL_CACHE:-$cache}
-    track_segments=0
-    if [ -f "$rt/PROVENANCE.txt" ] && grep -Fqx -e 'Runtime release V1.05' -e 'Runtime release v0.1.6' -e 'Runtime release v1.0.6' "$rt/PROVENANCE.txt"; then track_segments=1; fi
+    # Every segment-aware bridge also identifies its active archive. v0.1.4
+    # identifies the archive but predates the per-segment inventory.
+    track_segments=0 archive_tag_required=0
+    if [ -f "$rt/PROVENANCE.txt" ]; then
+        if LC_ALL=C grep -Fqx -e 'Runtime release V1.05' -e 'Runtime release v0.1.6' -e 'Runtime release v1.0.6' "$rt/PROVENANCE.txt"; then
+            track_segments=1 archive_tag_required=1
+        elif LC_ALL=C grep -Fqx 'Runtime release v0.1.4' "$rt/PROVENANCE.txt"; then
+            archive_tag_required=1
+        fi
+    fi
     saved=$(awk -v mark="$mark" '$1 == mark && (NF == 3 || NF == 4) { last=$2 " " $3 } END { print last }' "$cache/prepared.txt" 2>/dev/null || true)
     if [ -n "$saved" ]; then
         if list_complete && cache_present "${saved%% *}" "${saved#* }" && segments_present "${saved#* }"; then return 0; fi
