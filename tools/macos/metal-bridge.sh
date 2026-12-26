@@ -15287,7 +15287,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     thread_rank,
 };
 OBJC
-} | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+} | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/victory_metal.so -o "$so" \
     -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework ImageIO -framework CoreGraphics -framework AppKit
 codesign -s - -f "$so" 2>/dev/null
