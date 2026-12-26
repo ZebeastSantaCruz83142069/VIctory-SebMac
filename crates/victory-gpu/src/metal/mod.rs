@@ -102,6 +102,46 @@ pub fn thread_mac_priority() -> Option<[u32; 2]> {
     (base != 0 && current != 0).then(|| [base as u32 - 1, current as u32 - 1])
 }
 
+/// mac (`VICTORY_THREAD_PRIORITY=record_fixed`): a thread's Mach port, with a
+/// right of ours to it: while this lives its name is not given to another
+/// thread, and after the thread's end macOS refuses what is asked of it.
+#[derive(Debug)]
+pub struct ThreadPort(u64);
+
+impl ThreadPort {
+    /// The calling thread's; `None` without the Metal bridge.
+    pub fn of_this_thread() -> Option<ThreadPort> {
+        let port = metal()?.bridge.thread_level(0, 0).port;
+        (port != 0).then_some(ThreadPort(port))
+    }
+
+    fn ask(&self, how: u64) -> Option<[u32; 2]> {
+        let a = metal()?.bridge.thread_level(self.0, how);
+        (a.error == 0 && a.base != 0 && a.current != 0).then(|| [a.base as u32 - 1, a.current as u32 - 1])
+    }
+
+    /// Sets the thread to 10 over normal, not timeshared (`fixed`), or to 9
+    /// over normal, timeshared, as Wine's server sets
+    /// `THREAD_PRIORITY_HIGHEST`; its priority then as macOS has it, base
+    /// and current. `None`: refused.
+    pub fn set(&self, fixed: bool) -> Option<[u32; 2]> {
+        self.ask(if fixed { 1 } else { 2 })
+    }
+
+    /// The thread's priority as macOS has it, base and current.
+    pub fn look(&self) -> Option<[u32; 2]> {
+        self.ask(3)
+    }
+}
+
+impl Drop for ThreadPort {
+    fn drop(&mut self) {
+        if let Some(m) = metal() {
+            m.bridge.thread_level(self.0, 4);
+        }
+    }
+}
+
 /// mac: the calling thread stands where a frame's threads do, until dropped
 /// ([`raised`]).
 pub(crate) struct Raised([u64; 3]);

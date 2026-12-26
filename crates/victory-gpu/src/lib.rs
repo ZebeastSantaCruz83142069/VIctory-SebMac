@@ -488,6 +488,16 @@ pub fn metal_thread_mac_priority() -> Option<[u32; 2]> {
     if metal::on() { metal::thread_mac_priority() } else { None }
 }
 
+#[cfg(windows)]
+pub use metal::ThreadPort as MetalThreadPort;
+
+/// mac (`victory_hle`'s `VICTORY_THREAD_PRIORITY=record_fixed`): the calling
+/// thread's Mach port (`None` without the Metal bridge).
+#[cfg(windows)]
+pub fn metal_thread_port() -> Option<MetalThreadPort> {
+    if metal::on() { MetalThreadPort::of_this_thread() } else { None }
+}
+
 /// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).
 #[cfg(windows)]
 pub fn metal_wait_serial(serial: u64) {

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 48;
+pub(crate) const ABI: u64 = 49;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +55,24 @@ pub(crate) enum Call {
     ProcessExit = 24,
     /// mac (`VICTORY_BUILDING_HOLDER_FIRST=1`; ABI 48): the calling thread's place among the others, without Wine's server.
     ThreadRank = 25,
+    /// mac (`VICTORY_THREAD_PRIORITY=record_fixed`; ABI 49): [`ThreadLevel`].
+    ThreadLevel = 26,
+}
+
+/// `thread_level` (`VICTORY_THREAD_PRIORITY=record_fixed`): `how` 0 gives
+/// the calling thread's Mach port with a right of its own, 1 sets the
+/// thread of `port` to 10 over normal not timeshared, 2 to 9 over normal
+/// timeshared, 3 nothing, 4 gives the port back. Out but for 4: its priority
+/// as macOS has it, base and current, each plus 1 (0: not known), and the
+/// first refusal.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ThreadLevel {
+    pub(crate) port: u64,
+    pub(crate) how: u64,
+    pub(crate) base: u64,
+    pub(crate) current: u64,
+    pub(crate) error: u64,
 }
 
 /// Tests (`VICTORY_METAL_SKIP_DISPATCH`, the bridge's `skip_has`): `op` 0
@@ -569,6 +587,14 @@ impl Bridge {
         // SAFETY: the entry's struct, three words it reads and writes.
         unsafe { self.call(Call::ThreadRank, &mut words) };
         words
+    }
+
+    /// [`ThreadLevel`] of `port` with `how`.
+    pub(crate) fn thread_level(&self, port: u64, how: u64) -> ThreadLevel {
+        let mut a = ThreadLevel { port, how, ..ThreadLevel::default() };
+        // SAFETY: the entry's struct, which it fills.
+        unsafe { self.call(Call::ThreadLevel, &mut a) };
+        a
     }
 
     /// mac (`VICTORY_EXIT_BY_HOST=1`): ends the process in the library with
