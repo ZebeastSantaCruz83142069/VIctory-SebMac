@@ -17,7 +17,7 @@ VIctory-SebMac pairs a SwiftUI launcher with **R7 Visual**, an experimental comp
 
 - **On the road** — The renderer reuses streaming buffers and shares descriptor data between workers. Interpolation checks which surface is in front when a limb, vehicle or roadside post crosses a background. A change in picture size or the separate HUD plane breaks the interpolation pair.
 - **After dark** — Standard updates compute-written depth maps before lighting reads them. Wider light sampling catches narrow highlights, and the renderer keeps lighting passes used by glass and phone displays.
-- **At startup** — The launcher prepares frequently used Metal pipelines, keeps completed work after an interruption and checks the cache before skipping a pass. Scaled loading panels retain their opacity.
+- **At startup** — The launcher prepares frequently used Metal pipelines, keeps completed work after an interruption and checks the cache before skipping a pass. A temporary priority floor helps the first storage request get CPU time. Scaled loading panels retain their opacity.
 - **During dialogue** — A 48 kHz queue absorbs short interruptions on supported audio outputs. Split XMA frames keep both halves. The buffer adds delay and can still run dry in a long stall.
 
 [Changes, credits and tradeoffs](docs/changes-v0.1.4.md) · [Upgrade and rollback](launcher/app/README.md#upgrade-an-existing-installation) · [Report an issue](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/issues)
@@ -28,11 +28,13 @@ We tested on a 24-core GPU with 64 GB of unified memory and macOS 26.6.2. Standa
 
 | v0.1.4 test | What we measured |
 | --- | --- |
-| Startup with empty caches | **25,770 translations** in a 106.3 s pass. Another 215 containers were unsupported. Metal pipeline preparation follows separately. |
+| Startup | **360 s with empty caches, 4.2 s on a warm restart** for the launcher’s preparation path. The first run translated 25,770 programs and prepared 3,201 matching pipelines. |
 | Synthetic drive, frame generation only | **3.34–3.35 ms median**, 3.68 ms p95 across two comparisons. The same work on v1.00 took 3.26–3.28 ms median and 3.58–3.66 ms p95. |
-| Tiny lights at 720p | **2,304 reference cells matched** in a mixed-light test with 768 tiny lights. The new sampler costs more GPU time. |
+| Tiny lights at 720p | **0 of 2,301 missed**, down from 2,156 on identical synthetic input. Sampling took 0.163 ms versus 0.025 ms. The test measures highlights. Streetlamp shadows can still be incomplete. |
 
-**Gameplay context from an earlier development build** — A 307-second span after startup in manual play averaged **15.04 rendered FPS** and **29.7 displayed FPS** including generated pictures. The display counter reported 33 gaps of at least 90 ms. The code changed after that run. We have no matched walking or driving FPS for the final build. Hitches, motion artifacts, missing shadows and audio breakup remain possible.
+**Manual v0.1.4 playtest** · **16.93 rendered FPS** and **31.33 displayed FPS** including generated frames over 216.6 seconds with interpolation active. The rendered p95 was 75–80 ms. The display counter reported four gaps of at least 90 ms, and the first five-second window included a 2.26-second gap between rendered frames.
+
+This candidate ran with mixer pacing off, before the startup scheduling change. The sample mixes scenes and excludes intervals with no generated pictures. It cannot establish a walking or driving speedup. Hitches, motion artifacts and audio breakup remain possible.
 
 [Methods, slow frames and limits](docs/measurements-v0.1.4.md) · [Original v1.00 play sessions](docs/BENCHMARKS-M1MAX.md)
 

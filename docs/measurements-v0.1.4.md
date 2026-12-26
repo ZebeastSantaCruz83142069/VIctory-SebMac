@@ -2,13 +2,13 @@
 
 [Release notes](changes-v0.1.4.md) · [Installation](sebmac-setup.md) · [Original v1.00 results](BENCHMARKS-M1MAX.md)
 
-We tested the release code on an Apple M1 Max with a 24-core GPU and 64 GB unified memory, running macOS 26.6.2. **The repeatable tests cover startup and parts of rendering and audio.** A separate manual session below documents a problem seen during development. We have no matched whole-game frame-rate comparison for this release.
+We tested the release code on an Apple M1 Max with a 24-core GPU and 64 GB unified memory, running macOS 26.6.2. **The repeatable tests cover startup and parts of rendering and audio.** The manual sessions below document two different builds and the limits of each measurement. We have no matched whole-game frame-rate comparison for this release.
 
 ## Startup
 
 In one run with an empty translation cache, the translator processed 25,985 distinct containers in 106.3 seconds. It translated 25,770. The remaining 215 comprised 198 without a supported program type, 13 with an untracked lane-mask join and four reading a lane-mask flag as data. The translator declines these operations when it cannot preserve their meaning. Scanning every file does not establish whether play uses a given program.
 
-The measurement covers the translation stage of the release code, before the last version-label change. It excludes time to launch Wine, prepare matching Metal pipelines, load a save or enter play. The launcher ships 4,615 pipeline identifiers. Which ones match depends on the local inputs and profile.
+The translation time excludes Wine startup, Metal preparation, save loading and play. The launcher ships 4,615 pipeline identifiers. The matching set depends on local inputs and profile. In that same cold run, the pipeline pass prepared 3,201 of 3,201 matches in 224.9 seconds. The complete launcher preparation path took 359.917 seconds. A repeat with the completed caches took 4.151 seconds. Both stopped before gameplay. These checks used the same translator and renderer as the release, before its final version label and startup scheduling changes.
 
 A refusal is a stored decision to skip unsupported code. Reusing that decision avoids work on the next start but cannot render that program. The translator reports those entries separately from successful cache hits. A failed disk write, incomplete pipeline pass or missing matching archive prevents the launcher from remembering that preparation as complete.
 
@@ -30,7 +30,7 @@ In a separate [correctness test](../tools/macos/tests/fg-motion.sh), both source
 
 ## Night lighting and loading
 
-- At 720p the [sparse sampler](../tools/macos/tests/lamp-area.sh) missed 2,156 of 2,301 isolated single-pixel lights. The area sampler matched all 2,304 cells in a separate mix of 768 isolated lights, 1,533 dense cells and three controls. The passes took 0.025 and 0.160 ms respectively on those different fixtures. The test script also supports timing both on identical sparse input. Synthetic shader failures exercised the fallback to scalar sampling.
+- At 720p the [lighting test](../tools/macos/tests/lamp-area.sh) used the same 2,301 isolated single-pixel lights and three controls for both samplers. Sparse sampling missed 2,156 lights in 25.26 µs. Area sampling missed none in 163.48 µs. Its extra 0.138 ms per dispatch buys more consistent light estimates. The area sampler also matched all 2,304 reference values in a separate mix of 768 isolated lights, 1,533 dense cells and three controls at four image sizes. Synthetic shader failures exercised the fallback to scalar sampling.
 - [Depth tests](../crates/victory-gpu/src/list/metal.rs) exercise writes followed by two barriers, array slices, command lists recorded in reverse order, and a failed copy followed by a retry. An unsuccessful copy can still leave the first read stale. The tests verify the contents of a depth texture. They cannot show which outdoor lights use that path.
 - The [contact test](../tools/macos/tests/lamp-contact.sh) measures the indirect light floor. It does not establish visibility from a streetlamp. This profile lacks full ray-traced shadows.
 - The [loading tests](../tools/macos/tests/fg-menu.sh) cover 14 combinations of panel changes, scene depth and interface layout. [Overlay tests](../tools/macos/tests/overlay-alpha.sh) check opacity and placement.
@@ -39,7 +39,27 @@ In a separate [correctness test](../tools/macos/tests/fg-motion.sh), both source
 
 The [portable queue tests](../crates/victory-hle/tests/pcm.rs) check sample conservation, recovery and deadlines under synthetic load. The [endpoint test](../crates/victory-hle/src/modules/audio/steady/queued/contract.rs) opens a stopped output device. It does not play or record sound. On this Mac, both stereo and eight-channel output opened at 48 kHz with a 4,800-frame buffer and a 480-frame device period. The target queue starts at 64 ms and can grow to 96 ms. Sustained producer overload can exhaust it. Audible distortion, latency and device-specific behavior still need listening tests.
 
-## Manual play during development
+## Manual v0.1.4 playtest
+
+The [release candidate](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/commit/e70cb7de63e9417624d152636fc387f155178692) used Standard, 0.40 sharpening, an 8 GiB mip budget, a 2 GiB decompression cache and QoS. It used manual menu controls, warm caches and the buffered stereo path. On the first attempt, a black screen persisted for more than two minutes. On the next start with the optional mixer timing override off, the thread that orders reads took 41.6 seconds to reach its first request after receiving idle priority. The title then loaded. This sequence does not identify the cause. The release adds a temporary priority floor before that request. Its effect on time to play remains unmeasured.
+
+We used the first 60 complete five-second reports from the first report with a generated picture. The middle column includes all 60 reports, including periods with no interpolation. The right column keeps every report with at least one generated picture, including the first transition. The 17 excluded reports had no generated pictures. That selection can omit gameplay and includes mixed transitions. No route, walking or driving labels are available.
+
+| Counter | All 60 reports | 43 with generation |
+| --- | ---: | ---: |
+| Rendered intervals | 6,227 in 301.918 s | 3,666 in 216.581 s |
+| Rendered FPS | 20.62 | 16.93 |
+| Displayed real + generated | 6,213 + 3,134 in 301.898 s | 3,652 + 3,134 in 216.565 s |
+| Displayed FPS | 30.96 | 31.33 |
+| Rendered median / p95 / p99 | 30–40 / 70–75 / 80–90 ms | 60–65 / 75–80 / 90–100 ms |
+| Rendered intervals ≥100 ms / ≥200 ms | 22 / 1 | 22 / 1 |
+| Longest rendered interval | 2,264 ms | 2,264 ms |
+| Reported display gaps ≥90 ms | 4 | 4 |
+| Unshown callbacks | 1 | 1 |
+
+The longest interval fell in the first report with generated pictures. It is included in both columns. Presentation and render summaries cover slightly different intervals. The display counters can include a repeated picture at a cut. They do not measure whether every picture looked correct.
+
+## Earlier development build
 
 The earlier development build ran Standard with 0.40 sharpening, an 8 GiB retained mip budget, a 2 GiB decompression cache and QoS enabled. We used all 61 complete reports starting with the first report containing generated pictures and ending at the last complete report. These are approximately five-second windows. The first eight reports, which include startup and a transition with a 2,145 ms native interval, are outside this sample.
 

@@ -106,6 +106,11 @@
 //!   and the main one (any recording thread the title set above normal) goes
 //!   with the workers: 36 in half A, 40 in half B, reading back above normal.
 //!
+//! With record_high, an idle thread can be the first reader. Until it
+//! orders a read, macOS priority zero can keep it from reaching the code
+//! that promotes it. Give those candidates LOWEST during startup only.
+//! A reader still gets NORMAL and a later title request takes precedence.
+//!
 //! Nothing here runs streaming below where it was: a slower stream shows as
 //! models and buildings loading late, a loss of quality.
 
@@ -505,6 +510,8 @@ mod host {
     pub(super) enum Part {
         /// The title asked, and was given otherwise (`title`, `idle`).
         Asked,
+        /// An idle thread that could issue the first storage read.
+        Startup,
         /// `record`: lifted from normal for its recording.
         Record,
         /// `record_high_main`: a recording thread the title set above
@@ -548,6 +555,7 @@ mod host {
         fn given(&self, half_b: bool) -> i32 {
             match self.part {
                 Part::Asked => given_in(mode(), self.asked, half_b),
+                Part::Startup => LOWEST,
                 // (Only the recording threads turn with the halves.)
                 Part::Record | Part::Main => record_level(mode(), half_b || halves() != Some(NORMAL)),
                 Part::Frame => HIGHEST,
@@ -561,7 +569,7 @@ mod host {
     /// is not given to another (N-340), and the halves' thread sets the
     /// priority through it.
     fn handle_of(id: u32) -> usize {
-        // SAFETY: a living thread's number (the calling thread's own); null if refused.
+        // SAFETY: a live thread's number (caller or title-owned handle); null if refused.
         (unsafe { OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, id) }) as usize
     }
 
@@ -611,6 +619,87 @@ mod host {
 
     fn lifted() -> std::sync::MutexGuard<'static, Vec<Lifted>> {
         LIFTED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // One title per process. All changes are serialized by LIFTED.
+    static BOOT_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static BOOT_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+    fn startup_expired(elapsed: Duration, draws: u64) -> bool {
+        draws >= 6 || elapsed >= Duration::from_secs(30)
+    }
+
+    #[test]
+    fn startup_window_ends_on_a_menu_or_timeout() {
+        assert!(!startup_expired(Duration::from_secs(1), 1));
+        assert!(!startup_expired(Duration::from_secs(29), 5));
+        assert!(startup_expired(Duration::from_secs(1), 6));
+        assert!(startup_expired(Duration::from_secs(30), 1));
+    }
+
+    fn startup_candidate(mode: Mode, asked: i32, id: u32) -> Option<Lifted> {
+        if !mode.high || !mode.feed || BOOT_DONE.load(Ordering::Relaxed) {
+            return None;
+        }
+        let at = BOOT_AT.get_or_init(Instant::now);
+        if startup_expired(at.elapsed(), victory_gpu::queue::last_presented().1) {
+            BOOT_DONE.store(true, Ordering::Relaxed);
+            return None;
+        }
+        if asked != IDLE || id == 0 {
+            return None;
+        }
+        let handle = handle_of(id);
+        // If we cannot retain the exact thread to restore it, leave it alone.
+        (handle != 0).then_some(Lifted {
+            id, asked, handle, part: Part::Startup, mac: None, normal: 31, by_half: Default::default(),
+        })
+    }
+
+    /// Called with LIFTED held. A new SetThreadPriority removes the
+    /// corresponding entry, so it cannot be undone by this cleanup.
+    fn finish_startup(list: &mut Vec<Lifted>) {
+        list.retain(|t| {
+            if t.part != Part::Startup {
+                return true;
+            }
+            let thread = t.handle as *mut c_void;
+            // SAFETY: the entry owns an open handle with set/query/synchronize rights.
+            // Do not change a priority set independently outside the title hooks.
+            let priority = unsafe {
+                if WaitForSingleObject(thread, 0) == WAIT_OBJECT_0 {
+                    return false;
+                }
+                match get(thread) {
+                    i32::MAX => return true, // THREAD_PRIORITY_ERROR_RETURN
+                    LOWEST if set(thread, IDLE) == 0 => return true, // retry on next tick
+                    LOWEST => IDLE,
+                    other => other,
+                }
+            };
+            let n = ASKS.fetch_add(1, Ordering::Relaxed) + 1;
+            ask_of().insert(t.id, (n, priority));
+            false
+        });
+        BOOT_DONE.store(true, Ordering::Relaxed);
+    }
+
+    /// Upgrade a provisional entry in place. An ordinary listed lift
+    /// cannot be promoted twice, and restoring this reader to IDLE even
+    /// briefly could stall the very first request all over again.
+    fn promote_startup_reader(id: u32) -> Option<bool> {
+        let mut list = lifted();
+        let t = list.iter_mut().find(|t| t.id == id && t.part == Part::Startup)?;
+        let thread = t.handle as *mut c_void;
+        // SAFETY: the caller owns this thread and the entry holds its handle.
+        if unsafe { get(thread) != LOWEST || set(thread, NORMAL) == 0 } {
+            return Some(false);
+        }
+        t.part = Part::Orderer;
+        let n = ASKS.fetch_add(1, Ordering::Relaxed) + 1;
+        ask_of().insert(id, (n, NORMAL));
+        finish_startup(&mut list);
+        Some(true)
     }
 
     /// Whether a thread the title asks `asked` for is lifted now: in half B
@@ -668,7 +757,7 @@ mod host {
             }
             !gone
         });
-        for t in list.iter().filter(|t| t.handle != 0) {
+        for t in list.iter().filter(|t| t.handle != 0 && t.part != Part::Startup) {
             // SAFETY: a handle of ours to a living thread.
             let ok = unsafe { set(t.handle as *mut c_void, t.given(half_b)) };
             if ok == 0 && matches!(t.part, Part::Record | Part::Main) {
@@ -687,20 +776,22 @@ mod host {
         // before this ask or sees its entry.
         let mut list = lifted();
         let n = ASKS.fetch_add(1, Ordering::Relaxed) + 1;
-        let given = given_in(mode, asked, lifted_now(asked));
+        // SAFETY: the title's own handle, 0 for a handle that is not a thread's.
+        let id = unsafe { GetThreadId(thread) };
+        let candidate = startup_candidate(mode, asked, id);
+        let starting = candidate.is_some();
+        let given = if starting { LOWEST } else { given_in(mode, asked, lifted_now(asked)) };
         // SAFETY: the title's own handle and value, passed on.
         let ok = unsafe { set(thread, given) };
-        // SAFETY: as above; 0 for a handle that is not a thread's.
-        let id = unsafe { GetThreadId(thread) };
-        if id != 0 {
-            ask_of().insert(id, (n, given));
-        }
         if ok != 0 && id != 0 {
+            ask_of().insert(id, (n, given));
             list.retain(|t| t.id != id);
             // By halves an idle (or below-normal) thread is listed in half A
             // too, with a handle of ours for the halves' thread to turn it by.
             let turned = halves() == Some(asked) && given_in(mode, asked, true) != asked;
-            if given != asked || turned {
+            if let Some(entry) = candidate {
+                list.push(entry);
+            } else if given != asked || turned {
                 // SAFETY: a thread's number, of a thread that lives (the title holds a handle to it); null if refused.
                 let handle = if turned { (unsafe { OpenThread(THREAD_SET_INFORMATION | SYNCHRONIZE, 0, id) }) as usize } else { 0 };
                 if turned && handle == 0 {
@@ -713,6 +804,9 @@ mod host {
             }
         }
         drop(list);
+        if starting && ok != 0 {
+            record_line();
+        }
         if mode.log && ok != 0 && id != 0 {
             watched(|w| w.entry(id).or_default().asked = Some(asked));
         }
@@ -836,6 +930,15 @@ mod host {
             note_mac(id, part);
             return;
         }
+        if part == Part::Orderer && let Some(promoted) = promote_startup_reader(id) {
+            if promoted {
+                note_mac(id, part);
+                report_lift(part, id, from, to);
+            } else {
+                seen.set(0); // retry an unsuccessful promotion
+            }
+            return;
+        }
         // Calls to the system outside the list's lock (Lada's P.1): what it has, read first.
         let mine = ask_of().get(&id).copied();
         // SAFETY: as above.
@@ -858,8 +961,12 @@ mod host {
         let handle = handle_of(id);
         // With no handle of ours its number could go to another thread while listed (N-340): not kept (Lada's P.5).
         if handle == 0 {
-            // SAFETY: as above.
-            unsafe { set(me, asked) };
+            let _list = lifted();
+            let latest = ask_of().get(&id).copied();
+            let restore = if latest == mine { asked } else { latest.map_or(asked, |l| l.1) };
+            // SAFETY: as above. A newer priority request has precedence.
+            unsafe { set(me, restore) };
+            seen.set(0);
             tracing::warn!(thread = id, ?part, "VICTORY_THREAD_PRIORITY: no handle to the thread; its lift is undone");
             return;
         }
@@ -868,9 +975,9 @@ mod host {
         // (The title may have set it between: what it asks is what it has, and its entry stays out.)
         let latest = ask_of().get(&id).copied();
         if latest.map(|l| l.0) != mine.map(|m| m.0) {
-            drop(list);
             // SAFETY: as above: what the title's last ask gave it (it is looked at again at its next call).
             unsafe { set(me, latest.map_or(asked, |l| l.1)) };
+            drop(list);
             seen.set(0);
             // SAFETY: ours, unlisted.
             unsafe { CloseHandle(handle as *mut c_void) };
@@ -878,7 +985,14 @@ mod host {
         }
         list.retain(|t| t.id != id);
         list.push(Lifted { id, asked, handle, part, mac, normal: 31, by_half: Default::default() });
+        if part == Part::Orderer && mode().high {
+            finish_startup(&mut list);
+        }
         drop(list);
+        report_lift(part, id, asked, to);
+    }
+
+    fn report_lift(part: Part, id: u32, asked: i32, to: i32) {
         let again = {
             let mut ever = EVER.lock().unwrap_or_else(|e| e.into_inner());
             let again = ever.contains(&(part, id));
@@ -1023,6 +1137,14 @@ mod host {
                 loop {
                     std::thread::sleep(Duration::from_secs(5));
                     let mut list = lifted();
+                    // Other titles may never use an idle thread for reads.
+                    // Reuse this existing tick, never leave the floor on in play.
+                    if let Some(at) = BOOT_AT.get()
+                        && (BOOT_DONE.load(Ordering::Relaxed) || startup_expired(at.elapsed(), victory_gpu::queue::last_presented().1))
+                        && (!BOOT_DONE.load(Ordering::Relaxed) || list.iter().any(|t| t.part == Part::Startup))
+                    {
+                        finish_startup(&mut list);
+                    }
                     // A thread of `record`'s family that ended goes (its handle is closed with it).
                     // SAFETY: handles of ours, open while listed; a wait of no time.
                     list.retain(|t| t.part == Part::Asked || t.handle == 0 || unsafe { WaitForSingleObject(t.handle as *mut c_void, 0) } != WAIT_OBJECT_0);
@@ -1058,12 +1180,16 @@ mod host {
                 }
             };
             if std::thread::Builder::new().name("victory record priorities".into()).spawn(line).is_err() {
+                finish_startup(&mut lifted());
                 tracing::warn!("VICTORY_THREAD_PRIORITY=record: its line's thread did not start");
             }
         });
     }
 
     pub(super) fn get_priority(thread: *mut c_void) -> i32 {
+        // Observe the host priority and its advertised value at the same
+        // point in a startup restoration or a new request by the title.
+        let list = lifted();
         // SAFETY: the title's own handle, passed on.
         let now = unsafe { get(thread) };
         // SAFETY: as above.
@@ -1071,7 +1197,7 @@ mod host {
         if id == 0 || !matches!(now, ABOVE_NORMAL | LOWEST | HIGHEST | NORMAL) {
             return now;
         }
-        let asked = lifted().iter().find(|t| t.id == id).map(|t| t.asked);
+        let asked = list.iter().find(|t| t.id == id).map(|t| t.asked);
         read_back(now, asked)
     }
 
@@ -1303,6 +1429,62 @@ mod tests {
             assert_ne!(host::set_priority(idle, me, 0), 0);
             // SAFETY: as above.
             assert_eq!((unsafe { real(me) }, host::get_priority(me)), (0, 0));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Reproduce the scheduling gap before an idle thread can reach its
+    /// own first DirectStorage call. Check the real and advertised levels
+    /// at each transition, including an unrelated thread and a new ask.
+    #[test]
+    #[cfg(windows)]
+    fn startup_reader_is_schedulable_before_its_first_order() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority as real};
+        // One startup per process. Other priority tests can also order a
+        // read, so they must not share this test's one-shot startup state.
+        if std::env::var_os("SEBMAC_READER_TEST_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["startup_reader_is_schedulable_before_its_first_order", "--test-threads=1"])
+                .env("SEBMAC_READER_TEST_CHILD", "1")
+                .env("VICTORY_THREAD_PRIORITY", "record_high")
+                .env_remove("VICTORY_METAL_AB")
+                .output()
+                .unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed;"), "{output:?}");
+            return;
+        }
+        let high = parse(Some("record_high"));
+        std::thread::spawn(move || {
+            let other = std::thread::spawn(|| std::thread::park_timeout(std::time::Duration::from_secs(15)));
+            let changed = std::thread::spawn(|| std::thread::park_timeout(std::time::Duration::from_secs(15)));
+            // SAFETY: this thread's pseudo-handle, and live handles below.
+            let me = unsafe { GetCurrentThread() };
+            let level = |h| (unsafe { real(h) }, host::get_priority(h));
+            let peer = other.as_raw_handle();
+            let revised = changed.as_raw_handle();
+            for handle in [me, peer, revised] {
+                assert_ne!(host::set_priority(high, handle, IDLE), 0);
+                assert_eq!(level(handle), (LOWEST, IDLE));
+            }
+            assert_ne!(host::set_priority(high, revised, ABOVE_NORMAL), 0);
+            host::ordering();
+            assert_eq!(level(me), (NORMAL, IDLE));
+            assert_eq!(level(peer), (IDLE, IDLE));
+            assert_eq!(level(revised), (ABOVE_NORMAL, ABOVE_NORMAL));
+            // A later idle ask is no longer provisional. A new title ask
+            // also supersedes the first reader's lift.
+            assert_ne!(host::set_priority(high, revised, IDLE), 0);
+            assert_eq!(level(revised), (IDLE, IDLE));
+            for handle in [me, peer, revised] {
+                assert_ne!(host::set_priority(high, handle, NORMAL), 0);
+                assert_eq!(level(handle), (NORMAL, NORMAL));
+            }
+            other.thread().unpark();
+            changed.thread().unpark();
+            other.join().unwrap();
+            changed.join().unwrap();
         })
         .join()
         .unwrap();
