@@ -477,16 +477,22 @@ fn cursor_message(message: u32, lparam: LPARAM) -> Option<LRESULT> {
             Some(1)
         }
         // The window came to the front or grew under a pointer that lies
-        // still (a game started with a controller): the system asks for the
-        // cursor only once the pointer moves. Put where it already is, it
-        // counts as moved, and nothing else notices.
+        // still (a controller in the hand, or the pointer put in the middle
+        // by us): the system asks for the cursor only once a hand moves it.
+        // Put where it already is, it counts as moved, so the window under
+        // it is ours again. Wine passes a cursor on to macOS only when it is
+        // another one than before, and macOS showed its arrow again while
+        // another application was in front: so an arrow first, then none.
         wm::WM_SETFOCUS | wm::WM_SIZE => {
             let mut at = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
-            // SAFETY: a plain query into a local, and a plain call.
+            // SAFETY: a plain query into a local, and plain calls on the
+            // window's thread.
             unsafe {
                 if wm::GetCursorPos(&mut at) != 0 {
                     wm::SetCursorPos(at.x, at.y);
                 }
+                wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW));
+                wm::SetCursor(std::ptr::null_mut());
             }
             None
         }
@@ -1075,11 +1081,60 @@ mod tests {
                 (wm::GetCursorPos(&mut at) != 0).then_some((at.x, at.y))
             };
             let before = place();
-            for message in [wm::WM_SETFOCUS, wm::WM_SIZE, wm::WM_KILLFOCUS, wm::WM_CLOSE] {
+            for message in [wm::WM_KILLFOCUS, wm::WM_CLOSE] {
+                wm::SetCursor(arrow);
                 assert_eq!(cursor_message(message, 0), None);
+                assert_eq!(wm::GetCursor(), arrow);
+            }
+            for message in [wm::WM_SETFOCUS, wm::WM_SIZE] {
+                wm::SetCursor(arrow);
+                assert_eq!(cursor_message(message, 0), None);
+                assert!(wm::GetCursor().is_null());
             }
             assert_eq!(place(), before);
         }
+    }
+
+    /// For tools/macos/tests/pointer.py, which looks at the pointer from
+    /// outside: a title's window on the screen for `VICTORY_POINTER_SECONDS`
+    /// or until there is a file `VICTORY_POINTER_STOP`, with the pointer held
+    /// at its middle while it is in front, as the mouse that looks around
+    /// has it.
+    #[test]
+    #[ignore = "shows a window and waits: run by tools/macos/tests/pointer.py"]
+    fn a_window_for_a_look_at_the_pointer() {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        let seconds = std::env::var("VICTORY_POINTER_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let stop = std::env::var_os("VICTORY_POINTER_STOP").map(std::path::PathBuf::from);
+        let null = std::ptr::null_mut();
+        let (style, width, height) = (wm::WS_OVERLAPPEDWINDOW, 640, 400);
+        let hwnd = CreateWindowExW(
+            0, w!("STATIC"), w!("pointer test"), style, 200, 200, width, height, null, null, null, std::ptr::null(),
+        );
+        let window = stand_in_of(hwnd);
+        assert!(!window.is_null());
+        ShowWindow(hwnd, wm::SW_SHOW);
+        let end = std::time::Instant::now() + Duration::from_secs(seconds);
+        while std::time::Instant::now() < end && !stop.as_ref().is_some_and(|file| file.exists()) {
+            std::thread::sleep(Duration::from_millis(8));
+            // SAFETY: plain queries of our window into locals, and a plain call.
+            unsafe {
+                let (mut rect, mut at) = (RECT::default(), POINT::default());
+                if wm::GetForegroundWindow() != window
+                    || wm::GetClientRect(window, &mut rect) == 0
+                    || wm::GetCursorPos(&mut at) == 0
+                {
+                    continue;
+                }
+                let mut middle = POINT { x: rect.right / 2, y: rect.bottom / 2 };
+                if ClientToScreen(window, &mut middle) != 0 && (at.x, at.y) != (middle.x, middle.y) {
+                    wm::SetCursorPos(middle.x, middle.y);
+                }
+            }
+        }
+        // SAFETY: this thread's window.
+        unsafe { wm::DestroyWindow(hwnd) };
     }
 
     thread_local! {
