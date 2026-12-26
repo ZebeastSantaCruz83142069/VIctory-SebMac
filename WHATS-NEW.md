@@ -1,5 +1,9 @@
 # VIctory-SebMac release history
 
+## v1.0.6 · R7 Visual and VIctory Launcher 1.1.9
+
+Check for releases in **Builds**. R7 skips the studio intro, hides the pointer during play and updates Metal, storage reads and Wine device handling. [Changes and limitations](docs/changes-v1.0.6.md) · [Setup](docs/sebmac-setup.md)
+
 ## V1.05 · R7 Visual and VIctory Launcher 1.1.8
 
 V1.05 revises startup scheduling, frame waits, night lighting and voice decoding. The launcher detects missing Metal segments and retries preparation. [Playtest benchmarks](README.md#benchmarks) · [Changes and limitations](docs/changes-v1.05.md) · [Setup](docs/sebmac-setup.md)

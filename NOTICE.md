@@ -139,4 +139,34 @@ The optional mono effects ramp follows the
 [WinMac v0.1.6 mixer](https://github.com/sahib453/WinMac/blob/v0.1.6/crates/winmac-hle/src/modules/dsp.rs).
 Copyright © 2026 WinMac contributors, GPL-3.0-or-later.
 
+## Additional adaptations for VIctory-SebMac v1.0.6
+
+[ZverDVD 0.5.0](https://github.com/Animacustoms/ZverDVD_M1_Max/releases/tag/zverdvd-v0.5.0)
+by Twister and contributors, GPL-3.0-or-later, supplies the following changes.
+
+| ZverDVD revisions | Adaptation |
+| --- | --- |
+| `20af7dc7`, `3519d8d6`, `25588283` | Metal bridge optimization, fault handling priority and pipeline argument plans. The last two follow mattvicemusic’s WinMac [fault priority](https://github.com/sahib453/WinMac/pull/625) (`5f27d1bb`) and [argument plans](https://github.com/sahib453/WinMac/pull/627) (`171f5feb`). |
+| `aa5161fc`, `55b1c76e`, `0811594e` | Single primitive writes during mesh processing, edge tests and wide storage for atomic texture updates. The latter follows the findings in [vodka-macos issue 53](https://github.com/mathiash98/vodka-macos/issues/53). |
+| `bb0f4626`, `34c640fe`, `999a84f6` | Delayed retirement of typed views and reuse of empty descriptor records. |
+| `736a0b03`, `dbd91a46`, `f2e1bb6e` | Recording thread and DirectStorage worker priorities. |
+| `4c3aa189` | Optional road normal filtering, based on [vodka-macos](https://github.com/mathiash98/vodka-macos) `1951ae2` and `31f7b40`. SebMac checks the program identifier and a digest of the prologue and four samples before changing reads. |
+
+[WinMac 0.1.18](https://github.com/sahib453/WinMac/releases/tag/v0.1.18)
+by sahib453 and contributors, GPL-3.0-or-later, supplies the following adaptations.
+
+| WinMac revisions | Contributors and work |
+| --- | --- |
+| `5cd282c`, `c227f1c`, `16d6c02` | itar3 and sahib453, optional shader passes for unused values, barriers and cross-lane reads. |
+| `1b27597`, `038a342`, `faf0142` | ivibes, exposure timing. sahib453, DirectStorage destination checks. dartersfloss, opt-in cutscene depth workaround. |
+| [343](https://github.com/sahib453/WinMac/pull/343) (`32f9d61`), [505](https://github.com/sahib453/WinMac/pull/505) (`d1ede33`) | Alexey, first pipeline use. SimoneBuccolieri, wave32 masks on unused paths. |
+
+The following Wine patches retain the Wine license, LGPL-2.1-or-later.
+WinMac [425](https://github.com/sahib453/WinMac/pull/425) (`9658fbe`, 2vv22mchg6-star)
+serializes access to device nodes. [237](https://github.com/sahib453/WinMac/pull/237)
+(`609f124`) and [243](https://github.com/sahib453/WinMac/pull/243) (`334ec11`), both by Denis,
+address spatial stream release and fullscreen coordinates. [326](https://github.com/sahib453/WinMac/pull/326)
+(`e160be6`, Andrés Pizá Bückmann) changes the wait-on-address lock after a short spin.
+SebMac adapts the incremental Wine build to install the affected components.
+
 The project source is distributed under [GPL-3.0-or-later](LICENSE). Please report missing attribution or provenance information to the maintainer.
