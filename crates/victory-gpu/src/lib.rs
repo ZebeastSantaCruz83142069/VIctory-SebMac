@@ -103,6 +103,10 @@ pub mod frame;
 /// mac (`VICTORY_HAIR_TABLES=1`, off by default; from vodka-macos 31c12b6).
 #[cfg(windows)]
 mod hairtables;
+// mac: the concrete road's normal maps read softer (`VICTORY_ROAD_NORMAL_BIAS=<n>`, off by default;
+// after vodka-macos 1951ae2 and 31f7b40).
+#[cfg(any(windows, test))]
+mod road_normals;
 mod hold;
 #[cfg(windows)]
 mod host;

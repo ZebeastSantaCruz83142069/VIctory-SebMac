@@ -129,7 +129,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         // container is kept beside its captures, so that a replay can
         // translate it again (one look at a flag without it).
         crate::replay::record::container(&full.to_hex()[..16], bytes);
-        spill(&shader, full.as_bytes());
+        spill(&shader, &shader.full_hash);
     }
     #[cfg(not(windows))]
     let _ = created;
@@ -189,14 +189,25 @@ impl Shader {
     }
 
     fn with_hash(stage: &'static str, bytes: &[u8], digest: blake3::Hash) -> Shader {
+        // mac: the one program `VICTORY_ROAD_NORMAL_BIAS` changes keeps its
+        // changed container and that one's full hash (what is translated, cached
+        // and spilled goes by it) under the title's short one.
+        #[cfg(any(windows, test))]
+        let kept = crate::road_normals::container(bytes, &digest);
         Shader {
             stage,
             hash: digest.to_hex()[..16].to_owned(),
             #[cfg(windows)]
-            full_hash: *digest.as_bytes(),
+            full_hash: match &kept {
+                std::borrow::Cow::Borrowed(_) => *digest.as_bytes(),
+                std::borrow::Cow::Owned(changed) => *blake3::hash(changed).as_bytes(),
+            },
+            #[cfg(any(windows, test))]
+            size: kept.len(),
+            #[cfg(not(any(windows, test)))]
             size: bytes.len(),
             #[cfg(any(windows, test))]
-            container: Mutex::new(bytes.to_vec()),
+            container: Mutex::new(kept.into_owned()),
             #[cfg(windows)]
             spilled: OnceLock::new(),
             #[cfg(windows)]
