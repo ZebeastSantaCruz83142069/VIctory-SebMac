@@ -55,8 +55,9 @@ export VICTORY_METAL_TILE16=1
 export VICTORY_DSTORAGE_INFLATE=libdeflate
 export VICTORY_DSTORAGE_INFLATE_CACHE=512
 export VICTORY_DSTORAGE_BATCH=1
-# The title's threads that record a frame's draws run first, and file delivery right below them (ds: file delivery alone).
-export VICTORY_THREAD_PRIORITY=record_high
+# The title's threads that record a frame's draws run first and are not turned down for the time they run; file delivery
+# right below them (ds: file delivery alone).
+export VICTORY_THREAD_PRIORITY=record_fixed
 # The title's idle threads can run while macOS fills the efficiency cores (Spotlight after a restart), until its world is drawn.
 export VICTORY_STARTUP_FLOOR=world
 # A start that stands still before its menu writes down what it waits for (log only).
@@ -168,6 +169,15 @@ export VICTORY_METAL_PULL_ONE_ENC=1  # the work before a pass goes into one enco
 export VICTORY_HEAP_SYNC_CACHE=thread2  # what a view was made is kept by thread
 export VICTORY_HEAP_SYNC_TYPED=1  # and so are typed buffer views
 export VICTORY_SLOT_COUNT_LOCAL=1  # counters are added up by thread
+# From ZverDVD 0.5.0 (NOTICE.md). VICTORY_THREAD_PRIORITY above is one of them.
+export VICTORY_METAL_R8_ATOMICS=1  # on an M1 Max the marks of see-through things wrote past their texture's end, into its neighbours
+export VICTORY_FAULT_PRIORITY=1  # Rosetta's page-fault thread runs before the title's: a fault no longer waits behind busy threads
+export VICTORY_HAIR_TABLES=1  # hair no longer flashes in another character's colour
+export VICTORY_TYPED_VIEW_SWEEP=1200  # views of buffers that nothing names any more are let go: less memory in a long session
+export VICTORY_ARGS_PLAN=1  # a program's arguments are filled in by a plan made once
+export VICTORY_SLOT_NULLS=1  # empty references are written from what their records gave once
+export VICTORY_METAL_PULL_ONCE=1  # pulled geometry writes each primitive once
+export VICTORY_METAL_PULL_IN_TITLE=1  # and goes into the title's open compute encoder
 # Corrections from there.
 export VICTORY_RANGE_ALLOCATOR_FIX=1  # two of the title's threads no longer get the same piece of memory
 export VICTORY_AUDIO_STEADY=1  # sound does not stop when its buffer is full for a moment
