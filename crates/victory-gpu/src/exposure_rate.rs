@@ -98,7 +98,11 @@ fn start() -> &'static std::time::Instant {
     START.get_or_init(std::time::Instant::now)
 }
 
-/// A frame was presented: the step is the time since the one before.
+/// A frame was presented: the step is the time since the one before. Called
+/// once a frame, by `crate::queue::present` alone, with Metal too: a second
+/// call for the same frame measured the moment between the two, so every step
+/// was the least one (1/60 s) and the eye got used to light and dark too
+/// slowly at any rate under 60 frames a second (from WinMac 1b27597).
 pub(crate) fn presented() {
     if rule() != Rule::Clock {
         return;
@@ -107,8 +111,25 @@ pub(crate) fn presented() {
     let last = LAST.swap(now, Ordering::Relaxed);
     if let Some(step) = step_between((last != 0).then_some(last), now) {
         STEP.store(step.to_bits(), Ordering::Relaxed);
+        note(step);
     }
 }
+
+/// The steps so far as a line in the log, every [`NOTE_EVERY`] frames: what
+/// share of them was the least step says whether they follow the frames.
+fn note(step: f32) {
+    static LEAST: AtomicU64 = AtomicU64::new(0);
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    if step <= STEP_MIN {
+        LEAST.fetch_add(1, Ordering::Relaxed);
+    }
+    if ALL.fetch_add(1, Ordering::Relaxed) % NOTE_EVERY == NOTE_EVERY - 1 {
+        let least = LEAST.swap(0, Ordering::Relaxed);
+        tracing::info!(step, least, frames = NOTE_EVERY, "VICTORY_EXPOSURE_REALTIME: the exposure's step in seconds");
+    }
+}
+
+const NOTE_EVERY: u64 = 1800;
 
 /// The step the program reads, as f32 bits (the user-data dword).
 pub(crate) fn step_bits() -> u32 {
