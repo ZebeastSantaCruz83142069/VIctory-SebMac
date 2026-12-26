@@ -165,10 +165,10 @@ enum Catalogue {
             help: "Sets the 3D picture size before upscaling. Lower resolutions trade sharpness for higher FPS. The memory limit is 1280 × 720.",
             kind: .choice(renderSizes.map { size in
                 let notes = [
-                    "960x540": "21.0 real frames a second at our test spot. Clearly softer.",
-                    "1024x576": "About 20 real frames a second at our test spot.",
-                    "1152x648": "19.4 real frames a second at our test spot.",
-                    "1280x720": "18.2 real frames a second at our test spot.",
+                    "960x540": "Lowest rendering cost and softest picture.",
+                    "1024x576": "Used by the More frames profile.",
+                    "1152x648": "19% fewer pixels than Standard.",
+                    "1280x720": "Standard render size.",
                 ]
                 return Option(value: size, label: size.replacingOccurrences(of: "x", with: " × "), note: notes[size] ?? "")
             }),
@@ -652,7 +652,7 @@ enum Catalogue {
     private static let performance: [Setting] = [
         Setting(
             id: "performance.limit", page: .performance, group: "Frame rate", title: "Real FPS limit",
-            help: "Limit the frame rate before frame generation. At the test location this Mac rendered around 18 FPS, below both limits.",
+            help: "Limit the frame rate before frame generation. Raising the limit helps only when the game can already reach it.",
             kind: .choice([Option(value: "30", label: "30", note: "As on the console."), Option(value: "60", label: "60")]),
             standard: "30", note: own,
             emit: { value, _ in [.xml("frameRateLimit", value), .xml("desiredFPS", value), .xml("vSync", "1")] }),
