@@ -106,6 +106,7 @@ export VICTORY_HIDE_CURSOR=1  # no mouse pointer over the picture; a connected c
 export VICTORY_NO_DEPTH_WRITE=''
 export VICTORY_VM_REGION_SHORT=1  # query mapping bounds and protection without scanning resident pages
 export VICTORY_DSTORAGE_CHECK=1
+export VICTORY_DSTORAGE_LIMIT=1  # ask Wine about shorter sections of large allocations
 export VICTORY_SHADER_CLEAN=0  # experimental on Apple family 7
 export VICTORY_ROAD_NORMAL_BIAS=0  # optional softer bridge deck normals
 export VICTORY_SKIP_INTRO=1  # the studio's film ends with its first frame: straight on to the loading screen

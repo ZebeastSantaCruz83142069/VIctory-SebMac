@@ -35,6 +35,7 @@ use crate::{HleModule, hle_export};
 
 // mac: `VICTORY_DSTORAGE_INFLATE_CACHE=<MiB>`, inflated zlib requests kept.
 mod inflate_cache;
+mod query;
 mod stats;
 
 /// The factory interface the title asks for.
@@ -1841,13 +1842,14 @@ fn destination_state(at: usize, len: usize) -> Destination {
 
 /// [`destination_state`] as Wine has it.
 fn queried_state(at: usize, len: usize) -> Destination {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION};
     let end = at.saturating_add(len.max(1));
     let (mut cursor, mut closed) = (at, Vec::new());
     while cursor < end {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a query of an address, into a struct of the right size.
-        if unsafe { VirtualQuery(cursor as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        // Wine may return only a prefix of a large region. Keep checking
+        // until all bytes are covered, including a partial last page.
+        if !query::region(cursor, &mut info) {
             return Destination::Missing;
         }
         let (base, size) = (info.BaseAddress as usize, info.RegionSize);
@@ -2218,7 +2220,10 @@ mod tests {
         const BLOCK: usize = 4 << 30;
         let at = committed(BLOCK);
         for (name, ask) in [
-            ("wine", (|at, len| matches!(queried_state(at, len), Destination::Writable)) as fn(usize, usize) -> bool),
+            (
+                if query::enabled() { "limit" } else { "wine" },
+                (|at, len| matches!(queried_state(at, len), Destination::Writable)) as fn(usize, usize) -> bool,
+            ),
             ("kernel", |at, len| victory_gpu::memory_writable(at, len) == Some(true)),
         ] {
             for threads in [1usize, 10] {

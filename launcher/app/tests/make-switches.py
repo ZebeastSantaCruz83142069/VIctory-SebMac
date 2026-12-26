@@ -200,6 +200,7 @@ SHADER_CLEAN_PASSES | 31;223 | Use the five original passes (31) or include guar
 ROAD_NORMAL_BIAS | 0;1;2;3;4 | Soften grooves in concrete bridge decks to reduce rings in headlights. | Experimental. Zero preserves full detail.
 VM_REGION_SHORT | 1;0 | Check memory permissions without counting resident pages during storage reads and Metal buffer creation. |
 DSTORAGE_CHECK | 1;0 | Check storage read destinations before copying. | Enabled by default to protect the streaming worker.
+DSTORAGE_LIMIT | 1;0 | Reduce the time spent checking memory during streaming. | Checks every section of the destination. Older Wine builds use the regular query.
 UAV_SIZE_LEVEL0 | list of programs | Mends the size of a texture that these programs ask for. |
 SPILL_SHADERS | 1;0 | Keeps programs that are not needed yet on the disk. For Macs with little memory. |
 SHADER_HASH_PIN | 16 digits | Uses the translated programs of an earlier build when they are the same. |
