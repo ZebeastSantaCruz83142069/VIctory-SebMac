@@ -109,6 +109,9 @@ private func layerTakes(_ size: String, _ output: String) -> Bool {
     let moved = Compose.run(Profile(name: "", values: [Catalogue.renderID: "640x360"]))
     t.expect(Compose.optionsFile(moved).contains("VICTORY_RENDER_SIZE=960x540\nVICTORY_METAL_CONSERVATIVE_GRID=30x17\n") && moved.notes.count == 1, "a size too small for the output is moved, with a note")
 
+    t.equal(options(["effects.letterbox": "0"]), "", "leave cutscene depth writes alone by default")
+    t.equal(options(["effects.letterbox": "1"]), "VICTORY_NO_DEPTH_WRITE=edc1cad8ffb79bc9\n", "opt in to the letterbox workaround")
+    t.equal(options(["start.skipintro": "0"]), "VICTORY_SKIP_INTRO=0\n", "allow the studio intro")
     // What cannot act is not passed on.
     t.equal(options(["frames.light": "0"]), "VICTORY_FRAMEGEN_LIGHT=0\n", "Standard supports car shadow repair")
     t.equal(options(["frames.camera": "0", "frames.light": "0"]), "VICTORY_FRAMEGEN_CAMERA=0\n", "repair requires camera tracking")

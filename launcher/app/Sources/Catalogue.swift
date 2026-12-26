@@ -460,6 +460,10 @@ enum Catalogue {
             help: "Blur the background during cutscenes and while aiming.",
             kind: .toggle, standard: "1", note: translates, emit: env("VICTORY_POSTFX_DOF")),
         Setting(
+            id: "effects.letterbox", page: .effects, group: "Camera", title: "Reduce blur along cutscene bars",
+            help: "Try this if the black bars blur the edges of the picture. It can cause glare in indoor scenes.",
+            kind: .toggle, standard: "0", emit: { _, _ in [.env("VICTORY_NO_DEPTH_WRITE", "edc1cad8ffb79bc9")] }),
+        Setting(
             id: "effects.vignette", page: .effects, group: "Camera", title: "Vignette",
             help: "Darken the corners of the picture.",
             kind: .toggle, standard: "1", note: translates, emit: env("VICTORY_POSTFX_VIGNETTE")),
