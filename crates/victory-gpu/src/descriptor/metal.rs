@@ -199,6 +199,9 @@ fn building_short() -> bool {
 /// mac: the typed views no slot names any more (`VICTORY_TYPED_VIEW_SWEEP`).
 pub(crate) mod typed_sweep;
 
+/// mac (`VICTORY_SLOT_NULLS`): slots of empty references.
+pub(crate) mod nulls;
+
 /// mac: slots made while mapped views enter and leave, many threads at once.
 #[cfg(test)]
 mod stress;
@@ -281,6 +284,24 @@ fn missed_stop(step: u8) {
         stop(step);
         MISSED_STOP.with(|s| *s.borrow_mut() = Some(stop));
     }
+}
+
+/// What [`MetalHeap::write_made_in_stripe`] gives back: what the slot held,
+/// to be let go once its lock is, and the wrap to note for the slots' chunk.
+type Written = (
+    Option<(
+        Option<super::ViewPin>,
+        Option<Arc<crate::metal::texture::MetalTexture>>,
+        Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+    )>,
+    Option<(u64, u32)>,
+);
+
+/// What [`MetalHeap::empty_reference`] did of a slot (`VICTORY_SLOT_NULLS`).
+enum Empty {
+    No,
+    Checked,
+    Written(Written),
 }
 
 /// What a slot is made: its entry and what is written with it
@@ -2400,6 +2421,8 @@ impl MetalHeap {
         // was made before and kept is written from that; asked, found, and
         // found no longer good (its wrap released), counted for the line.
         let keeping = self.keeps_made();
+        // mac (`VICTORY_SLOT_NULLS`): what this sync does of empty references, asked once for all its slots.
+        let nulls_now = nulls::now();
         let (mut asked, mut found, mut stale) = (0u64, 0u64, 0u64);
         if changed.len() == 1 {
             let (idx, handle) = changed[0];
@@ -2421,6 +2444,10 @@ impl MetalHeap {
                     kinds[usize::from(kind::EMPTY)] += 1;
                     None
                 } else {
+                    // mac (`VICTORY_SLOT_NULLS`): an empty reference, from what its record gave once.
+                    let empty = self.empty_reference(&mut stripe, idx, key, i, generation, &mut kinds, nulls_now);
+                    // (One written so, or that the check compares, is not made from what is kept.)
+                    let keeping = keeping && matches!(empty, Empty::No);
                     // mac: every 64th asking of a thread is timed (log only).
                     let timer = if keeping { stats::kind_timer() } else { None };
                     let kept = if keeping {
@@ -2430,6 +2457,7 @@ impl MetalHeap {
                         None
                     };
                     let (d, n) = match kept {
+                        _ if let Empty::Written(written) = empty => written,
                         Some(kept) if !made::checking() => {
                             found += 1;
                             let written = self.write_kept_in_stripe(&mut stripe, idx, key, &kept, &mut kinds);
@@ -2447,6 +2475,7 @@ impl MetalHeap {
                             let view = view_at(i, generation);
                             let written = self.write_view_in_stripe(&mut stripe, idx, key, view, &mut kinds);
                             made::all_made();
+                            nulls::all_made(nulls_now);
                             written
                         }
                     };
@@ -2506,7 +2535,19 @@ impl MetalHeap {
                         }
                         kinds[usize::from(kind::EMPTY)] += 1;
                     } else {
-                        if keeping {
+                        // mac (`VICTORY_SLOT_NULLS`): an empty reference, from what its record gave once.
+                        let empty = self.empty_reference(&mut stripe, idx, key, i, generation, &mut kinds, nulls_now);
+                        if let Empty::Written((drop_item, use_item)) = empty {
+                            if let Some(d) = drop_item {
+                                drops.push(d);
+                            }
+                            if let Some(u) = use_item {
+                                noted.push(u);
+                            }
+                            continue;
+                        }
+                        // (One the check compares is made the usual way, not from what is kept.)
+                        if keeping && !matches!(empty, Empty::Checked) {
                             asked += 1;
                             // mac: every 64th asking of a thread is timed (log only).
                             let timer = stats::kind_timer();
@@ -2550,6 +2591,7 @@ impl MetalHeap {
                     }
                 }
                 made::all_made();
+                nulls::all_made(nulls_now);
                 pos = end_pos;
             }
             #[cfg(test)]
@@ -2845,12 +2887,49 @@ impl MetalHeap {
             made::typed_made(meta.typed, kept_now);
         }
         let kind = meta.kind;
-        let written = self.write_made_in_stripe(stripe, index, key, view, MadeSlot { entry, meta, words, stride, has_view, epoch_before }, kinds);
+        let slot = MadeSlot { entry, meta, words, stride, has_view, epoch_before };
+        // mac (`VICTORY_SLOT_NULLS=check`; one load without it): against what was kept of the record.
+        if nulls::mode() == nulls::Mode::Check {
+            nulls::check(key, &slot);
+        }
+        let written = self.write_made_in_stripe(stripe, index, key, view, slot, kinds);
         if let (Some(started), Some(entry_made), Some(words_made)) = (timer, entry_made, words_made) {
             crate::metal::upload_stats::kind_timed(started, kind);
             crate::metal::upload_stats::parts_timed(entry_made - started, words_made - entry_made, words_made.elapsed());
         }
         written
+    }
+
+    /// mac (`VICTORY_SLOT_NULLS`, [`nulls`]): slot `index` of record `key`
+    /// (words `i`, `generation`), if they name an empty reference, from what
+    /// such a record gave once, while holding `BUILDING.read()` and its
+    /// stripe lock: written so ([`Empty::Written`], with what
+    /// [`Self::write_made_in_stripe`] gives back); with `=check` worked out
+    /// and left for the usual way to make and compare ([`Empty::Checked`]).
+    /// [`Empty::No`]: the usual way makes it. `now`: what this sync does of them.
+    #[allow(clippy::too_many_arguments)]
+    fn empty_reference(
+        &self,
+        stripe: &mut SlotTextures<Arc<crate::metal::texture::MetalTexture>>,
+        index: u32,
+        key: u64,
+        i: u32,
+        generation: u32,
+        kinds: &mut [u64; crate::metal::upload_stats::kind::COUNT],
+        now: nulls::Now,
+    ) -> Empty {
+        if now == nulls::Now::Off || self.sampler {
+            return Empty::No;
+        }
+        let Some((slot, from)) = nulls::slot(i, generation, self.memory.is_some(), self.strides.is_some()) else {
+            return Empty::No;
+        };
+        if now == nulls::Now::Check {
+            nulls::expect(key, slot);
+            return Empty::Checked;
+        }
+        nulls::made(from);
+        Empty::Written(self.write_made_in_stripe(stripe, index, key, None, slot, kinds))
     }
 
     /// mac (`VICTORY_HEAP_SYNC_CACHE=1`, [`made`]): whether this heap's slots

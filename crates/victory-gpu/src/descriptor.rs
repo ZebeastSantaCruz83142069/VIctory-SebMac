@@ -1738,6 +1738,18 @@ fn view_at(i: u32, generation: u32) -> Option<ViewPin> {
     all.then_some(pin)
 }
 
+/// mac (`VICTORY_SLOT_NULLS`): the view of entry `i` if `generation` is still
+/// its own: `Some(Some(view))` if it is a shader or unordered view that names
+/// no resource object, `Some(None)` if it is another, `None` if it is stale.
+/// Nothing is pinned: a view with no resource is there for the run.
+#[cfg(windows)]
+fn empty_entry(i: u32, generation: u32) -> Option<Option<View>> {
+    let views = views_read();
+    let (view, current) = views.list.get(i as usize)?;
+    (*current == generation)
+        .then(|| (matches!(view, View::Shader(..) | View::Unordered(..)) && view.resources() == [0; 2]).then(|| view.clone()))
+}
+
 /// Resolves a batch of `(index, generation)` records under at most one shared
 /// [`VIEWS`] lock, dropping any partially-pinned references after releasing it.
 #[cfg(windows)]

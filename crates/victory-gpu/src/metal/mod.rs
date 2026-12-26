@@ -744,6 +744,10 @@ impl Metal {
             if let Some(line) = crate::descriptor::metal::kept_line(frames) {
                 tracing::info!("metal: {line}");
             }
+            // mac (`VICTORY_SLOT_NULLS`): the slots of empty references written from what their records gave once.
+            if let Some(line) = crate::descriptor::metal::nulls::line(frames) {
+                tracing::info!("metal: {line}");
+            }
             if crate::pipeline::mesh_pull() {
                 // (made, compute pipeline refused, render pipeline refused), and the
                 // mesh pipelines without a variant by reason.
