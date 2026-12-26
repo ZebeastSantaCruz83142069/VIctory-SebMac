@@ -76,13 +76,11 @@ struct ValuesCtx {
 }
 
 impl ValuesCtx {
-    fn new(x: &Parts) -> Self {
-        let p = x.p;
+    fn new(p: &Program, io: &Io, res: &Resources) -> Self {
         let mut base_same = Vec::new();
-        let set = x.io.initialized_sgprs.unwrap_or(0).min(crate::ir::VCC);
+        let set = io.initialized_sgprs.unwrap_or(0).min(crate::ir::VCC);
         for &(reg, v) in &p.inputs {
-            let info = x
-                .io
+            let info = io
                 .inputs
                 .iter()
                 .any(|i| i.0 == v && !matches!(i.1, Input::GroupId(_)));
@@ -96,8 +94,7 @@ impl ValuesCtx {
             .iter()
             .flat_map(|b| &b.insts)
             .any(|i| matches!(i.fields, Fields::Flat { .. }) && stores(i));
-        let written: Vec<&Source> = x
-            .res
+        let written: Vec<&Source> = res
             .descriptors
             .iter()
             .filter(|d| d.role == Role::Resource && stores(&p.blocks[d.site.0].insts[d.site.1]))
@@ -105,7 +102,7 @@ impl ValuesCtx {
             .collect();
         // Sites whose descriptors are all unwritten (empty sites are also unwritten in `all`).
         let mut written_sites: Set<Site> = Set::default();
-        for d in &x.res.descriptors {
+        for d in &res.descriptors {
             if d.role == Role::Resource && written.contains(&&d.source) {
                 written_sites.insert(d.site);
             }
@@ -122,8 +119,7 @@ impl ValuesCtx {
 
 /// Scalar values that are the same in every thread of a group (the module
 /// notes), given the blocks taken to be run together.
-fn values(x: &Parts, ctx: &ValuesCtx, together: &[bool]) -> Set<Value> {
-    let p = x.p;
+fn values(p: &Program, ctx: &ValuesCtx, together: &[bool]) -> Set<Value> {
     // Joins where the group arrives as one, all taken to hold first.
     let whole = |b: usize| together[b] && p.blocks[b].preds.iter().all(|&q| together[q]);
     let scalar = |r: Reg| matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c < crate::ir::VCC);
@@ -132,7 +128,7 @@ fn values(x: &Parts, ctx: &ValuesCtx, together: &[bool]) -> Set<Value> {
         .flat_map(|b| p.blocks[b].phis.iter().filter(|f| scalar(f.reg)))
         .collect();
     loop {
-        let same = values_with(x, ctx, &joins);
+        let same = values_with(p, ctx, &joins);
         let held = joins.len();
         joins.retain(|f| f.args.iter().all(|a| same.contains(a)));
         if joins.len() == held {
@@ -141,9 +137,14 @@ fn values(x: &Parts, ctx: &ValuesCtx, together: &[bool]) -> Set<Value> {
     }
 }
 
+/// The scalars that are the same in every thread of a group ([`values`]) in
+/// a program whose blocks `together` the whole group runs together.
+pub(crate) fn group_values(p: &Program, io: &Io, res: &Resources, together: &[bool]) -> Set<Value> {
+    values(p, &ValuesCtx::new(p, io, res), together)
+}
+
 /// [`values`] with `joins` taken as group values.
-fn values_with(x: &Parts, ctx: &ValuesCtx, joins: &[&Phi]) -> Set<Value> {
-    let p = x.p;
+fn values_with(p: &Program, ctx: &ValuesCtx, joins: &[&Phi]) -> Set<Value> {
     let mut same: Set<Value> = joins
         .iter()
         .map(|f| f.value)
@@ -362,10 +363,10 @@ pub(super) fn blocks(x: &Parts, group: &[bool]) -> Together {
         })
         .collect();
     // From every block, down to what holds (the module notes).
-    let ctx = ValuesCtx::new(x);
+    let ctx = ValuesCtx::new(x.p, x.io, x.res);
     let mut together = vec![true; n];
     loop {
-        let same = values(x, &ctx, &together);
+        let same = values(x.p, &ctx, &together);
         let mut next = vec![true; n];
         for (k, &d) in branches.iter().enumerate() {
             if decided(x, &same, d, group) {

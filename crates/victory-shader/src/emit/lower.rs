@@ -54,6 +54,7 @@ pub(crate) use mesh::{KeptOutputs, idle_clip, plan_merge};
 pub(crate) use halves::Local as HalvesLocal;
 pub(crate) use mac::Mac;
 pub(crate) use exchange::wanted as exchanges_wanted;
+pub(crate) use together::group_values;
 #[cfg(test)]
 pub(crate) use f64_sum::count_f64_high;
 #[cfg(test)]

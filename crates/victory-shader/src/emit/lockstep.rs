@@ -91,6 +91,9 @@ pub(crate) struct GroupBranch {
     pub stay: usize,
     /// Target taken otherwise.
     pub exit: usize,
+    /// Whether a thread without the bit of [`GroupCond::AnyTrueUnmasked`] does nothing on the way through `stay`
+    /// ([`walk::idle`]), so that it could as well go to `exit` by itself.
+    pub skip: bool,
 }
 
 /// Lockstep plan handed to [`lower::lower_with`].
@@ -294,6 +297,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
                 cond,
                 stay,
                 exit,
+                skip: false,
             },
         );
     }
@@ -492,6 +496,16 @@ fn one_wave_exact(
         decided: Vec::new(),
     };
 
+    // What the whole group holds alike, loads included (`lower::together`, the rule by which it also places barriers
+    // under a branch).
+    let shared = lower::group_values(p, input.io, &res, &reachable);
+
+    // (A program that writes memory itself may change what a branch loads between the two host waves' reads.)
+    let writes = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        let name = i.name();
+        name.contains("_store") || name.contains("_atomic")
+    });
+
     // Classify every reachable branch block.
     for b in 0..n {
         if !reachable[b] {
@@ -559,7 +573,7 @@ fn one_wave_exact(
                     if unsafe_scc {
                         return None;
                     }
-                    if mem_scalar.contains(&scc) {
+                    if mem_scalar.contains(&scc) && (writes || !shared.contains(&scc)) {
                         GroupCond::LaneZero(when)
                     } else {
                         continue;
@@ -605,8 +619,28 @@ fn one_wave_exact(
                 cond,
                 stay: taken,
                 exit: not_taken,
+                skip: false,
             },
         );
+    }
+
+    // A skip round code in which a lane outside EXEC does nothing: `opt::MEET` may have each thread decide it for
+    // itself. Written as the walk writes its own: `stay` is the way through that code.
+    for (&b, gb) in &mut plan.branches {
+        let (GroupCond::NoneTrue(bit) | GroupCond::AnyTrueUnmasked(bit)) = gb.cond else {
+            continue;
+        };
+        let Some(skip) = crate::ir::walk::kept_skip(p, b, &st.restored) else {
+            continue;
+        };
+        if st.masks.get(&skip.exec) != Some(&bit) || !walk::idle(p, &st, &[skip], true) {
+            continue;
+        }
+        if matches!(gb.cond, GroupCond::NoneTrue(_)) {
+            gb.cond = GroupCond::AnyTrueUnmasked(bit);
+            std::mem::swap(&mut gb.stay, &mut gb.exit);
+        }
+        gb.skip = true;
     }
 
     // Order intra-wave LDS across the two 32-lane host waves: placing a group

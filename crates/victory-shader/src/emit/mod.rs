@@ -1333,6 +1333,10 @@ pub mod clean {
     /// Within a block, a read of a place read before gives that read's
     /// value while nothing is stored between.
     pub const LOADS: u32 = super::bitcode::opt::LOADS;
+    /// Old register values nothing reads are not kept.
+    pub const NEED: u32 = super::bitcode::opt::NEED;
+    /// Meetings of a thread group at a barrier that nothing needs are left out.
+    pub const MEET: u32 = super::bitcode::opt::MEET;
     /// Every pass.
     pub const ALL: u32 = super::bitcode::opt::ALL;
 }
