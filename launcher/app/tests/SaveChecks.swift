@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Saves, profiles and the list of switches, in a home made up for this run.
 
+import Darwin
 import Foundation
 
 @MainActor
@@ -101,12 +102,78 @@ func saveChecks(_ t: Checks) async throws {
     t.expect(isTidy(), "and it is afterwards")
 
     // A launcher that was ended in the middle of a restore leaves its lock: it must not stop every later start. Only that one.
-    for (text, goes) in [("99999999 launcher-restore\n", true), ("1 launcher-restore\n", true), ("\(getpid()) launcher-restore\n", false), ("99999999 game\n", false), ("99999999 launcher-restore 2\n", false), ("", false)] {
+    for (text, goes) in [("restore-v1 99999999\n", true), ("restore-v1 \(getpid())\n", false), ("99999999 launcher-restore\n", true), ("1 launcher-restore\n", true), ("\(getpid()) launcher-restore\n", false), ("99999999 game\n", false), ("99999999 launcher-restore 2\n", false), ("", false)] {
         try put(text, Paths.lock / "owner")
         _ = Saves.present()
         t.equal(!files.fileExists(atPath: Paths.lock.path), goes, "the lock “\(text.dropLast())” \(goes ? "is taken away" : "stays")")
         try? files.removeItem(at: Paths.lock)
     }
+
+    // A dead restore owner stays in place until the idle gate succeeds.
+    // No repair, release or recursive admission on an uncertain probe.
+    let marker = Paths.lock / "owner"
+    let dead = "restore-v1 99999998\n" // a second crash during recovery of the earlier PID
+    let interrupted = Paths.data / ".saves-old-99999999"
+    try files.moveItem(at: Paths.saves, to: interrupted)
+    try put(dead, marker)
+    Saves.isGameRunning = { true }
+    Saves.finishInterrupted()
+    t.equal(try String(contentsOf: marker, encoding: .utf8), dead, "busy recovery preserves the owner")
+    t.equal(content(interrupted), second, "busy recovery preserves the last complete copy")
+    Saves.isGameRunning = { false }
+    let held = open(marker.path, O_RDONLY | O_CLOEXEC)
+    guard held >= 0 else { throw CocoaError(.fileReadUnknown) }
+    do {
+        defer { close(held) }
+        guard flock(held, LOCK_EX | LOCK_NB) == 0 else { throw CocoaError(.fileReadUnknown) }
+        Saves.finishInterrupted()
+        t.equal(content(interrupted), second, "a competing recovery cannot enter")
+        t.equal(try String(contentsOf: marker, encoding: .utf8), dead, "a losing recovery cannot unlock")
+    }
+    // The same text on a replacement inode is a different claim.
+    Saves.isGameRunning = {
+        do { try Data(dead.utf8).write(to: marker, options: .atomic); return false }
+        catch { return true }
+    }
+    Saves.finishInterrupted()
+    Saves.isGameRunning = { false }
+    t.equal(content(interrupted), second, "changed identity blocks recovery")
+    t.equal(try String(contentsOf: marker, encoding: .utf8), dead, "replacement owner stays")
+    AppModel().load()
+    t.equal(content(Paths.saves), second, "startup recovers under its own claim")
+    t.expect(isTidy(), "successful recovery releases the original claim")
+
+    let foreign = t.folder / "foreign-owner"
+    try put(dead, foreign)
+    try files.createDirectory(at: Paths.lock, withIntermediateDirectories: true)
+    try files.createSymbolicLink(at: marker, withDestinationURL: foreign)
+    Saves.finishInterrupted()
+    t.equal(try files.destinationOfSymbolicLink(atPath: marker.path), foreign.path, "linked owner stays")
+    try files.removeItem(at: Paths.lock)
+    try put("untouched", Paths.data / ".saves-new-unrelated/one")
+    Saves.finishInterrupted()
+    t.equal(try String(contentsOf: Paths.data / ".saves-new-unrelated/one", encoding: .utf8), "untouched", "unknown staging folder preserved")
+    try files.removeItem(at: Paths.data / ".saves-new-unrelated")
+
+    // A surviving old folder can be the last good copy. Do not remove
+    // it on the strength of a directory name or an empty replacement.
+    let lastOld = Paths.data / ".saves-old-99999990"
+    try files.moveItem(at: Paths.saves, to: lastOld)
+    try files.createDirectory(at: Paths.saves, withIntermediateDirectories: false)
+    Saves.finishInterrupted()
+    t.equal(content(lastOld), second, "an empty replacement does not consume the old saves")
+    try put("incomplete", Paths.saves / "unexpected")
+    Saves.finishInterrupted()
+    t.equal(content(lastOld), second, "an unknown replacement leaves the last complete copy")
+    try files.removeItem(at: Paths.saves)
+    try files.copyItem(at: lastOld, to: Paths.saves)
+    try put("missing from every backup", lastOld / "additional")
+    Saves.finishInterrupted()
+    t.expect(files.fileExists(atPath: (lastOld / "additional").path), "a known replacement does not erase an unverified original")
+    try files.removeItem(at: lastOld / "additional")
+    Saves.finishInterrupted()
+    t.expect(isTidy(), "a completed and independently backed-up swap can recover")
+    t.equal(content(Paths.saves), second, "recovering a completed swap preserves the installed saves")
 
     // Damaged, incomplete and foreign backups.
     if let mine {

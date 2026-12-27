@@ -6,9 +6,32 @@ import CryptoKit
 import Foundation
 
 @MainActor func startChecks(_ t: Checks) async throws {
+    try admissionChecks(t)
     try gameSettingsChecks(t)
     try await endChecks(t)
     try await runnerChecks(t)
+}
+
+@MainActor private func admissionChecks(_ t: Checks) throws {
+    let pipe = Pipe()
+    let reader = pipe.fileHandleForReading, writer = pipe.fileHandleForWriting
+    try writer.write(contentsOf: Data("REA".utf8))
+    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(20)) {
+        try? writer.write(contentsOf: Data("DY session\n".utf8))
+    }
+    t.equal(try Runner.admissionLine(reader, milliseconds: 2_000), "READY session\n", "split replies do not need EOF")
+    t.throwing("an inherited writer cannot block the launcher") {
+        _ = try Runner.admissionLine(reader, milliseconds: 10)
+    }
+    try writer.close()
+    for invalid in ["", "READY", "READY\0\n", "READY\nGO\n", String(repeating: "a", count: 512) + "\n"] {
+        let other = Pipe()
+        try other.fileHandleForWriting.write(contentsOf: Data(invalid.utf8))
+        try other.fileHandleForWriting.close()
+        t.throwing("malformed or truncated admission is rejected") {
+            _ = try Runner.admissionLine(other.fileHandleForReading, milliseconds: 500)
+        }
+    }
 }
 
 // MARK: The game's settings
@@ -148,7 +171,15 @@ private let sample = """
 
 // MARK: How a start ends
 
-/// What the player is told when the game has ended, with a script that only says what start.sh would say: no Wine, no lock.
+/// Exercise the production admission/EOF protocol even for a script which only prints a result.
+func admittedFixture(_ body: String) throws -> Data {
+    let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent() / "Resources/start.sh"
+    let template = try String(contentsOf: source, encoding: .utf8)
+    guard let split = template.range(of: "# The build: a real folder") else { throw CocoaError(.fileReadCorruptFile) }
+    return Data((String(template[..<split.lowerBound]) + body).utf8)
+}
+
+/// What the player is told when the game has ended, with a synthetic script.
 @MainActor func endChecks(_ t: Checks) async throws {
     let files = FileManager.default
     let folder = t.folder / "ends"
@@ -159,7 +190,7 @@ private let sample = """
     preferences.backupBeforePlay = false
     func run(_ profile: Profile, _ says: [String], code: Int, log lines: [String]) async throws -> Runner {
         try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: log)
-        try Data(("#!/bin/sh\ncat \"$2\" \"$3\" > '\(folder.path)/given.txt'\n" + says.map { "echo '\($0)'\n" }.joined() + "exit \(code)\n").utf8).write(to: script)
+        try admittedFixture("#!/bin/sh\ncat \"$2\" \"$3\" > '\(folder.path)/given.txt'\n" + says.map { "echo '\($0)'\n" }.joined() + "exit \(code)\n").write(to: script)
         let r = Runner()
         r.script = script
         r.program = script
@@ -239,6 +270,7 @@ private let sample = """
     let shown = Sessions.named([Session(log: log, start: Date(), duration: 60)], builds: [], starts: StartRecord.all())
     t.equal(shown.first?.profile, "Tested settings, once", "and shown so in the list of sessions")
 
+    try files.createDirectory(at: Paths.support / "run", withIntermediateDirectories: true)
     // A note of an older launcher has no number of changes; a game that it started is still found and followed to its end.
     try Data("STATE playing \(log.path)\nSTATE ended 0\n".utf8).write(to: Paths.support / "run/output.txt")
     try Data((menus + "\n" + crash + "\n").utf8).write(to: log)
@@ -249,10 +281,19 @@ private let sample = """
         try game.run()
         let note = "{\"pid\":\(game.processIdentifier),\"date\":\(Date().timeIntervalSinceReferenceDate),\"build\":\"\(folder.path)\",\"hide\":false\(changed)}"
         try Data(note.utf8).write(to: Paths.support / "run/start.json")
+        try files.createDirectory(at: Paths.lock, withIntermediateDirectories: true)
+        try Data("\(game.processIdentifier) game\n".utf8).write(to: Paths.lock / "owner")
         let later = Runner()
         later.refresh()
         t.expect(later.isBusy, "a launcher opened later finds the game\(changed)")
+        // The next launch publishes before the old observer handles its exit.
+        let replacement = Data("replacement".utf8)
+        try files.removeItem(at: Paths.lock)
+        try replacement.write(to: Paths.support / "run/start.json", options: .atomic)
+        try Data("PROBLEM Unrelated session\n".utf8).write(to: Paths.support / "run/output.txt", options: .atomic)
         t.expect(await wait { !later.isBusy }, "and its end")
+        t.equal(try Data(contentsOf: Paths.support / "run/start.json"), replacement, "late observer preserves a newer start")
+        try Data("STATE playing \(log.path)\nSTATE ended 0\n".utf8).write(to: Paths.support / "run/output.txt")
         if case .failed(let why) = later.state { t.expect(why.contains(words) && later.gameFailed, "with “\(words)”: \(why)") } else { t.expect(false, "a later launcher: \(later.state)") }
     }
 }
@@ -423,7 +464,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     t.expect(!actual.contains { $0.hasPrefix("VICTORY_SPILL_SHADERS=") }, "an explicit unset wins over the memory preset")
     t.equal(try Data(contentsOf: current), savedPair, "checking the new build leaves the edited pair untouched")
     t.expect(!files.fileExists(atPath: (new.url / table).path), "the launcher does not copy the old table into the new runtime")
-    t.expect(!files.fileExists(atPath: Paths.lock.path), "preflight never takes the Wine lock")
+    t.expect(!files.fileExists(atPath: Paths.lock.path), "preflight releases the Wine lock")
 }
 
 /// The two choices that the failed starts of 25 December did not have: what the window sets, what the file holds, what a
@@ -533,12 +574,15 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     if let first { profile.values[first.id] = first.standard == "1" ? "0" : "1" }
     let build = try standIn(names[0])
 
+    let legacy = Paths.support / "run"
+    try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+    for file in ["start.json", "output.txt"] { try Data("legacy".utf8).write(to: legacy / file) }
     // A dry run.
     let r = runner()
     let dry = await r.dryRun(profile, build: build, preferences: preferences)
     t.expect(dry.ok && dry.text.contains("VICTORY_PLAYER_OPTIONS=0") && dry.text.contains("series-s"), "dry run: \(dry.text)")
     t.equal(r.state, .idle, "a dry run leaves the state alone")
-    t.expect(!files.fileExists(atPath: Paths.lock.path), "and takes no lock")
+    t.expect(!files.fileExists(atPath: Paths.lock.path), "and leaves no lock")
     // The fixture has no overlay default. Check the explicit option reaching the
     // script, independently of the packer's default checked in SaveChecks.
     let noMenu = Profile(name: "No overlay", values: [ModMenu.id: "0", "controls.rumble": "1"])
@@ -560,6 +604,40 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     t.expect(configured.ok && configured.text.contains("VICTORY_BCPACK_TABLES=\(preferences.tablesFile)"), "the chosen file wins")
     preferences.tablesFile = ""
 
+    // The owner can be between mkdir and publication, unreadable, abandoned or active.
+    // Exercise independent child processes, with a backup requested and an interrupted
+    // restore sentinel. A loser must not even open the profile or prepare a preview.
+    let runFolder = Paths.support / "run-v017"
+    try files.createDirectory(at: runFolder, withIntermediateDirectories: true)
+    let sentinels = ["options.txt", "game-settings.txt", "output.txt", "start.json"]
+    for name in sentinels { try Data("unchanged".utf8).write(to: runFolder / name) }
+    let beforeHistory = StartRecord.all().count
+    let beforeBackups = Saves.backups().count
+    let pending = Paths.data / ".saves-new-exclusion"
+    try files.createDirectory(at: pending, withIntermediateDirectories: false)
+    try files.createDirectory(at: Paths.lock, withIntermediateDirectories: true)
+    var competing = preferences
+    competing.backupBeforePlay = true
+    for mark in ["", "incomplete", "99999999 game\n", "\(getpid()) game \(UUID().uuidString)\n"] {
+        if !mark.isEmpty { try Data(mark.utf8).write(to: Paths.lock / "owner") }
+        let rival = runner()
+        rival.play(profile, build: build, preferences: competing)
+        t.expect(await wait { !rival.isBusy }, "contender refused")
+        if case .failed = rival.state { t.passed += 1 } else { t.expect(false, "play admitted a contender") }
+        let preview = await runner().dryRun(profile, build: build, preferences: competing)
+        t.expect(!preview.ok, "preview cannot bypass the claim")
+        t.equal((try? String(contentsOf: Paths.lock / "owner", encoding: .utf8)) ?? "", mark, "foreign owner preserved")
+        t.expect(files.fileExists(atPath: pending.path), "no restore cleanup")
+        t.equal(StartRecord.all().count, beforeHistory, "no competing history")
+        t.equal(Saves.backups().count, beforeBackups, "no competing backup")
+        for name in sentinels {
+            t.equal(try String(contentsOf: runFolder / name, encoding: .utf8), "unchanged", "loser preserves \(name)")
+        }
+    }
+    try files.removeItem(at: pending)
+    try files.removeItem(at: Paths.lock / "owner")
+    try files.removeItem(at: Paths.lock)
+
     // Start, find it again from a second launcher, stop.
     var over = 0
     r.whenEnded = { over += 1 }
@@ -569,7 +647,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     preferences.backupBeforePlay = false
     t.expect(r.isBusy, "busy at once")
     guard await wait(until: { if case .running = r.state { true } else { false } }) else {
-        let said = (try? String(contentsOf: Paths.support / "run/output.txt", encoding: .utf8)) ?? ""
+        let said = (try? String(contentsOf: runFolder / "output.txt", encoding: .utf8)) ?? ""
         return t.expect(false, "the stand-in runs: \(r.state) \(said)")
     }
     t.expect(files.fileExists(atPath: (Paths.lock / "owner").path), "the lock is held")
@@ -583,6 +661,32 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     second.refresh()
     if case .running = second.state { t.passed += 1 } else { t.expect(false, "a launcher opened later finds the game: \(second.state)") }
     t.equal(second.log, r.log, "and its log")
+    for file in ["start.json", "output.txt"] {
+        t.equal(try Data(contentsOf: legacy / file), Data("legacy".utf8), "legacy \(file) preserved")
+    }
+    // An owner cannot append to a substituted request file, even if
+    // the session PID, ticket, owner and directory still match.
+    let controls = try files.contentsOfDirectory(atPath: Paths.lock.path).filter { $0.hasPrefix("request-") }
+    if controls.count == 1, let name = controls.first {
+        let request = Paths.lock / name, saved = t.folder / "original-request"
+        second.stop()
+        t.equal(try Data(contentsOf: request), Data(), "an observer cannot interrupt a live owner")
+        try files.moveItem(at: request, to: saved)
+        try Data().write(to: request)
+        r.stop()
+        t.equal(try Data(contentsOf: request), Data(), "substituted request file stays empty")
+        try files.removeItem(at: request)
+        try files.moveItem(at: saved, to: request)
+    } else { t.expect(false, "one request file for the admitted start") }
+    let captured = try sentinels.map { try Data(contentsOf: runFolder / $0) }
+    let contender = runner()
+    contender.play(.testedOnce, build: build, preferences: competing)
+    t.expect(await wait { !contender.isBusy }, "a second process fails while the game runs")
+    contender.stop()
+    let blocked = await runner().dryRun(.testedOnce, build: build, preferences: preferences)
+    t.expect(!blocked.ok, "an active launch excludes a preview")
+    t.equal(try sentinels.map { try Data(contentsOf: runFolder / $0) }, captured, "the active files are untouched")
+    t.expect(r.isBusy, "the rejected process cannot stop the winner")
     r.play(profile, build: build, preferences: preferences)
     if case .running = r.state { t.passed += 1 } else { t.expect(false, "a second Play does nothing: \(r.state)") }
     r.stop()
@@ -607,7 +711,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     try? files.removeItem(at: build.url / "runs/arguments.txt")
     let q = runner()
     q.play(profile, build: build, preferences: preferences)
-    t.expect(await wait { files.fileExists(atPath: (Paths.lock / "owner").path) }, "getting ready")
+    t.expect(await wait { StartRecord.all().count == starts + 1 }, "admitted before stop")
     q.stop()
     t.expect(await wait { !q.isBusy }, "a stop while getting ready: \(q.state)")
     t.equal(q.state, .idle, "no complaint after a stop")
@@ -626,6 +730,8 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
         let later = runner()
         later.refresh()
         t.equal(later.state, .preparing(.shaders, done: 1200, total: 2400), "a launcher opened later knows how far they are")
+        later.skipShaders()
+        t.equal(later.state, p.state, "a second launcher cannot skip preparation")
         try Data().write(to: Paths.home / "translated")
         t.expect(await wait { p.state == .preparing(.pipelines, done: 300, total: 4100) && later.state == p.state }, "then Metal builds them: \(p.state), \(later.state)")
         if skips {
@@ -643,7 +749,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
         t.expect(!files.fileExists(atPath: (Paths.home / "Library/Caches/shaders/prepared.txt").path), "what is not finished is not noted as finished")
     }
 
-    // The script is torn away, as in a power cut: its lock stays, and only the next Play of ours removes it.
+    // Even a matching PID and time cannot establish that every child has exited.
     let k = runner()
     k.play(profile, build: build, preferences: preferences)
     t.expect(await wait { if case .running = k.state { true } else { false } }, "runs before the cut: \(k.state)")
@@ -663,10 +769,10 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     try files.setAttributes([.modificationDate: made], ofItemAtPath: owner.path)
     try Data("{\"pid\":\(torn),\"date\":\(made.timeIntervalSinceReferenceDate),\"build\":\"\(build.url.path)\",\"hide\":false}".utf8).write(to: Paths.support / "run/start.json")
     k.play(profile, build: build, preferences: preferences)
-    t.expect(await wait { if case .running = k.state { true } else { false } }, "our own old lock does not stop the next start: \(k.state)")
-    k.stop()
-    t.expect(await wait { !k.isBusy }, "and it stops: \(k.state)")
-    t.expect(!files.fileExists(atPath: Paths.lock.path), "with its lock gone")
+    t.expect(await wait { !k.isBusy }, "matching stale claim still refuses play")
+    if case .failed = k.state { t.passed += 1 } else { t.expect(false, "stale claim was reused") }
+    t.expect(files.fileExists(atPath: owner.path), "a crash leaves a quarantined claim")
+    try files.removeItem(at: Paths.lock) // only the synthetic fixture owns this abandoned directory
 
     // A damaged build, and a lock of somebody else.
     let damaged = try standIn(names[2])
@@ -699,10 +805,13 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     if case .failed(let why) = s.state { t.expect(why.contains("saves"), why) } else { t.expect(false, "a start during a restore: \(s.state)") }
     t.expect(files.fileExists(atPath: (Paths.lock / "owner").path), "the restore keeps its lock")
     try files.removeItem(at: Paths.lock)
-    // The Mac stopped in the middle of a restore. The next start puts the saves back first, with or without a backup.
+    // A preview refuses to repair. Real Play must still recover with backup disabled.
     try files.moveItem(at: Paths.saves, to: Paths.data / ".saves-old-99999999")
+    let during = await runner().dryRun(profile, build: build, preferences: preferences)
+    t.expect(!during.ok && during.text.contains("interrupted restore"), "preview preserves pending restore")
+    t.expect(files.fileExists(atPath: (Paths.data / ".saves-old-99999999/one").path), "pending restore left intact")
     s.play(profile, build: build, preferences: preferences)
-    t.expect(await wait { if case .running = s.state { true } else { false } }, "a start after an interrupted restore: \(s.state)")
+    t.expect(await wait { if case .running = s.state { true } else { false } }, "a start after recovery: \(s.state)")
     t.expect(files.fileExists(atPath: (Paths.saves / "one").path), "the game does not start without its saves")
     s.stop()
     t.expect(await wait { !s.isBusy }, "and stops: \(s.state)")

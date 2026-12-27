@@ -105,9 +105,9 @@ Choose R7 v0.1.7 in **Builds** and leave **Controls → In-game overlay → Vict
 ## How a start works
 
 1. A profile stores changes from Standard and the player’s own lines. `Compose` turns these into runtime switches (`NAME=value` or `-NAME`) and keys for `settings.xml`. It omits inactive settings and picks the nearest compatible render size for the output. Play shows any adjustment. Standard applies the selected build’s defaults and ignores the older `render-size` file (`VICTORY_PLAYER_OPTIONS=0`).
-2. If automatic backups are enabled and the saves changed, the launcher backs them up.
-3. `start.sh BUILD OPTIONS GAME_SETTINGS` validates options, required files, executable permissions and the checksums in `RELEASE.sha256`. It loads `tools/macos/zver-r7.sh`, applies the options and validates local inputs. It takes the Wine lock, checks for active sessions and checks disk space and the play prefix.
-4. When preparation is due, the launcher runs `victory.exe translate --cache --pipelines --listed` on the top-level `.exe`, `.dll` and `.rpf` files with the game’s launch settings. It retries with `translate --cache` if an older runtime rejects `--listed`. Skip sends `USR1` to stop preparation.
+2. The bundled start script reserves the session, checks for active Wine processes and confirms its identity to the launcher. This happens before the launcher writes start files or makes an automatic backup. A preview uses a temporary folder under the same session guard. Competing requests leave the active session alone.
+3. If automatic backups are enabled and saves have changed, the launcher makes a backup. It writes options and tells the waiting script to proceed. Closing the launcher before this point cancels the request. The script checks required files, executable permissions, `RELEASE.sha256`, local inputs, available space and the play prefix.
+4. When preparation is due, the launcher runs `victory.exe translate --cache --pipelines --listed` on the top-level `.exe`, `.dll` and `.rpf` files with the game’s launch settings. It retries with `translate --cache` if an older runtime rejects `--listed`. **Skip** asks the current session to stop preparing shaders.
 5. With the game closed and the lock held, `--game-settings` updates `settings.xml` in the play prefix. It remembers the original value of each changed key and restores it when no longer requested, unless the player or game changed it in the meantime.
 6. The build’s `forjavi-play.sh` starts the game. Closing the launcher leaves the game running. A launcher opened later can find it again.
 7. After an early error, Play reports whether the log contained gameplay samples and how many settings changed. **Start once with the tested settings** can retry without those changes while preserving the profile. If it fails again, check **Builds → Verify files** and the log in **Sessions**.
@@ -117,7 +117,8 @@ Choose R7 v0.1.7 in **Builds** and leave **Controls → In-game overlay → Vict
 - The launcher labels untried settings. Add a value to `Setting.tried` only after a run using it.
 - The display controls cap render size at 1280 × 720 and output at 1920 × 1080 to stay within the Series S picture buffer limits.
 - Profile settings and custom lines cannot redirect saves or caches. `OwnLine.kept` and `start.sh` enforce the same exclusions. Use **Launch options** for game and texture table paths.
-- A restore takes the same lock as a launch. The app checks for an interrupted restore on opening, on visiting **Saves** and before backups, restores and starts. It completes or rolls back any interrupted restore.
+- A restore takes the same lock as a launch. The app checks for an interrupted restore on opening, on visiting **Saves** and before backups, restores and starts. If the two folders cannot be reconciled safely, the launcher preserves them and blocks launch. Keep the game closed and retain both copies for recovery.
+- Keep older launchers closed during upgrades and restores. A reopened launcher can observe an older game session. It only sends **Stop** or **Skip** when it can confirm ownership. A leftover game lock can indicate that Wine is still running. A process number alone cannot establish that it is safe to clear.
 - Backups include `saves` and `storage`. Restore replaces only `saves`. The app removes older automatic backups beyond the selected limit. Manual backups go to the Trash only at the player’s request.
 - Tests use `VICTORY_LAUNCHER_HOME` to point the launcher at an isolated home containing copies of builds, saves, logs and caches.
 
@@ -129,7 +130,7 @@ The app uses `~/Library/Application Support/VIctory-SebMac/Launcher` for the fol
 | --- | --- |
 | `profiles/`, `current.json`, `preferences.json` | Saved profiles, active settings, selected build and local file choices |
 | `save-backups/` | Local backups |
-| `run/`, `starts.json`, `sessions.json` | Last launch options and output, start records and log summaries |
+| `run-v017/`, `starts.json`, `sessions.json` | Last launch options and output, start records and log summaries. Older launchers use `run/`. |
 | `game-settings.json`, `game-settings-before/` | Tracked settings and originals of `settings.xml` |
 
 The app also writes settings and restored saves in the play prefix, a session lock, local shader and Metal caches, preparation logs and the selected build’s `runs` folder. Logs can contain private paths. Review them before sharing.

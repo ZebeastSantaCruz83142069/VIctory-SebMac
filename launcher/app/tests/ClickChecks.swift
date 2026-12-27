@@ -242,7 +242,7 @@ final class Hand {
     let folder = t.folder / "once", current = ProfileStore.current()
     try files.createDirectory(at: folder, withIntermediateDirectories: true)
     let script = folder / "say.sh"
-    try Data("#!/bin/sh\ncat \"$2\" \"$3\" > '\(folder.path)/given.txt'\necho 'PROBLEM Only a check.'\nexit 1\n".utf8).write(to: script)
+    try admittedFixture("#!/bin/sh\ncat \"$2\" \"$3\" > '\(folder.path)/given.txt'\necho 'PROBLEM Only a check.'\nexit 1\n").write(to: script)
     let (builds, preferences, oldScript, oldProgram) = (app.builds, app.preferences, app.runner.script, app.runner.program)
     (app.builds, app.runner.script, app.runner.program) = ([Build(url: folder)], script, script)
     app.preferences.backupBeforePlay = false

@@ -3,6 +3,7 @@
 // themselves: they are in a process group of their own and write to files, so closing the launcher does not touch them.
 
 import AppKit
+import Darwin
 import Foundation
 import Observation
 
@@ -44,20 +45,25 @@ final class Runner {
     }
 
     /// A start of ours, kept on the disk so that a launcher opened later finds the game again.
-    private struct Launch: Codable {
+    private struct Launch: Codable, Sendable {
         var pid: Int32
         var date: Date
         var build: String
         var hide: Bool
         /// How many settings it had changed. Missing in the note of an older launcher.
         var changed: Int?
+        var ticket: UUID?
+        var identity: Identity?
+        var launcherPID: pid_t?
     }
 
     @ObservationIgnored private var launch: Launch?
+    @ObservationIgnored private var startedHere = false
     @ObservationIgnored private var fileEvents: DispatchSourceFileSystemObject?
     @ObservationIgnored private var exitEvent: DispatchSourceProcess?
     @ObservationIgnored private var activation: NSObjectProtocol?
     /// How far the script's output has been read, and what it said.
+    @ObservationIgnored private var transcript: FileHandle?
     @ObservationIgnored private var offset: UInt64 = 0
     @ObservationIgnored private var problem: String?
     @ObservationIgnored private var ended: Int32?
@@ -66,7 +72,8 @@ final class Runner {
     @ObservationIgnored private var skipAsked = false
     @ObservationIgnored private var didHide = false
 
-    private static var folder: URL { Paths.support / "run" }
+    // Older launchers truncate run/output.txt and trust run/start.json for Stop.
+    private static var folder: URL { Paths.support / "run-v017" }
     private static var record: URL { folder / "start.json" }
     private static var output: URL { folder / "output.txt" }
 
@@ -77,50 +84,184 @@ final class Runner {
     // MARK: Start
 
     func play(_ profile: Profile, build: Build, preferences: Preferences) {
-        refresh()
+        // A competing Play must not attach to an existing session.
         guard !isBusy else { return }
+        guard let script, let program else { state = .failed("The launcher's start script is missing."); return }
         notes = []
         log = nil
         gameFailed = false
         stopAsked = false
         state = .starting("Getting ready")
+        let environment = Runner.environment(preferences, program: program)
+        let folder = Runner.folder
         Task {
-            // What an interrupted restore left is put right first: the game must not start without its saves.
-            await Task.detached { Saves.finishInterrupted() }.value
+            let claim: Claim
+            do {
+                claim = try await Task.detached {
+                    Saves.finishInterrupted()
+                    return try Runner.reserve(script, build.url, folder, environment, dry: false)
+                }.value
+            } catch {
+                state = stopAsked ? .idle : .failed(error.localizedDescription)
+                return
+            }
+            if stopAsked { claim.cancel(); state = .idle; return }
             if preferences.backupBeforePlay {
                 state = .starting("Backing up your saves")
                 let keep = preferences.keepBackups
                 let failure = await Task.detached { () -> String? in
-                    do { try Saves.backUp(note: "Before playing", automatic: true, keep: keep); return nil } catch { return error.localizedDescription }
+                    do { try claim.check(); try Saves.backUp(note: "Before playing", automatic: true, keep: keep); return nil } catch { return error.localizedDescription }
                 }.value
                 if let failure { notes.append("Your saves could not be backed up before this start: \(failure)") }
             }
-            if stopAsked { state = .idle; return }
-            do { try begin(profile, build, preferences) } catch {
+            if stopAsked { claim.cancel(); state = .idle; return }
+            do { try begin(profile, build, preferences, claim) } catch {
+                claim.cancel()
                 state = .failed("The game could not be started: \(error.localizedDescription)")
             }
         }
     }
 
-    private func begin(_ profile: Profile, _ build: Build, _ preferences: Preferences) throws {
-        guard let script, let program else { throw CocoaError(.fileNoSuchFile) }
-        // Left behind by an earlier start of ours. The script then still looks for a running game by itself.
-        if Runner.isStaleLockOfOurs() {
-            unlink((Paths.lock / "owner").path)
-            rmdir(Paths.lock.path)
-        }
+    private func begin(_ profile: Profile, _ build: Build, _ preferences: Preferences, _ claim: Claim) throws {
+        try claim.check()
         let files = try Runner.write(profile, build: build, to: Runner.folder)
         notes += files.notes
-        // Only for the list of sessions: without it the game can still be played.
-        try? StartRecord(date: Date(), profile: profile.name, build: build.name, options: files.lines).add()
-        let pid = try Runner.spawn(
-            ["/bin/sh", script.path, build.url.path, files.options.path, files.game.path],
-            environment: Runner.environment(preferences, program: program), output: Runner.output)
-        // Changes that pass nothing on, because another setting is in their way, make a start like the tested one.
         let changed = files.lines.isEmpty ? 0 : profile.changes
-        let launch = Launch(pid: pid, date: Date(), build: build.url.path, hide: preferences.hideWhilePlaying, changed: changed)
-        try? JSONEncoder().encode(launch).write(to: Runner.record, options: .atomic)
-        follow(launch)
+        let next = Launch(pid: claim.pid, date: claim.started, build: build.url.path,
+                          hide: preferences.hideWhilePlaying, changed: changed, ticket: claim.ticket,
+                          identity: claim.identity, launcherPID: getpid())
+        try Data().write(to: Runner.output, options: .atomic)
+        let output = try FileHandle(forReadingFrom: Runner.output)
+        try JSONEncoder().encode(next).write(to: Runner.record, options: .atomic)
+        try? StartRecord(date: Date(), profile: profile.name, build: build.name, options: files.lines).add()
+        try claim.proceed()
+        follow(next, output: output, child: true)
+    }
+
+    private struct AdmissionError: LocalizedError {
+        let errorDescription: String?
+        init(_ reason: String) { errorDescription = reason }
+    }
+
+    // Closing the reply before GO cancels the start. Only the shell owns wine.lock.
+    private struct Claim: Sendable {
+        let pid: pid_t
+        let started: Date
+        let ticket: UUID
+        let reply: FileHandle
+        let identity: Identity
+
+        func check() throws {
+            guard Runner.identify(pid, ticket) == identity else { throw AdmissionError("The session owner changed.") }
+        }
+
+        func proceed() throws {
+            try check()
+            try reply.write(contentsOf: Data("GO\n".utf8))
+            try? reply.close()
+        }
+
+        func cancel() {
+            try? reply.close()
+            DispatchQueue.global(qos: .utility).async { [pid] in _ = Runner.reap(pid) }
+        }
+    }
+
+    nonisolated private static func reap(_ pid: pid_t) -> Bool {
+        var status: Int32 = 0
+        var result: pid_t
+        repeat { result = waitpid(pid, &status, 0) } while result < 0 && errno == EINTR
+        return result == pid && status == 0
+    }
+
+    private struct Identity: Codable, Equatable, Sendable {
+        let directory, owner, control: String
+        let birth: UInt64
+    }
+
+    nonisolated private static func key(_ info: stat) -> String { "\(info.st_dev):\(info.st_ino)" }
+
+    nonisolated private static func identify(_ pid: pid_t, _ ticket: UUID) -> Identity? {
+        let marker = Paths.lock / "owner"
+        let control = Paths.lock / "request-\(ticket.uuidString)"
+        var dir = stat(), owner = stat(), request = stat(), process = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard pid > 1, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &process, size) == size,
+              process.pbi_uid == getuid(), process.pbi_status != SZOMB,
+              lstat(Paths.lock.path, &dir) == 0, dir.st_mode & S_IFMT == S_IFDIR,
+              lstat(marker.path, &owner) == 0, owner.st_mode & S_IFMT == S_IFREG, owner.st_nlink == 1,
+              lstat(control.path, &request) == 0, request.st_mode & S_IFMT == S_IFREG, request.st_nlink == 1,
+              (try? Data(contentsOf: marker)) == Data("\(pid) game \(ticket.uuidString)\n".utf8) else { return nil }
+        return Identity(directory: key(dir), owner: key(owner), control: key(request),
+                        birth: UInt64(process.pbi_start_tvsec) * 1_000_000 + UInt64(process.pbi_start_tvusec))
+    }
+
+    /// A writer can split READY across writes or have another process inherit
+    /// stdout. Read one bounded line with a single monotonic deadline.
+    nonisolated static func admissionLine(_ pipe: FileHandle, milliseconds: Int32 = 15_000) throws -> String {
+        let failed = AdmissionError("The launch script did not confirm admission.")
+        guard milliseconds > 0 else { throw failed }
+        let end = DispatchTime.now().uptimeNanoseconds + UInt64(milliseconds) * 1_000_000
+        let fd = pipe.fileDescriptor
+        var line = [UInt8]()
+        while line.count < 512 {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < end else { throw failed }
+            var status = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let result = poll(&status, 1, Int32((end - now + 999_999) / 1_000_000))
+            if result < 0 && errno == EINTR { continue }
+            guard result == 1, status.revents & Int16(POLLIN | POLLHUP) != 0 else { throw failed }
+            var bytes = [UInt8](repeating: 0, count: 512 - line.count)
+            let count = bytes.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress!, $0.count) }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { throw failed }
+            line.append(contentsOf: bytes.prefix(count))
+            if let newline = line.firstIndex(of: 10) {
+                guard newline == line.count - 1, !line.contains(0),
+                      let message = String(bytes: line, encoding: .utf8) else { throw failed }
+                return message
+            }
+        }
+        throw failed
+    }
+
+    nonisolated private static func reserve(_ script: URL, _ build: URL, _ base: URL,
+                                            _ environment: [String: String], dry: Bool) throws -> Claim {
+        let ticket = UUID()
+        let folder = dry ? base / "try-\(ticket.uuidString)" : base
+        var env = environment
+        env["VL_TICKET"] = ticket.uuidString
+        let ready = Pipe(), go = Pipe()
+        let reply = go.fileHandleForWriting
+        guard fcntl(reply.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+            throw AdmissionError("The launcher could not prepare a private start.")
+        }
+        // A pre-protocol script must reject the argument count before it can run.
+        let args = ["/bin/sh", script.path, "--launcher-v1"] + (dry ? ["--dry-run"] : [])
+            + [build.path, (folder / "options.txt").path, (folder / "game-settings.txt").path]
+        let pid = try spawn(args, environment: env, input: go.fileHandleForReading.fileDescriptor,
+                            output: ready.fileHandleForWriting.fileDescriptor)
+        do {
+            try go.fileHandleForReading.close()
+            try ready.fileHandleForWriting.close()
+            let message = try admissionLine(ready.fileHandleForReading)
+            guard let identity = identify(pid, ticket),
+                  message == "READY \(ticket.uuidString) \(identity.directory) \(identity.owner) \(identity.control)\n" else {
+                let reason = message.split(separator: "\n").first { $0.hasPrefix("PROBLEM ") }
+                throw AdmissionError(reason.map { String($0.dropFirst(8)) } ?? "The launcher could not reserve this session.")
+            }
+            guard try Saves.pendingRestore().isEmpty else {
+                throw AdmissionError("An interrupted restore needs attention. Reopen the launcher before playing.")
+            }
+            let started = Date(timeIntervalSince1970: Double(identity.birth) / 1_000_000)
+            return Claim(pid: pid, started: started, ticket: ticket, reply: reply, identity: identity)
+        } catch {
+            try? reply.close()
+            // Close both directions before collecting a child that may still be writing.
+            try? ready.fileHandleForReading.close()
+            DispatchQueue.global(qos: .utility).async { _ = Runner.reap(pid) }
+            throw error
+        }
     }
 
     /// The options and the game's settings for one start, as files for start.sh.
@@ -146,28 +287,36 @@ final class Runner {
         return e
     }
 
-    /// Starts a program in a process group of its own. macOS ends the group of an app that quits, and a pipe would break
-    /// with the app: with a file the script can still clean up and give the lock back.
-    nonisolated private static func spawn(_ arguments: [String], environment: [String: String], output: URL) throws -> pid_t {
+    /// The two anonymous pipes exist only for admission. The script disconnects
+    /// both before starting anything that should outlive the launcher.
+    nonisolated private static func spawn(_ arguments: [String], environment: [String: String], input: Int32, output: Int32) throws -> pid_t {
         var actions: posix_spawn_file_actions_t?
         var attributes: posix_spawnattr_t?
-        posix_spawn_file_actions_init(&actions)
-        posix_spawnattr_init(&attributes)
-        defer { posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attributes) }
-        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
-        posix_spawn_file_actions_addopen(&actions, 1, output.path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0o600)
-        posix_spawn_file_actions_adddup2(&actions, 1, 2)
+        func checked(_ code: Int32) throws {
+            if code != 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
+        }
+        try checked(posix_spawn_file_actions_init(&actions))
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        try checked(posix_spawnattr_init(&attributes))
+        defer { posix_spawnattr_destroy(&attributes) }
+        guard input > 2, output > 2 else { throw AdmissionError("The launcher needs private start channels.") }
+        try checked(posix_spawn_file_actions_adddup2(&actions, input, 0))
+        try checked(posix_spawn_file_actions_adddup2(&actions, output, 1))
+        try checked(posix_spawn_file_actions_adddup2(&actions, output, 2))
+        try checked(posix_spawn_file_actions_addclose(&actions, input))
+        try checked(posix_spawn_file_actions_addclose(&actions, output))
         var all = sigset_t(), none = sigset_t()
         sigfillset(&all)
         sigemptyset(&none)
-        posix_spawnattr_setsigdefault(&attributes, &all)
-        posix_spawnattr_setsigmask(&attributes, &none)
-        posix_spawnattr_setpgroup(&attributes, 0)
-        posix_spawnattr_setflags(
-            &attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
+        try checked(posix_spawnattr_setsigdefault(&attributes, &all))
+        try checked(posix_spawnattr_setsigmask(&attributes, &none))
+        try checked(posix_spawnattr_setpgroup(&attributes, 0))
+        try checked(posix_spawnattr_setflags(
+            &attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK)))
         var argv = arguments.map { strdup($0) } + [nil]
         var envp = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
         defer { (argv + envp).forEach { free($0) } }
+        guard !argv.dropLast().contains(nil), !envp.dropLast().contains(nil) else { throw AdmissionError("The launch arguments could not be prepared.") }
         var pid: pid_t = 0
         let error = posix_spawn(&pid, arguments[0], &actions, &attributes, &argv, &envp)
         guard error == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
@@ -177,7 +326,10 @@ final class Runner {
     // MARK: While it runs
 
     /// Follows the script by events alone: a line it writes, and its end. While the game plays nothing happens here.
-    private func follow(_ new: Launch) {
+    private func follow(_ new: Launch, output: FileHandle, child: Bool = false) {
+        exitEvent?.cancel()
+        transcript = output
+        startedHere = child
         launch = new
         offset = 0
         problem = nil
@@ -185,7 +337,7 @@ final class Runner {
         cancelled = false
         skipAsked = false
         didHide = false
-        let file = open(Runner.output.path, O_EVTONLY)
+        let file = dup(output.fileDescriptor)
         if file >= 0 {
             let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: file, eventMask: [.write, .extend], queue: .main)
             source.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.look() } }
@@ -194,18 +346,17 @@ final class Runner {
             fileEvents = source
         }
         let source = DispatchSource.makeProcessSource(identifier: new.pid, eventMask: .exit, queue: .main)
-        source.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.finish(new.pid) } }
+        source.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.finish(new, child: child) } }
         source.resume()
         exitEvent = source
         look()
         // It may have ended before anybody listened.
-        if !Runner.lives(new.pid, since: new.date) { finish(new.pid) }
+        if !Runner.lives(new.pid, since: new.date) { finish(new, child: child) }
     }
 
     /// Reads what the script has written since the last look, whole lines only.
     private func look() {
-        guard let launch, let handle = try? FileHandle(forReadingFrom: Runner.output) else { return }
-        defer { try? handle.close() }
+        guard let launch, let handle = transcript else { return }
         try? handle.seek(toOffset: offset)
         guard let data = try? handle.readToEnd(), let end = data.lastIndex(of: 10) else { return }
         offset += UInt64(end - data.startIndex + 1)
@@ -228,7 +379,7 @@ final class Runner {
         case "playing":
             log = URL(fileURLWithPath: rest)
             // Asked to stop while the game was on its way up.
-            if stopAsked { endGame(launch) } else { state = .running(since: launch.date) }
+            if !stopAsked { state = .running(since: launch.date) }
             if launch.hide { hideWhenTheGameShows(launch) }
         case "ended": ended = Int32(rest)
         case "cancelled": cancelled = true
@@ -242,20 +393,27 @@ final class Runner {
         }
     }
 
-    private func finish(_ pid: pid_t) {
-        guard let launch, launch.pid == pid else { return }
-        var status: Int32 = 0
-        // Our own child is collected here. After the launcher was opened again it is not ours, and the script's line counts.
-        let code: Int32? = waitpid(pid, &status, 0) == pid && status & 0x7f == 0 ? status >> 8 & 0xff : nil
+    private func finish(_ event: Launch, child: Bool) {
+        guard let launch, launch.pid == event.pid, launch.ticket == event.ticket, launch.date == event.date else { return }
+        // A failed process probe is not an exit, and a second observer must
+        // never reap the first Runner's child, even in the same app.
+        var code: Int32?
+        if child {
+            var status: Int32 = 0, result: pid_t
+            repeat { result = waitpid(event.pid, &status, WNOHANG) } while result < 0 && errno == EINTR
+            if result == 0 { return }
+            if result == event.pid && status & 0x7f == 0 { code = status >> 8 & 0xff }
+        }
         look()
         fileEvents?.cancel()
         exitEvent?.cancel()
         fileEvents = nil
         exitEvent = nil
         self.launch = nil
-        // Needed as long as the lock is there: it says that the lock is ours.
-        if Runner.lockOwner() != pid { try? FileManager.default.removeItem(at: Runner.record) }
+        // An observer may finish after another launch has already replaced start.json.
+        // Only the next admitted writer replaces it. Never unlink by pathname here.
         state = outcome(ended ?? code, changed: launch.changed ?? 0)
+        transcript = nil
         stopAsked = false
         comeBack()
         whenEnded()
@@ -295,7 +453,9 @@ final class Runner {
     nonisolated static let again = "Start it again. If it still fails, verify the files in Builds and check the log in Sessions."
 
     private func lastLine() -> String {
-        let text = (try? String(contentsOf: Runner.output, encoding: .utf8)) ?? ""
+        guard let transcript else { return "" }
+        try? transcript.seek(toOffset: 0)
+        let text = String(decoding: (try? transcript.readToEnd()) ?? Data(), as: UTF8.self)
         return text.split(separator: "\n").last { !$0.hasPrefix("STATE") }.map(String.init) ?? ""
     }
 
@@ -310,7 +470,7 @@ final class Runner {
 
     // MARK: Stop
 
-    /// Ends the game of the play prefix, as its own Wine does it. What was not saved is lost: the page asks first.
+    /// Ask the owning script to stop. The page confirms the potential loss of unsaved progress first.
     func stop() {
         guard let launch else {
             // Still backing up the saves: nothing runs yet.
@@ -318,41 +478,37 @@ final class Runner {
             return
         }
         guard !stopAsked else { return }
-        let playing = log != nil
+        guard request("stop", for: launch) else {
+            notes.append("The session owner could not be confirmed. Nothing was stopped.")
+            return
+        }
         stopAsked = true
         state = .stopping
-        // Before the game is up the script itself is asked: it looks at the signal between its steps and gives the lock back.
-        if playing { endGame(launch) } else { kill(launch.pid, SIGTERM) }
     }
 
     /// Starts the game without the shaders that are left. It translates them while it plays, or the next start does.
     func skipShaders() {
         guard let launch, case .preparing = state else { return }
+        guard request("skip", for: launch) else { return }
         skipAsked = true
         state = .starting("Starting without the rest of the shaders")
-        // The script takes this signal from before its first line about shaders on.
-        kill(launch.pid, SIGUSR1)
     }
 
-    private func endGame(_ launch: Launch) {
-        let server = URL(fileURLWithPath: launch.build) / "target/wine-cx/bin/wineserver"
-        let prefix = Paths.prefix.path
-        Task {
-            // Once is enough as a rule. A game that was only just coming up may need it again.
-            for _ in 0..<15 {
-                guard self.launch?.pid == launch.pid else { return }
-                let p = Process()
-                p.executableURL = server
-                p.arguments = ["-k"]
-                p.environment = ["WINEPREFIX": prefix, "HOME": Paths.home.path, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
-                p.standardInput = FileHandle.nullDevice
-                p.standardOutput = FileHandle.nullDevice
-                p.standardError = FileHandle.nullDevice
-                try? p.run()
-                try? await Task.sleep(for: .seconds(2))
-            }
-            if self.launch?.pid == launch.pid { notes.append("The game does not react to Stop. It may need a restart of the Mac.") }
-        }
+    /// A reopened launcher can only request a change from the same session.
+    /// No PID signals or prefix-wide stop from a launcher holding an old record.
+    private func request(_ command: String, for launch: Launch) -> Bool {
+        guard let ticket = launch.ticket, let identity = launch.identity, let origin = launch.launcherPID,
+              origin > 1, startedHere || (kill(origin, 0) == -1 && errno == ESRCH),
+              Runner.identify(launch.pid, ticket) == identity else { return false }
+        let file = Paths.lock / "request-\(ticket.uuidString)"
+        let fd = open(file.path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              Runner.key(info) == identity.control, Runner.identify(launch.pid, ticket) == identity else { return false }
+        let line = command + "\n"
+        return line.withCString { Darwin.write(fd, $0, line.utf8.count) == line.utf8.count }
     }
 
     // MARK: Is one running?
@@ -362,13 +518,17 @@ final class Runner {
         if launch != nil { return }
         if case .starting = state { return }
         if state == .stopping { return }
-        if let mine = Runner.ownLaunch(), Runner.lives(mine.pid, since: mine.date) {
+        let owner = Runner.lockOwner()
+        if let owner, owner > 1, let mine = Runner.ownLaunch(owner),
+           Runner.lives(mine.pid, since: mine.date),
+           let output = try? FileHandle(forReadingFrom: mine.ticket == nil ? Paths.support / "run/output.txt" : Runner.output),
+           Runner.matches(mine) {
             state = .starting("Starting the game")
-            follow(mine)
+            follow(mine, output: output)
             return
         }
         // The launcher itself holds the lock while it puts saves back: that is no game.
-        if let owner = Runner.lockOwner(), owner != getpid(), kill(owner, 0) == 0, !Runner.isStaleLockOfOurs() {
+        if let owner, owner > 1, owner != getpid(), kill(owner, 0) == 0 {
             state = .elsewhere
             tellWhenOver(owner)
         } else if state == .elsewhere {
@@ -382,6 +542,7 @@ final class Runner {
         let source = DispatchSource.makeProcessSource(identifier: owner, eventMask: .exit, queue: .main)
         source.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
+                guard self?.launch == nil else { return }
                 self?.exitEvent?.cancel()
                 self?.exitEvent = nil
                 self?.refresh()
@@ -391,12 +552,31 @@ final class Runner {
         exitEvent = source
     }
 
-    private static func ownLaunch() -> Launch? {
-        (try? Data(contentsOf: record)).flatMap { try? JSONDecoder().decode(Launch.self, from: $0) }
+    private static func ownLaunch(_ owner: pid_t) -> Launch? {
+        for file in [record, Paths.support / "run/start.json"] {
+            if let bytes = try? Data(contentsOf: file),
+               let item = try? JSONDecoder().decode(Launch.self, from: bytes),
+               item.pid == owner, (item.ticket != nil) == (file == record), matches(item) { return item }
+        }
+        return nil
+    }
+
+    private static func matches(_ launch: Launch) -> Bool {
+        if let ticket = launch.ticket {
+            guard let identity = launch.identity else { return false }
+            return identify(launch.pid, ticket) == identity
+        }
+        return (try? Data(contentsOf: Paths.lock / "owner")) == Data("\(launch.pid) game\n".utf8)
     }
 
     private static func lockOwner() -> pid_t? {
-        (try? String(contentsOf: Paths.lock / "owner", encoding: .utf8)).flatMap { $0.split(separator: " ").first }.flatMap { pid_t($0) }
+        let owner = Paths.lock / "owner"
+        var info = stat()
+        guard lstat(Paths.lock.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+              lstat(owner.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { return nil }
+        guard let text = try? String(contentsOf: owner, encoding: .utf8),
+              !text.hasSuffix(" launcher-restore\n") else { return nil }
+        return text.split(separator: " ").first.flatMap { pid_t($0) }
     }
 
     /// When a process of this user began; nil when there is none with that number.
@@ -410,18 +590,6 @@ final class Runner {
     /// Whether that very process still runs: numbers are used again, so the time it began must fit too.
     private static func lives(_ pid: pid_t, since date: Date) -> Bool {
         began(pid).map { abs($0.timeIntervalSince(date)) < 10 } ?? false
-    }
-
-    /// Whether the lock is one that a start of this launcher left behind, after a power cut for example. Another owner's
-    /// lock never counts: it must name our start and be made in the minutes after it, and no process with that number may
-    /// be older than the lock.
-    private static func isStaleLockOfOurs() -> Bool {
-        let owner = Paths.lock / "owner"
-        guard let mine = ownLaunch(), (try? String(contentsOf: owner, encoding: .utf8)) == "\(mine.pid) game\n",
-            let made = (try? FileManager.default.attributesOfItem(atPath: owner.path))?[.modificationDate] as? Date,
-            (-5...600).contains(made.timeIntervalSince(mine.date))
-        else { return false }
-        return began(mine.pid).map { $0 > made.addingTimeInterval(1) } ?? true
     }
 
     // MARK: The window
@@ -458,18 +626,34 @@ final class Runner {
     /// What a start would do, without starting anything.
     func dryRun(_ profile: Profile, build: Build, preferences: Preferences) async -> (ok: Bool, text: String) {
         guard let script, let program else { return (false, "The launcher's start script is missing.") }
-        let folder = Runner.folder / "try-\(UUID().uuidString)"
+        guard !isBusy else { return (false, "Another VIctory session is busy.") }
+        let base = Runner.folder
         let environment = Runner.environment(preferences, program: program)
         return await Task.detached {
-            defer { try? FileManager.default.removeItem(at: folder) }
             do {
-                let files = try Runner.write(profile, build: build, to: folder)
+                let claim = try Runner.reserve(script, build.url, base, environment, dry: true)
+                var started = false
+                defer { if !started { claim.cancel() } }
+                let folder = base / "try-\(claim.ticket.uuidString)"
+                try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                guard mkdir(folder.path, 0o700) == 0 else { throw AdmissionError("The preview folder could not be created.") }
+                var original = stat()
+                guard lstat(folder.path, &original) == 0, original.st_mode & S_IFMT == S_IFDIR else { throw CocoaError(.fileReadUnknown) }
+                defer {
+                    var now = stat()
+                    if lstat(folder.path, &now) == 0, Runner.key(now) == Runner.key(original) {
+                        for file in ["options.txt", "game-settings.txt", "output.txt"] { unlink((folder / file).path) }
+                        rmdir(folder.path)
+                    }
+                }
+                try claim.check()
+                _ = try Runner.write(profile, build: build, to: folder)
                 let output = folder / "output.txt"
-                let pid = try Runner.spawn(
-                    ["/bin/sh", script.path, "--dry-run", build.url.path, files.options.path, files.game.path], environment: environment, output: output)
-                var status: Int32 = 0
-                while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
-                return (status == 0, try String(contentsOf: output, encoding: .utf8))
+                try Data().write(to: output, options: .withoutOverwriting)
+                try claim.proceed()
+                started = true
+                let ok = Runner.reap(claim.pid)
+                return (ok, try String(contentsOf: output, encoding: .utf8))
             } catch { return (false, error.localizedDescription) }
         }.value
     }

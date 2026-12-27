@@ -183,11 +183,11 @@ X
     nothing_left 'a wrong game folder'
     t=$(run "$h" VL_APP=/nowhere -- "$b" "$o" "$g"); has 'no launcher program' "$t" 'PROBLEM The launcher'; nothing_left 'no launcher program'
 
-    # Only matching local inputs are used. A held lock ends the starts that get past this check.
-    local support="$h/Library/Application Support/VIctory-SebMac/bcpack-tables.bin" past='PROBLEM Another VIctory session runs' stopped='PROBLEM Missing or incompatible BCPack tables'
+    # Test table selection in a gated dry run without reaching play.
+    local support="$h/Library/Application Support/VIctory-SebMac/bcpack-tables.bin" past='# environment' stopped='PROBLEM Missing or incompatible BCPack tables'
     local donor="$b-before-x y/launcher/app/Resources" oldapp="$h/Applications/VIctory Launcher.app/Contents/Resources"
-    mkdir -p "$donor" "$oldapp" "$lock"; echo "$$ test-owner x" > "$lock/owner"
-    tables() { t=$(run "$h" CHECK_EXTERNAL_TABLES=1 -- "$b" "$o" "$g"); has "$1" "$t" "$2"; }
+    mkdir -p "$donor" "$oldapp"
+    tables() { t=$(run "$h" CHECK_EXTERNAL_TABLES=1 -- --dry-run "$b" "$o" "$g"); has "$1" "$t" "$2"; }
     tables 'no tables at all' "$stopped"
     echo invalid > "$support"; tables 'wrong tables of the player' "$stopped"
     echo synthetic > "$oldapp/bcpack-tables.bin"; tables 'previous launcher with matching tables' "$past"
@@ -204,10 +204,68 @@ X
     t=$(run "$h" "VL_BCPACK_TABLES=$donor/bcpack-tables.bin" -- --dry-run "$b" "$o" "$g"); has 'a damaged explicit choice is explained' "$t" 'PROBLEM The selected BCPack file'
     t=$(start="$template" run "$h" -- --dry-run "$b" "$o" "$g")
     has 'the real launcher refuses synthetic tables, including from a verified build' "$t" "$stopped"
-    rm "$lock/owner"; rmdir "$lock"; nothing_left 'missing or wrong tables'
+    nothing_left 'missing or wrong tables'
+
+    # A lost launcher must release the claim before doing any setup.
+    local ticket=00000000-0000-4000-8000-000000000001 runroot="$h/Library/Application Support/VIctory-SebMac/Launcher/run-v017"
+    t=$(run "$h" "VL_TICKET=$ticket" -- "$b" "$o" "$g" < /dev/null)
+    same 'unpaired launcher' "$?" 1
+    for mode in '' --dry-run; do
+        t=$(run "$h" -- $mode "$b" "${runroot%-v017}/options.txt" "$g" < /dev/null)
+        same 'missing pairing' "$?" 1
+        has 'old launcher call' "$t" 'matching launcher'
+    done
+    t=$(run "$h" -- --launcher-v1 "$b" "$o" "$g" < /dev/null)
+    same 'missing ticket' "$?" 1
+    nothing_left 'unpaired launch'
+    t=$(run "$h" "VL_TICKET=$ticket" -- --launcher-v1 "$b" "$runroot/options.txt" "$runroot/game-settings.txt" < /dev/null)
+    same 'launcher EOF' "$?" 130
+    [[ "$t" =~ ^READY\ $ticket(\ -?[0-9]+:[0-9]+){3}$ ]] && ok || no 'missing admission identities'
+    nothing_left 'cancelled before GO'
+
+    local interrupted="$p/drive_c/vmdata-zver-launcher/7952987A/.saves-old-98765"
+    mkdir "$interrupted" || exit 2
+    for mode in '' --dry-run; do
+        t=$(run "$h" -- $mode "$b" "$o" "$g")
+        same 'pending restore denied' "$?" 1
+        has 'pending restore message' "$t" 'interrupted restore'
+        hasnt 'no profile read first' "$t" 'STATE verify'
+        nothing_left 'pending restore'
+    done
+    rmdir "$interrupted" || exit 2
+
+    # Stop an actual child after admission, before it reads a single option.
+    # A competing dry run loses. Even identical owner bytes in a replacement
+    # directory do not let the old child's EXIT trap remove the successor.
+    sed '/^# The build: a real folder/i\
+: > "$HOME/admitted"\
+n=0; while [ ! -f "$HOME/continue" ] && [ "$n" -lt 200 ]; do sleep 0.05; n=$((n+1)); done\
+require_owner
+' "$start" > "$top/hold-start.sh" || exit 2
+    start="$top/hold-start.sh" run_direct "$h" -- --dry-run "$b" "$o" "$g" > "$top/holding" 2>&1 &
+    local held=$!
+    n=0
+    while [ ! -f "$h/admitted" ] && [ "$n" -lt 200 ]; do sleep 0.05; n=$((n+1)); done
+    [ -f "$h/admitted" ] && [ -f "$lock/owner" ] || exit 2
+    t=$(run "$h" -- --dry-run "$b" "$o" "$g")
+    same 'two competing previews' "$?" 1
+    has 'second preview refused' "$t" 'Another VIctory session runs'
+    mv "$lock" "$top/retired" && mkdir "$lock" && cp "$top/retired/owner" "$lock/owner" || exit 2
+    : > "$h/continue"
+    wait "$held"; same 'changed owner refused' "$?" 1
+    cmp -s "$lock/owner" "$top/retired/owner" && ok || no 'replaced claim was removed'
+    rm "$lock/owner" && rmdir "$lock" || exit 2
 
     # A held lock: of a running session, of one that has ended. Neither is removed.
     mkdir -p "$lock"; echo "$$ test-owner x" > "$lock/owner"; t=$(run "$h" -- "$b" "$o" "$g"); same 'held lock' "$?" 1; has 'held lock' "$t" 'Another VIctory session runs'
+    for mode in '' --dry-run; do
+        t=$(run "$h" -- $mode "$b" "$top/no-options" "$top/no-settings")
+        same 'exclusion before inputs' "$?" 1
+        has 'exclusion before inputs' "$t" 'Another VIctory session runs'
+        hasnt 'no profile evaluated' "$t" 'STATE verify'
+        t=$(run "$h" "VL_TICKET=$ticket" -- --launcher-v1 $mode "$b" "$o" "$g" < /dev/null)
+        has 'an identifier never grants admission' "$t" 'Another VIctory session runs'
+    done
     same 'held lock stays' "$(cat "$lock/owner")" "$$ test-owner x"
     echo '99999999 game' > "$lock/owner"; t=$(run "$h" -- "$b" "$o" "$g"); has 'left lock' "$t" 'left its lock behind'; same 'left lock stays' "$(cat "$lock/owner")" '99999999 game'
     rm "$lock/owner"; t=$(run "$h" -- "$b" "$o" "$g"); has 'lock without owner' "$t" 'Another VIctory session runs'; [ -d "$lock" ] && ok || no 'lock without owner removed'; rmdir "$lock"
@@ -280,10 +338,18 @@ check_shaders() {
 #!/bin/sh
 printf '%s|' "$@" >> "$HOME/translations.txt"; echo >> "$HOME/translations.txt"; env | sort > "$HOME/surroundings.txt"
 how=$(cat "$HOME/translator")
+await_server() {
+    echo $$ > "$HOME/translator-pid"
+    n=0
+    while [ ! -e "$HOME/server-stop" ] && [ "$n" -lt 200 ]; do sleep 0.05; n=$((n+1)); done
+    [ -e "$HOME/server-stop" ] || exit 13
+    rm "$HOME/server-stop"
+    exit 1
+}
 case "$how $*" in 'older '*--listed*) echo "error: unexpected argument '--listed' found" >&2; exit 2 ;; esac
 echo 'Z:\game view\common.rpf: 5 of 9 containers (55%), 1 s; all files so far: 0 cached, 5 translated, 0 refused' >&2
 echo 'Z:\game view\shaders.rpf: 1200 of 2400 containers (50%), 1 s; all files so far: 0 cached, 1200 translated, 0 refused' >&2
-case "$how" in slow) echo $$ > "$HOME/translator-pid"; exec sleep 30 ;; fails) exit 3 ;; ends) exit 0 ;; unrelated) echo "error: bad input" >&2; exit 2 ;; esac
+case "$how" in slow) await_server ;; fails) exit 3 ;; ends) exit 0 ;; unrelated) echo "error: bad input" >&2; exit 2 ;; esac
 key=0123456789abcdef
 if grep -qx 'next translator' "$1"; then key=fedcba9876543210; fi
 dir="$HOME/Library/Caches/a cache/shaders/$key/ab"
@@ -324,12 +390,13 @@ case "$how" in
 esac
 echo 'pipelines    25471 in the pack, 2.4 s: 4100 of 4100 ready for Metal'
 if [ "$how" = timeout ]; then echo 'victory_metal: pipeline archive: saves 0, failed 1 (writer timed out)' >&2; fi
-if [ "$how" = flushing ]; then echo $$ > "$HOME/translator-pid"; exec sleep 30; fi
+if [ "$how" = flushing ]; then await_server; fi
 X
     # Model a slow save without racing a timer. The file becomes visible
     # only when the launcher waits for the synthetic server to finish.
     cat > "$b/target/wine-cx/bin/wineserver" <<'X'
 #!/bin/sh
+if [ "$1" = -k ]; then : > "$HOME/server-stop"; fi
 if [ "$1" = -w ] && grep -qx delayed "$HOME/translator"; then
     for tmp in "$HOME/Library/Caches/a Metal cache"/metal-cache-v*/pipelines-test.metallib.tmp.1234.0; do
         [ ! -f "$tmp" ] || mv "$tmp" "${tmp%.tmp.1234.0}" || exit 1

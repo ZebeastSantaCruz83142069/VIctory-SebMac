@@ -18,12 +18,139 @@ state() { printf 'STATE %s\n' "$*"; }
 note() { printf 'NOTE %s\n' "$*"; }
 stop() { printf 'PROBLEM %s\n' "$*"; exit 1; }
 
+ticket=
+if [ "${1:-}" = --launcher-v1 ]; then
+    shift
+    ticket=${VL_TICKET:-}
+    [ "${#ticket}" = 36 ] || stop 'Invalid launch identifier.'
+elif [ -n "${VL_TICKET:-}" ]; then
+    stop 'Use the matching launcher and its start script together.'
+fi
+unset VL_TICKET
 dry=0
 if [ "${1:-}" = --dry-run ]; then dry=1; shift; fi
 [ "$#" = 3 ] || stop 'The launcher called its start script without a build and its options.'
 rt=$1 options=$2 wanted=$3 own=$(cd "$(dirname "$0")" && pwd)
 app=${VL_APP:-} place=${VL_GAME_DIR:-} chosen_tables=${VL_BCPACK_TABLES:-}
 unset VL_APP VL_GAME_DIR VL_BCPACK_TABLES
+launcher="$HOME/Library/Application Support/VIctory-SebMac/Launcher"
+case "$options" in "$launcher/run/"* | "$launcher/run-v017/"*)
+    [ -n "$ticket" ] || stop 'Use the matching launcher and its start script together.' ;;
+esac
+
+# All entry points acquire the same directory before reading any launch input.
+# PID inspection can improve the message. It never grants a takeover.
+h="$HOME/Library/Caches/victory-macos/harness"
+lock="$h/wine.lock"
+case "$ticket" in *[!0-9A-F-]*) stop 'Invalid launch identifier.' ;; esac
+interrupted=0 skipped=0 requested=0
+trap 'interrupted=1' HUP INT TERM
+trap 'skipped=1' USR1
+for dir in "$HOME/Library" "$HOME/Library/Caches" "$HOME/Library/Caches/victory-macos" "$h"; do
+    [ ! -L "$dir" ] || stop 'The session folder is a link.'
+done
+[ -d "$h" ] || mkdir -p "$h" || stop 'The session folder is unavailable.'
+if ! mkdir "$lock" 2>/dev/null; then
+    if [ -d "$lock" ] && [ ! -L "$lock" ] && [ -f "$lock/owner" ] && [ ! -L "$lock/owner" ]; then
+        IFS=' ' read -r owner role rest < "$lock/owner" || owner=
+        { [ "$owner" != restore-v1 ] && [ "${role:-}" != launcher-restore ]; } ||
+            stop 'The launcher is putting saves back at this moment. Press Play again when it is done.'
+        case "$owner" in
+            ''|*[!0-9]*) ;;
+            *) /bin/ps -p "$owner" >/dev/null 2>&1 ||
+                stop 'A session may have left its lock behind. Verify the session has ended before recovery.' ;;
+        esac
+    fi
+    stop 'Another VIctory session runs or the session folder is unavailable. Nothing was stopped.'
+fi
+
+# A dead shell can have live children. Leave incomplete or changed claims alone.
+mine="$$ game${ticket:+ $ticket}"
+control="$lock/request-$ticket"
+identity() { /usr/bin/stat -f '%d:%i' "$1"; }
+claim=$(identity "$lock")
+(set -C; printf '%s\n' "$mine" > "$lock/owner") || stop 'The session owner could not be recorded.'
+owner_id=$(identity "$lock/owner")
+if [ -n "$ticket" ]; then
+    (set -C; : > "$control") || stop 'The session control could not be created.'
+    control_id=$(identity "$control")
+fi
+owns_lock() {
+    [ -d "$lock" ] && [ ! -L "$lock" ] && [ "$(identity "$lock")" = "$claim" ] &&
+    [ -f "$lock/owner" ] && [ ! -L "$lock/owner" ] && [ "$(identity "$lock/owner")" = "$owner_id" ] &&
+    printf '%s\n' "$mine" | /usr/bin/cmp -s - "$lock/owner" &&
+    { [ -z "$ticket" ] || { [ -f "$control" ] && [ ! -L "$control" ] && [ "$(identity "$control")" = "$control_id" ]; }; }
+}
+require_owner() { owns_lock || stop 'The session owner changed. Nothing was stopped.'; }
+children_pending=0
+release_lock() (
+    trap - EXIT
+    [ "$children_pending" = 0 ] || exit 0
+    cd "$lock" && [ "$(identity .)" = "$claim" ] && owns_lock || exit 0
+    if [ -n "$ticket" ]; then rm "./request-$ticket" || exit 0; fi
+    rm ./owner && [ "$lock" -ef . ] && rmdir "$lock" || :
+)
+trap release_lock EXIT
+check_requests() {
+    [ -n "$ticket" ] && [ -s "$control" ] || return 0
+    [ -f "$control" ] && [ ! -L "$control" ] || stop 'The session control changed.'
+    while IFS= read -r command; do
+        case "$command" in stop) requested=1; interrupted=1 ;; skip) skipped=1 ;; esac
+    done < "$control"
+}
+require_absent() {
+    # Only pgrep status 1 proves no match. Treat inspection errors as busy.
+    if /usr/bin/pgrep "$@" >/dev/null; then
+        stop 'Wine or a game session is running. Try again after it has closed.'
+    else
+        [ "$?" = 1 ] || stop 'It could not be checked whether Wine and the game are closed.'
+    fi
+}
+require_idle() {
+    require_owner
+    check_requests
+    if [ "$interrupted" != 0 ]; then state 'cancelled'; exit 130; fi
+    require_absent -x 'wine|wine64|wineserver|wineserver64|wine-preloader|wine64-preloader'
+    require_absent -f 'victory[.]exe run|game_scarlett_master[.]exe|/wine-cx/bin/wine(server)?( |$)'
+    require_owner
+}
+# A direct or preview invocation has no Swift recovery step. Never repair
+# here. Reject any outstanding swap, including one copied with a new seed.
+require_recovered() {
+    player_data="$HOME"
+    for part in Library 'Application Support' VIctory-SebMac 1.0.0-R7 wineprefix-play drive_c vmdata-zver-launcher 7952987A; do
+        player_data="$player_data/$part"
+        [ ! -L "$player_data" ] || stop 'The save folder is a link.'
+        [ -e "$player_data" ] || return 0
+        [ -d "$player_data" ] && [ -x "$player_data" ] || stop 'The save folder cannot be checked.'
+    done
+    [ -r "$player_data" ] || stop 'The save folder cannot be checked.'
+    for part in "$player_data"/.saves-old-* "$player_data"/.saves-new-*; do
+        [ ! -e "$part" ] && [ ! -L "$part" ] ||
+            stop 'An interrupted restore needs attention. Reopen the launcher before playing.'
+    done
+}
+require_idle
+require_recovered
+
+# READY permits Swift to prepare the launch. EOF before GO means cancel.
+if [ -n "$ticket" ]; then
+    run="$launcher/run-v017"
+    [ ! -L "$launcher" ] && [ ! -L "$run" ] || stop 'The launch folder is a link.'
+    [ "$dry" = 0 ] || run="$run/try-$ticket"
+    [ "$options" = "$run/options.txt" ] && [ "$wanted" = "$run/game-settings.txt" ] ||
+        stop 'The launcher supplied unexpected start files.'
+    # A signal must not release a live writer's claim while awaiting its reply.
+    trap '' HUP INT TERM USR1
+    printf 'READY %s %s %s %s\n' "$ticket" "$claim" "$owner_id" "$control_id"
+    exec >/dev/null 2>&1
+    IFS= read -r answer && [ "$answer" = GO ] || exit 130
+    trap 'interrupted=1' HUP INT TERM
+    trap 'skipped=1' USR1
+    require_owner
+    [ -f "$run/output.txt" ] && [ ! -L "$run/output.txt" ] || stop 'The launch output changed.'
+    exec </dev/null >> "$run/output.txt" 2>&1
+fi
 
 # The build: a real folder beside the installed one, never a link to somewhere else.
 name=${rt##*/}
@@ -159,50 +286,13 @@ fi
 exe="Z:$(printf '%s' "$game" | tr '/' '\\')"
 if [ "$dry" = 1 ]; then
     printf 'VIctory-SebMac R7\nBuild: %s\nProfile: %s/tools/macos/zver-r7.sh\n' "$name" "$PWD"
-    exec ./tools/macos/forjavi-play.sh recomendado "$exe" "$console"
+    require_idle
+    ./tools/macos/forjavi-play.sh recomendado "$exe" "$console"
+    exit 0
 fi
 [ -n "$app" ] && [ -x "$app" ] || stop "The launcher's own program was not found. Put the app back in Applications."
 
 state 'prepare Checking the saves'
-h="$HOME/Library/Caches/victory-macos/harness"
-lock="$h/wine.lock"
-mkdir -p "$h"
-# Asked to stop: looked at between the steps. Set before the lock is taken, or a stop at that very moment would leave it behind.
-interrupted=0 skipped=0
-trap 'interrupted=1' HUP INT TERM
-trap 'skipped=1' USR1
-if ! mkdir "$lock" 2>/dev/null; then
-    owner=$(cut -d' ' -f1 "$lock/owner" 2>/dev/null || true)
-    case "$owner" in
-        ''|*[!0-9]*) ;;
-        *) /bin/ps -p "$owner" >/dev/null 2>&1 ||
-            stop "A session that has ended left its lock behind. If nothing of VIctory runs, remove the folder $lock" ;;
-    esac
-    [ "$(cut -d' ' -f2 "$lock/owner" 2>/dev/null)" != launcher-restore ] ||
-        stop 'The launcher is putting saves back at this moment. Press Play again when it is done.'
-    stop 'Another VIctory session runs. Close it first. Nothing was stopped.'
-fi
-printf '%s game\n' "$$" > "$lock/owner" || { rmdir "$lock"; stop 'The lock for this session could not be written.'; }
-release_lock() {
-    if [ -f "$lock/owner" ] && [ "$(cat "$lock/owner")" = "$$ game" ]; then
-        rm "$lock/owner" && rmdir "$lock"
-    fi
-}
-trap release_lock EXIT
-require_absent() {
-    # Only pgrep status 1 proves no match. Treat inspection errors as busy.
-    if /usr/bin/pgrep "$@" >/dev/null; then
-        stop 'Wine or a game session is running. Try again after it has closed.'
-    else
-        [ "$?" = 1 ] || stop 'It could not be checked whether Wine and the game are closed.'
-    fi
-}
-require_idle() {
-    if [ "$interrupted" != 0 ]; then state 'cancelled'; exit 130; fi
-    require_absent -x 'wine|wine64|wineserver|wineserver64|wine-preloader|wine64-preloader'
-    require_absent -f 'victory[.]exe run|game_scarlett_master[.]exe|/wine-cx/bin/wine(server)?( |$)'
-    [ "$(cat "$lock/owner")" = "$$ game" ] || stop 'Another session took the lock.'
-}
 check_disk() {
     free_kb=$(df -Pk "$HOME" | awk 'NR==2 {print $4}')
     case "$free_kb" in ''|*[!0-9]*) stop 'The free disk space could not be checked.' ;; esac
@@ -394,6 +484,8 @@ prepare_shaders() {
         return 0
     fi
     method=metal
+    require_owner
+    children_pending=1
     for ahead in '--pipelines --listed' ''; do
     (
         trap - HUP INT TERM USR1 EXIT
@@ -416,10 +508,12 @@ prepare_shaders() {
     ) > "$record" 2>&1 < /dev/null &
     translating=$! shown=
     while kill -0 "$translating" 2>/dev/null; do
+        require_owner
+        check_requests
         if [ "$interrupted" != 0 ] || [ "$skipped" != 0 ]; then
             # The way the launcher ends a game: by the Wine of the play folder, which is ours while the lock is held.
+            require_owner
             "$rt/target/wine-cx/bin/wineserver" -k 2>/dev/null || true
-            kill "$translating" 2>/dev/null || true
             break
         fi
         sleep 1
@@ -440,10 +534,16 @@ prepare_shaders() {
         LC_ALL=C grep -qE 'unexpected argument .*--listed' "$record" || break
     method=legacy
     done
-    # Wine itself takes a moment longer. A signal cuts that short too.
+    # A signal may interrupt wait. No Stop is implied.
+    require_owner
     "$rt/target/wine-cx/bin/wineserver" -w 2>/dev/null &
     leaving=$!
-    until wait "$leaving" || ! kill -0 "$leaving" 2>/dev/null; do "$rt/target/wine-cx/bin/wineserver" -k 2>/dev/null || true; done
+    until wait "$leaving"; do
+        kill -0 "$leaving" 2>/dev/null || stop 'Wine shutdown could not be confirmed. The session remains reserved.'
+    done
+    require_owner
+    children_pending=0
+    check_requests
     rm -f "$plan"
     if [ "$interrupted" != 0 ]; then return 0; fi
     if [ "$skipped" != 0 ]; then
@@ -490,6 +590,7 @@ fi
 check_data "$WINEPREFIX"
 if [ "$WINEPREFIX" -ef "$seed" ]; then stop 'The original Wine folder cannot be played in.'; fi
 require_idle
+require_recovered
 prepare_shaders
 require_idle
 
@@ -509,22 +610,30 @@ playing() {
     now=$(readlink "$link" 2>/dev/null || true)
     [ -n "$now" ] && [ "$now" != "$before" ] && state "playing $now"
 }
-(
-    trap - EXIT HUP INT TERM
-    n=0
-    while [ "$n" -lt 600 ]; do
-        if playing; then exit 0; fi
-        n=$((n + 1)); sleep 0.5
-    done
-    exit 1
-) &
-look=$!
+require_idle
+children_pending=1
+./tools/macos/forjavi-play.sh recomendado "$exe" "$console" < /dev/null &
+player=$!
+shown_game=0 attempts=0
+while kill -0 "$player" 2>/dev/null; do
+    if [ "$shown_game" = 0 ] && playing; then shown_game=1; fi
+    check_requests
+    if [ "$requested" = 1 ] && [ "$attempts" -lt 15 ] && kill -0 "$player" 2>/dev/null; then
+        require_owner
+        "$rt/target/wine-cx/bin/wineserver" -k 2>/dev/null || true
+        attempts=$((attempts+1))
+        sleep 1
+        [ "$attempts" -lt 15 ] || note 'Stop did not finish. Waiting for the game to close.'
+    fi
+    sleep 0.5
+done
 status=0
-./tools/macos/forjavi-play.sh recomendado "$exe" "$console" || status=$?
+wait "$player" || status=$?
 trap '' HUP INT TERM
-kill "$look" 2>/dev/null || true
-wait "$look" 2>/dev/null || playing || true
-"$rt/target/wine-cx/bin/wineserver" -w || status=1
+[ "$shown_game" = 1 ] || playing || true
+require_owner
+"$rt/target/wine-cx/bin/wineserver" -w || stop 'Wine shutdown could not be confirmed. The session remains reserved.'
+children_pending=0
 state "ended $status"
 [ "$interrupted" = 0 ] || exit 130
 exit "$status"
