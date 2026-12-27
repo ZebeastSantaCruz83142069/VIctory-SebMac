@@ -4,7 +4,7 @@
 
 R7 limits the wait for a late frame-generation callback. Press **F7** in the game to open the [Victory-SebMac Mod Menu](docs/mod-menu.md). The launcher adds optional chip and memory presets and detects more stale shader caches.
 
-M1 Pro and M2 Pro have separate profiles. Max presets cover M1 through M5. The M3, M4 and M5 Max profiles request experimental 1440p presentation and ray-traced contact shading on visible surfaces. Check [preset requirements](launcher/app/README.md#presets-for-your-mac) before enabling them.
+Base M1 and M2, M1 Pro and M2 Pro have separate profiles. Max presets cover M1 through M5. The M3, M4 and M5 Max profiles request experimental 1440p presentation and ray-traced contact shading on visible surfaces. Check [preset requirements](launcher/app/README.md#presets-for-your-mac) before enabling them.
 
 [Measurement report](docs/benchmarks-v0.1.7.md) · [Changes and limitations](docs/changes-v0.1.7.md) · [Setup](docs/sebmac-setup.md)
 

@@ -18,7 +18,7 @@ VIctory-SebMac pairs a native Mac launcher with a runtime you build locally. Cho
 
 - **Frame delivery.** R7 limits how long a rendered frame waits for a late display callback from the generated frame before it. The previous behavior is available with `VICTORY_FRAMEGEN_HAND=0` in **All switches**.
 - **Victory-SebMac Mod Menu.** Press **F7** in the game, or **Fn + F7** on a media keyboard. Change view effects and controller behavior with the arrows. **R** resets the changes. **Esc** closes the panel. The game keeps running. See the [complete list and limitations](docs/mod-menu.md).
-- **Hardware presets.** In **Profiles**, combine **M1 Pro**, **M2 Pro** or **M1 Max** through **M5 Max** with 16, 32 or 64 GB memory. Generic Pro and Max stay available. These are optional starting points. Pro choices render a softer image. **16 GB** is experimental and can still run out of memory. [Compare the presets](launcher/app/README.md#presets-for-your-mac).
+- **Hardware presets.** In **Profiles**, combine a base **M1** or **M2**, **M1 Pro**, **M2 Pro** or **M1 Max** through **M5 Max** with 16, 32 or 64 GB memory. Generic Pro and Max stay available. These are optional starting points. Base and Pro choices render a softer image. **16 GB** is experimental and can still run out of memory. [Compare the presets](launcher/app/README.md#presets-for-your-mac).
 - **Experimental graphics on M3 Max through M5 Max.** These presets request 1440p or higher presentation and short ray-traced contact shading. The display and GPU determine which effects run. They cost extra GPU time and remain off in Standard.
 - **Shader recovery.** The launcher detects more changes to translation inputs, including a file rewritten in place within one second. It checks the selected archive and its segments before reusing prepared shaders.
 
@@ -27,6 +27,16 @@ VIctory-SebMac pairs a native Mac launcher with a runtime you build locally. Cho
 ## Benchmarks
 
 The [measurement report](docs/benchmarks-v0.1.7.md) separates real frame rate from displayed frame rate, including generated frames. Standard settings retain the 1280 × 720 scene, 1920 × 1080 output and UI, MetalFX, MVFG and 4 GiB texture cache. Hardware presets are reported separately.
+
+The moving-car test compares an interpolated frame with a separately drawn midpoint. The night test counts brightness errors in stable parts of the scene. Both use a 1280 × 720 scene and 1920 × 1080 output.
+
+| Synthetic test | v0.1.6 | v0.1.7 review |
+| --- | ---: | ---: |
+| Rear glass mean error in a lateral pan, 8-bit RGB levels | 2.398 | 0.144 |
+| Rear glass ghost rate, eligible endpoint comparisons | 26.06% | 0.41% |
+| Brightness outliers in dim light, out of 586,232 samples | 13,409 | 5,471 |
+
+Sliding reflections still break up in the harder test. Some text embedded in the scene is slightly less accurate. The [test instructions](docs/benchmarks-v0.1.7.md#motion-and-lighting) explain the limits of these measurements.
 
 [Earlier v0.1.6 report](docs/benchmarks-v0.1.6.md)
 

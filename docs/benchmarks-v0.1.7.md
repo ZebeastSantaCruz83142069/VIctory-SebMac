@@ -1,6 +1,58 @@
 # R7 Visual measurement report for v0.1.7
 
-**Review status — hold.** The measurements below describe the v0.1.6 control and earlier development experiments. A repeatable speedup, visual improvement and sustained stability of the packaged v0.1.7 runtime remain unverified.
+**Review status.** Timed drives on one M1 Max show fewer large display gaps. A repeatable FPS gain, visual quality during live play and sustained driving stability remain unverified.
+
+## Packaged first play and restart
+
+The test machine was a 64 GB M1 Max with 24 GPU cores on macOS 26.6.2. Both builds used Standard, separate application caches and the same copied starting state. A 100 W adapter was connected. Short battery-discharge readings occurred. The operating system’s Metal cache was shared. The v0.1.7 measurements use the packaged runtime from revision `c976fc46` before the additional launcher presets. Each script completed all 38 route steps and exited cleanly. The display figures below include generated frames.
+
+| First drive between common landmarks | Seconds | Title handoffs/s | Displayed FPS | Display p95 / p99 / worst (ms) | Gaps ≥90 ms | Unshown | Equal timestamps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v0.1.6 | 91.36 | 16.20 | 32.34 | 37.5 / 41.6 / 137.5 | 9 | 8 | 2 |
+| v0.1.7 | 102.55 | 16.15 | 32.29 | 37.5 / 41.7 / 62.5 | 0 | 3 | 11 |
+
+On the restart, the sections at 10 m/s or faster covered 92.28 seconds for v0.1.6 and 89.09 for v0.1.7. Displayed FPS was 32.69 and 32.34, respectively. Display gaps of at least 90 ms fell from nine to zero there. The complete 355-second world observations, including stops and a closing hold, had 18 such gaps on v0.1.6 and one on v0.1.7. The latter lasted 116.7 ms.
+
+These are descriptive samples. Traffic and stops differed. Both builds reported some pipeline work skipped during first use and restart. A separate candidate attempt had external input around startup and was excluded. Its 195.9 ms opening gap did not recur on the clean repeat. Equal timestamps count as separate positive callbacks and do not establish separate refreshes. These tests cannot certify equal workloads or faster rendering.
+
+## Motion and lighting
+
+The driving camera makes a small defect on a moving rear window easy to see. The rear test draws two source pictures and a separate reference at the exact midpoint. It follows the car as it moves across the screen. Lower error is better. In the lateral test at 1280 × 720 with 1920 × 1080 output, the largest improvement was on the glass.
+
+| Rear test metric | v0.1.6 | v0.1.7 review |
+| --- | ---: | ---: |
+| Rear glass mean absolute RGB error, 8-bit levels | 2.398 | 0.144 |
+| Rear glass p95 error, levels | 17 | 0 |
+| Rear glass temporal error, levels | 0.084 | 0.072 |
+| Rear glass ghost rate, 124,256 eligible comparisons | 26.058% | 0.408% |
+| Plate mean error, levels | 0.000 | 0.000 |
+| Inner bumper mean error, levels | 0.027 | 0.027 |
+| Outer bumper mean error, levels | 7.304 | 7.304 |
+| Newly visible background mean error, levels | 4.737 | 4.737 |
+
+Temporal error measures the change in midpoint error at matched positions on the car. The ghost test considers endpoints that differ from the correct midpoint by at least 32 levels per channel on average. It counts a generated pixel when it is closer to such an endpoint than half that endpoint’s error. Both endpoints can qualify. This measure is specific to the fixture.
+
+**Remaining defects.** Bright reflections can move independently of the rear glass. In a harder sliding-reflection test, the highlight error remained high at 69.19 levels, down from 69.46. The spike count stayed at 8,908. Thin posts, dust and fast turns still need direct visual review. None of these numbers establishes that a visible split during gameplay is gone.
+
+The night test at 720p with both source exposures at 0.5 recorded 5,471 brightness outliers in 586,232 stable samples, down from 13,409. An outlier falls more than six luma levels outside the interval between the two exposed inputs. The cut returned the second picture exactly. Exposure changes remain harder than constant light. The test also covers absent motion, invalid history, moving dark edges and alpha.
+
+A separate replay used 33 previously prepared synthetic scenes. With a separate HUD, mean absolute error averaged 2.1584 levels on the control and 2.1581 on the candidate. Fourteen cases improved, sixteen tied and three worsened at the recorded precision. All three regressions involved text in the scene. The largest was 0.004 levels. In one moving silhouette the 99.9th percentile rose by one level. Keep the HUD separate where possible. These scene averages do not bound errors on small features.
+
+To repeat the public fixtures on an idle Mac with Metal, run the following from the source root. The scripts use synthetic inputs and require no game data.
+
+```sh
+set -e
+for scale in 1.5 5/3 1.875 2
+do
+    sh tools/macos/tests/fg-rear.sh --scale "$scale"
+    sh tools/macos/tests/fg-rear.sh --chrome --scale "$scale"
+done
+sh tools/macos/tests/fg-motion.sh
+sh tools/macos/tests/fg-night.sh
+sh tools/macos/tests/fg-menu.sh
+```
+
+The rear script can also read the bridge from a trusted v0.1.6 checkout with `--bridge`. The earlier shader can fail a newly added check. Keep results from failures. The private 33-scene set is separate from these public fixtures.
 
 ## First reproducible fault
 

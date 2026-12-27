@@ -22,7 +22,9 @@ The generator can combine overlapping updates from adjacent pixels before writin
 
 ## Profiles and graphics
 
-**Profiles** combines one chip choice and one memory tier. Generic Pro and Max remain available alongside M1 Pro, M2 Pro and M1 through M5 Max. Adding a new chip does not renumber a saved combination. The 16, 32 and 64 GB choices set cache budgets. They cannot cap total process memory. A 16 GB Mac can still run out of memory.
+Custom render sizes now update the lighting grid. A manual grid override still wins. A rejected size follows the game’s two-thirds fallback. This keeps a saved chip preset’s grid from carrying over after a change in **All switches**.
+
+**Profiles** combines one chip choice and one memory tier. Generic Pro and Max remain available alongside base M1 and M2, M1 Pro, M2 Pro and M1 through M5 Max. Adding a new chip does not renumber a saved combination. The 16, 32 and 64 GB choices set cache budgets. They cannot cap total process memory. A 16 GB Mac can still run out of memory.
 
 The three newest Max presets request two experimental effects. **1440p and higher upscaling** reconstructs the scene at the fitted display size after MetalFX. The separate HUD, title buffers and display mode keep their original sizes. **Ray-traced contact shading** traces short rays against a mesh of surfaces already visible in the depth image. Hidden geometry is unavailable. Neither effect is enabled in Standard. They can increase GPU time. See [hardware requirements and tradeoffs](../launcher/app/README.md#presets-for-your-mac).
 

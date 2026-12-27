@@ -59,12 +59,14 @@ The Swift checks use an off-screen window and a temporary home. Optional test gr
 
 In **Profiles**, click **Use** under **Chip presets** or **Memory presets**. You can combine one of each in either order. For example, choosing Max chip and 32 GB memory selects **Max · 32 GB**. Choose **Stop using** to remove one part. A picture preset or a custom profile replaces both. Choose **Save as new…** to keep a custom combination.
 
-**Suggested** looks for an exact chip name before considering generic Pro or Max. A saved Pro or Max stays selected even when a more specific choice exists. Suggestions never change your settings automatically. The launcher uses the highest memory tier that fits the installed capacity. It leaves the chip suggestion blank for an unknown or base chip and the memory suggestion blank below 16 GB.
+**Suggested** looks for an exact chip name before considering generic Pro or Max. A saved Pro or Max stays selected even when a more specific choice exists. Suggestions never change your settings automatically. The launcher uses the highest memory tier that fits the installed capacity. Base M1 and M2 suggestions require at least 16 GB. Unknown chips get no chip suggestion. Below 16 GB the launcher leaves the memory suggestion blank.
 
 | Preset | Suggested for | Effect |
 | --- | --- | --- |
 | Pro chip | Other Apple M-series Pro | 1024 × 576 render, reduced distant detail, grass and effects, simpler shadows and reflections. The image is softer. |
 | Max chip | Other Apple M-series Max or Ultra | 1280 × 720 render and standard draw distance. Disables smoke shadows and lowers water reflections to 256 × 128. |
+| M1 | Base Apple M1 with at least 16 GB | 960 × 540 with coarser corner shading, smaller reflections and smoke shadows off. |
+| M2 | Base Apple M2 with at least 16 GB | 1024 × 576 with smaller reflections and smoke shadows off. |
 | M1 Pro | Apple M1 Pro | 1024 × 576, grass distance 0.6, coarser corner shading, smoke shadows off and 256 × 128 water reflections. |
 | M2 Pro | Apple M2 Pro | 1152 × 648, smoke shadows off and 256 × 128 water reflections. Keeps standard grass and corner shading. |
 | M1 Max | Apple M1 Max | 1280 × 720 with smoke shadows off and standard 512 × 256 reflections. |
@@ -85,7 +87,7 @@ For **M2 Pro · 16 GB**, choose **M2 Pro** and then **16 GB memory**. Check both
 
 Older runtimes skip these two switches. Compatible filtering and water settings still apply. Either effect may reduce frame rate. On moving edges, check for shimmer or incorrect shading as surfaces appear. Return to Standard to compare. The frame-delivery and menu features are independent of these choices.
 
-Hardware evidence here is limited to a 64 GB M1 Max. Base M1 and M2, M1 Pro, M2 Pro, M2 through M5 Max, Ultra and lower memory configurations have no hardware validation for this release. An 8 GB machine falls below every memory tier. On a base chip, **More frames** is a separate, softer picture option. It replaces a hardware pair. For a custom combination, set the memory tier first, change **Render resolution** in Display and save a new profile. See [preset measurements](../../docs/benchmarks-v0.1.7.md#memory-of-the-presets).
+Hardware evidence here is limited to a 64 GB M1 Max. Base M1 and M2, M1 Pro, M2 Pro, M2 through M5 Max, Ultra and lower memory configurations have no hardware validation for this release. An 8 GB machine falls below every memory tier. The base M1 and M2 presets prioritize a lighter workload. Both soften the picture and preserve Standard draw distance, texture settings and sound. **More frames** is a separate, softer picture option. It replaces a hardware pair. For a custom combination, set the memory tier first, change **Render resolution** in Display and save a new profile. See [preset measurements](../../docs/benchmarks-v0.1.7.md#memory-of-the-presets).
 
 ## Victory-SebMac Mod Menu
 
@@ -115,7 +117,7 @@ Choose R7 v0.1.7 in **Builds** and leave **Controls → In-game overlay → Vict
 ## Rules
 
 - The launcher labels untried settings. Add a value to `Setting.tried` only after a run using it.
-- The display controls cap render size at 1280 × 720 and output at 1920 × 1080 to stay within the Series S picture buffer limits.
+- The display controls cap render size at 1280 × 720 and output at 1920 × 1080 to stay within the Series S picture buffer limits. When you override the render size in **All switches**, the launcher adjusts the lighting grid to the size the loader accepts. For example, 1024 × 576 uses a 32 × 18 grid. A size takes precedence over a scale. An explicit grid setting or unset takes precedence over the automatic choice.
 - Profile settings and custom lines cannot redirect saves or caches. `OwnLine.kept` and `start.sh` enforce the same exclusions. Use **Launch options** for game and texture table paths.
 - A restore takes the same lock as a launch. The app checks for an interrupted restore on opening, on visiting **Saves** and before backups, restores and starts. If the two folders cannot be reconciled safely, the launcher preserves them and blocks launch. Keep the game closed and retain both copies for recovery.
 - Keep older launchers closed during upgrades and restores. A reopened launcher can observe an older game session. It only sends **Stop** or **Skip** when it can confirm ownership. A leftover game lock can indicate that Wine is still running. A process number alone cannot establish that it is safe to clear.
