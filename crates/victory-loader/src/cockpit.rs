@@ -13,7 +13,7 @@
 //! steering, look, visibility, and the transition into and out of the car.
 #![cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const CAMERA_SELECT: usize = 0x8317a0;
@@ -25,6 +25,7 @@ const FIRST_PERSON: u32 = 2;
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicBool = AtomicBool::new(false);
+static TAKEN: AtomicU32 = AtomicU32::new(0);
 
 /// A capability, not an operating-system or title-version guess.
 pub fn available() -> bool {
@@ -34,6 +35,13 @@ pub fn available() -> bool {
 /// Called when the choice changes, including when the menu has to give it up.
 pub fn request(want: bool) {
     WANTED.store(want && available(), Ordering::Release);
+}
+
+/// Moves whenever the title's own selector is handed the first-person view
+/// asked for here. The request alone proves nothing: during a load or a scene
+/// the selector may not come round, or may have no live view to change.
+pub fn taken() -> u32 {
+    TAKEN.load(Ordering::Acquire)
 }
 
 fn supported(
@@ -184,6 +192,9 @@ mod windows {
             unsafe { field.write_unaligned(mode) };
             t.changes = t.changes.saturating_add(1);
         }
+        if want && (before == FIRST_PERSON || desired == Some(FIRST_PERSON)) {
+            TAKEN.fetch_add(1, Ordering::Release);
+        }
         RESTORE.store(t.view.saved.is_some(), Ordering::Release);
         if TRACE.load(Ordering::Relaxed)
             && (!want
@@ -316,18 +327,26 @@ mod windows {
                 assert_eq!(result, 41.0 + 7.0 + 168.0 + 58.0 + 688.0 + 36.0);
                 assert_eq!(OBSERVED.load(Ordering::Relaxed), wanted);
             };
+            // Only a selection that got the view counts as taken up.
+            let seen = taken();
             check(1);
             request(true);
+            assert_eq!(taken(), seen);
             check(2);
+            assert_eq!(taken(), seen + 1);
             for _ in 0..300 {
                 check(2);
             }
+            assert_eq!(taken(), seen + 301);
             request(false);
             check(1);
             check(1);
+            assert_eq!(taken(), seen + 301);
             request(true);
             check(2);
             let good = MOCK.swap(0, Ordering::Relaxed);
+            check(99);
+            assert_eq!(taken(), seen + 302);
             request(false);
             check(99);
             MOCK.store(good, Ordering::Relaxed);

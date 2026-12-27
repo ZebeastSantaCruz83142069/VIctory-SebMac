@@ -134,15 +134,16 @@ pub(crate) mod metal;
 // The renderer owns the second word. The high bits order display callbacks and the
 // low two say what became of that picture (ABI 54): 0 it never reached the screen,
 // 1 it did with a usable overlay, 2 the overlay could not be drawn.
-// ABI 52 adds a race readout, separate from the menu cache key.
-static MOD_MENU: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+// ABI 52 adds a race readout. The last word (ABI 54) is what the menu says beyond the
+// choices: what was just done, whose key signs to show, a camera still waited for.
+static MOD_MENU: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// Publish three race words under one sequence number. No spin or waiting
 /// on the display path. A concurrent read simply skips that HUD frame.
 pub fn set_mod_race(readout: [u64; 3]) {
     use std::sync::atomic::Ordering::SeqCst;
     MOD_MENU[2].fetch_add(1, SeqCst);
-    for (dst, value) in MOD_MENU[3..].iter().zip(readout) {
+    for (dst, value) in MOD_MENU[3..6].iter().zip(readout) {
         dst.store(value, SeqCst);
     }
     MOD_MENU[2].fetch_add(1, SeqCst);
@@ -156,6 +157,11 @@ pub fn mod_menu_feedback() -> u64 {
 /// Publish the current in-game menu selection and effects.
 pub fn set_mod_menu(state: u64) {
     MOD_MENU[0].store(state, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Publish what the menu says beyond its choices.
+pub fn set_mod_extra(extra: u64) {
+    MOD_MENU[6].store(extra, std::sync::atomic::Ordering::Relaxed);
 }
 
 // Streamed mip levels on the card only, under handles (`VICTORY_MIPS_ON_CARD`).

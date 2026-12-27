@@ -54,7 +54,7 @@ pub fn playstation_pad_open() -> bool {
 }
 
 /// A `VICTORY_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
-/// `Up`, `Down`, `Left`, `Right`, or `F7` through `F9` for the optional mod menu.
+/// `Up`, `Down`, `Left`, `Right`, or `F6` through `F9` for the optional mod menu.
 #[cfg(any(windows, test))]
 fn virtual_key(name: &str) -> Option<u8> {
     Some(match name.trim() {
@@ -66,6 +66,7 @@ fn virtual_key(name: &str) -> Option<u8> {
         "Down" => 0x28,
         "Left" => 0x25,
         "Right" => 0x27,
+        "F6" => mods::F6,
         "F7" => mods::F7,
         "F8" => mods::F8,
         "F9" => mods::F9,
@@ -653,8 +654,13 @@ impl Hub {
             let panel = menu.panel(feedback, now());
             // Asked apart from the word: that is zero in the background.
             let first = menu.first_person();
+            menu.buttons(&pads, &sources);
             if let Some(word) = menu.keys(foreground, panel, &mut keys, &mut scripted) {
                 victory_gpu::set_mod_menu(word);
+            }
+            menu.camera(victory_loader::cockpit::taken());
+            if let Some(extra) = menu.extra_sample() {
+                victory_gpu::set_mod_extra(extra);
             }
             if first != menu.first_person() {
                 tracing::info!(on = menu.first_person(), "mod menu: first person");
@@ -1769,7 +1775,7 @@ mod host {
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts, with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
-    /// `Left`, `Right`, or `F7` through `F9` for the optional mod menu.
+    /// `Left`, `Right`, or `F6` through `F9` for the optional mod menu.
     /// In every build, so that unattended runs can get past the title's
     /// prompts; unset, it holds nothing.
     fn scripted(block_startup: bool) -> Vec<u8> {
@@ -3089,6 +3095,41 @@ mod tests {
             host.lock().unwrap().keys = vec![key(b'U')];
             hub.poll();
             assert_eq!(latest_pad(hub, slot).buttons, 0);
+        }
+    }
+
+    #[test]
+    fn mod_menu_is_worked_by_xbox_and_playstation_pads_and_hands_them_back_at_rest() {
+        for (one, slot, id) in [(false, 1, None), (true, 1, None), (false, 0, Some(9)), (true, 0, Some(9))] {
+            let (hub, host) = fake_with(one);
+            {
+                let mut state = hub.state();
+                state.mods = Some(mods::Menu::default());
+                state.mac = mac::latch_for_tests(0);
+            }
+            let shown = |buttons| {
+                {
+                    let mut h = host.lock().unwrap();
+                    h.pads[slot] = Some(PadState { buttons, ..Default::default() });
+                    h.hid[slot] = id;
+                }
+                hub.poll();
+                latest_pad(hub, if one { FALLBACK } else { slot }).buttons
+            };
+            let first_person = || hub.state().mods.as_ref().unwrap().first_person();
+            assert_eq!(shown(A), A);
+            shown(0);
+            menu_tap(hub, &host, mods::F7);
+            for button in [RIGHT_SHOULDER, RIGHT_SHOULDER, A] {
+                assert!(!first_person());
+                assert_eq!((shown(button), shown(button), shown(0)), (0, 0, 0));
+            }
+            assert!(first_person());
+            // B closes the panel and is not the game's until it is pressed again.
+            assert_eq!((shown(B), shown(B), shown(0)), (0, 0, 0));
+            assert!(!hub.state().mods.as_ref().unwrap().capturing());
+            assert_eq!(shown(B), B);
+            assert!(first_person());
         }
     }
 
