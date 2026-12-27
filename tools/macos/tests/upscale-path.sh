@@ -7,7 +7,7 @@ src="$(dirname "$0")/../metal-bridge.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 {
-    sed -n "/^cat <<'OBJC'$/,/^OBJC$/ { /^cat <</d; /^OBJC$/q; p; }" "$src"
+    sh "$(dirname "$0")/bridge-body.sh" core
     cat <<'C'
 #include <assert.h>
 #include <math.h>

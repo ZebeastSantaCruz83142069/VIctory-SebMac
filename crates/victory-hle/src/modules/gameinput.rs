@@ -25,6 +25,8 @@ use crate::{HleExport, HleModule};
 // macOS port: input switches of our own (`VICTORY_INPUT_*`), off by default.
 #[path = "gameinput_mac.rs"]
 mod mac;
+#[path = "gameinput_mods.rs"]
+mod mods;
 // macOS port: `VICTORY_KEYS=menu:<key>`, presses at the start screens by state.
 #[cfg(any(windows, test))]
 #[path = "gameinput_menu.rs"]
@@ -52,8 +54,7 @@ pub fn playstation_pad_open() -> bool {
 }
 
 /// A `VICTORY_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
-/// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
-/// buttons).
+/// `Up`, `Down`, `Left`, `Right`, or `F7` for the optional mod menu.
 #[cfg(any(windows, test))]
 fn virtual_key(name: &str) -> Option<u8> {
     Some(match name.trim() {
@@ -65,6 +66,7 @@ fn virtual_key(name: &str) -> Option<u8> {
         "Down" => 0x28,
         "Left" => 0x25,
         "Right" => 0x27,
+        "F7" => mods::F7,
         k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase(),
         _ => return None,
     })
@@ -174,6 +176,14 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// Check focus independently of the key list, which can include a
+    /// diagnostic script even when the window is in the background.
+    fn foreground(&self) -> bool {
+        false
+    }
+    fn panel_feedback(&self) -> u64 {
+        victory_gpu::mod_menu_feedback()
+    }
     /// Scripted diagnostic keys (`VICTORY_KEYS`), independent of focus; asked
     /// after [`Source::keys`] in each poll.
     fn scripted_keys(&mut self) -> Vec<KeyState> {
@@ -445,8 +455,10 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// macOS port: our input switches.
     mac: mac::Mac,
-    /// The mouse's part of the stand-in pad, from the last read.
-    mouse: PadState,
+    mods: Option<mods::Menu>,
+    /// None when a physical pad left the mouse unsampled. A missing
+    /// sample cannot establish that a captured mouse button was released.
+    mouse: Option<PadState>,
     /// macOS port: a pad was connected at the last poll, so the title does
     /// not read the stand-in.
     any_pad: bool,
@@ -514,7 +526,8 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 mac: mac::Mac::default(),
-                mouse: PadState::default(),
+                mods: None,
+                mouse: None,
                 any_pad: false,
                 driving: false,
                 drive_key: false,
@@ -537,7 +550,11 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, mac::one_pad_from_env(), super::lifecycle::hides_cursor());
-        hub.state().mac = mac::Mac::from_env();
+        {
+            let mut state = hub.state();
+            state.mac = mac::Mac::from_env();
+            state.mods = mods::Menu::from_env();
+        }
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -556,22 +573,41 @@ impl Hub {
     fn poll(&self) {
         // macOS port: reading the mouse holds the pointer at the window's
         // middle, which with a pad connected is only in the way.
-        let leave_mouse = self.leaves_mouse && self.state().any_pad;
-        let (pads, keys, scripted, mouse) = {
+        let (leave_mouse, check_focus, reset_mouse) = {
+            let state = self.state();
+            (
+                self.leaves_mouse && state.any_pad,
+                state.mods.is_some(),
+                state.mods.as_ref().is_some_and(mods::Menu::capturing),
+            )
+        };
+        let (pads, mut keys, mut scripted, mouse, foreground, feedback) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
             let scripted = source.scripted_keys();
-            let mouse = if leave_mouse {
+            let foreground = !check_focus || source.foreground();
+            // Discard queued wheel swaps and look smoothing, but sample held
+            // mouse buttons for the release guard when the menu closes.
+            if leave_mouse || reset_mouse {
                 source.leave_mouse();
+            }
+            let mouse = if leave_mouse {
                 PadState::default()
             } else {
                 source.mouse()
             };
-            (pads, keys, scripted, mouse)
+            let feedback = if check_focus { source.panel_feedback() } else { 0 };
+            (pads, keys, scripted, mouse, foreground, feedback)
         };
         let mut state = self.state();
-        state.mouse = mouse;
+        if let Some(menu) = &mut state.mods {
+            let panel_ready = menu.panel_ready(feedback, now());
+            if let Some(word) = menu.keys(foreground, panel_ready, &mut keys, &mut scripted) {
+                victory_gpu::set_mod_menu(word);
+            }
+        }
+        state.mouse = (!leave_mouse).then_some(mouse);
         let events = state.poll(&self.devices, self.one_pad, pads, keys, &scripted);
         drop(state);
         self.deliver(events);
@@ -625,28 +661,47 @@ impl State {
         let mut events = std::mem::take(&mut self.pending);
         // A wireless receiver answers for a switched-off pad with an all-zero
         // report; ignore a slot until its current connection reports input.
+        let mut disconnected = false;
         let mut pads: [Option<PadState>; PADS] = std::array::from_fn(|slot| {
             let Some(pad) = pads[slot] else {
+                if self.seen_input[slot] && let Some(menu) = &mut self.mods {
+                    menu.pad_missing(slot);
+                }
+                disconnected |= self.seen_input[slot];
                 self.seen_input[slot] = false;
                 return None;
             };
             if pad != PadState::default() {
                 self.seen_input[slot] = true;
+            } else if let Some(menu) = &mut self.mods {
+                // A new connection can report neutral before it becomes a logical device.
+                menu.pad_at_rest(slot);
             }
             self.seen_input[slot].then_some(pad)
         });
         self.mac.dead_zones(&mut pads);
+        if let Some(menu) = &mut self.mods {
+            menu.guard_pads(&mut pads);
+            if one_pad && disconnected {
+                // The merged device stays connected. Drop any unread press
+                // from the departed pad before sampling the survivors.
+                let _ = self.mac.latch(FALLBACK, None, now);
+                menu.release(FALLBACK);
+            }
+        }
         if one_pad {
             return self.poll_one_pad(devices, pads, keys, scripted, now, events);
         }
         merge_scripted(&mut pads, scripted);
         let any_pad = pads.iter().any(Option::is_some);
         self.any_pad = any_pad;
+        // Refresh both manual and rumble-derived driving before any device
+        // is transformed, including physical pads.
+        let base = self.keyboard_pad(&keys);
         for (slot, pad) in pads.into_iter().enumerate() {
-            let pad = self.mac.latch(slot, pad, now);
+            let pad = self.pad_reading(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let base = self.keyboard_pad(&keys);
         let fallback = (!any_pad).then(|| {
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
@@ -654,7 +709,7 @@ impl State {
             }
             base
         });
-        let fallback = self.mac.latch(FALLBACK, fallback, now);
+        let fallback = self.pad_reading(FALLBACK, fallback, now);
         self.update(
             devices,
             FALLBACK,
@@ -664,6 +719,23 @@ impl State {
         );
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
+    }
+
+    /// Apply the options once to the logical device. A queued tap or trigger
+    /// peak must never outlive capture, even with VICTORY_INPUT_LATCH.
+    fn pad_reading(&mut self, slot: usize, pad: Option<PadState>, now: u64) -> Option<PadState> {
+        let Some(menu) = &mut self.mods else {
+            return self.mac.latch(slot, pad, now);
+        };
+        if menu.capturing() || pad.is_none() {
+            let _ = self.mac.latch(slot, None, now);
+            menu.release(slot);
+            return pad.map(|_| PadState::default());
+        }
+        let raw = pad?;
+        let mut shown = self.mac.latch(slot, pad, now)?;
+        menu.apply(slot, &mut shown, raw.buttons, self.driving || self.auto_driving, now);
+        Some(shown)
     }
 
     /// The keyboard's stand-in pad with the mouse on it; a press of
@@ -679,8 +751,14 @@ impl State {
         if self.driving && keys.iter().any(|k| k.virtual_key == b'E') {
             self.driving = false;
         }
+        // Driving detection needs the actual firing signal. Filter only
+        // the copy that contributes to gameplay.
         self.auto_drive(Instant::now());
-        merge_pad(fallback(keys, self.driving || self.auto_driving), self.mouse)
+        let mouse = match &mut self.mods {
+            Some(menu) => menu.guard_mouse(self.mouse),
+            None => self.mouse.unwrap_or_default(),
+        };
+        merge_pad(fallback(keys, self.driving || self.auto_driving), mouse)
     }
 
     /// Driving switches itself on after the trigger rumble has lasted 0.8 s
@@ -693,7 +771,7 @@ impl State {
             return;
         }
         let rumble = f32::from_bits(TRIGGER_RUMBLE.load(Ordering::Relaxed)) > 0.01;
-        let firing = self.mouse.right_trigger > 0.0 || self.mouse.left_trigger > 0.0;
+        let firing = self.mouse.is_some_and(|m| m.right_trigger > 0.0 || m.left_trigger > 0.0);
         if rumble {
             self.trig_last = Some(now);
             if firing {
@@ -736,9 +814,7 @@ impl State {
         };
         #[cfg(not(any(test, feature = "diagnostics")))]
         let _ = scripted;
-        let pad = self
-            .mac
-            .latch(FALLBACK, Some(mac::one_pad(base, &pads)), now);
+        let pad = self.pad_reading(FALLBACK, Some(mac::one_pad(base, &pads)), now);
         self.update(devices, FALLBACK, pad.map(Value::Pad), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1508,6 +1584,9 @@ mod host {
         mouse: Mouse,
         /// macOS port: the script's keys of the last `keys` call.
         scripted: Vec<u8>,
+        // Use the focus sampled with the keys. A second Wine query can
+        // race a window switch and would add work to every input poll.
+        foreground: bool,
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -1562,6 +1641,7 @@ mod host {
             // `menu:` entries, once a poll.
             self.scripted.clone_from(&down);
             let focused = focused();
+            self.foreground = focused;
             let mut held = Vec::new();
             if focused {
                 // Left/right modifier keys only, as devices report them; no
@@ -1576,6 +1656,10 @@ mod host {
             down.extend(held);
             self.watch.keys(&down, now());
             down.into_iter().map(key_state).collect()
+        }
+
+        fn foreground(&self) -> bool {
+            self.foreground
         }
 
         /// macOS port: in every build, the keys `keys` took from the script
@@ -1613,7 +1697,7 @@ mod host {
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts, with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
-    /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+    /// `Left`, `Right`, or `F7` for the optional mod menu.
     /// In every build, so that unattended runs can get past the title's
     /// prompts; unset, it holds nothing.
     fn scripted() -> Vec<u8> {
@@ -1856,6 +1940,11 @@ mod host {
 
     /// The foreground window is one of ours (the title's or our fallback).
     fn focused() -> bool {
+        // XGameUi's edit dialog is also ours. Skip the key scan, cursor
+        // recentering and wheel hook, and reuse the ordinary refocus guard.
+        if super::super::xgameui::entering_text() {
+            return false;
+        }
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
@@ -1902,6 +1991,7 @@ mod tests {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         scripted: Vec<KeyState>,
+        background: bool,
         rumble: Vec<(usize, u16, u16)>,
         mouse: PadState,
         /// How often the mouse was read, and how often left alone.
@@ -1916,6 +2006,12 @@ mod tests {
         }
         fn keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().keys.clone()
+        }
+        fn foreground(&self) -> bool {
+            !self.0.lock().unwrap().background
+        }
+        fn panel_feedback(&self) -> u64 {
+            3
         }
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().scripted.clone()
@@ -2445,6 +2541,188 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    fn menu_tap(hub: &Hub, host: &Mutex<FakeHost>, vk: u8) {
+        // Host::keys includes VICTORY_KEYS, and scripted_keys repeats it.
+        for keys in [vec![key(vk)], Vec::new()] {
+            {
+                let mut h = host.lock().unwrap();
+                h.keys = keys.clone();
+                h.scripted = keys;
+            }
+            hub.poll();
+        }
+    }
+
+    fn latest_pad(hub: &Hub, slot: usize) -> PadState {
+        let reading = current(hub, GAMEPAD_KIND, slot).unwrap();
+        let result = pad(reading);
+        release(reading);
+        result
+    }
+
+    #[test]
+    fn mod_menu_off_preserves_keyboard_and_button_mappings() {
+        let (hub, host) = fake();
+        let keys = vec![key(mods::F7), key(b'M'), key(0x0D), key(0x1B), key(0x28), key(b'R')];
+        host.lock().unwrap().keys = keys.clone();
+        hub.poll();
+        assert_eq!(latest_pad(hub, FALLBACK).buttons, VIEW | A | MENU | DOWN | X);
+        let state = hub.state();
+        let reading = state.slots[KEYBOARD].history.back().unwrap();
+        assert!(matches!(&reading.value, Value::Keys(got) if *got == keys));
+    }
+
+    #[test]
+    fn mod_menu_scales_the_final_fallback_physical_and_merged_pad_once() {
+        for (one, physical, slot) in [(false, false, FALLBACK), (false, true, 2), (true, true, FALLBACK)] {
+            let (hub, host) = fake_with(one);
+            hub.state().mods = Some(mods::Menu::default());
+            menu_tap(hub, &host, mods::F7);
+            for _ in 0..6 {
+                menu_tap(hub, &host, 0x28);
+            }
+            menu_tap(hub, &host, 0x0D); // camera speed 0.4
+            menu_tap(hub, &host, mods::F7);
+            let input = PadState { right_x: 0.5, right_y: -0.5, left_trigger: 0.6, ..Default::default() };
+            {
+                let mut h = host.lock().unwrap();
+                if physical {
+                    h.pads[2] = Some(input);
+                }
+                h.mouse = if physical { PadState { right_x: -0.3, ..Default::default() } } else { input };
+            }
+            for _ in 0..3 {
+                hub.poll();
+                assert_eq!(latest_pad(hub, slot), PadState { right_x: 0.2, right_y: -0.2, ..input });
+            }
+        }
+    }
+
+    #[test]
+    fn mod_menu_discards_unread_taps_and_held_controls_until_release() {
+        let held = PadState {
+            buttons: A | B, left_trigger: 0.75, right_trigger: 1.0,
+            left_x: 0.5, left_y: 0.9, right_x: -0.6, right_y: 0.4,
+        };
+        for (one, physical, slot) in [(false, false, FALLBACK), (false, true, 1), (true, true, FALLBACK)] {
+            let (hub, host) = fake_with(one);
+            {
+                let mut state = hub.state();
+                state.mac = mac::latch_for_tests(0);
+                state.mods = Some(mods::Menu::default());
+            }
+            let input = |pad, keys: &[u8], script: &[u8]| {
+                let mut h = host.lock().unwrap();
+                if physical { h.pads[1] = Some(pad); } else { h.mouse = pad; }
+                h.keys = keys.iter().copied().map(key).collect();
+                h.scripted = script.iter().copied().map(key).collect();
+                drop(h);
+                hub.poll();
+            };
+            input(held, &[b'R'], &[]); // deliberately unread before opening
+            input(held, &[mods::F7], &[mods::F7]);
+            assert_eq!(latest_pad(hub, slot), PadState::default());
+            input(held, &[b'V', b'W', 0x28], &[0x28]);
+            input(held, &[b'V', b'W', 0x1B], &[0x1B, 0x0D]);
+            input(held, &[b'V', b'W'], &[0x0D]);
+            assert_eq!(latest_pad(hub, slot), PadState::default());
+            {
+                let state = hub.state();
+                assert!(!state.driving);
+                let reading = state.slots[KEYBOARD].history.back().unwrap();
+                assert!(matches!(&reading.value, Value::Keys(got) if got.is_empty()));
+            }
+            input(PadState { buttons: held.buttons | Y, ..held }, &[], &[]);
+            assert_eq!(latest_pad(hub, slot), PadState { buttons: Y, ..Default::default() });
+            input(PadState::default(), &[], &[]);
+            assert_eq!(latest_pad(hub, slot), PadState::default());
+            input(held, &[], &[]);
+            assert_eq!(latest_pad(hub, slot), held);
+        }
+    }
+
+    #[test]
+    fn mod_menu_unsampled_mouse_waits_for_a_release_after_pad_disconnect() {
+        let (hub, host) = fake_with(false);
+        hub.state().mods = Some(mods::Menu::default());
+        host.lock().unwrap().pads[1] = Some(PadState { buttons: B, ..Default::default() });
+        hub.poll();
+        menu_tap(hub, &host, mods::F7);
+        host.lock().unwrap().mouse.right_trigger = 1.0;
+        menu_tap(hub, &host, mods::F7);
+        host.lock().unwrap().pads[1] = None;
+        hub.poll(); // previous connection still suppresses the mouse
+        hub.poll(); // first actual sample, button still down
+        hub.poll();
+        assert_eq!(latest_pad(hub, FALLBACK).right_trigger, 0.0);
+        host.lock().unwrap().mouse.right_trigger = 0.0;
+        hub.poll();
+        host.lock().unwrap().mouse.right_trigger = 1.0;
+        hub.poll();
+        assert_eq!(latest_pad(hub, FALLBACK).right_trigger, 1.0);
+    }
+
+    #[test]
+    fn mod_menu_lost_focus_and_disconnect_do_not_replay_a_merged_pad() {
+        let (hub, host) = fake_with(true);
+        {
+            let mut state = hub.state();
+            state.mods = Some(mods::Menu::default());
+            state.mac = mac::latch_for_tests(0);
+        }
+        let input = PadState { buttons: A, right_trigger: 1.0, ..Default::default() };
+        host.lock().unwrap().pads[0] = Some(input);
+        hub.poll();
+        host.lock().unwrap().pads[0] = None;
+        hub.poll();
+        assert_eq!(latest_pad(hub, FALLBACK), PadState::default());
+        {
+            let mut h = host.lock().unwrap();
+            h.pads[0] = Some(input);
+            h.background = true;
+            h.scripted = vec![key(mods::F7), key(0x0D)];
+        }
+        hub.poll();
+        host.lock().unwrap().background = false;
+        hub.poll();
+        hub.poll();
+        assert_eq!(latest_pad(hub, FALLBACK), PadState::default());
+        assert!(!hub.state().mods.as_ref().unwrap().capturing());
+        host.lock().unwrap().pads[0] = None;
+        hub.poll();
+        host.lock().unwrap().pads[0] = Some(input);
+        hub.poll();
+        assert_eq!(latest_pad(hub, FALLBACK), PadState::default());
+        // A disconnect with a held trigger is not a release.
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        host.lock().unwrap().pads[0] = Some(input);
+        hub.poll();
+        assert_eq!(latest_pad(hub, FALLBACK), input);
+    }
+
+    #[test]
+    fn mod_menu_uses_both_manual_and_automatic_driving_modes() {
+        let (hub, host) = fake();
+        hub.state().mods = Some(mods::Menu::default());
+        menu_tap(hub, &host, mods::F7);
+        for _ in 0..3 {
+            menu_tap(hub, &host, 0x26);
+        }
+        menu_tap(hub, &host, 0x27); // row 11, cap at 35%
+        menu_tap(hub, &host, 0x1B);
+        host.lock().unwrap().keys = vec![key(DRIVE_KEY), key(b'W')];
+        hub.poll();
+        assert_eq!(latest_pad(hub, FALLBACK).right_trigger, 0.35);
+        let gas = PadState { right_trigger: 0.9, ..Default::default() };
+        let mut state = hub.state();
+        state.driving = false;
+        state.auto_driving = true;
+        assert_eq!(state.pad_reading(0, Some(gas), 0).unwrap().right_trigger, 0.35);
+        state.auto_driving = false;
+        assert_eq!(state.pad_reading(0, Some(gas), 0), Some(gas));
     }
 
     #[test]

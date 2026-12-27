@@ -124,9 +124,37 @@ fn limit(typed: &str, max: u32) -> String {
     typed.chars().take(max as usize).collect()
 }
 
+// Same process as GameInput. A modal dialog must own the keyboard and pointer.
+#[cfg(any(windows, test))]
+static ENTRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(any(windows, test))]
+pub(super) fn entering_text() -> bool {
+    ENTRIES.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
+#[cfg(any(windows, test))]
+struct TextEntry;
+
+#[cfg(any(windows, test))]
+impl TextEntry {
+    fn begin() -> Self {
+        ENTRIES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for TextEntry {
+    fn drop(&mut self) {
+        ENTRIES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Asks the user in a modal host dialog; `None` if dismissed.
 #[cfg(all(not(test), windows))]
 fn ask(title: &str, description: &str, default: &str, max: u32, password: bool) -> Option<String> {
+    let _entry = TextEntry::begin();
     dialog::ask(title, description, default, max, password)
 }
 
@@ -401,6 +429,17 @@ mod tests {
         assert_eq!(result(this, &mut b, 7, out.as_mut_ptr(), &mut used), S_OK);
         assert_eq!((text(out.as_ptr()).as_deref(), used), (Some("abctyp"), 7));
         assert_eq!(limit("\u{e9}t\u{e9}s", 3), "\u{e9}t\u{e9}");
+    }
+
+    #[test]
+    fn overlapping_dialogs_keep_input_suspended_until_the_last_closes() {
+        let first = TextEntry::begin();
+        let second = TextEntry::begin();
+        assert!(entering_text());
+        drop(first);
+        assert!(entering_text());
+        drop(second);
+        assert!(!entering_text());
     }
 
     /// 0 and limits over 1024 mean 1024; a password ignores the title's.

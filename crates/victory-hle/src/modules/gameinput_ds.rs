@@ -435,6 +435,12 @@ mod host {
         fn keys(&mut self) -> Vec<KeyState> {
             self.inner.keys()
         }
+        fn foreground(&self) -> bool {
+            self.inner.foreground()
+        }
+        fn panel_feedback(&self) -> u64 {
+            self.inner.panel_feedback()
+        }
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.inner.scripted_keys()
         }

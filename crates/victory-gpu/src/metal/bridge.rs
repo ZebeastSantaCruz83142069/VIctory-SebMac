@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 50;
+pub(crate) const ABI: u64 = 51;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -260,7 +260,15 @@ pub(crate) struct InitArgs {
     pub(crate) max_samplers: u64,
     pub(crate) name: [u8; 64],
     pub(crate) err: [u8; 128],
+    /// ABI 51. Two process-lifetime atomic u64s (selection and display readiness).
+    /// Append after the error buffer so even an old caller can read a mismatch.
+    pub(crate) mod_menu: u64,
 }
+
+const _: () = {
+    assert!(std::mem::offset_of!(InitArgs, mod_menu) == 264);
+    assert!(std::mem::size_of::<InitArgs>() == 272);
+};
 
 #[repr(C)]
 pub(crate) struct LayerArgs {
@@ -566,6 +574,7 @@ impl Bridge {
             completion: 0,
             errors: 0,
             gpu_ns: 0,
+            mod_menu: 0,
             max_buffer: 0,
             working_set: 0,
             unified: 0,

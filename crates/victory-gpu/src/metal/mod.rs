@@ -204,6 +204,11 @@ fn make() -> Result<Metal, String> {
         completion: COMPLETED.as_ptr() as u64,
         errors: ERRORS.as_ptr() as u64,
         gpu_ns: GPU_NS.as_ptr() as u64,
+        mod_menu: if std::env::var("VICTORY_MOD_MENU").as_deref() == Ok("1") {
+            crate::MOD_MENU.as_ptr() as u64
+        } else {
+            0
+        },
         max_buffer: 0,
         working_set: 0,
         unified: 0,

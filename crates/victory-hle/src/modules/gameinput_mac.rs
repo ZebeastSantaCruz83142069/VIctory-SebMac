@@ -197,7 +197,7 @@ impl Refocus {
             return;
         }
         if focused && !self.focused && !held.is_empty() {
-            tracing::info!(keys = ?held, "input refocus: keys left out until released");
+            tracing::info!(count = held.len(), "input refocus: keys left out until released");
             self.ignored = held.clone();
         }
         self.focused = focused;
