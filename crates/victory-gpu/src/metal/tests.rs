@@ -1060,17 +1060,21 @@ fn title_memory_is_read_and_written_through_the_page_table() {
         Err(e) => panic!("pipeline: {e}"),
     };
     let (read, written, never) = (Memory::new(1 << 20), Memory::new(1 << 16), Memory::new(1 << 16));
-    let uncovered = Memory::new(1 << 16);
+    // A recycled address can be covered by an earlier test's loose root
+    // window even after VirtualFree. Keep the surrounding window private.
+    let backing = Memory::new(32 << 20);
+    let uncovered = pages::unowned_test_page(backing.at as u64, backing.len as u64);
+    let offset = (uncovered as usize - backing.at as usize) / 4;
     for (k, w) in read.words().iter_mut().enumerate() {
         *w = 1000 + k as u32;
     }
-    uncovered.words().fill(77);
+    backing.words()[offset..offset + (1 << 14)].fill(77);
     // Title buffers over `read` and `written`; none over `uncovered`.
     for m in [&read, &written] {
         pages::name_buffer(m.at as u64, m.len as u64);
     }
     memory::wrap(read.at as usize, read.len);
-    memory::wrap(uncovered.at as usize, uncovered.len);
+    memory::wrap(uncovered as usize, 1 << 16);
     let heap = crate::descriptor::metal::MetalHeap::new(false, 8).expect("a view heap twin");
     let (table, _) = heap.memory().expect("the twin's page table");
     memory::wrap(written.at as usize, written.len);
@@ -1096,17 +1100,17 @@ fn title_memory_is_read_and_written_through_the_page_table() {
     let out = &written.words()[0x40..0x80];
     assert!(out.iter().all(|&w| w == 0xdead), "memory never wrapped misses: {:x?}", &out[..8]);
     // Wrapped, but no buffer covers it: reads miss, writes are dropped.
-    run(uncovered.at as u64, written.at as u64 + 0x300);
+    run(uncovered, written.at as u64 + 0x300);
     let out = &written.words()[0xc0..0x100];
     assert!(out.iter().all(|&w| w == 0xdead), "memory no buffer covers misses: {:x?}", &out[..8]);
-    run(from, uncovered.at as u64);
-    assert!(uncovered.words()[..64].iter().all(|&w| w == 77), "no write lands where no buffer covers");
+    run(from, uncovered);
+    assert!(backing.words()[offset..offset + 64].iter().all(|&w| w == 77), "no write lands where no buffer covers");
     memory::unwrap(read.at as usize, 0);
     run(from, written.at as u64 + 0x200);
     let out = &written.words()[0x80..0xc0];
     assert!(out.iter().all(|&w| w == 0xdead), "a wrap gone misses: {:x?}", &out[..8]);
     memory::unwrap(written.at as usize, 0);
-    memory::unwrap(uncovered.at as usize, 0);
+    memory::unwrap(uncovered as usize, 0);
     for m in [&read, &written] {
         pages::buffer_released(m.at as u64, m.len as u64);
     }
