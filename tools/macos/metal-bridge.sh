@@ -2264,25 +2264,20 @@ static u64 fg_timed_pair;                   // the newest pair whose title's fra
 static _Atomic u64 fg_n_lost, fg_n_hurried, fg_n_early; // frames of the title's never shown (the display thread was behind); those not waited for; those shown early
 static _Atomic u64 fg_newest; // the newest frame handed to the display thread (fg_seq)
 static u64 fg_at_work;       // the one it shows
-// VICTORY_FRAMEGEN_HAND=1 (off by default; with VICTORY_FRAMEGEN_QUEUE=1 and VICTORY_FRAMEGEN_PACE=seen): the wait for that
-// answer has an end. About one generated picture in 200 is finished and due and still not taken up by the display until the
-// next picture is handed over (drives of v0.1.6 and of this, 27 December 2026, an M1 Max; of the title's frames one in
-// 7,000). Its title's frame waited to hear that it was seen, so the screen stood still for 100 to 180 ms, three to seven times
-// a minute, until the frame after them pushed it out. Now it waits 14 ms past the time the generated picture was due
-// and goes at once: of 18,740 pictures all but 96 were heard of by then, and 69 of those not for 25 ms either. (Asked for at
-// the time it would have had, 30 ms after the generated one, it left that one waiting until then: 16 of 2,852 pictures for 25 ms
-// or more, against none of 2,763.) What makes the display leave a picture lying is not known. It is not the call that hands it
-// over (afterMinimumDuration or presentAtTime), not the title's frame being handed over inside the display's answer, not a
-// display link that sleeps, and not that a picture is handed over before the GPU has finished it: each was tried by turns.
-// It is handed over from a queue of ours, not inside the display's answer: that one comes in the middle of CoreAnimation's
-// work on the layer (outside Wine a present there ends the process, "Trying to recursively lock an os_unfair_lock").
-// VICTORY_METAL_AB=hand: only in every other AB_FRAMES presents.
+// With FRAMEGEN_QUEUE=1 and FRAMEGEN_PACE=seen, VICTORY_FRAMEGEN_HAND=1 bounds the wait for a generated
+// picture. On the reference display, some completed pictures did not appear until the next present. Waiting
+// for their callbacks could leave the screen unchanged for 100 to 180 ms. Start the timer after the GPU
+// finishes and the hold expires. A new timestamp for the preceding frame can extend the timer once.
+// Core Animation can hold its layer lock in a presented handler. Dispatch the next present outside it.
+// VICTORY_METAL_AB=hand enables this behavior in alternating blocks of AB_FRAMES presents.
 static double fg_due;        // when the title's frame handed over last is, or was, to be on the screen (0: not known)
+static u64 fg_shown_pair;    // ignore duplicate or older title timestamps, including unpaired frames
 static u64 fg_gone_pair;     // the newest pair whose title's frame was handed over
 static u64 fg_late_pair;     // the newest pair whose title's frame waits for its generated picture no longer
 static _Atomic u64 fg_n_unseen; // generated pictures the display was given and did not show in time
 enum { FG_LAGS = 15 };
-static double fg_made_when, fg_lags[FG_LAGS]; // when the generated picture of `fg_made_pair` was due; how long after that the last ones were heard of
+static double fg_made_when, fg_made_hold;  // when the generated picture of `fg_made_pair` is due, and how long after the title's frame before it
+static double fg_lags[FG_LAGS];            // how long after its time each of the last ones was heard of
 static u64 fg_made_pair, fg_lag_n;
 static double fg_clock(void);
 // The one that waits goes to the display if all it waits for is there, or (`now`) as it is.
@@ -2316,10 +2311,10 @@ static dispatch_queue_t fg_hand_queue; // what is handed over after an answer of
 static void fg_turn_seen(u64 pair, double at, int hand)
 {
     os_unfair_lock_lock(&fg_turn_lock);
-    if (pair > fg_seen_pair) {
-        fg_seen_pair = pair; fg_seen_at = at;
-        if (hand && at > 0.0 && pair == fg_made_pair) fg_lags[fg_lag_n++ % FG_LAGS] = fmax(fg_clock() - fg_made_when, 0.0);
-    }
+    if (pair <= fg_seen_pair) { os_unfair_lock_unlock(&fg_turn_lock); return; }
+    fg_seen_pair = pair;
+    fg_seen_at = at;
+    if (hand && at > 0.0 && pair == fg_made_pair) fg_lags[fg_lag_n++ % FG_LAGS] = fmax(fg_clock() - fg_made_when, 0.0);
     os_unfair_lock_unlock(&fg_turn_lock);
     if (hand) dispatch_async(fg_hand_queue, ^{ fg_turn_go(0); }); else fg_turn_go(0);
 }
@@ -2342,11 +2337,13 @@ static void fg_turn_first(void)
 static void fg_turn_shown(u64 pair, double at, double half)
 {
     os_unfair_lock_lock(&fg_turn_lock);
-    if (at > 0.0 && half > 0.0 && pair == fg_seen_pair && pair == fg_timed_pair && fg_seen_at > 0.0) {
+    if (!(at > 0.0) || pair <= fg_shown_pair || pair < fg_gone_pair) { os_unfair_lock_unlock(&fg_turn_lock); return; }
+    fg_shown_pair = pair;
+    if (half > 0.0 && pair == fg_seen_pair && pair == fg_timed_pair && fg_seen_at > 0.0) {
         double late = at - fg_seen_at - half;
         if (fabs(late) < 0.025) fg_lead = fmax(-0.0085, fmin(0.0085, fg_lead + 0.1 * late));
     }
-    if (at > 0.0 && pair >= fg_gone_pair) fg_due = at; // (one without a generated picture, `half` 0, too)
+    fg_due = at; // (one without a generated picture, `half` 0, too)
     os_unfair_lock_unlock(&fg_turn_lock);
 }
 // When a generated picture is due: `hold` after the title's frame before it, or 0 if that has passed (or is not known).
@@ -2372,25 +2369,47 @@ static double fg_seen_wait(void)
 static double fg_made_done(u64 pair, double hold)
 {
     os_unfair_lock_lock(&fg_turn_lock);
+    // Completion notifications can race with presentation or arrive after a newer pair.
+    if (pair <= fg_made_pair || pair <= fg_gone_pair || pair <= fg_seen_pair) {
+        os_unfair_lock_unlock(&fg_turn_lock);
+        return 0.0;
+    }
     const double now = fg_clock();
-    fg_made_pair = pair;
+    fg_made_pair = pair; fg_made_hold = hold;
     fg_made_when = fmax(fg_made_due(hold, now), now);
     const double wait = fg_made_when - now + fg_seen_wait();
     os_unfair_lock_unlock(&fg_turn_lock);
     return wait;
 }
 // The wait for the generated picture of `pair` is over: if the display has not said that it showed it, its title's frame waits
-// no longer. Handing that over is what brings the picture before it to the screen.
-static void fg_made_late(u64 pair)
+// no longer. Handing that over is what brings the picture before it to the screen. But the picture is due later than was known
+// when the GPU had finished it if the title's frame before it came to the screen late: then in how many seconds to look again.
+static double fg_made_late(u64 pair)
 {
     os_unfair_lock_lock(&fg_turn_lock);
-    const int unseen = fg_seen_pair < pair && fg_gone_pair < pair;
-    if (unseen) { if (fg_late_pair < pair) fg_late_pair = pair; atomic_fetch_add(&fg_n_unseen, 1); }
+    const int unseen = fg_seen_pair < pair && fg_gone_pair < pair && fg_late_pair < pair;
+    double more = 0.0;
+    if (unseen && pair == fg_made_pair && fg_made_hold >= 0.0) {
+        const double now = fg_clock(), due = fg_due > 0.0 ? fg_due + fg_made_hold - fg_lead : 0.0;
+        if (due > fg_made_when + 0.0005 && due < now + 0.1) { fg_made_when = due; more = due + fg_seen_wait() - now; }
+        if (more < 0.0005) more = 0.0;
+        fg_made_hold = -1.0; // Only one correction per pair, even if the display sends extra timestamps.
+    }
+    const int late = unseen && more == 0.0;
+    if (late) { fg_late_pair = pair; atomic_fetch_add(&fg_n_unseen, 1); }
     os_unfair_lock_unlock(&fg_turn_lock);
-    if (unseen) fg_turn_go(0);
+    if (late) fg_turn_go(0);
+    return more;
 }
 // FG_TURN_END
 static double fg_clock(void) { return (double)now_ns() * 1e-9; }
+static void fg_watch(u64 pair, double wait) // looks for the generated picture of `pair` in `wait` seconds
+{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * 1e9)), fg_hand_queue, ^{
+        const double more = fg_made_late(pair);
+        if (more > 0.0) fg_watch(pair, more);
+    });
+}
 static int fg_hand_now; // for the frame at work (the display thread's alone)
 static int fg_hand(void)
 {
@@ -6561,7 +6580,8 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
             }];
             if (hand && generated) [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 (void)done;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fg_made_done(couple, hold) * 1e9)), fg_hand_queue, ^{ fg_made_late(couple); });
+                const double wait = fg_made_done(couple, hold);
+                if (wait > 0.0) fg_watch(couple, wait);
             }];
         }
         if (half > 0.0) {} // below

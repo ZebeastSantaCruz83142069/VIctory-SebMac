@@ -158,7 +158,7 @@ export VICTORY_METALFX_WIRES=1  # wires and thin masts reach MetalFX as lines, n
 export VICTORY_METALFX_DITHER=1  # the dots at the edges of shadows are evened out before MetalFX
 export VICTORY_FRAMEGEN_QUEUE=1
 export VICTORY_FRAMEGEN_PACE=seen
-# A real frame waits 14 ms at most for a generated one the display does not take up. The screen stood still for 100 to 180 ms.
+# Allow 14–35 ms for the display callback after the generated frame is ready and due.
 export VICTORY_FRAMEGEN_HAND=1
 # Avoid recording controller activity or crash memory during ordinary play.
 export VICTORY_INPUT_WATCH=0

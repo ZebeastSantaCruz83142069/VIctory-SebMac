@@ -55,8 +55,8 @@ static void reset(void)
 {
     settle();
     fg_turn.drawable = nil; fg_turn.pair = fg_turn.frame = 0; fg_turn.half = 0;
-    fg_seen_pair = fg_pair = fg_timed_pair = fg_gone_pair = fg_late_pair = fg_at_work = 0;
-    fg_seen_at = fg_lead = fg_due = fg_made_when = 0;
+    fg_seen_pair = fg_pair = fg_timed_pair = fg_shown_pair = fg_gone_pair = fg_late_pair = fg_at_work = 0;
+    fg_seen_at = fg_lead = fg_due = fg_made_when = fg_made_hold = 0;
     fg_made_pair = fg_lag_n = 0; memset(fg_lags, 0, sizeof fg_lags);
     atomic_store(&fg_turn_going, 0); atomic_store(&fg_newest, 0);
     atomic_store(&fg_n_lost, 0); atomic_store(&fg_n_hurried, 0); atomic_store(&fg_n_early, 0); atomic_store(&fg_n_unseen, 0);
@@ -112,7 +112,7 @@ static void cases(void)
     NEAR(fg_due, at + 0.030);
     shown(1, at + 0.031, 0.030);
     NEAR(fg_due, at + 0.031); // where it really was
-    fg_made_late(1); // its watch runs out later: nothing is left to do
+    assert(fg_made_late(1) == 0.0); // its watch runs out later: nothing is left to do
     assert(logged == 2 && fg_n_unseen == 0);
 
     // A generated picture is due a hold after the title's frame before it; now, if that has passed, if nothing is known
@@ -162,6 +162,69 @@ static void cases(void)
     fg_made_late(1);
     assert(logged == 3 && fg_n_unseen == 1);
 
+    // The frame before was seen only after the GPU had finished the next generated picture, so that one is due later than its
+    // watch knew: it looks again, and gives up as long after the right time. Here a frame without a generated one, shown at 12 ms;
+    reset();
+    double from = clock_now;
+    made(2);
+    clock_now = from + 0.005;
+    NEAR(fg_made_done(2, 0.030), 0.014);
+    title(2, 0.030);
+    clock_now = from + 0.012;
+    shown(1, clock_now, 0.0);
+    clock_now = from + 0.019;
+    NEAR(fg_made_late(2), 0.012 + 0.030 + 0.014 - 0.019);
+    assert(logged == 1 && fg_n_unseen == 0);
+    clock_now = from + 0.0565;
+    assert(fg_made_done(1, 0.025) == 0.0 && fg_made_pair == 2);
+    shown(1, clock_now, 0.0);
+    NEAR(fg_due, from + 0.012);
+    assert(fg_made_late(2) == 0.0 && logged == 2 && log_[1].at == 0.0 && fg_n_unseen == 1);
+    // and here a title's frame that came 20 ms after its time. This time the picture is seen before the watch looks again.
+    reset();
+    from = clock_now;
+    made(1);
+    title(1, 0.030);
+    seen(1, from);
+    made(2);
+    clock_now = from + 0.010;
+    NEAR(fg_made_done(2, 0.025), 0.045 + 0.014);
+    title(2, 0.030);
+    clock_now = from + 0.050;
+    shown(1, clock_now, 0.030);
+    clock_now = from + 0.069;
+    const double more = fg_made_late(2);
+    assert(more > 0.010 && more < 0.021 && logged == 3 && fg_n_unseen == 0);
+    seen(2, from + 0.075);
+    assert(logged == 4 && log_[3].at > clock_now && fg_n_unseen == 0);
+    clock_now = from + 0.069 + more;
+    assert(fg_made_late(2) == 0.0 && logged == 4 && fg_n_unseen == 0);
+    // A time further away than any hold is a clock gone wrong: no longer wait for that.
+    reset();
+    made(1);
+    (void)fg_made_done(1, 0.025);
+    title(1, 0.030);
+    fg_due = clock_now + 30;
+    assert(fg_made_late(1) == 0.0 && logged == 2 && fg_n_unseen == 1);
+
+    // A completion after a positive answer does not arm another watch. Repeated callbacks must not retime a newer frame.
+    reset();
+    made(1);
+    title(1, 0.030);
+    seen(1, clock_now);
+    assert(fg_made_done(1, 0.025) == 0.0);
+    shown(2, clock_now + 0.045, 0.0);
+    shown(1, clock_now + 0.080, 0.030);
+    NEAR(fg_due, clock_now + 0.045);
+    assert(fg_lead == 0.0);
+    made(3);
+    (void)fg_made_done(3, 0.025);
+    assert(fg_made_done(3, 0.010) == 0.0);
+    clock_now += 0.1;
+    assert(fg_made_late(3) == 0.0 && fg_n_unseen == 1);
+    assert(fg_made_late(3) == 0.0 && fg_n_unseen == 1);
+    title(3, 0.030);
+    assert(logged == 4);
     // The display dropped the generated picture (a time of 0): the title's frame goes at once.
     reset();
     made(1);
@@ -257,8 +320,10 @@ static void *gpu(void *unused)
     for (u64 pair = 1; pair <= PAIRS; pair++) @autoreleasepool {
         while (atomic_load(&done_pair) < pair) (usleep)(5);
         if (rand_r(&seed) % 40 == 0) (usleep)(rand_r(&seed) % 900);
-        if (rand_r(&seed) % 25) atomic_store(&answered, pair); // else: the display lost it
-        else { (void)fg_made_done(pair, 0.0001); fg_made_late(pair); } // (the watch, at once)
+        const int lost = rand_r(&seed) % 100 == 0;
+        double wait = hand ? fg_made_done(pair, 0.0001) : 0.0;
+        if (!lost) atomic_store(&answered, pair);
+        else while (wait > 0.0) { (usleep)((unsigned)(wait * 1e6)); wait = fg_made_late(pair); } // (off: nobody looks for it)
     }
     return NULL;
 }
