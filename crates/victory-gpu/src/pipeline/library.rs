@@ -692,6 +692,30 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Take the change before collecting keys, so a concurrent insertion remains
+/// pending. Retry a failed write at the existing save interval or at shutdown.
+fn save_early(
+    dir: &std::path::Path,
+    changed: &AtomicBool,
+    snapshot: impl FnOnce() -> Vec<String>,
+) -> std::io::Result<Option<usize>> {
+    // Serialize snapshots as well as writes so an older list cannot win a race
+    // with a newer shutdown save. This lock never guards note_used.
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    if !changed.swap(false, Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let keys = snapshot();
+    if let Err(e) = crate::make_dir(dir)
+        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), &[keys.join("\n").as_bytes()]))
+    {
+        changed.store(true, Ordering::Relaxed);
+        return Err(e);
+    }
+    Ok(Some(keys.len()))
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`); the early list alone if
 /// that is all that changed.
@@ -711,16 +735,12 @@ pub(crate) fn save(now: bool) {
     let Some(library) = library() else {
         // Metal has no D3D12 ID3D12PipelineLibrary, but still persists the
         // early-pipelines list so subsequent runs pre-warm Metal PSOs upfront.
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) {
-            return;
-        }
-        let used = used().as_ref().map(Used::list).unwrap_or_default();
-        if let Err(e) = crate::make_dir(dir)
-            .and_then(|()| write_atomically(&dir.join(EARLY_FILE), &[used.join("\n").as_bytes()]))
-        {
-            tracing::warn!(error = %e, "early pipeline list not saved");
-        } else {
-            tracing::info!(early = used.len(), "saved early pipeline list");
+        match save_early(dir, &USED_CHANGED, || {
+            used().as_ref().map(Used::list).unwrap_or_default()
+        }) {
+            Err(e) => tracing::warn!(error = %e, "early pipeline list not saved, will retry"),
+            Ok(Some(early)) => tracing::info!(early, "saved early pipeline list"),
+            Ok(None) => {}
         }
         return;
     };
@@ -1640,6 +1660,47 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn failed_early_list_is_retried_without_a_new_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(EARLY_FILE);
+        let pending = AtomicBool::new(true);
+        let keys = || vec![String::from("first"), String::from("second")];
+        // A directory in place of the file makes the final rename fail on every host.
+        std::fs::create_dir(&target).unwrap();
+        let marker = target.join("prior");
+        std::fs::write(&marker, b"prior").unwrap();
+        assert!(save_early(dir.path(), &pending, keys).is_err());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"prior");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(pending.load(Ordering::Relaxed));
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_dir(&target).unwrap();
+        assert_eq!(save_early(dir.path(), &pending, keys).unwrap(), Some(2));
+        assert_eq!(std::fs::read(&target).unwrap(), b"first\nsecond");
+        let unchanged = save_early(dir.path(), &pending, || panic!("unchanged"));
+        assert_eq!(unchanged.unwrap(), None);
+    }
+
+    #[test]
+    fn changes_during_early_list_save_are_not_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let pending = AtomicBool::new(true);
+        let count = save_early(dir.path(), &pending, || {
+            pending.store(true, Ordering::Relaxed);
+            vec![String::from("first")]
+        });
+        assert_eq!(count.unwrap(), Some(1));
+        assert!(pending.load(Ordering::Relaxed));
+        let count = save_early(dir.path(), &pending, || vec![String::from("later")]);
+        assert_eq!(count.unwrap(), Some(1));
+        assert!(!pending.load(Ordering::Relaxed));
+        assert_eq!(
+            std::fs::read(dir.path().join(EARLY_FILE)).unwrap(),
+            b"later"
+        );
     }
 
     #[test]
