@@ -54,7 +54,7 @@ pub fn playstation_pad_open() -> bool {
 }
 
 /// A `VICTORY_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
-/// `Up`, `Down`, `Left`, `Right`, or `F7` for the optional mod menu.
+/// `Up`, `Down`, `Left`, `Right`, or `F7` through `F9` for the optional mod menu.
 #[cfg(any(windows, test))]
 fn virtual_key(name: &str) -> Option<u8> {
     Some(match name.trim() {
@@ -67,6 +67,8 @@ fn virtual_key(name: &str) -> Option<u8> {
         "Left" => 0x25,
         "Right" => 0x27,
         "F7" => mods::F7,
+        "F8" => mods::F8,
+        "F9" => mods::F9,
         k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase(),
         _ => return None,
     })
@@ -655,6 +657,9 @@ impl Hub {
         }
         state.mouse = (!leave_mouse).then_some(mouse);
         let events = state.poll(&self.devices, self.one_pad, pads, sources, keys, &scripted);
+        if let Some(race) = state.mods.as_mut().and_then(mods::Menu::race_sample) {
+            victory_gpu::set_mod_race(race);
+        }
         drop(state);
         self.deliver(events);
     }
@@ -1758,7 +1763,7 @@ mod host {
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts, with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
-    /// `Left`, `Right`, or `F7` for the optional mod menu.
+    /// `Left`, `Right`, or `F7` through `F9` for the optional mod menu.
     /// In every build, so that unattended runs can get past the title's
     /// prompts; unset, it holds nothing.
     fn scripted(block_startup: bool) -> Vec<u8> {
@@ -2861,9 +2866,8 @@ mod tests {
             let (hub, host) = fake_with(one);
             hub.state().mods = Some(mods::Menu::default());
             menu_tap(hub, &host, mods::F7);
-            for _ in 0..6 {
-                menu_tap(hub, &host, 0x28);
-            }
+            menu_tap(hub, &host, b'3');
+            menu_tap(hub, &host, 0x28);
             menu_tap(hub, &host, 0x0D); // camera speed 0.4
             menu_tap(hub, &host, mods::F7);
             let input = PadState { right_x: 0.5, right_y: -0.5, left_trigger: 0.6, ..Default::default() };
@@ -3049,14 +3053,46 @@ mod tests {
     }
 
     #[test]
+    fn race_view_keys_reach_the_first_physical_merged_or_keyboard_pad_only_when_armed() {
+        for (one, physical, slot) in [(false, false, FALLBACK), (false, true, 2), (true, true, FALLBACK)] {
+            let (hub, host) = fake_with(one);
+            hub.state().mods = Some(mods::Menu::default());
+            menu_tap(hub, &host, mods::F7);
+            menu_tap(hub, &host, b'3');
+            menu_tap(hub, &host, 0x27);
+            menu_tap(hub, &host, 0x1B);
+            for (vk, button) in [(b'U', UP), (b'O', B), (b'N', VIEW), (b'G', DOWN), (b'T', RIGHT_STICK)] {
+                {
+                    let mut h = host.lock().unwrap();
+                    if physical {
+                        h.pads[2] = Some(PadState { left_x: 0.5, ..Default::default() });
+                    }
+                    h.keys = vec![key(vk)];
+                }
+                hub.poll();
+                assert_eq!(latest_pad(hub, slot).buttons, button);
+                host.lock().unwrap().keys.clear();
+                hub.poll();
+                assert_eq!(latest_pad(hub, slot).buttons, 0);
+            }
+            menu_tap(hub, &host, mods::F7);
+            menu_tap(hub, &host, b'R');
+            menu_tap(hub, &host, mods::F7);
+            host.lock().unwrap().keys = vec![key(b'U')];
+            hub.poll();
+            assert_eq!(latest_pad(hub, slot).buttons, 0);
+        }
+    }
+
+    #[test]
     fn mod_menu_uses_both_manual_and_automatic_driving_modes() {
         let (hub, host) = fake();
         hub.state().mods = Some(mods::Menu::default());
         menu_tap(hub, &host, mods::F7);
-        for _ in 0..3 {
-            menu_tap(hub, &host, 0x26);
-        }
-        menu_tap(hub, &host, 0x27); // row 11, cap at 35%
+        menu_tap(hub, &host, b'3');
+        menu_tap(hub, &host, 0x26);
+        menu_tap(hub, &host, 0x26);
+        menu_tap(hub, &host, 0x27); // row 10, cap at 35%
         menu_tap(hub, &host, 0x1B);
         host.lock().unwrap().keys = vec![key(DRIVE_KEY), key(b'W')];
         hub.poll();

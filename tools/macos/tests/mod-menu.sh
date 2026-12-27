@@ -19,7 +19,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <stdlib.h>
 #include <string.h>
 typedef uint64_t u64;
-static _Atomic u64 state[2], *mod_menu_word;
+static _Atomic u64 state[6], *mod_menu_word;
 static _Atomic int layer_scale = 1;
 static id<MTLDevice> device;
 static unsigned pipelineCalls, effectCalls, panelBuilds;
@@ -95,7 +95,7 @@ static unsigned changed(Pixels a, Pixels b) {
 // Keep the title badge active throughout. The profile enables FPS, so a
 // broken Hide override cannot pass just because the profile was already off.
 static void check_hud_layers(void) {
-    const u64 row = 5ull << 56, panel = (1ull << 63) | row;
+    const u64 row = 25ull << 56, panel = (1ull << 63) | row;
     const u64 show = 1ull << 20, hide = 2ull << 20;
     const struct mod_layout box = mod_fit(W, H, atomic_load(&layer_scale));
     const uint8_t badge[] = {53, 91, 203, 255}; // target is BGRA
@@ -187,7 +187,7 @@ int main(int argc, char **argv) {
         render(0,NO,NO,NO,NO,actual);
         assert(!changed(plain,actual));
         mod_menu_word = state;
-        render((6ull<<56) | (1ull<<24) | (2ull<<20),NO,NO,NO,NO,actual);
+        render((13ull<<56) | (1ull<<24) | (2ull<<20),NO,NO,NO,NO,actual);
         assert(!changed(plain,actual));
         assert(!pipelineCalls && !effectCalls && !panelBuilds);
         atomic_store(&state[0],0);
@@ -255,11 +255,32 @@ int main(int argc, char **argv) {
         }
         render(open,NO,NO,NO,NO,actual);
         assert(!changed(first,actual));
-        render(1ull<<48,NO,NO,NO,NO,actual);
+        render(1ull<<34,NO,NO,NO,NO,actual);
         assert(!changed(plain,actual));
         render(0,NO,NO,NO,NO,actual);
         assert(!changed(plain,actual));
-        printf("Mod menu: %u visual choices, %d panel rows, 8 unmodified paths, HUD, FPS, blending, bars and reset passed\n",count,MOD_ROWS);
+        // Dashboard-only draws keep every pixel outside their viewport,
+        // including the title HUD. A half-published lap cannot be used.
+        atomic_store(&state[2],1);
+        render(1ull<<47,NO,NO,NO,NO,actual);
+        assert(!changed(plain,actual));
+        atomic_store(&state[3],(1ull<<60)|2014|(9832ull<<20)|(9156ull<<40));
+        atomic_store(&state[4],5);
+        atomic_store(&state[5],75|(20<<8)|(61<<16)|(3<<24));
+        atomic_store(&state[2],2);
+        for (u64 kind=1;kind<=3;kind++) for (u64 corner=0;corner<=2;corner++) {
+            const u64 word = (kind<<47)|(corner<<49);
+            const struct mod_layout b = mod_race_fit(W,H,atomic_load(&layer_scale),word);
+            render(word,NO,NO,NO,NO,actual);
+            assert(changed(plain,actual) > 1000);
+            for (int y=0;y<H;y++) for (int x=0;x<W;x++) {
+                if (x<b.x || x>=b.x+b.w || y<b.y || y>=b.y+b.h)
+                    assert(!memcmp(plain[y][x],actual[y][x],4));
+            }
+        }
+        render(0,NO,NO,NO,NO,actual);
+        assert(!changed(plain,actual));
+        printf("Mod menu: %u visual choices, %d panel rows, 9 dashboard layouts, 8 unmodified paths, HUD, FPS, blending, bars and reset passed\n",count,MOD_ROWS);
     }
 }
 OBJC

@@ -11,18 +11,67 @@ const UP: u8 = 0x26;
 const RIGHT: u8 = 0x27;
 const DOWN: u8 = 0x28;
 
-// Rows 0..=5 are display options. Each value occupies one nibble in the
-// bridge word. The final row is an action and never occupies a nibble.
-const LENGTHS: [u8; 13] = [9, 6, 5, 4, 4, 3, 5, 2, 2, 2, 4, 4, 2];
-const RESET: usize = LENGTHS.len();
-const ROWS: usize = RESET + 1;
-const CAMERA: usize = 6;
-const INVERT: usize = 7;
-const SPRINT: usize = 8;
-const JUMP: usize = 9;
-const STEER: usize = 10;
-const THROTTLE: usize = 11;
-const SWAP: usize = 12;
+#[path = "gameinput_race.rs"]
+mod race;
+
+pub(super) const F8: u8 = 0x77;
+pub(super) const F9: u8 = 0x78;
+const TAB: u8 = 9;
+const BACK: u8 = 8;
+// ABI 52. Row order is for navigation. Picture values keep their original
+// bit positions for MVFG, the direct path, the FPS counter and QHD.
+// Zero-length entries are actions. Setup displays the matching preset.
+const PAGES: [usize; 5] = [0, 5, 12, 17, 22];
+const LENGTHS: [u8; 27] = [
+    4, 3, 4, 0, 0,
+    4, 4, 4, 4, 4, 4, 4,
+    2, 5, 4, 2, 2,
+    2, 2, 2, 4, 4,
+    9, 6, 5, 3, 0,
+];
+const SHIFTS: [u8; 27] = [
+    47, 49, 51, 0, 0,
+    35, 41, 30, 37, 43, 32, 39,
+    54, 24, 45, 55, 27,
+    34, 28, 29, 12, 16,
+    0, 4, 8, 20, 0,
+];
+const ROWS: usize = LENGTHS.len();
+const HUD: usize = 0;
+const SETUP: usize = 2;
+const CLEAR_TIMES: usize = 3;
+const RESET_DRIVE: usize = 4;
+const WHEEL: usize = 5;
+const WHEEL_RISE: usize = 6;
+const STEER: usize = 7;
+const GAS: usize = 8;
+const GAS_RISE: usize = 9;
+const THROTTLE: usize = 10;
+const BRAKE: usize = 11;
+const VIEW_KEYS: usize = 12;
+const CAMERA: usize = 13;
+const PITCH: usize = 14;
+const FLIP_X: usize = 15;
+const INVERT: usize = 16;
+const SWAP: usize = 17;
+const SPRINT: usize = 18;
+const JUMP: usize = 19;
+const RESET: usize = ROWS - 1;
+const SETUPS: [[u8; 7]; 4] = [
+    [0; 7], // Stock
+    [1, 0, 0, 1, 0, 0, 1], // Circuit, analog pad
+    [0, 2, 0, 0, 2, 0, 0], // Keyboard
+    [2, 0, 0, 2, 0, 3, 1], // Wet practice, 85% throttle
+];
+// Each convenience key mirrors a single physical button while held. The
+// game owns its camera, phone and settings. Never sequence or latch buttons.
+const VIEW_BUTTONS: [(u8, u32); 5] = [
+    (b'U', super::UP),
+    (b'O', super::B),
+    (b'N', super::VIEW),
+    (b'G', super::DOWN),
+    (b'T', super::RIGHT_STICK),
+];
 const OPEN: u64 = 1 << 63;
 const JUMP_HALF_US: u64 = 125_000;
 
@@ -61,6 +110,10 @@ impl Keys {
                 self.insert(vk);
             }
         }
+    }
+
+    fn system_modifier(self) -> bool {
+        [0x5b, 0x5c, 0xa2, 0xa3, 0xa4, 0xa5].into_iter().any(|vk| self.has(vk))
     }
 
     fn without_held(mut self, held: &mut Self) -> Self {
@@ -172,7 +225,13 @@ impl PadGuard {
 
 #[derive(Default)]
 pub(super) struct Menu {
-    values: [u8; RESET],
+    values: [u8; ROWS],
+    handling: [race::Handling; PADS + 1],
+    timer: race::Timer,
+    native_buttons: u32,
+    input_sample: Option<u64>,
+    last_race: [u64; 3],
+    notice: Option<(u64, u64)>,
     row: usize,
     open: bool,
     away: bool,
@@ -240,35 +299,113 @@ impl Menu {
         }
         let mut word = (self.row as u64) << 56;
         if self.open {
-            word |= OPEN;
+            word |= OPEN | (self.notice.map_or(0, |(code, _)| code) << 61);
         }
         for (i, &value) in self.values.iter().enumerate() {
-            word |= u64::from(value) << (4 * i);
+            let v = if i == SETUP { self.setup() } else { value };
+            word |= u64::from(v) << SHIFTS[i];
         }
         word
     }
 
+    fn setup(&self) -> u8 {
+        SETUPS.iter().position(|p| self.values[WHEEL..=BRAKE] == *p)
+            .map_or(4, |n| n as u8)
+    }
+
+    fn set_setup(&mut self, n: usize) {
+        self.values[WHEEL..=BRAKE].copy_from_slice(&SETUPS[n]);
+        self.handling.fill(race::Handling::default());
+    }
+
+    fn timed(&self) -> bool {
+        matches!(self.values[HUD], 1 | 2)
+    }
+
+    fn reset(&mut self) {
+        self.values.fill(0);
+        self.timer = race::Timer::default();
+        self.handling.fill(race::Handling::default());
+        self.native_buttons = 0;
+    }
+
+    /// Called after all the logical devices have been sampled. Use only the
+    /// first active device, including the merged or keyboard pad when present.
+    pub(super) fn race_sample(&mut self) -> Option<[u64; 3]> {
+        let snapshot = if self.away || self.values[HUD] == 0 {
+            [0; 3]
+        } else {
+            let (clock, stats) = self.timer.read(self.last_poll.unwrap_or(0));
+            [clock, stats, self.input_sample.unwrap_or(0)]
+        };
+        if snapshot == self.last_race {
+            return None;
+        }
+        self.last_race = snapshot;
+        Some(snapshot)
+    }
+
+    fn confirm(&mut self, action: u64) {
+        self.notice = self.last_poll.map(|t| (action, t.saturating_add(1_500_000)));
+    }
+
     fn step(&mut self, down: Keys) {
         let pressed = |vk| down.has(vk) && !self.previous.has(vk);
+        let now = self.last_poll.unwrap_or(0);
+        if self.notice.is_some_and(|(_, until)| now >= until)
+            || [ESC, F7, LEFT, RIGHT, UP, DOWN, TAB, BACK, ENTER, b'1', b'2', b'3', b'4', b'5'].into_iter().any(pressed) {
+            self.notice = None;
+        }
         if pressed(F7) || (down.command_shift() && pressed(b'M')) {
             self.open = !self.open;
+            if self.open {
+                self.timer.suspend(now);
+            }
         } else if self.open {
             if pressed(ESC) {
                 self.open = false;
             } else if pressed(b'R') || (self.row == RESET && pressed(ENTER)) {
-                self.values.fill(0);
+                self.reset();
+                self.confirm(3);
+            } else if let Some(n) = (b'1'..=b'5').position(pressed) {
+                self.row = PAGES[n];
+            } else if pressed(TAB) {
+                let page = PAGES.partition_point(|&i| i <= self.row) - 1;
+                let back = down.has(0xa0) || down.has(0xa1) || down.has(0x10);
+                self.row = PAGES[(page + if back { PAGES.len() - 1 } else { 1 }) % PAGES.len()];
             } else if pressed(UP) {
                 self.row = (self.row + ROWS - 1) % ROWS;
             } else if pressed(DOWN) {
                 self.row = (self.row + 1) % ROWS;
-            } else if self.row != RESET {
+            } else if self.row == CLEAR_TIMES && pressed(ENTER) {
+                self.timer = race::Timer::default();
+                self.confirm(1);
+            } else if (self.row == RESET_DRIVE && pressed(ENTER)) || (self.row == SETUP && pressed(BACK)) {
+                self.set_setup(0);
+                self.confirm(2);
+            } else if LENGTHS[self.row] != 0 {
                 let n = LENGTHS[self.row];
-                let value = &mut self.values[self.row];
-                if pressed(LEFT) {
-                    *value = (*value + n - 1) % n;
+                let old = if self.row == SETUP { self.setup() } else { self.values[self.row] };
+                let next = if pressed(BACK) {
+                    0
+                } else if pressed(LEFT) {
+                    (old + n - 1) % n
                 } else if pressed(RIGHT) || pressed(ENTER) {
-                    *value = (*value + 1) % n;
+                    if old >= n { 0 } else { (old + 1) % n }
+                } else {
+                    return;
+                };
+                if self.row == SETUP {
+                    self.set_setup(next as usize);
+                } else {
+                    self.values[self.row] = next;
                 }
+            }
+        } else if self.timed() && !down.system_modifier() {
+            if pressed(F8) || pressed(b'7') {
+                self.timer.split(now);
+            } else if pressed(F9) || pressed(b'8') {
+                self.timer.pause(now);
             }
         }
     }
@@ -284,15 +421,25 @@ impl Menu {
         scripted: &mut Vec<KeyState>,
     ) -> Option<u64> {
         let old = self.word();
+        self.input_sample = None;
+        self.native_buttons = 0;
         let was_open = self.open;
         let raw = Keys::sample(keys, scripted);
         self.returning = foreground && self.away;
         let focus_change = !foreground || self.returning;
+        if self.returning {
+            for vk in [F8, F9, b'7', b'8', b'U', b'O', b'N', b'G', b'T'] {
+                if raw.has(vk) && ((self.timed() && matches!(vk, F8 | F9 | b'7' | b'8'))
+                    || (self.values[VIEW_KEYS] != 0 && VIEW_BUTTONS.iter().any(|p| p.0 == vk))) {
+                    self.held.insert(vk);
+                }
+            }
+        }
         let down = if foreground {
             raw.without_held(&mut self.held)
         } else {
             if was_open {
-                for vk in [F7, ESC, ENTER, LEFT, UP, RIGHT, DOWN, b'R'] {
+                for vk in [F7, ESC, ENTER, LEFT, UP, RIGHT, DOWN, b'R', BACK, TAB, b'1', b'2', b'3', b'4', b'5'] {
                     if self.previous.has(vk) {
                         self.held.insert(vk);
                     }
@@ -305,12 +452,15 @@ impl Menu {
         };
         // Losing the renderer clears all settings. A held throttle must
         // not jump from a capped value to full input on that transition.
-        let reset_controls = !panel_ready && self.values[CAMERA..].iter().any(|&v| v != 0);
+        let reset_controls = !panel_ready && self.values[WHEEL..=JUMP].iter().any(|&v| v != 0);
         if !panel_ready {
+            self.notice = None;
             self.open = false;
             self.row = 0;
-            self.values.fill(0);
+            self.reset();
         } else if focus_change {
+            self.notice = None;
+            self.timer.suspend(self.last_poll.unwrap_or(0));
             self.open = false;
         } else {
             self.step(down);
@@ -357,7 +507,26 @@ impl Menu {
             if shortcut && raw.has(b'M') {
                 self.held.remember_chord(raw);
             }
+            let native = self.values[VIEW_KEYS] != 0 && !self.returning;
+            if native && raw.system_modifier() {
+                for (vk, _) in VIEW_BUTTONS {
+                    if raw.has(vk) {
+                        self.held.insert(vk);
+                    }
+                }
+            }
+            if native {
+                for (vk, button) in VIEW_BUTTONS {
+                    if down.has(vk) && !self.held.has(vk) {
+                        self.native_buttons |= button;
+                    }
+                }
+            }
             let keep = |k: &KeyState| {
+                if (native && VIEW_BUTTONS.iter().any(|p| p.0 == k.virtual_key))
+                    || (self.timed() && matches!(k.virtual_key, F8 | F9 | b'7' | b'8')) {
+                    return false;
+                }
                 !self.held.has(k.virtual_key) && !(shortcut && MODIFIERS.contains(&k.virtual_key))
             };
             keys.retain(keep);
@@ -432,6 +601,7 @@ impl Menu {
     }
 
     pub(super) fn release(&mut self, slot: usize) {
+        self.handling[slot] = race::Handling::default();
         self.jump_since[slot] = None;
         self.jump_gap[slot] = false;
     }
@@ -450,6 +620,18 @@ impl Menu {
         if self.values[SWAP] != 0 {
             std::mem::swap(&mut pad.left_x, &mut pad.right_x);
             std::mem::swap(&mut pad.left_y, &mut pad.right_y);
+        }
+        pad.buttons |= std::mem::take(&mut self.native_buttons);
+        if driving {
+            self.handling[slot].shape(pad, now, [
+                self.values[WHEEL], self.values[GAS], self.values[BRAKE],
+                self.values[WHEEL_RISE], self.values[GAS_RISE], self.values[PITCH],
+            ]);
+            if self.values[FLIP_X] != 0 && pad.right_x != 0.0 {
+                pad.right_x = -pad.right_x;
+            }
+        } else {
+            self.handling[slot] = race::Handling::default();
         }
         if self.values[CAMERA] != 0 {
             let speed = [1.0, 0.4, 0.7, 1.5, 2.0][usize::from(self.values[CAMERA])];
@@ -470,6 +652,16 @@ impl Menu {
             }
         } else if self.values[SPRINT] != 0 && pad.left_y >= 0.8 {
             pad.buttons |= LEFT_STICK;
+        }
+        if self.values[HUD] != 0 && self.input_sample.is_none() {
+            let percent = |v: f32| (v.clamp(0.0, 1.0) * 100.0).round() as u64;
+            self.input_sample = Some(
+                percent(pad.right_trigger)
+                | (percent(pad.left_trigger) << 8)
+                | (((pad.left_x.clamp(-1.0, 1.0) * 100.0).round() as i32 + 100) as u64) << 16
+                | (u64::from(driving) << 24)
+                | (1 << 25)
+            );
         }
         if !driving && self.values[JUMP] != 0 && raw_buttons & A != 0 {
             let start = *self.jump_since[slot].get_or_insert(now);
@@ -540,7 +732,7 @@ mod tests {
         assert_eq!(virtual_key("F70"), None);
         tap(&mut menu, F7);
         tap(&mut menu, RIGHT);
-        assert_eq!(menu.word(), 0x8000_0000_0000_0001);
+        assert_eq!(menu.word(), OPEN | (1 << SHIFTS[HUD]));
         assert_eq!(Menu::configured(Some("1")).unwrap().word(), 0);
     }
 
@@ -592,7 +784,7 @@ mod tests {
         assert_eq!(consumed(&mut menu, true, &chord, &[]), Some(OPEN));
         assert_eq!(consumed(&mut menu, true, &[], &[]), None);
         // Explicit Enter can still advance once, even when both lists report it.
-        assert_eq!(consumed(&mut menu, true, &[ENTER], &[ENTER]), Some(OPEN | 1));
+        assert_eq!(consumed(&mut menu, true, &[ENTER], &[ENTER]), Some(OPEN | (1 << SHIFTS[HUD])));
         assert_eq!(consumed(&mut menu, true, &[ENTER], &[]), None);
     }
 
@@ -691,7 +883,7 @@ mod tests {
     #[test]
     fn loss_of_picture_only_options_keeps_controls_live() {
         let mut m = Menu::default();
-        m.values[0] = 1;
+        m.values[22] = 1;
         let mut keys = sample(&[b'W']);
         assert_eq!(m.keys(true, false, &mut keys, &mut vec![]), Some(0));
         assert!(!m.capturing());
@@ -700,45 +892,45 @@ mod tests {
 
     #[test]
     fn all_rows_wrap_pack_and_reset_without_reserved_bits() {
-        let mut menu = Menu::default();
-        tap(&mut menu, F7);
-        let mut values = 0_u64;
-        for (row, count) in [9_u64, 6, 5, 4, 4, 3, 5, 2, 2, 2, 4, 4, 2]
-            .into_iter()
-            .enumerate()
-        {
-            let header = (1_u64 << 63) | ((row as u64) << 56);
-            assert_eq!(menu.word(), header | values);
-            tap(&mut menu, LEFT);
-            let last = (count - 1) << (4 * row);
-            assert_eq!(menu.word(), header | values | last);
-            tap(&mut menu, ENTER);
-            assert_eq!(menu.word(), header | values);
-            for v in 1..count {
-                tap(&mut menu, RIGHT);
-                assert_eq!(menu.word(), header | values | (v << (4 * row)));
+        let mut m = Menu::default();
+        tap(&mut m, F7);
+        let mut occupied = 0;
+        for (row, &n) in LENGTHS.iter().enumerate() {
+            assert_eq!(m.row, row);
+            if n > 0 {
+                let mask: u64 = if row == SETUP { 7 } else { u64::from(n.next_power_of_two() - 1) };
+                let bits = mask << SHIFTS[row];
+                assert_eq!(bits & occupied, 0);
+                occupied |= bits;
+                tap(&mut m, LEFT);
+                assert_eq!((m.word() & bits) >> SHIFTS[row], u64::from(n - 1));
+                tap(&mut m, ENTER);
+                assert_eq!(m.word() & bits, 0);
+                for v in 1..n {
+                    tap(&mut m, RIGHT);
+                    assert_eq!((m.word() & bits) >> SHIFTS[row], u64::from(v));
+                }
+                tap(&mut m, BACK);
+                assert_eq!(m.word() & bits, 0);
             }
-            values |= last;
-            tap(&mut menu, DOWN);
+            tap(&mut m, DOWN);
         }
-        assert_eq!(menu.word(), 0x8d00_0000_0000_0000 | values);
-        tap(&mut menu, RIGHT);
-        tap(&mut menu, LEFT);
-        assert_eq!(menu.word(), 0x8d00_0000_0000_0000 | values);
-        tap(&mut menu, DOWN);
-        assert_eq!(menu.word(), OPEN | values);
-        tap(&mut menu, UP);
-        tap(&mut menu, ENTER);
-        assert_eq!(menu.word(), 0x8d00_0000_0000_0000);
-        tap(&mut menu, UP);
-        tap(&mut menu, ENTER);
-        tap(&mut menu, UP);
-        tap(&mut menu, RIGHT);
-        tap(&mut menu, ESC);
-        assert_eq!(menu.word(), (11_u64 << 56) | (1 << 48) | (1 << 44));
-        tap(&mut menu, F7);
-        tap(&mut menu, b'R');
-        assert_eq!(menu.word(), OPEN | (11_u64 << 56));
+        assert_eq!(occupied >> 56, 0);
+        assert_eq!(m.word(), OPEN);
+        tap(&mut m, UP);
+        assert_eq!(m.row, RESET);
+        tap(&mut m, DOWN);
+        tap(&mut m, RIGHT);
+        tap(&mut m, UP);
+        tap(&mut m, ENTER);
+        assert_eq!(m.word(), OPEN | ((RESET as u64) << 56));
+        tap(&mut m, b'5');
+        tap(&mut m, RIGHT);
+        tap(&mut m, ESC);
+        assert_eq!(m.word(), (22 << 56) | 1);
+        tap(&mut m, F7);
+        tap(&mut m, b'R');
+        assert_eq!(m.word(), OPEN | (22 << 56));
     }
 
     #[test]
@@ -801,11 +993,11 @@ mod tests {
         assert_eq!(consumed(&mut menu, true, &[F7], &[F7]), None);
         assert_eq!(
             consumed(&mut menu, true, &[RIGHT], &[RIGHT]),
-            Some(OPEN | 1)
+            Some(OPEN | (1 << SHIFTS[HUD]))
         );
         assert_eq!(consumed(&mut menu, true, &[], &[RIGHT]), None);
         let held = [ESC, ENTER, RIGHT, b'R', b'V', b'W'];
-        assert_eq!(consumed(&mut menu, true, &held, &held), Some(1));
+        assert_eq!(consumed(&mut menu, true, &held, &held), Some(1 << SHIFTS[HUD]));
         assert_eq!(consumed(&mut menu, true, &held[1..], &held[1..]), None);
         let mut keys = sample(&[b'W', b'D']);
         assert_eq!(menu.keys(true, true, &mut keys, &mut Vec::new()), None);
@@ -813,7 +1005,7 @@ mod tests {
         assert_eq!(consumed(&mut menu, true, &[], &[]), None);
         tap(&mut menu, F7);
         tap(&mut menu, F7);
-        assert_eq!(menu.word(), 1);
+        assert_eq!(menu.word(), 1 << SHIFTS[HUD]);
     }
 
     #[test]
@@ -879,12 +1071,12 @@ mod tests {
         assert!(menu.capturing() && !menu.open);
         assert_eq!(consumed(&mut menu, false, &[], &[DOWN]), None);
         let held = [F7, 0x5b, 0xa0, b'M', b'W'];
-        assert_eq!(consumed(&mut menu, true, &held, &[F7]), Some(1));
+        assert_eq!(consumed(&mut menu, true, &held, &[F7]), Some(1 << SHIFTS[HUD]));
         assert_eq!(consumed(&mut menu, true, &held, &[F7]), None);
         assert!(!menu.capturing() && !menu.open);
         assert_eq!(consumed(&mut menu, true, &[], &[]), None);
         tap(&mut menu, F7);
-        assert_eq!(menu.word(), OPEN | 1);
+        assert_eq!(menu.word(), OPEN | (1 << SHIFTS[HUD]));
     }
 
     fn apply(menu: &mut Menu, slot: usize, mut pad: PadState, driving: bool, now: u64) -> PadState {
@@ -908,7 +1100,7 @@ mod tests {
         for driving in [false, true] {
             assert_eq!(apply(&mut menu, 0, input, driving, 0), input);
         }
-        menu.values = LENGTHS.map(|n| n - 1);
+        menu.values = LENGTHS.map(|n| n.saturating_sub(1));
         for driving in [false, true] {
             for time in [0, JUMP_HALF_US, 2 * JUMP_HALF_US] {
                 assert_eq!(
@@ -1041,5 +1233,163 @@ mod tests {
             PadState::default()
         );
         assert_eq!(apply(&mut menu, 0, held, false, 4 * half), held);
+    }
+
+    #[test]
+    fn pages_presets_custom_and_individual_reset_work_without_touching_other_options() {
+        let mut m = Menu::default();
+        tap(&mut m, F7);
+        for &page in &PAGES[1..] {
+            tap(&mut m, TAB);
+            assert_eq!(m.row, page);
+        }
+        tap(&mut m, TAB);
+        assert_eq!(m.row, 0);
+        consumed(&mut m, true, &[0xa0, TAB], &[]);
+        assert_eq!(m.row, 22);
+        consumed(&mut m, true, &[], &[]);
+        tap(&mut m, RIGHT);
+        tap(&mut m, b'1');
+        tap(&mut m, DOWN);
+        tap(&mut m, DOWN);
+        tap(&mut m, RIGHT);
+        assert_eq!(&m.values[WHEEL..=BRAKE], &SETUPS[1]);
+        tap(&mut m, b'2');
+        tap(&mut m, BACK);
+        assert_eq!(m.setup(), 4);
+        assert_eq!(m.values[WHEEL], 0);
+        assert_eq!(m.values[GAS], 1);
+        assert_eq!(m.values[22], 1);
+        tap(&mut m, UP);
+        tap(&mut m, ENTER);
+        assert_eq!(m.setup(), 0);
+        assert_eq!(m.values[22], 1);
+        tap(&mut m, b'R');
+        assert_eq!(m.values, [0; ROWS]);
+    }
+
+    #[test]
+    fn input_readout_and_driving_setup_operate_only_on_the_final_driving_pad() {
+        let mut m = Menu::default();
+        m.set_setup(3);
+        m.values[HUD] = 1;
+        m.values[PITCH] = 2;
+        m.values[FLIP_X] = 1;
+        m.values[INVERT] = 1;
+        let raw = PadState { left_x: -0.5, right_x: 0.3, right_y: 0.8, left_trigger: 0.5, right_trigger: 1., ..Default::default() };
+        let shown = apply(&mut m, 0, raw, true, 0);
+        assert_eq!((shown.left_x, shown.right_trigger, shown.left_trigger), (-0.25, 0.85, 0.375));
+        assert_eq!((shown.right_x, shown.right_y), (-0.3, -0.2));
+        let _ = apply(&mut m, 1, PadState::default(), true, 0);
+        assert_eq!(m.race_sample(), Some([0,0,85 | (38 << 8) | (75 << 16) | (3 << 24)]));
+        assert_eq!(m.race_sample(), None);
+        assert_eq!(apply(&mut m, 0, raw, false, 0), PadState { right_y: -0.8, ..raw });
+        m.reset();
+        assert_eq!(m.race_sample(), Some([0; 3]));
+        assert_eq!(apply(&mut m, 0, raw, true, 1), raw);
+    }
+
+    #[test]
+    fn native_view_keys_are_one_to_one_while_held_and_never_replay() {
+        let mut m = Menu::default();
+        let mut keys = sample(b"UONTG");
+        m.keys(true, true, &mut keys, &mut vec![]);
+        assert_eq!(keys, sample(b"UONTG"));
+        assert_eq!(apply(&mut m, 0, PadState::default(), true, 0).buttons, 0);
+        consumed(&mut m, true, &[], &[]);
+        tap(&mut m, F7);
+        tap(&mut m, b'3');
+        tap(&mut m, RIGHT);
+        tap(&mut m, ESC);
+        for (vk, bit) in VIEW_BUTTONS {
+            for driving in [false, true] {
+                for t in 0..3 {
+                    consumed(&mut m, true, &[vk], &[vk]);
+                    assert_eq!(apply(&mut m, 0, PadState::default(), driving, t).buttons, bit);
+                    assert_eq!(apply(&mut m, 1, PadState::default(), driving, t).buttons, 0);
+                }
+                consumed(&mut m, true, &[], &[]);
+                assert_eq!(apply(&mut m, 0, PadState::default(), driving, 8).buttons, 0);
+            }
+        }
+        m.resume_keys = true;
+        consumed(&mut m, false, &[b'U'], &[]);
+        for _ in 0..3 {
+            consumed(&mut m, true, &[b'U'], &[]);
+            assert_eq!(m.native_buttons, 0);
+        }
+        consumed(&mut m, true, &[], &[]);
+        consumed(&mut m, true, &[b'U'], &[]);
+        assert_eq!(m.native_buttons, super::super::UP);
+        consumed(&mut m, true, &[F7,b'U'], &[]);
+        assert_eq!(m.native_buttons, 0);
+        tap(&mut m, b'R');
+        tap(&mut m, ESC);
+        let mut keys = sample(&[b'U']);
+        m.keys(true, true, &mut keys, &mut vec![]);
+        assert_eq!(keys, sample(&[b'U']));
+        assert_eq!(m.native_buttons, 0);
+    }
+
+    #[test]
+    fn laps_are_opt_in_edge_triggered_and_can_be_cleared_independently() {
+        let mut m = Menu::default();
+        let mut forwarded = sample(&[F8, F9, b'7', b'8']);
+        m.keys(true, true, &mut forwarded, &mut vec![]);
+        assert_eq!(forwarded.len(), 4);
+        consumed(&mut m, true, &[], &[]);
+        tap(&mut m, F7);
+        tap(&mut m, RIGHT);
+        tap(&mut m, ESC);
+        let at = |m: &mut Menu, now: u64, keys: &[u8]| {
+            m.last_poll = Some(now);
+            consumed(m, true, keys, &[]);
+        };
+        at(&mut m, 0, &[F8]);
+        at(&mut m, 2_000_000, &[F8]);
+        assert_eq!(m.timer.read(2_000_000).1, 0);
+        at(&mut m, 2_000_001, &[]);
+        at(&mut m, 3_000_000, &[b'7']);
+        assert_eq!(m.timer.read(3_000_000).1 & 4095, 1);
+        at(&mut m, 4_000_000, &[F9]);
+        assert_eq!(m.timer.read(9_000_000).0 & 0xfffff, 100);
+        at(&mut m, 9_000_000, &[b'8']);
+        at(&mut m, 10_000_000, &[F7]);
+        assert_eq!(m.timer.read(11_000_000).0 & 0xfffff, 200);
+        assert_eq!(m.timer.read(11_000_000).0 >> 60, 2);
+        tap(&mut m, DOWN);
+        tap(&mut m, DOWN);
+        tap(&mut m, DOWN);
+        tap(&mut m, ENTER);
+        assert_eq!(m.timer.read(20_000_000), (0, 0));
+        assert!(m.timed());
+        tap(&mut m, ESC);
+        at(&mut m, 21_000_000, &[F8]);
+        m.last_poll = Some(22_000_000);
+        consumed(&mut m, false, &[], &[]);
+        assert_eq!(m.timer.read(23_000_000).0 >> 60, 2);
+        m.keys(true, false, &mut vec![], &mut vec![]);
+        assert_eq!(m.timer.read(23_000_000), (0, 0));
+    }
+
+    #[test]
+    fn short_confirmation_never_touches_settings_and_system_chords_do_not_become_view_actions() {
+        let mut m = Menu { last_poll: Some(10), ..Default::default() };
+        tap(&mut m, F7);
+        tap(&mut m, b'R');
+        assert_eq!(m.word(), OPEN | (3 << 61));
+        m.last_poll = Some(1_500_010);
+        assert_eq!(consumed(&mut m, true, &[], &[]), Some(OPEN));
+        tap(&mut m, b'3');
+        tap(&mut m, ENTER);
+        tap(&mut m, F7);
+        let mut keys = sample(&[0x5b, b'T']);
+        m.keys(true, true, &mut keys, &mut vec![]);
+        assert_eq!(m.native_buttons, 0);
+        consumed(&mut m, true, &[b'T'], &[]);
+        assert_eq!(m.native_buttons, 0);
+        consumed(&mut m, true, &[], &[]);
+        consumed(&mut m, true, &[b'T'], &[]);
+        assert_eq!(m.native_buttons, super::super::RIGHT_STICK);
     }
 }

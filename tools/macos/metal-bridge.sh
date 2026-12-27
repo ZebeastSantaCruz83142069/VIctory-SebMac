@@ -83,7 +83,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 51
+#define ABI 52
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -2116,7 +2116,7 @@ static BOOL mod_effects(id<MTLRenderCommandEncoder> e, id<MTLTexture> picture, i
 // Repaint only when the selection, a value or the panel layout changes.
 // A new texture lets previously submitted frames finish reading their own menu.
 #import <CoreText/CoreText.h>
-enum { MOD_W = 484, MOD_H = 684, MOD_WIDE_W = 680, MOD_WIDE_H = 350, MOD_ROWS = 14, MOD_SCALE = 2 };
+enum { MOD_W = 480, MOD_H = 524, MOD_WIDE_W = 606, MOD_WIDE_H = 352, MOD_ROWS = 27, MOD_SCALE = 2 };
 struct mod_layout { BOOL wide; double x, y, w, h; };
 
 // Prefer one column. On short windows choose the larger readable fit.
@@ -2156,6 +2156,19 @@ static void mod_label(CGContextRef ctx, NSString *s, double x, double baseline, 
 {
     CTFontRef font = CTFontCreateUIFontForLanguage(bold ? kCTFontUIFontEmphasizedSystem : kCTFontUIFontSystem, size, NULL);
     if (!font) return;
+    // Time and pad readings share a right edge. Tabular figures keep each
+    // decimal place still as the last one changes, even between 11 and 88.
+    if (right && s.length && [s rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet].location != NSNotFound) {
+        CTFontDescriptorRef base = CTFontCopyFontDescriptor(font);
+        CTFontDescriptorRef digits = CTFontDescriptorCreateCopyWithFeature(base,
+            (__bridge CFNumberRef)@(kNumberSpacingType), (__bridge CFNumberRef)@(kMonospacedNumbersSelector));
+        if (digits) {
+            CTFontRef fixed = CTFontCreateCopyWithAttributes(font, size, NULL, digits);
+            if (fixed) { CFRelease(font); font = fixed; }
+            CFRelease(digits);
+        }
+        CFRelease(base);
+    }
     NSDictionary *attributes = @{ (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
         (__bridge NSString *)kCTForegroundColorFromContextAttributeName: @YES };
     NSAttributedString *text = [[NSAttributedString alloc] initWithString:s attributes:attributes];
@@ -2167,85 +2180,308 @@ static void mod_label(CGContextRef ctx, NSString *s, double x, double baseline, 
     CFRelease(line);
     CFRelease(font);
 }
-static id<MTLTexture> mod_panel(u64 state, BOOL effects, BOOL wide)
+// ABI 52. The Rust control order is also checked by tests/mod-menu-layout.sh.
+// The holes carry no value. Drive setup can show a fifth, derived "Custom" state.
+static const uint8_t mod_start[] = {0, 5, 12, 17, 22, 27};
+static const uint8_t mod_shift[] = {
+    47,49,51,0,0, 35,41,30,37,43,32,39, 54,24,45,55,27, 34,28,29,12,16, 0,4,8,20,0
+};
+static const uint8_t mod_count[] = {
+    4,3,5,0,0, 4,4,4,4,4,4,4, 2,5,4,2,2, 2,2,2,4,4, 9,6,5,3,0
+};
+static unsigned mod_value(u64 state, unsigned index)
 {
-    NSString *const labels[] = { @"Color", @"Lens", @"Zoom", @"Aim marker", @"Framing", @"FPS counter",
-        @"Camera speed", @"Invert vertical look", @"Sprint forward", @"Repeat jump", @"Steering", @"Throttle limit",
-        @"Swap sticks", @"Reset all mods" };
+    const unsigned n = mod_count[index];
+    if (!n) return 0;
+    const unsigned mask = n > 8 ? 15 : n > 4 ? 7 : n > 2 ? 3 : 1;
+    const unsigned value = (unsigned)(state >> mod_shift[index]) & mask;
+    return value < n ? value : 0;
+}
+// A small chequered flag, drawn on the same pixel grid at both sizes.
+static void mod_flag(CGContextRef ctx, double x, double y, double unit, unsigned tone)
+{
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx,x,-y);
+    CGContextConcatCTM(ctx,CGAffineTransformMake(1,0,0.28,1,0,0));
+    for (int j=0; j<3; j++) for (int i=0; i<5; i++) {
+        if (!((i+j)&1)) mod_box(ctx,unit*i,unit*j,unit,unit,0,tone,1);
+    }
+    CGContextRestoreGState(ctx);
+}
+
+// Column markers live outside the value so highlighting a row never
+// changes the anchor of its value or the hit area of the next row.
+static void mod_arrow(CGContextRef ctx, double x, double y, double direction, unsigned rgb)
+{
+    CGContextSetRGBStrokeColor(ctx,(rgb>>16)/255.,((rgb>>8)&255)/255.,(rgb&255)/255.,1);
+    CGContextSetLineWidth(ctx,1.8);
+    CGContextSetLineCap(ctx,kCGLineCapRound);
+    CGContextSetLineJoin(ctx,kCGLineJoinRound);
+    CGContextMoveToPoint(ctx,x-direction*2,4-y);
+    CGContextAddLineToPoint(ctx,x+direction*2,-y);
+    CGContextAddLineToPoint(ctx,x-direction*2,-y-4);
+    CGContextStrokePath(ctx);
+}
+
+static void mod_paint(CGContextRef ctx, u64 state, BOOL effects, BOOL wide)
+{
+    NSString *const sections[] = { @"Race", @"Drive", @"View", @"Tools", @"Image" };
+    NSString *const labels[] = {
+        @"Race display", @"Display position", @"Driving setup", @"Clear lap times", @"Reset handling",
+        @"Steering curve", @"Steering rise", @"Steering gain", @"Throttle curve", @"Throttle rise", @"Throttle limit", @"Brake curve",
+        @"Native view keys", @"Look speed", @"Driving pitch", @"Invert driving pan", @"Invert vertical look",
+        @"Swap sticks", @"Sprint forward", @"Repeat jump", @"Aim marker", @"Framing",
+        @"Color", @"Lens", @"Zoom", @"FPS counter", @"Reset all mods"
+    };
     NSArray *toggle = @[@"Off", @"On"];
+    NSArray *curve = @[@"Linear", @"Gentle", @"Precision", @"Quick"];
+    NSArray *action = @[@"Return"];
     NSArray *const options[] = {
+        @[@"Off", @"Laps + inputs", @"Laps only", @"Inputs only"],
+        @[@"Top right", @"Bottom right", @"Bottom center"],
+        @[@"Stock", @"Circuit", @"Keyboard", @"Wet practice", @"Custom"], action, action,
+        curve, @[@"Instant", @"80 ms", @"160 ms", @"280 ms"],
+        @[@"Normal", @"Fine  0.5×", @"Quick  1.5×", @"Reversed"],
+        curve, @[@"Instant", @"120 ms", @"260 ms", @"500 ms"],
+        @[@"Off", @"35%", @"60%", @"85%"], curve,
+        toggle, @[@"Normal", @"0.4×", @"0.7×", @"1.5×", @"2×"], @[@"Normal", @"60%", @"25%", @"Horizontal only"], toggle, toggle,
+        toggle, toggle, toggle, @[@"Off", @"Dot", @"Cross", @"Ring"], @[@"Full", @"Thirds", @"Cinema", @"4:3"],
         @[@"Original", @"Sunset", @"Noir", @"Night vision", @"Heat map", @"Neon edges", @"Poster", @"Cyanotype", @"Negative"],
         @[@"Normal", @"Mirror", @"Fisheye", @"Kaleidoscope", @"Vortex", @"Pixel art"],
-        @[@"1×", @"1.25×", @"1.5×", @"2×", @"3×"], @[@"Off", @"Dot", @"Cross", @"Ring"],
-        @[@"Full", @"Thirds", @"Cinema", @"4:3"], @[@"Profile", @"Show", @"Hide"],
-        @[@"Normal", @"0.4×", @"0.7×", @"1.5×", @"2×"], toggle, toggle, toggle,
-        @[@"Normal", @"Fine", @"Quick", @"Reverse"], @[@"Off", @"35%", @"60%", @"85%"], toggle, @[@"Enter"]
+        @[@"1×", @"1.25×", @"1.5×", @"2×", @"3×"], @[@"Profile", @"Show", @"Hide"], action
     };
     NSString *const hints[] = {
-        @"Heat map colors show picture brightness.", @"Distort the picture. A separate HUD stays in place.",
-        @"Zoom in around the center of the picture.", @"Add a fixed marker at the center of the picture.",
-        @"Show thirds or add black bars.", @"Override the profile’s FPS counter for this session.",
-        @"Adjust look speed after any stick swap.", @"Reverse vertical camera movement.",
-        @"On foot, push forward at least 80% to sprint.", @"On foot, hold jump for repeated presses.",
-        @"Driving only. Fine halves steering. Quick adds 50%.", @"Cap accelerator input while driving.",
-        @"Swap the two sticks before applying other changes.", @"Reset all mods and restore the profile FPS setting."
+        @"7 starts the timer or marks a lap. 8 pauses.", @"Move the readout clear of the game HUD.",
+        @"Set all seven driving controls together.", @"Erase the clock, last lap, best and gap.", @"Return all seven Drive controls to stock.",
+        @"Shape the steering stick around center.", @"Build steering gradually with A or D.", @"Fine cuts steering travel in half.",
+        @"Change how the accelerator responds.", @"Build up the gas when you press W or RT.",
+        @"Set the most gas each press can give.", @"Shape the brake trigger independently.",
+        @"U  Phone    O  Back    N  View    G  ↓    T  R3", @"Scale look input from the mouse or stick.",
+        @"Reduce vertical look while driving.", @"Reverse left and right look in driving mode.", @"Flip up and down look on foot and in cars.",
+        @"Exchange movement and camera sticks.", @"Push forward at least 80% to sprint.", @"Hold jump to repeat four times a second.",
+        @"Draw a fixed marker at screen center.", @"Add grid lines or a cinematic frame.",
+        @"Change the scene palette.", @"Distort the scene without moving controls.", @"Magnify the center of the picture.",
+        @"Override the profile’s frame counter.", @"Clear all effects, lap times and control changes."
     };
-    _Static_assert(sizeof(labels) / sizeof(*labels) == MOD_ROWS && sizeof(options) / sizeof(*options) == MOD_ROWS &&
-                   sizeof(hints) / sizeof(*hints) == MOD_ROWS, "mod menu items");
-    const unsigned row = (unsigned)(state >> 56) & 15u;
-    const unsigned pw = wide ? MOD_WIDE_W : MOD_W, ph = wide ? MOD_WIDE_H : MOD_H;
+    NSString *const details[] = {
+        @"Manual laps and controller input. F7 pauses timing.", @"The readout hides while this panel is open.",
+        @"Circuit for a pad. Keyboard softens A, D and W.", @"The race display stays as you set it.", @"Your view and lap times stay as you set them.",
+        @"Each curve keeps full lock. V toggles drive mode.", @"Let go to straighten immediately.", @"Quick adds 50%. Reversed swaps left and right.",
+        @"Analog only. Throttle rise also works with keys.", @"Letting go always releases the pedal.", @"The vehicle’s speed still depends on the road.",
+        @"A full squeeze still gives full braking.",
+        @"First Person in Phone Display lasts during phone use.", @"At any speed you can still release to center.",
+        @"Horizontal only blocks vertical stick input.", @"Steering keeps its own direction.", @"Applied after the stick swap.",
+        @"Other controls follow the swapped sticks.", @"Works on foot. Driving leaves the horn alone.", @"Works on foot. Release to stop.",
+        @"No targeting or aim correction.", @"Cinema and 4:3 add black bars.",
+        @"Heat map uses brightness. The HUD stays clear.", @"A separate HUD stays upright.", @"This crop does not move the game camera.",
+        @"Profile restores the launcher choice.", @"Nothing here is written to your save."
+    };
+#define MOD_N(a) (sizeof(a) / sizeof((a)[0]))
+    _Static_assert(MOD_N(labels) == MOD_ROWS && MOD_N(hints) == MOD_ROWS &&
+        MOD_N(details) == MOD_ROWS && MOD_N(options) == MOD_ROWS &&
+        MOD_N(mod_count) == MOD_ROWS && MOD_N(mod_shift) == MOD_ROWS &&
+        MOD_N(sections) + 1 == MOD_N(mod_start), "mod menu rows");
+#undef MOD_N
+    const unsigned selected = (state >> 56) & 31, row = selected < MOD_ROWS ? selected : 0;
+    const unsigned notice = (state >> 61) & 3;
+    unsigned page = 0;
+    while (mod_start[page+1] <= row) ++page;
+    const int first = mod_start[page], end = mod_start[page+1];
+    const int pw = wide ? MOD_WIDE_W : MOD_W, ph = wide ? MOD_WIDE_H : MOD_H;
+    const unsigned accent = 0xd4fa73, ink = 0xf4f6fb, muted = 0xb0b9c7, amber = 0xffba79;
+    const unsigned rule = 0x333c46, base = 0x10151c;
+    const double inset = wide ? 16 : 20, right = pw-inset, left = wide ? 126 : inset;
+    const double titleY = wide ? 26 : 36;
+    mod_box(ctx,0,0,pw,ph,12,0x495460,1);
+    mod_box(ctx,1,1,pw-2,ph-2,11,base,1);
+    mod_flag(ctx,inset+5,titleY-(wide?13:15),wide?5:6,accent);
+    mod_label(ctx,@"Victory-SebMac Mod Menu",inset+(wide?36:43),titleY,wide?18:21,YES,NO,ink);
+    mod_box(ctx,right-79,titleY-9,6,6,3,amber,1);
+    mod_label(ctx,@"Game live",right,titleY-1,14,NO,YES,muted);
+
+    // In short windows tabs become a side rail to preserve full-sized rows.
+    const double tab = (right-inset)/5;
+    if (wide) {
+        mod_box(ctx,111,49,1,194,0,rule,1);
+        mod_box(ctx,inset,38,right-inset,1,0,rule,1);
+    } else mod_box(ctx,left,87,right-left,1,0,rule,1);
+    for (unsigned i=0; i<5; ++i) {
+        const BOOL here = i == page;
+        double x = wide ? inset+10 : round(inset+i*tab)+12;
+        double y = wide ? 68+39*i : 75;
+        if (here) {
+            if (wide) mod_box(ctx,inset,y-17,3,23,1,accent,1);
+            else mod_box(ctx,x-12,86,round(tab),2,0,accent,1);
+        }
+        mod_label(ctx,[NSString stringWithFormat:@"%u",i+1],x,y,12,YES,NO,here ? accent : 0x929eb0);
+        mod_label(ctx,sections[i],x+15,y,15,here,NO,here ? accent : muted);
+    }
+
+    const double startY = wide ? 47 : 101;
+    const double room = wide ? 196 : 245;
+    const double pitch = floor(room/(end-first));
+    for (int i=first; i<end; i++) {
+        const BOOL focus = (unsigned)i == row;
+        const BOOL disabled = !effects && i >= 20 && i <= 24;
+        const BOOL action = !mod_count[i];
+        const unsigned value = mod_value(state,i);
+        const double top = startY+(i-first)*pitch, h = pitch-1, mid = floor(top+h/2);
+        const double baseline = mid+(wide?5:6);
+        if (focus) {
+            mod_box(ctx,left,top,right-left,h,5,0x2a352b,1);
+            mod_box(ctx,left,top+2,3,h-4,1,accent,1);
+            if (!disabled && !action) {
+                mod_arrow(ctx,right-163,mid,-1,accent);
+                mod_arrow(ctx,right-13,mid,1,accent);
+            }
+        } else if ((i == 3 || i == 26) && (unsigned)i != row+1) {
+            mod_box(ctx,left+13,top-1,right-left-26,1,0,rule,1);
+        }
+        mod_label(ctx,labels[i],left+14,baseline,wide?16:18,focus,NO,disabled?muted:ink);
+        NSString *v = disabled ? @"Unavailable" : action ? @"Return  ↵" : options[i][value];
+        const unsigned tone = disabled ? amber : focus ? accent : value ? ink : muted;
+        mod_label(ctx,v,right-29,baseline,action?14:(wide?15:16),!action && (focus || value),YES,tone);
+    }
+    BOOL disabled = !effects && row >= 20 && row <= 24;
+    NSString *hint = disabled ? @"Scene effects unavailable" : hints[row];
+    NSString *detail = disabled ? @"Other menu controls remain available." : details[row];
+    if (row == 2 && mod_value(state,2) == 3) detail = @"Wet practice softens pedals and limits gas to 85%.";
+    if (row == 0 && mod_value(state,0) == 3) {
+        hint = @"See steering, accelerator and brake input.";
+        detail = @"Choose a lap display to enable timing keys.";
+    }
+    if (notice) {
+        hint = (@[@"", @"Lap times cleared", @"Handling back to stock", @"All mods reset"])[notice];
+        detail = @"You can close the menu and drive.";
+    }
+    const double help = ph-(wide?98:164);
+    mod_box(ctx,inset,help,pw-2*inset,1,0,rule,1);
+    mod_label(ctx,hint,inset,help+(wide?20:29),wide?14:16,YES,NO,notice?accent:ink);
+    mod_label(ctx,detail,inset,help+(wide?39:52),wide?14:15,NO,NO,muted);
+
+    // Keep every shortcut in the same column, including on action rows.
+    const double band = help+(wide?48:76);
+    mod_box(ctx,inset,band,pw-2*inset,1,0,rule,1);
+    NSString *const shortcuts[] = {@"↑ ↓",mod_count[row] ? @"← →" : @"↵",@"Esc",@"Tab",@"⌫",@"R"};
+    NSString *const captions[] = {@"Select",mod_count[row] ? @"Change" : @"Apply",@"Close",@"Page",@"Reset row",@"Reset all"};
+    for (int k=0;k<6;k++) {
+        double x = inset+round((pw-2*inset)*(k%3)*0.35), y = band+(wide?18:31)+(k/3)*(wide?22:31);
+        mod_box(ctx,x,y-(wide?14:16),34,wide?18:21,4,0x26303c,1);
+        double keyX = x + (k == 0 ? 7 : k == 1 ? (mod_count[row]?5:11) : k < 4 ? 6 : k == 4 ? 9 : 12);
+        mod_label(ctx,shortcuts[k],keyX,y,13,YES,NO,ink);
+        mod_label(ctx,captions[k],x+43,y,wide?13:14,NO,NO,muted);
+    }
+
+}
+
+
+static CGContextRef mod_canvas(unsigned pw, unsigned ph)
+{
     const unsigned width = pw * MOD_SCALE, height = ph * MOD_SCALE;
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(NULL, width, height, 8, width * 4, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
     CGColorSpaceRelease(cs);
-    if (!ctx) return nil;
+    if (!ctx) return NULL;
     CGContextClearRect(ctx, CGRectMake(0, 0, width, height));
     CGContextScaleCTM(ctx, MOD_SCALE, MOD_SCALE);
     // Anchor both layouts at the top without flipping Core Text glyphs.
     CGContextTranslateCTM(ctx, 0, ph);
     CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
-    // Opaque behind text. Only antialiased corners need straight-alpha conversion.
-    mod_box(ctx, 0, 0, pw, ph, wide ? 16 : 22, 0x0b1523, 1);
-    if (!wide) {
-        mod_box(ctx, 22, 22, 42, 5, 2.5, 0x5ee2c2, 1);
-        mod_box(ctx, 68, 22, 13, 5, 2.5, 0xffba73, 1);
+    return ctx;
+}
+
+// CPU-only HUD layout, shared with the offscreen layout checks. These are
+// user lap marks and pad readings, never inferred vehicle speed or position.
+struct mod_race { u64 clock, stats, inputs; };
+enum { RACE_W = 308 };
+static unsigned mod_race_h(u64 state)
+{
+    return mod_value(state, 0) == 3 ? 68 : mod_value(state, 0) == 2 ? 88 : 150;
+}
+static struct mod_layout mod_race_fit(double width, double height, double density, u64 state)
+{
+    const unsigned corner = mod_value(state, 1);
+    const double h = mod_race_h(state);
+    const double scale = fmin(density, fmin(width/(RACE_W+32), (height*0.48)/(h+32)));
+    const double pad = floor(16*scale), w = floor(RACE_W*scale), hh = floor(h*scale);
+    // The upper left is already occupied by the optional game FPS badge.
+    const double unit = (height >= 1200*density ? 4 : height >= 800*density ? 3 : 2)*density;
+    const double x = corner == 2 ? floor((width-w)*0.5) : width-w-pad;
+    const double top = x < 159*unit && mod_value(state,25) != 2 ? fmin(19*unit+pad, floor(height/3)) : pad;
+    return (struct mod_layout){NO, x, corner ? height-hh-pad : top, w, hh};
+}
+
+static NSString *mod_duration(unsigned cs, BOOL empty)
+{
+    if (!cs && empty) return @"—";
+    return [NSString stringWithFormat:@"%u:%02u.%02u", cs/6000, (cs/100)%60, cs%100];
+}
+static void mod_paint_race(CGContextRef ctx, u64 state, struct mod_race r)
+{
+    const unsigned kind = mod_value(state,0), height = mod_race_h(state);
+    const unsigned accent = 0xd4fa73, ink = 0xf9fbff, warn = 0xff986c, muted = 0xbac5d1;
+    const double pad = 14, right = RACE_W-pad;
+    mod_box(ctx,0,0,RACE_W,height,9,0x0d1219,0.96);
+    if (kind != 3) {
+        const unsigned lap = (r.stats & 4095) + 1;
+        const unsigned current = r.clock & 0xfffff, last = (r.clock>>20) & 0xfffff, best = (r.clock>>40) & 0xfffff;
+        const unsigned mode = (r.clock>>60) & 3;
+        const BOOL hasDelta = (r.stats & (1ull<<45)) != 0;
+        const BOOL recent = (r.stats>>12) & 4095;
+        NSString *status = mode == 2 ? @"PAUSED" : mode == 1 ? [NSString stringWithFormat:@"LAP %02u",lap] : @"MANUAL LAPS";
+        mod_flag(ctx,pad+3,10,4,mode == 2 ? warn : accent);
+        mod_label(ctx,status,pad+28,21,14,YES,NO,mode == 2 ? warn : accent);
+        NSString *keys = mode == 1 ? @"7  Split    8  Pause" : mode == 2 ? @"8  Resume" : @"7  Start timer";
+        mod_label(ctx,keys,pad,39,12,NO,NO,muted);
+        mod_label(ctx,mod_duration(current,NO),right,36,29,YES,YES,ink);
+
+        // Three fixed tracks prevent even very long laps from shifting a
+        // neighbour. Delta always uses the best *before* the last lap.
+        const int d = (int)((r.stats>>24) & 0x1fffff) - (1<<20);
+        const unsigned gap = !hasDelta ? muted : d<0 ? accent : d>0 ? warn : ink;
+        NSString *difference = !hasDelta ? @"—" : [NSString stringWithFormat:@"%@%u.%02u s",
+            d == 0 ? @"" : d < 0 ? @"−" : @"+", (unsigned)abs(d)/100, (unsigned)abs(d)%100];
+        mod_label(ctx,@"PREVIOUS",92,58,11,YES,YES,muted);
+        mod_label(ctx,mod_duration(last,YES),92,77,16,YES,YES,ink);
+        mod_label(ctx,hasDelta && recent && d<0 ? @"NEW BEST" : @"BEST",184,58,11,YES,YES,muted);
+        mod_label(ctx,mod_duration(best,YES),184,77,16,YES,YES,accent);
+        mod_label(ctx,@"Δ PRIOR BEST",right,58,11,YES,YES,muted);
+        mod_label(ctx,difference,right,77,16,YES,YES,gap);
     }
-    mod_label(ctx, @"Victory-SebMac Mod Menu", wide ? 18 : 22, wide ? 28 : 60, wide ? 21 : 26, YES, NO, 0xf5fafc);
-    mod_label(ctx, @"Session only   ·   The game keeps running", wide ? pw - 18 : 23, wide ? 27 : 84, 15, NO, wide, 0xffcd93);
-    const double col = wide ? pw / 2 : pw;
-    const double inset = wide ? 18 : 24;
-    for (unsigned i = 0; i < MOD_ROWS; i++) {
-        const BOOL controls = i >= 6;
-        const double left = wide && controls ? col : 0;
-        if (i == 0 || i == 6) {
-            const double y = wide ? 52 : (controls ? 325 : 111);
-            mod_label(ctx, controls ? @"CONTROLS" : @"PICTURE", left + inset, y, 14, YES, NO, 0x98bace);
-            mod_box(ctx, left + inset + 98, y - 5, col - 2 * inset - 98, 1, 0, 0x30485c, 1);
+    if (kind != 2) {
+        const int top = kind == 3 ? 0 : 82;
+        const BOOL driving = (r.inputs>>24) & 1, sampled = (r.inputs>>25) & 1;
+        if (kind != 3) mod_box(ctx,pad,top+5,right-pad,1,0,0x384351,1);
+        if (!sampled || !driving) {
+            mod_label(ctx,@"DRIVING INPUTS",pad,top+26,12,YES,NO,muted);
+            mod_label(ctx,sampled?@"V   Use driving controls":@"Waiting for controller input",pad,top+49,15,YES,NO,ink);
+            return;
         }
-        const double top = wide ? (controls ? 60 + (i - 6) * 26 : 61 + i * 36)
-                                : 118 + i * 30 + (controls ? 34 : 0);
-        const double baseline = top + (wide ? 19 : 21);
-        BOOL focus = i == row;
-        unsigned value = (state >> (4*i)) & 15;
-        if (value >= options[i].count) value = 0;
-        if (focus) mod_box(ctx, left + inset - 10, top, col - 2 * inset + 20, wide ? 26 : 30, 8, 0x5ee2c2, 1);
-        const BOOL missing = !effects && i < 5;
-        unsigned ink = focus ? 0x071c22 : missing ? 0xffcd93 : value ? 0x65e7c7 : 0xc2d5e0;
-        mod_label(ctx, labels[i], left + inset, baseline, 16, focus || i == 13, NO, focus ? 0x071c22 : 0xf2f6fa);
-        NSString *choice = options[i][value];
-        if (missing) choice = @"Unavailable";
-        else if (focus && i != 13) choice = [NSString stringWithFormat:@"‹    %@    ›", choice];
-        mod_label(ctx, choice, left + col - inset, baseline, 16, focus || value, YES, ink);
+        const int steer = (int)fmin(200,(r.inputs>>16)&255)-100;
+        const double mid = 154, cursor = mid+steer*0.8;
+        NSString *amount = !steer ? @"0%" : [NSString stringWithFormat:@"%@ %d%%",steer<0 ? @"L" : @"R",abs(steer)];
+        mod_label(ctx,@"STEER",pad,top+25,12,YES,NO,muted);
+        mod_label(ctx,amount,right,top+25,13,YES,YES,ink);
+        mod_box(ctx,72,top+18,164,5,2,0x3b4753,1);
+        if (steer) mod_box(ctx,fmin(mid,cursor),top+18,fabs(cursor-mid),5,0,accent,1);
+        mod_box(ctx,mid-0.5,top+16,1,9,0,muted,1);
+        mod_box(ctx,cursor-2,top+14,4,13,1,ink,1);
+        for (int pedal=0;pedal<2;pedal++) {
+            const int x = pedal ? 163 : 14;
+            const unsigned n = fmin(100,(r.inputs>>(8*pedal))&255);
+            mod_label(ctx,pedal ? @"BRAKE" : @"THROTTLE",x,top+45,12,YES,NO,muted);
+            mod_label(ctx,[NSString stringWithFormat:@"%u%%",n],x+131,top+45,13,YES,YES,ink);
+            mod_box(ctx,x,top+51,131,5,2,0x3b4753,1);
+            if (n) mod_box(ctx,x,top+51,1.31*n,5,fmin(2,0.655*n),pedal?warn:accent,1);
+        }
     }
-    const BOOL unavailable = !effects && row < 5;
-    NSString *hint = unavailable ? @"Picture effects are unavailable this session." : hints[row < MOD_ROWS ? row : 0];
-    mod_label(ctx, hint, inset, wide ? 295 : 600, 15, NO, NO, unavailable ? 0xffcd93 : 0xc2d5e0);
-    mod_box(ctx, 0, wide ? 310 : 618, pw, 1, 0, 0x30485c, 1);
-    NSString *keys = @"↑ ↓  Select     ← →  Change     Enter  Next value";
-    if (row == 13) keys = @"↑ ↓  Select     Enter  Reset all";
-    if (unavailable) keys = @"↑ ↓  Select";
-    mod_label(ctx, keys, inset, wide ? 335 : 643, 15, YES, NO, 0xe1ecf2);
-    mod_label(ctx, @"R  Reset all     Esc or F7  Close", wide ? pw - inset : inset, wide ? 335 : 666, 15, YES, wide, 0xe1ecf2);
+}
+
+
+// END_MOD_CANVAS
+static id<MTLTexture> mod_texture(CGContextRef ctx)
+{
+    const size_t width = CGBitmapContextGetWidth(ctx), height = CGBitmapContextGetHeight(ctx);
     uint8_t *pixel = CGBitmapContextGetData(ctx);
     // The existing overlay pipeline takes straight alpha.
     for (size_t i = 0; i < width * height; i++, pixel += 4)
@@ -2258,6 +2494,70 @@ static id<MTLTexture> mod_panel(u64 state, BOOL effects, BOOL wide)
     CGContextRelease(ctx);
     return panel;
 }
+static id<MTLTexture> mod_panel(u64 state, BOOL effects, BOOL wide)
+{
+    CGContextRef ctx = mod_canvas(wide ? MOD_WIDE_W : MOD_W, wide ? MOD_WIDE_H : MOD_H);
+    if (!ctx) return nil;
+    mod_paint(ctx, state, effects, wide);
+    return mod_texture(ctx);
+}
+
+// A short, independent read transaction. Never spin on GameInput, and never
+// combine a new lap time with the previous lap's marks during a publication.
+static BOOL mod_race_sample(struct mod_race *out)
+{
+    if (!mod_menu_word) return NO;
+    const u64 serial = atomic_load(&mod_menu_word[2]);
+    if (serial & 1) return NO;
+    struct mod_race r = {atomic_load(&mod_menu_word[3]), atomic_load(&mod_menu_word[4]), atomic_load(&mod_menu_word[5])};
+    if (serial != atomic_load(&mod_menu_word[2])) return NO;
+    *out = r;
+    return YES;
+}
+static BOOL mod_draw_race(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, u64 state)
+{
+    struct mod_race r;
+    if (!mod_race_sample(&r)) return YES;
+    const unsigned kind = mod_value(state,0);
+    if (kind == 2) r.inputs = 0;
+    if (kind == 3) r.clock = r.stats = 0;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static unsigned oldKind;
+    static struct mod_race old;
+    static u64 refreshed;
+    static id<MTLTexture> cached;
+    const u64 ns = now_ns();
+    // Time is captured at key press. Reuse the small immutable texture
+    // between readout updates. Refresh a lap mark or pause immediately.
+    os_unfair_lock_lock(&lock);
+    BOOL unchanged = old.clock == r.clock && old.stats == r.stats && old.inputs == r.inputs;
+    BOOL immediate = (old.clock >> 20) != (r.clock >> 20) || ((old.stats ^ r.stats) & 4095)
+        || ((old.inputs ^ r.inputs) >> 24);
+    id<MTLTexture> tex = oldKind == kind && (unchanged || (!immediate && ns - refreshed < 66000000)) ? cached : nil;
+    os_unfair_lock_unlock(&lock);
+    if (!tex) {
+        CGContextRef ctx = mod_canvas(RACE_W, mod_race_h(state));
+        if (!ctx) return NO;
+        mod_paint_race(ctx,state,r);
+        tex = mod_texture(ctx);
+        if (!tex) return NO;
+        os_unfair_lock_lock(&lock);
+        oldKind = kind;
+        old = r;
+        refreshed = ns;
+        cached = tex;
+        os_unfair_lock_unlock(&lock);
+    }
+    struct mod_layout fit = mod_race_fit(target.width,target.height,atomic_load(&layer_scale),state);
+    if (fit.w < 1 || fit.h < 1) return NO;
+    [e setViewport:(MTLViewport){fit.x,fit.y,fit.w,fit.h,0.0,1.0}];
+    [e setRenderPipelineState:overlay_pipeline];
+    [e setFragmentTexture:tex atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    return YES;
+}
+
+
 
 // PRESENT_PLANES_BEGIN
 static BOOL same_plane(id<MTLTexture> a, id<MTLTexture> b)
@@ -2317,7 +2617,10 @@ static u64 mod_draw_planes(id<MTLRenderCommandEncoder> e, id<MTLTexture> target,
 static BOOL mod_draw_panel(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, u64 state)
 {
     if (!e || !target || !overlay_pipeline) return NO;
-    if (!(state >> 63)) return YES;
+    if (!(state >> 63)) {
+        if (mod_value(state, 0)) return mod_draw_race(e, target, state);
+        return YES;
+    }
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     const struct mod_layout fit = mod_fit(target.width, target.height, atomic_load(&layer_scale));
     static BOOL cachedWide;

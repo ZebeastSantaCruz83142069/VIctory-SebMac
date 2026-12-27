@@ -130,10 +130,22 @@ mod native_write_dests;
 pub(crate) mod metal;
 
 /// A session-only snapshot for the Metal overlay. The input thread is the sole writer.
-/// The bridge reads a single aligned word. No renderer calls or locks on the input thread.
+/// The bridge reads the menu settings in one aligned word. No renderer calls or locks on the input thread.
 // The renderer owns the second word. The high bits order display callbacks and
 // the low bit means the drawable actually reached the screen with a usable overlay.
-static MOD_MENU: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+// ABI 52 adds a race readout, separate from the menu cache key.
+static MOD_MENU: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Publish three race words under one sequence number. No spin or waiting
+/// on the display path. A concurrent read simply skips that HUD frame.
+pub fn set_mod_race(readout: [u64; 3]) {
+    use std::sync::atomic::Ordering::SeqCst;
+    MOD_MENU[2].fetch_add(1, SeqCst);
+    for (dst, value) in MOD_MENU[3..].iter().zip(readout) {
+        dst.store(value, SeqCst);
+    }
+    MOD_MENU[2].fetch_add(1, SeqCst);
+}
 
 /// Ordered presentation feedback for the input thread. Zero until the first display.
 pub fn mod_menu_feedback() -> u64 {

@@ -25,7 +25,7 @@ trap 'rm -f "$tmp/qhd.m" "$tmp/qhd"; rmdir "$tmp"' EXIT
 #include <stdlib.h>
 #include <string.h>
 typedef uint64_t u64;
-static _Atomic u64 words[2], *mod_menu_word = words;
+static _Atomic u64 words[6], *mod_menu_word = words;
 static _Atomic int layer_scale = 2;
 static id<MTLDevice> device;
 static u64 clock_ns;
@@ -374,7 +374,7 @@ static void layers(void) {
         generatedPath = 0;
 
         stage = "controls and menu";
-        const u64 controls = (6ull<<56) | (1ull<<24); // camera speed, no picture bits
+        const u64 controls = (13ull<<56) | (1ull<<24); // camera speed, no picture bits
         draw(f,target,picture,nil,ui,controls,NO,test);
         REQUIRE(!memcmp(test,composed,bytes(f)));
         draw(f,target,picture,nil,ui,controls | (1ull<<63),NO,test);
