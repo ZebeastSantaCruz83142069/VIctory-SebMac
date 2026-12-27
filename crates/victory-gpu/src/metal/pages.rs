@@ -260,8 +260,8 @@ const WINDOW: u64 = 4 << 20;
 /// Find a page with no owner inside an allocation reserved by a test.
 /// Loose windows outlive allocations. Keep a whole window around this page
 /// so a concurrent test cannot cover it by naming an adjacent allocation.
-#[cfg(test)]
-pub(super) fn unowned_test_page(start: u64, len: u64) -> u64 {
+#[cfg(all(test, victory_dxc_metal))]
+pub(super) fn uncovered_test_page(start: u64, len: u64) -> u64 {
     let end = (start + len).min(TOP);
     let mut at = start.next_multiple_of(WINDOW);
     while at + WINDOW <= end {

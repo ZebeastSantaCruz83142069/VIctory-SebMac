@@ -1063,7 +1063,7 @@ fn title_memory_is_read_and_written_through_the_page_table() {
     // A recycled address can be covered by an earlier test's loose root
     // window even after VirtualFree. Keep the surrounding window private.
     let backing = Memory::new(32 << 20);
-    let uncovered = pages::unowned_test_page(backing.at as u64, backing.len as u64);
+    let uncovered = pages::uncovered_test_page(backing.at as u64, backing.len as u64);
     let offset = (uncovered as usize - backing.at as usize) / 4;
     for (k, w) in read.words().iter_mut().enumerate() {
         *w = 1000 + k as u32;
@@ -1105,6 +1105,14 @@ fn title_memory_is_read_and_written_through_the_page_table() {
     assert!(out.iter().all(|&w| w == 0xdead), "memory no buffer covers misses: {:x?}", &out[..8]);
     run(from, uncovered);
     assert!(backing.words()[offset..offset + 64].iter().all(|&w| w == 77), "no write lands where no buffer covers");
+    // Prove the wrap itself succeeded. Naming just this page must turn
+    // the same miss into a read of 77, and releasing it must undo that.
+    pages::name_buffer(uncovered, 1 << 16);
+    run(uncovered, written.at as u64 + 0x400);
+    pages::buffer_released(uncovered, 1 << 16);
+    assert!(written.words()[0x100..0x140].iter().all(|&w| w == 78), "the same page when named must be readable");
+    run(uncovered, written.at as u64 + 0x500);
+    assert!(written.words()[0x140..0x180].iter().all(|&w| w == 0xdead), "releasing the name must restore the miss");
     memory::unwrap(read.at as usize, 0);
     run(from, written.at as u64 + 0x200);
     let out = &written.words()[0x80..0xc0];
