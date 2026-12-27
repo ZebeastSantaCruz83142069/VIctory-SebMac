@@ -8,12 +8,16 @@ Measurements use the same display callback fields on old and new builds.
 A title handoff is a real picture submitted for presentation. It is not
 a simulated frame, a GPU execution duration or a measure of input latency.
 Only positive presentation timestamps count as pictures seen on screen.
+observed_title_put samples publications recovered from title callbacks.
+Pilot ranges use the latest callback ID seen at each marker. A late callback
+can shift that boundary. No field counts every title Present.
 """
 import argparse
 import json
 import math
 import re
 import statistics
+import subprocess
 from pathlib import Path
 
 PIC = re.compile(
@@ -30,7 +34,8 @@ def gaps(stamps):
     times = sorted(round(t * 10000) for t in stamps if t > 0)
     if len(times) < 2 or times[0] == times[-1]:
         return None
-    values = [(b - a) / 10 for a, b in zip(times, times[1:])]
+    ticks = [b - a for a, b in zip(times, times[1:])]
+    values = [x / 10 for x in ticks]
     ordered = sorted(values)
     n = len(values)
     sec = (times[-1] - times[0]) / 10000
@@ -42,9 +47,10 @@ def gaps(stamps):
         count = sum(x >= limit for x in values)
         result[f"ge{limit}"] = count
         result[f"ge{limit}_per_min"] = round(60 * count / sec, 3)
+    result["equal_times"] = ticks.count(0)
     hitches = sum(
-        x >= 25 and x - statistics.median(values[max(0, i - 15):i + 16]) >= 25
-        for i, x in enumerate(values)
+        x >= 250 and x - statistics.median(ticks[max(0, i - 15):i + 16]) >= 250
+        for i, x in enumerate(ticks)
     )
     result["local_25ms_per_min"] = round(hitches * 60 / sec, 3)
     return result
@@ -56,7 +62,7 @@ def read(lines):
     errors = None
     for raw in lines:
         if "framegen times:" in raw:
-            m = PIC.search(raw)
+            m = PIC.search(ANSI.sub("", raw))
             if not m:
                 continue  # Separate GPU timestamps have no presentation data.
             number = int(m[1])
@@ -93,12 +99,18 @@ def report(frames, steps, interval=None):
             raise ValueError(f"reversed pilot steps {first}-{last}")
         # The pilot samples about twice a second. A short intermediate
         # step can go unreported even when both endpoints are present.
+        if steps[end][2] <= steps[begin][2] or steps[end][1] <= steps[begin][1]:
+            raise ValueError("pilot span did not advance")
+        result["boundary_basis"] = "callback ID high-water marks, approximate"
         result["unreported_steps"] = sorted(set(range(first, last + 1)) - set(reported))
         start, stop = steps[begin][1], steps[end][1]
         result.update(actions=sorted({s[3] for s in segment}), start_s=steps[begin][2], end_s=steps[end][2])
     # Completions can arrive out of order. Group by picture ID, then use
     # each clock independently, with no pair filter or outlier rejection.
-    pictures = [f for i, f in frames.items() if start < i <= stop]
+    pictures = [frames[i] for i in sorted(frames) if start < i <= stop]
+    positive = [f[2] for f in pictures if f[2] > 0]
+    result.update(shown_inversions_by_id=sum(b < a for a, b in zip(positive, positive[1:])),
+                  equal_shown=len(positive) - len(set(positive)))
     titles = [f for f in pictures if f[0] == "title"]
     real = gaps(f[1] for f in titles)
     if real is None:
@@ -112,8 +124,10 @@ def report(frames, steps, interval=None):
         title_display=gaps(f[2] for f in titles),
         all_display=gaps(f[2] for f in pictures),
     )
-    if all(f[3] > 0 for f in titles):
-        result["producer"] = gaps(f[3] for f in titles)
+    puts = [f[3] for f in titles if f[3] > 0]
+    result["missing_title_puts"] = len(titles) - len(puts)
+    result["repeated_title_puts"] = len(puts) - len(set(puts))
+    result["observed_title_put"] = gaps(set(puts))
     return result
 
 
@@ -122,8 +136,13 @@ def main():
     parser.add_argument("log", type=Path)
     parser.add_argument("--steps", nargs="+", help="inclusive pilot ranges, e.g. 6-17 18 20-27")
     args = parser.parse_args()
-    with args.log.open(errors="replace") as stream:
-        frames, steps, errors = read(stream)
+    with subprocess.Popen(["/usr/bin/grep", "-av", r"network name\|given from outside", str(args.log.resolve())],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={"LC_ALL": "C"},
+                          encoding="utf-8", errors="replace") as proc:
+        with proc.stdout as stream:
+            frames, steps, errors = read(stream)
+        if proc.wait() not in (0, 1):
+            raise OSError("input filter failed")
     output = {"max_gpu_errors": errors}
     if args.steps:
         for value in args.steps:
