@@ -36,14 +36,16 @@ static id<MTLTexture> field(id<MTLDevice> dev, int w, int h, float x, float y, f
     return t;
 }
 // A camera that turns by 12 degrees and goes 0.4 m ahead between two frames, among points 2 to 60 m away of which one in
-// nine moves by itself: mvfg_steps must find the step, and its half.
+// nine moves by itself: mvfg_steps must find the step, and its half. The same with half of the picture hidden by what goes
+// along with the camera, as seen from a driver's seat: the cabin says that nothing moved, and is not to be believed.
 enum { CW = 320, CH = 180 };
 struct cam { float m[12]; };
 static void carry(const struct cam *c, float x, float y, float iz, float out[3]) {
     for (int i = 0; i < 3; ++i) out[i] = c->m[4*i]*x + c->m[4*i+1]*y + c->m[4*i+2] + c->m[4*i+3]*iz;
 }
-static BOOL camera_step(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib, BOOL reset_a) {
-    const float lens = 1.2f, turn = 12.0f * (float)M_PI / 180.0f, ahead = 0.4f; // half a width = lens of the distance
+static BOOL camera_step(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib, BOOL reset_a, float cabin) {
+    // cabin: 0, or how far the camera goes ahead with a dashboard and two pillars half a metre to 1.1 m away around it.
+    const float lens = 1.2f, turn = (cabin > 0 ? 1.0f : 12.0f) * (float)M_PI / 180.0f, ahead = cabin > 0 ? cabin : 0.4f; // half a width = lens of the distance
     // (x, y, 1, 1/z) of B in half widths to (x, y, 1) z'/z of A.
     const float C = cosf(turn), S = sinf(turn);
     const struct cam step = {{ C,0,S*lens,0,  0,1,0,0,  -S/lens,0,C,ahead }};
@@ -52,12 +54,14 @@ static BOOL camera_step(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibr
     const float nearp = 0.1f, farp = 10000.0f;
     for (int i = 0; i < CW*CH; ++i) {
         const float px = i%CW + 0.5f, py = i/CW + 0.5f, x = (px-0.5f*CW)/(0.5f*CW), y = (py-0.5f*CH)/(0.5f*CW);
-        const float z = 2.0f + 58.0f * (float)((i*7919u) % 1000u) / 1000.0f;
+        const BOOL inside = cabin > 0 && (y > 0.12f || fabsf(fabsf(x) - 0.86f) < 0.08f);
+        const float z = inside ? 0.5f + 0.1f*(i%7) : 2.0f + 58.0f * (float)((i*7919u) % 1000u) / 1000.0f;
         float to[3]; carry(&step, x, y, 1.0f/z, to);
         depth[i][0] = nearp * (farp - z) / (z * (farp - nearp)); // 1 at the near plane, 0 at the far one
         move[i][0] = to[0]/to[2]*(0.5f*CW) + 0.5f*CW - px;
         move[i][1] = to[1]/to[2]*(0.5f*CW) + 0.5f*CH - py;
         if ((i/8 + i/CW/8*5) % 9 == 0) { move[i][0] += 25; move[i][1] -= 9; }
+        if (inside) move[i][0] = move[i][1] = 0;
     }
     id<MTLTexture> d = texture(dev,CW,CH,MTLPixelFormatRGBA32Float,depth,16), m = texture(dev,CW,CH,MTLPixelFormatRGBA32Float,move,16);
     free(depth); free(move);
@@ -642,7 +646,8 @@ int main(void) {
                 }
             }
         }
-        if (camera && !full && (!camera_step(dev, queue, lib, NO) || !camera_step(dev, queue, lib, YES))) return 1;
+        if (camera && !full && (!camera_step(dev, queue, lib, NO, 0) || !camera_step(dev, queue, lib, YES, 0) ||
+                                !camera_step(dev, queue, lib, NO, 2.0f) || !camera_step(dev, queue, lib, YES, 0.6f))) return 1;
         }
     }
     return 0;
@@ -759,12 +764,13 @@ static struct shot take(id<MTLDevice> dev, const struct scene *s, float at) {
 }
 struct maker { id<MTLDevice> dev; id<MTLCommandQueue> queue; id<MTLLibrary> lib; id<MTLBuffer> keys, held[2]; int now; BOOL road; __strong id<MTLComputePipelineState> pipe[22]; };
 static BOOL lamp = YES; // (fg-night.sh runs the drive without it as well)
+static BOOL cabin = YES; // (and fg-seat.sh without this one)
 static BOOL ready(struct maker *m, id<MTLDevice> dev, id<MTLCommandQueue> queue, BOOL road) {
     static NSString *names[22] = { @"mvfg_prep", @"mvfg_keys", @"mvfg_scatter", @"mvfg_tiled", @"mvfg_resolve_sdr", @"mvfg_resolve", @"mvfg_cut", @"mvfg_steps", @"mvfg_keys_a", @"mvfg_scatter_a",
         @"mvfg_light_sdr", @"mvfg_light", @"mvfg_slope", @"mvfg_slope_fill", @"mvfg_ground", @"mvfg_lit", @"mvfg_tones", @"mvfg_calm", @"mvfg_memory", @"mvfg_road", @"mvfg_long", @"mvfg_edges" };
     NSError *err = nil; MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.preprocessorMacros = @{@"STABLE_FG": @1, @"FILL_FG": @1, @"CUT_PCT": @(FG_CUT_PCT), @"CUT_LOG_FG": @0, @"RIM_FG": @1, @"EDGE_FG": @1, @"CAMERA_FG": @1, @"PLANE_FG": @1, @"LIGHT_FG": @1,
-                                @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road), @"DETAIL_FG": @(road), @"SHADE_FG": @(road), @"LAMP_FG": @(road && lamp)};
+                                @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road), @"DETAIL_FG": @(road), @"SHADE_FG": @(road), @"LAMP_FG": @(road && lamp), @"CABIN_FG": @(cabin)};
     m->dev = dev; m->queue = queue; m->road = road; m->now = 0; m->lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE] options:opts error:&err];
     if (!m->lib) { NSLog(@"%@", err); return NO; }
     if (!road && [m->lib newFunctionWithName:@"mvfg_road"]) { NSLog(@"the source turns its own switches on: VICTORY_FRAMEGEN_ROAD=0 would not be the generator without them"); return NO; }

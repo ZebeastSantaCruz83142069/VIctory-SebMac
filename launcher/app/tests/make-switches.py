@@ -77,6 +77,7 @@ FRAMEGEN_DETAIL | 1;0 | Generated frames keep the fine detail of the real ones. 
 FRAMEGEN_SHADE | 1;0 | Road under trees keeps its spots of light and shade in generated frames, without torn patches behind your car. | It needs _ROAD.
 FRAMEGEN_LAMP | 1;0 | At night the road in generated frames stays lit where your car's light falls on it, without a dark strip behind the car. | It needs _ROAD.
 FRAMEGEN_CAMERA | 1;0 | Works out how the camera itself moved, so that what stands still stays sharp in generated frames. |
+FRAMEGEN_CABIN | 1;0 | Works out the camera's movement from the road and what stands beside it, not from your own car or its dashboard. | Needs _CAMERA. Set to 0 for the earlier behavior.
 FRAMEGEN_PLANE | 1;0 | Generated frames are made without the HUD, so that text does not smear. |
 FRAMEGEN_STABLE | 1;0 | Parts of the picture that do not move are taken over as they are. |
 FRAMEGEN_FILL | 1;0 | Fills the gaps that near, fast things leave with the background around them. |

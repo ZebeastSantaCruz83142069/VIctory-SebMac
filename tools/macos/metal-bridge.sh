@@ -3575,6 +3575,14 @@ static int fg_camera(void)
     const char *s = getenv("VICTORY_FRAMEGEN_CAMERA");
     return s && strcmp(s, "1") == 0 && fg_fill() && fg_stable();
 }
+// VICTORY_FRAMEGEN_CABIN=1 (off by default; with VICTORY_FRAMEGEN_CAMERA=1): the camera's step is found from what goes past it. Its
+// own car, and from the driver's seat the car's cabin half a metre away, stands still on the screen and is so near that it
+// outweighed the whole road: the answer was a camera that stands still, or none, and all that is built on the step was off.
+static int fg_cabin(void)
+{
+    const char *s = getenv("VICTORY_FRAMEGEN_CABIN");
+    return s && strcmp(s, "1") == 0 && fg_camera();
+}
 // VICTORY_FRAMEGEN_PLANE=1 (off by default): where the title gave its HUD as a plane of its own with both frames, no text
 // stands still in them, and the rules for parts that stand still are left to the shadow of the camera's own car. In a
 // turn they fired wherever two parts of the scenery happened to be alike: patches of noise, dark chips.
@@ -3663,11 +3671,13 @@ static int fg_road_now, fg_road_slot = -1; // the one written last; the slot of 
 // With VICTORY_FRAMEGEN_FILL=1, a cut the title does not mark as one (its camera jumping behind a pillar): too few of the newer frame's
 // points are in the older one where their motion says, so the frame shown between is the newer one, not a mix of
 // two views. FG_CUT_PCT: the share of points (of all, every 8th each way) whose depth must agree.
-// VICTORY_FRAMEGEN_CUT_LOG=1 names every cut, =2 every generated frame: points, in the older frame, depth agrees, colour too.
+// VICTORY_FRAMEGEN_CUT_LOG=1 names every cut, =2 every generated frame: points, in the older frame, depth agrees, colour too;
+// then the camera's own step as it was found (mvfg_steps) and whether the road's plane was. The summary counts both.
 // The most aggressive two-frame pan control still agrees at 33.26%.
 // Reserve the substitution for larger depth discontinuities.
 #define FG_CUT_PCT 30
 static _Atomic u64 fg_n_cut;
+static _Atomic u64 fg_n_step[4]; // with the log: pairs, of them with the camera's step known, with it driving, with the ground known
 static u64 fg_frame;
 static int fg_cut_log(void) { static int n = -1; if (n < 0) { const char *v = getenv("VICTORY_FRAMEGEN_CUT_LOG"); n = v ? atoi(v) : 0; } return n; }
 static const char *MVFG_SOURCE =
@@ -3716,6 +3726,9 @@ static const char *MVFG_SOURCE =
     "#endif\n"
     "#ifndef CAMERA_FG\n"
     "#define CAMERA_FG 0\n"
+    "#endif\n"
+    "#ifndef CABIN_FG\n"
+    "#define CABIN_FG CAMERA_FG\n"
     "#endif\n"
     "#ifndef PLANE_FG\n"
     "#define PLANE_FG 0\n"
@@ -4219,6 +4232,14 @@ static const char *MVFG_SOURCE =
     "#define CAM_THREADS 256u\n"
     "#define CAM_POINTS 1800u\n"
     "#define CAM_LAST 5u\n"
+    "// What goes along with the camera stands still on the screen: its own car, and from the driver's seat the cabin half a metre\n"
+    "// away. Near things say most about a step ahead, so together they said that there was none, louder than all of the road. The\n"
+    "// first rounds go by what is farther away than that car, as far as there is enough of it. The last ones take the near road in\n"
+    "// again, and of all that is near only what goes with the world rather than with the camera.\n"
+    "#define CAM_FAR (1.0f / 12.0f)\n"
+    "#define CAM_NEAR (1.0f / 3.0f)\n"
+    "#define CAM_ENOUGH 150.0f\n"
+    "#define CAM_OPEN 3u\n"
     "kernel void mvfg_steps(uint which [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]], uint gang [[simdgroup_index_in_threadgroup]], uint gangs [[simdgroups_per_threadgroup]],\n"
     "                        constant K &kc [[buffer(0)]], device uint *keys [[buffer(1)]],\n"
     "                        T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]])\n"
@@ -4242,6 +4263,20 @@ static const char *MVFG_SOURCE =
     "        }\n"
     "        if (lane == 0u) cam = Cam{ float4(1, 0, 0, 0), float4(0, 1, 0, 0), float4(0, 0, 1, 0) };\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "#if CABIN_FG\n"
+    "        float4 beyond = float4(0.0f); // (without the sky, which tells nothing of a step ahead)\n"
+    "        for (uint i = lane; i < CAM_POINTS; i += CAM_THREADS) {\n"
+    "            const float iz = point[i][2];\n"
+    "            beyond += float4(iz > 1e-3f && iz < CAM_FAR, iz > 1e-3f && iz < CAM_NEAR, 0.0f, 0.0f);\n"
+    "        }\n"
+    "        beyond = simd_sum(beyond);\n"
+    "        if (simd_is_first()) part[gang][0] = beyond;\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        beyond = part[0][0];\n"
+    "        for (uint g = 1u; g < gangs; ++g) beyond += part[g][0];\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        const float reach = beyond.x >= CAM_ENOUGH ? CAM_FAR : beyond.y >= CAM_ENOUGH ? CAM_NEAR : 1e9f;\n"
+    "#endif\n"
     "        for (uint it = 0u; it <= CAM_LAST; ++it) {\n"
     "            const Cam now = cam;\n"
     "            float4 a[CAM_SUMS];\n"
@@ -4249,6 +4284,10 @@ static const char *MVFG_SOURCE =
     "            for (uint i = lane; i < CAM_POINTS; i += CAM_THREADS) {\n"
     "                const float3 to = point[i];\n"
     "                if (to.z < 0.0f) continue;\n"
+    "#if CABIN_FG\n"
+    "                // (Nor does it count in the answer: from the driver's seat it is half of the picture.)\n"
+    "                if (to.z >= (it < CAM_OPEN ? reach : it == CAM_LAST && reach < 1.0f ? CAM_NEAR : 1e9f)) continue;\n"
+    "#endif\n"
     "                const float2 x = to_unit(float2(CAM_PLACE(i)) + 0.5f, s), X = to.xy, d = X - x;\n"
     "                const float iz = to.z;\n"
     "                const float4 q = float4(x, 1.0f, iz);\n"
@@ -4256,6 +4295,9 @@ static const char *MVFG_SOURCE =
     "                if (it > 0u) {\n"
     "                    const float3 h = carried(now, q);\n"
     "                    const float r = h.z > 0.0f ? length(h.xy / h.z - X) * 0.5f * s.x : 1e6f;\n"
+    "#if CABIN_FG\n"
+    "                    if (it < CAM_LAST && iz >= reach && r >= 0.25f * s.x * length(d)) continue; // (half of what it moved on the screen)\n"
+    "#endif\n"
     "                    if (it == CAM_LAST) { // the answer: how much of what is farther than 4 m it explains\n"
     "                        a[0] += float4(1.0f, r < 1.5f, iz < 0.25f, iz < 0.25f && r < 1.5f);\n"
     "                        continue;\n"
@@ -7249,12 +7291,13 @@ static BOOL fg_pipelines(void)
             MTLCompileOptions *opts = [MTLCompileOptions new];
             opts.preprocessorMacros = @{@"STABLE_FG": @(fg_stable()), @"FILL_FG": @(fg_fill()), @"CUT_PCT": @(FG_CUT_PCT),
                                         @"CUT_LOG_FG": @(cut_log), @"RIM_FG": @(fg_rim()), @"EDGE_FG": @(fg_edges()),
-                                        @"CAMERA_FG": @(fg_camera()), @"PLANE_FG": @(fg_plane()), @"LIGHT_FG": @(fg_light()),
+                                        @"CAMERA_FG": @(fg_camera()), @"CABIN_FG": @(fg_cabin()), @"PLANE_FG": @(fg_plane()), @"LIGHT_FG": @(fg_light()),
                                         @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road),
                                         @"UNCOVER_FG": @(fg_uncover()),
                                         @"TRACK_FG": @(fg_track()), @"COALESCE_FG": @(fg_coalesce()),
                                         @"DETAIL_FG": @(fg_detail()), @"SHADE_FG": @(fg_shade()), @"LAMP_FG": @(fg_lamp())};
             if (fg_camera()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_CAMERA=1: what stands still in the world follows the camera's own step\n");
+            if (fg_cabin()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_CABIN=1: the camera's step is found from what is farther away than its own car\n");
             if (fg_plane()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_PLANE=1: with the HUD on its own plane no text is looked for in the frames\n");
             if (fg_light()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_LIGHT=1: the road under the camera's own car keeps the light of its place\n");
             if (road) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_ROAD=1: the road under the camera's own car is the one seen ahead of it before\n");
@@ -7526,11 +7569,16 @@ static BOOL fg_generate(int a, int b)
     if (rr_frag_level() >= 3) [c updateFence:gfence];
     [c endEncoding];
     if (fg_fill() && fg_cut_log()) {
-        // The detector's counts, read back without waiting: the count of cuts and the trace are the CPU's only use.
-        id<MTLBuffer> seen = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        // The detector's counts, read back without waiting: the count of cuts and the trace are the CPU's only use. Behind them
+        // the camera's step into the older frame, whether it is known, and whether the ground is.
+        const int camera = fg_camera() && fg_stable();
+        id<MTLBuffer> seen = [device newBufferWithLength:16 + 64 * 4 + 16 options:MTLResourceStorageModeShared];
+        memset(seen.contents, 0, seen.length);
         id<MTLBlitCommandEncoder> back = [commands blitCommandEncoder];
         [back waitForFence:fence];
         [back copyFromBuffer:fg_keys sourceOffset:pixels * (fg_stable() ? 8 : 4) toBuffer:seen destinationOffset:0 size:16];
+        if (camera) [back copyFromBuffer:fg_keys sourceOffset:pixels * 16 + 16 toBuffer:seen destinationOffset:16 size:64 * 4]; // CAM_AT
+        if (road) [back copyFromBuffer:fg_road_mem[fg_road_now] sourceOffset:0 toBuffer:seen destinationOffset:16 + 64 * 4 size:16];
         [back updateFence:fence];
         [back endEncoding];
         u64 frame = fg_frame;
@@ -7539,8 +7587,15 @@ static BOOL fg_generate(int a, int b)
             const uint32_t *n = seen.contents;
             BOOL cut = n[2] * 100u < n[0] * (uint32_t)FG_CUT_PCT;
             if (cut) atomic_fetch_add(&fg_n_cut, 1);
+            const uint32_t *way = n + 4, *ground = way + 64;
+            const float ahead = ((const float *)way)[11], turn = ((const float *)way)[37];
+            atomic_fetch_add(&fg_n_step[0], 1);
+            if (way[36] & 2u) atomic_fetch_add(&fg_n_step[1], 1);
+            if ((way[36] & 2u) && fabsf(ahead) > 0.12f) atomic_fetch_add(&fg_n_step[2], 1);
+            if (ground[0]) atomic_fetch_add(&fg_n_step[3], 1);
             if (fg_cut_log() >= 2 || (cut && fg_cut_log()))
-                fprintf(stderr, "victory_metal: framegen: cut %d frame %llu points %u in %u depth %u colour %u\n", (int)cut, frame, n[0], n[1], n[2], n[3] & 0x7fffffffu);
+                fprintf(stderr, "victory_metal: framegen: cut %d frame %llu points %u in %u depth %u colour %u; camera %d ahead %.3f m turn %.2f deg ground %d\n", (int)cut, frame,
+                        n[0], n[1], n[2], n[3] & 0x7fffffffu, (way[36] & 2u) != 0, ahead, turn * 57.29578f, ground[0] != 0);
         }];
     }
     fg_timed(commands);
@@ -7630,7 +7685,8 @@ static void fg_report(void)
 {
     u64 real = atomic_load(&fg_n_real), n = atomic_load(&fg_gpu_n);
     if (!real || real % 300) return;
-    if (fg_fill() && fg_cut_log() && fg_mode() == 2) fprintf(stderr, "victory_metal: framegen: cuts found: %llu (the newer frame shown in place of a generated one)\n", atomic_load(&fg_n_cut));
+    if (fg_fill() && fg_cut_log() && fg_mode() == 2) fprintf(stderr, "victory_metal: framegen: cuts found: %llu (the newer frame shown in place of a generated one); of %llu pairs the camera's step was known in %llu, 0.12 m and more in %llu, the ground in %llu\n",
+                                                                             atomic_load(&fg_n_cut), atomic_load(&fg_n_step[0]), atomic_load(&fg_n_step[1]), atomic_load(&fg_n_step[2]), atomic_load(&fg_n_step[3]));
     fprintf(stderr, "victory_metal: framegen: %s, %llu frames of the title's, %llu generated to; none at %llu resets or first frames, %llu without "
             "inputs, %llu too short for one, %llu with the generator not there (being made, refused or off); %llu frames of the title's shown late "
             "(the next came first); generation %.2f ms of GPU each\n",

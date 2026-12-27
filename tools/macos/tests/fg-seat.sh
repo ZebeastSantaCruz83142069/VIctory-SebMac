@@ -1,0 +1,304 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Generated frames of a drive seen from the driver's seat, and from behind the car: by day, under street lamps, slowly and in a
+# bend, with a car ahead and one coming the other way. Requires macOS with Metal; no game. The CPU draws every picture, the one
+# half way between two of them too, so what a generated frame should show is known exactly.
+# Usage: sh tools/macos/tests/fg-seat.sh [--bridge FILE] [--drive 0|1|2|3] [--view seat|chase] [--out FOLDER]
+# Each drive runs without VICTORY_FRAMEGEN_CABIN=1 and with it on the same pictures. All eight run one after the other unless
+# --drive or --view picks some of them; they do not depend on each other and may run side by side.
+# --bridge: the generator of another bridge of the same layout. One without that switch is only measured, not judged.
+# --out: pictures of the last pair (the older frame, the true middle, the generated ones) as PPM. Drawings, nothing of a game.
+set -eu
+umask 077
+here=$(cd "$(dirname "$0")" && pwd -P)
+src="$here/../metal-bridge.sh"
+drives='0 1 2 3'
+views='seat chase'
+out=
+usage() { echo 'usage: sh fg-seat.sh [--bridge FILE] [--drive 0|1|2|3] [--view seat|chase] [--out FOLDER]' >&2; exit 2; }
+while [ "$#" -gt 0 ]; do
+    [ "$#" -ge 2 ] || usage
+    case "$1" in
+        --bridge) [ -f "$2" ] || usage; src=$2 ;;
+        --drive) case "$2" in [0-3]) drives=$2 ;; *) usage ;; esac ;;
+        --view) case "$2" in seat|chase) views=$2 ;; *) usage ;; esac ;;
+        --out) [ -d "$2" ] || usage; out=$2 ;;
+        *) usage ;;
+    esac
+    shift 2
+done
+# (The layout the test was written for: a bridge with another one would be given wrong inputs.)
+layout_() { sed -n '/^struct fg_k {/p; /^#define FG_CUT_PCT /p' "$1"; }
+[ "$(layout_ "$src")" = "$(layout_ "$here/../metal-bridge.sh")" ] || { echo 'FG layout mismatch' >&2; exit 2; }
+grep -q 'CABIN_FG' "$src" && has=1 || has=0
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+{
+    cat <<'OBJC'
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <assert.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+OBJC
+    printf '#define HAS_CABIN %s\n' "$has"
+    sed -n '/^struct fg_k {/p; /^#define FG_CUT_PCT /p; /^static const char \*MVFG_SOURCE =/,/^    ".*";$/p' "$src"
+    sed -n '/^static id<MTLTexture> texture(/,/^}/p' "$here/fg-motion.sh"
+    sed -n '/^\/\/ A drive drawn by the CPU/,/^static BOOL drive(/p' "$here/fg-motion.sh" | sed '$d'
+    cat <<'OBJC'
+#define SL 0.7f             // half the picture's width at one metre
+#define LAMP_EVERY 30.0f    // street lamps along the right side, their light eight metres up
+#define LAMP_X 4.0f
+#define LAMP_HIGH 8.0f
+#define FAR_AWAY 9000.0f
+static const struct drive { const char *what; float step, turn, x; int night, frames; } drives[4] = {
+    {"day, 2.0 m a frame", 2.0f, 0, 0, 0, 23}, {"night, 2.0 m a frame", 2.0f, 0, 0, 1, 23}, {"night, 0.5 m a frame", 0.5f, 0, 0, 1, 14}, {"night, a bend at 1.2 m", 1.2f, 0.5f, -3, 1, 32} };
+enum { SCORED = 4, BAND = 12 };
+struct pose { float x, z, yaw; };
+struct moment { struct pose car[3]; float wheel, sway[2]; BOOL night, seat; }; // car[0]: the camera's own
+struct eye { float at[3], right[3], ahead[3], down[3], n; };
+enum { SKY, ROAD_, STANDS, CABIN, OWN, AHEAD, ONCOMING, WHEEL };
+struct hit { float c[3], z, lit; int id; };
+static float ease_(float a, float b, float x) { const float t = fminf(fmaxf((x-a)/(b-a), 0), 1); return t*t*(3-2*t); }
+static struct moment moment_of(int d, float n, BOOL seat) {
+    const struct drive *v = &drives[d]; const float turn = v->turn*(float)M_PI/180, yaw = turn*n, last = v->frames - 1;
+    struct moment m = { .night = v->night, .seat = seat };
+    if (turn > 0) { const float r = v->step/turn; m.car[0] = (struct pose){ v->x + r*(1-cosf(yaw)), 40 + r*sinf(yaw), yaw }; }
+    else m.car[0] = (struct pose){ v->x, 40 + v->step*n, 0 };
+    m.car[1] = (struct pose){ 0.3f + 0.03f*n, 40 + 10 + v->step*n + 0.25f*(last - n), 0 };             // ahead, ever closer
+    m.car[2] = (struct pose){ -3.7f, 40 + v->step*last + 9 + (v->step + 1.6f)*(last - n), (float)M_PI };  // meets the camera at the end
+    m.wheel = 0.35f*sinf(0.35f*n);
+    m.sway[0] = 0.0016f*sinf(1.7f*n); m.sway[1] = 0.0011f*sinf(2.3f*n + 1); // (the cabin moves by a pixel or two against the camera)
+    return m;
+}
+static struct eye eye_of(const struct moment *m) {
+    const float high = m->seat ? 1.15f : 2.1f, low = m->seat ? 0.03f : 0.0875f, back = m->seat ? 0 : 5.6f, side = m->seat ? -0.36f : 0, cs = cosf(m->car[0].yaw), sn = sinf(m->car[0].yaw);
+    return (struct eye){ { m->car[0].x - back*sn + side*cs, -high, m->car[0].z - back*cs - side*sn }, { cs, 0, -sn }, { sn, low, cs }, { -low*sn, 1, -low*cs }, 1 + low*low };
+}
+static float dot3(const float *a, const float *b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+static BOOL project_(const struct eye *e, const float P[3], float *x, float *y) {
+    const float q[3] = { P[0]-e->at[0], P[1]-e->at[1], P[2]-e->at[2] }, Z = dot3(q, e->ahead)/e->n;
+    if (Z < 0.02f) return NO;
+    *x = dot3(q, e->right)/(Z*SL); *y = dot3(q, e->down)/e->n/(Z*SL); return YES;
+}
+// A box that stands on the road: how far along the ray, which side of it (1, 2: its ends, 3: a side, 4: the top or bottom), where.
+static float box(const float o[3], const float d[3], struct pose c, float wide, float high, float low, float half, int *face, float at[3]) {
+    const float cs = cosf(c.yaw), sn = sinf(c.yaw), ox = o[0]-c.x, oz = o[2]-c.z;
+    const float lo[3] = { ox*cs - oz*sn, o[1], ox*sn + oz*cs }, ld[3] = { d[0]*cs - d[2]*sn, d[1], d[0]*sn + d[2]*cs }, a[3][2] = { {-wide, wide}, {-high, -low}, {-half, half} };
+    float near_ = -1e9f, far_ = 1e9f; int f = 0;
+    for (int i = 0; i < 3; ++i) {
+        const float q = fabsf(ld[i]) < 1e-9f ? 1e-9f : ld[i], t0 = (a[i][0]-lo[i])/q, t1 = (a[i][1]-lo[i])/q, tn = fminf(t0, t1);
+        if (tn > near_) { near_ = tn; f = i == 0 ? 3 : i == 1 ? 4 : q > 0 ? 1 : 2; }
+        far_ = fminf(far_, fmaxf(t0, t1));
+    }
+    if (near_ >= far_ || far_ <= 0) return 1e9f;
+    if (face) { *face = f; for (int i = 0; i < 3; ++i) at[i] = lo[i] + near_*ld[i]; }
+    return near_;
+}
+static float pool(float X, float Z, float k) {
+    const float dx = X - LAMP_X, dz = Z - (LAMP_EVERY*k + 8), r2 = dx*dx + dz*dz, f = 1 + r2/90; return (1 - ease_(6.2f, 7.6f, sqrtf(r2)))/(f*f);
+}
+static float beam(float X, float Z, struct pose c, float s) {
+    const float cs = cosf(c.yaw), sn = sinf(c.yaw), u = (X-c.x)*cs - (Z-c.z)*sn, w = (X-c.x)*sn + (Z-c.z)*cs - 2.1f, v = u/(1.1f + 0.17f*fmaxf(w, 0));
+    return w <= 0 ? 0 : s*expf(-v*v)*ease_(0.5f, 4, w)/(1 + w*w/169);
+}
+static float light_on(const struct moment *m, float X, float Z) { // the road: lamps, in which cars throw shadows, and two cars' own beams
+    if (!m->night) return 1;
+    float sum = 0.14f; const float k0 = roundf((Z-8)/LAMP_EVERY);
+    for (int j = -1; j <= 1; ++j) {
+        const float p = pool(X, Z, k0+j); if (p <= 0) continue;
+        const float o[3] = { X, 0, Z }, to[3] = { LAMP_X-X, -LAMP_HIGH, LAMP_EVERY*(k0+j)+8-Z }; BOOL dark = NO;
+        for (int i = 0; i < 3 && !dark; ++i) dark = hypotf(X-m->car[i].x, Z-m->car[i].z) < 5 && box(o, to, m->car[i], 0.92f, 1.35f, 0.2f, 2.1f, NULL, NULL) < 1;
+        if (!dark) sum += 0.9f*p;
+    }
+    return sum + beam(X, Z, m->car[0], 0.6f) + beam(X, Z, m->car[2], 0.35f);
+}
+static BOOL cabin_at(const struct moment *m, float x, float y, struct hit *h) { // the driver's seat, over everything else
+    x -= m->sway[0]; y -= m->sway[1];
+    const float b = m->night ? 0.10f : 0.35f, rx = x + 0.30f, ry = y - 0.50f, rr = hypotf(rx, ry), a = atan2f(ry, rx) - m->wheel;
+    h->id = WHEEL; h->z = 0.55f; h->lit = 0;
+    if (rr < 0.26f) for (int j = 0; j < 3; ++j) { const float s = a - 2*(float)M_PI*j/3 - (float)M_PI/2; if (fabsf(sinf(s)*rr) < 0.02f && cosf(s) > 0) { h->c[0] = h->c[1] = 0.44f*b; h->c[2] = 0.46f*b; return YES; } }
+    if (fabsf(rr - 0.27f) < 0.017f) { const float g = 0.286f*b*(fmodf(a*6/(float)M_PI + 24, 1) < 0.12f ? 1.5f : 1); h->c[0] = h->c[1] = h->c[2] = g; return YES; }
+    h->id = CABIN;
+    if (y > 0.245f + 0.05f*x*x - 0.045f*expf(-rx*rx/0.0289f)) { // the dashboard with its lit text
+        h->z = 0.75f;
+        if (fabsf(rx) < 0.11f && fabsf(y - 0.335f) < 0.03f && ((int)floorf((x+1)*110)*7 + (int)floorf(y*90)*3) % 5 < 2) { const float g = m->night ? 0.8f : 1; h->c[0] = 0.85f*g; h->c[1] = 0.95f*g; h->c[2] = g; return YES; }
+        const float g = 0.32f*b*(fmodf(x*40 + y*13 + 80, 1) < 0.12f ? 1.6f : 1); h->c[0] = h->c[1] = h->c[2] = g; return YES;
+    }
+    const float g = b; h->c[0] = 0.5f*g; h->c[1] = 0.48f*g; h->c[2] = 0.46f*g;
+    if (fabsf(x - 0.24f) < 0.165f && fabsf(y + 0.43f) < 0.05f) { h->z = 0.55f; h->c[0] = 0.18f*g; return YES; }
+    if (fabsf(x - 0.99f + (0.24f-y)*0.22f) < 0.045f) { h->z = 1.3f; return YES; }
+    if (fabsf(x + 0.90f - (0.24f-y)*0.36f) < 0.07f) { h->z = 0.6f; return YES; }
+    if (y < -0.505f + 0.02f*x*x) { h->z = 0.5f; return YES; }
+    return NO;
+}
+static struct hit seen(const struct moment *m, const struct eye *e, float x, float y) {
+    struct hit h; if (m->seat && cabin_at(m, x, y, &h)) return h;
+    h = (struct hit){ { m->night ? 0.015f : 0.45f, m->night ? 0.02f : 0.60f, m->night ? 0.04f : 0.85f }, FAR_AWAY, 0, SKY };
+    float d[3], best = 1e9f; for (int i = 0; i < 3; ++i) d[i] = e->right[i]*x*SL + e->ahead[i] + e->down[i]*y*SL;
+    if (d[1] > 1e-3f && -e->at[1]/d[1] < 400) { // the road and the verge
+        best = -e->at[1]/d[1]; const float X = e->at[0] + d[0]*best, Z = e->at[2] + d[2]*best, g = best < 60 ? 0.85f + 0.3f*grain(X, Z) : 1;
+        float c[3] = { 0.34f*g, 0.33f*g, 0.32f*g };
+        if (fabsf(X + 1.85f) < 0.08f) { c[0] = 0.85f; c[1] = 0.62f; c[2] = 0.12f; }
+        else if (fabsf(X - 1.85f) < 0.07f && fmodf(Z, 9) < 3.5f) c[0] = c[1] = c[2] = 0.88f;
+        if (fmodf(Z, 7.3f) < 0.22f) for (int i = 0; i < 3; ++i) c[i] *= 0.5f;
+        if (fabsf(X) > 6.4f) { c[0] *= 0.6f; c[1] *= 0.8f; c[2] *= 0.5f; }
+        h.lit = light_on(m, X, Z); h.id = ROAD_; for (int i = 0; i < 3; ++i) h.c[i] = c[i]*h.lit;
+    }
+    for (int s = 0; s < 2; ++s) { // a guard rail on either side, a post every two metres
+        const float sx = s ? -7.4f : 7.0f, t = (sx - e->at[0])/(fabsf(d[0]) < 1e-9f ? 1e-9f : d[0]), Y = e->at[1] + d[1]*t, Z = e->at[2] + d[2]*t;
+        if (t <= 0.05f || t >= best || t >= 200) continue;
+        const BOOL rail = Y < -0.42f && Y > -0.78f; if (!rail && !(Y < 0 && Y > -0.7f && fmodf(Z, 2) < 0.12f)) continue;
+        const float l = m->night ? 0.12f + 0.8f*pool(sx*0.6f, Z, roundf((Z-8)/LAMP_EVERY)) : 1, g = l*(rail ? 0.55f + 0.2f*sinf((Y+0.6f)*26) : 0.2f);
+        best = t; h.id = STANDS; h.lit = l; h.c[0] = h.c[1] = g; h.c[2] = 1.05f*g;
+    }
+    const float flat = d[0]*d[0] + d[2]*d[2], first = floorf((e->at[2]-8)/LAMP_EVERY) - 1;
+    for (int k = 0; k < 7; ++k) { // the lamps
+        const float az = LAMP_EVERY*(first+k) + 8 - e->at[2], ax = LAMP_X + 3.4f - e->at[0], t = (ax*d[0] + az*d[2])/flat, Y = e->at[1] + d[1]*t;
+        if (t > 0.05f && t < best && fabsf(ax*d[2] - az*d[0])/sqrtf(flat) < 0.09f && Y < 0 && Y > -LAMP_HIGH) { best = t; h.id = STANDS; h.lit = 0; const float g = m->night ? 0.07f : 0.25f; h.c[0] = h.c[1] = h.c[2] = g; }
+        const float a[3] = { LAMP_X - e->at[0], -LAMP_HIGH - e->at[1], az }, u = dot3(a, d)/dot3(d, d), q[3] = { a[0]-u*d[0], a[1]-u*d[1], a[2]-u*d[2] };
+        if (u > 0.05f && u < best && dot3(q, q) < 0.09f) { best = u; h.id = STANDS; h.lit = 0; h.c[0] = m->night ? 1 : 0.5f; h.c[1] = m->night ? 0.92f : 0.5f; h.c[2] = m->night ? 0.7f : 0.5f; }
+    }
+    static const float paint_[3][3] = { {0.30f, 0.42f, 0.62f}, {0.62f, 0.10f, 0.09f}, {0.60f, 0.60f, 0.62f} };
+    for (int i = m->seat; i < 3; ++i) {
+        const struct pose c = m->car[i]; int f; float p[3]; if (box(e->at, d, c, 0.95f, 1.36f, 0, 2.15f, &f, p) >= best) continue;
+        const float lit = m->night ? 0.14f + 0.55f*pool(c.x, c.z, roundf((c.z-8)/LAMP_EVERY)) + (i == 1 ? 0.35f : 0) : 1, cs = cosf(c.yaw), sn = sinf(c.yaw);
+        for (int w = 0; w < 4; ++w) {
+            const float wx = w & 1 ? 0.78f : -0.78f, wz = w & 2 ? 1.35f : -1.35f, t = box(e->at, d, (struct pose){ c.x + wx*cs + wz*sn, c.z - wx*sn + wz*cs, c.yaw }, 0.12f, 0.64f, 0, 0.32f, &f, p);
+            if (t > 0.05f && t < best) { best = t; h.id = OWN+i; h.lit = lit; h.c[0] = h.c[1] = h.c[2] = 0.05f*fmaxf(lit, 0.3f); }
+        }
+        float t = box(e->at, d, c, 0.92f, 0.95f, 0.28f, 2.1f, &f, p);
+        if (t > 0.05f && t < best) {
+            const float u = p[0], v = -p[1], g = lit*(f == 4 ? 1.15f : f == 3 ? 0.7f : 1); best = t; h.id = OWN+i; h.lit = lit; for (int j = 0; j < 3; ++j) h.c[j] = paint_[i][j]*g;
+            if (f < 3 && v < 0.42f) h.c[0] = h.c[1] = h.c[2] = 0.06f;
+            if (f < 3 && fabsf(u) < 0.26f && fabsf(v-0.55f) < 0.07f) h.c[0] = h.c[1] = h.c[2] = 0.74f*lit*(fmodf(u*14 + 28, 1) < 0.5f ? 1 : 0.3f);
+            if (f < 3 && fabsf(fabsf(u)-0.68f) < 0.17f && fabsf(v-0.74f) < 0.08f) { h.c[0] = f == 1 ? 0.95f : 1; h.c[1] = f == 1 ? 0.06f : 0.98f; h.c[2] = f == 1 ? 0.04f : 0.9f; }
+        }
+        t = box(e->at, d, (struct pose){ c.x - 0.1f*sn, c.z - 0.1f*cs, c.yaw }, 0.74f, 1.35f, 0.95f, 1.05f, &f, p);
+        if (t > 0.05f && t < best) {
+            const float u = p[0], v = -p[1]; best = t; h.id = OWN+i; h.lit = lit; for (int j = 0; j < 3; ++j) h.c[j] = paint_[i][j]*lit*(f == 4 ? 1.15f : 0.8f);
+            if ((f < 3 && fabsf(u) < 0.64f && fabsf(v-1.13f) < 0.13f) || (f == 3 && fabsf(v-1.13f) < 0.12f && fabsf(fabsf(p[2])-0.5f) < 0.42f)) { const float g = 0.10f*lit*(fmodf(v*30, 1) < 0.2f); h.c[0] = 0.05f+g; h.c[1] = 0.06f+g; h.c[2] = 0.08f+g; }
+        }
+    }
+    if (best < 1e8f) h.z = best*sqrtf(e->n);
+    return h;
+}
+#define UX(p, size) (((p) - 0.5f*(size))/(0.5f*OW))
+static uint8_t *draw(const struct moment *m) { // four samples a pixel, as the screen gets it
+    uint8_t *p = malloc(OW*OH*4); assert(p); const struct eye e = eye_of(m);
+    dispatch_apply(OH, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t py) { for (int px = 0; px < OW; ++px) {
+        float sum[3] = {0};
+        for (int i = 0; i < 4; ++i) { const struct hit h = seen(m, &e, UX(px + (i&1 ? 0.75f : 0.25f), OW), UX((float)py + (i&2 ? 0.75f : 0.25f), OH)); for (int j = 0; j < 3; ++j) sum[j] += fminf(h.c[j], 1)/4; }
+        for (int j = 0; j < 3; ++j) p[(py*OW+px)*4+j] = (uint8_t)(255*sum[j] + 0.5f);
+        p[(py*OW+px)*4+3] = 255;
+    } });
+    return p;
+}
+// Depth and motion as the title gives them: from this frame (b) to the one before (a), in pixels of the render size.
+static struct shot shoot(id<MTLDevice> dev, const struct moment *b, const struct moment *a, const uint8_t *picture_) {
+    float (*depth)[1] = malloc(DW*DH*sizeof *depth), (*move)[2] = malloc(DW*DH*sizeof *move); assert(depth && move); const struct eye eb = eye_of(b), ea = eye_of(a);
+    dispatch_apply(DH, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t py) { for (int px = 0; px < DW; ++px) {
+        const float x = (px + 0.5f - 0.5f*DW)/(0.5f*DW), y = ((float)py + 0.5f - 0.5f*DH)/(0.5f*DW); const struct hit h = seen(b, &eb, x, y); const int i = (int)py*DW + px;
+        float to[2] = { x, y }; BOOL known = YES;
+        if (h.id == CABIN || h.id == WHEEL) {
+            float u = x - b->sway[0], v = y - b->sway[1];
+            if (h.id == WHEEL) { const float t = a->wheel - b->wheel, rx = u + 0.30f, ry = v - 0.50f; u = rx*cosf(t) - ry*sinf(t) - 0.30f; v = rx*sinf(t) + ry*cosf(t) + 0.50f; }
+            to[0] = u + a->sway[0]; to[1] = v + a->sway[1];
+        } else {
+            const float t = h.z/sqrtf(eb.n); float P[3]; for (int j = 0; j < 3; ++j) P[j] = eb.at[j] + t*(eb.right[j]*x*SL + eb.ahead[j] + eb.down[j]*y*SL);
+            if (h.id >= OWN) { // goes with its car
+                const struct pose q = b->car[h.id-OWN], r = a->car[h.id-OWN]; const float cb = cosf(q.yaw), sb = sinf(q.yaw), ca = cosf(r.yaw), sa = sinf(r.yaw), u = P[0]-q.x, w = P[2]-q.z, lx = u*cb - w*sb, lz = u*sb + w*cb;
+                P[0] = r.x + lx*ca + lz*sa; P[2] = r.z - lx*sa + lz*ca;
+            }
+            known = project_(&ea, P, &to[0], &to[1]);
+        }
+        depth[i][0] = h.id == SKY ? 0 : NEARP*(FARP - h.z)/(h.z*(FARP - NEARP));
+        move[i][0] = known ? (to[0]-x)*0.5f*DW : 65504; move[i][1] = known ? (to[1]-y)*0.5f*DW : 65504;
+    } });
+    const struct shot o = { texture(dev, OW, OH, MTLPixelFormatRGBA8Unorm, picture_, 4), texture(dev, DW, DH, MTLPixelFormatR32Float, depth, 4), texture(dev, DW, DH, MTLPixelFormatRG32Float, move, 8) };
+    free(depth); free(move); return o;
+}
+enum { R_ROAD, R_LIGHT, R_STANDS, R_CARS, R_AROUND, R_OWN, R_CABIN, R_BESIDE, R_ALL, REGIONS };
+static const char *names_[REGIONS] = { "road nearer than 25 m", "edges of light on it", "rails, posts, lamps", "the other cars", "just beside a car", "the camera's own car", "the cabin", "just beside the cabin", "the whole picture" };
+static uint16_t *regions_(const struct moment *m) { // of the true middle, a bit for each region
+    uint8_t *id = malloc(OW*OH); float *lit = malloc(OW*OH*4), *far_ = malloc(OW*OH*4); uint16_t *o = calloc(OW*OH, 2); assert(id && lit && far_ && o); const struct eye e = eye_of(m);
+    dispatch_apply(OH, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t y) { for (int x = 0; x < OW; ++x) { const struct hit h = seen(m, &e, UX(x+0.5f, OW), UX((float)y+0.5f, OH)); const size_t i = y*OW+x; id[i] = (uint8_t)h.id; lit[i] = h.lit; far_[i] = h.z; } });
+    dispatch_apply(OH, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t y_) { const int y = (int)y_; for (int x = 0; x < OW; ++x) {
+        const int i = y*OW+x, own = id[i]; const BOOL in_ = own == CABIN || own == WHEEL, car = own >= OWN && own <= ONCOMING; BOOL byCabin = NO, byCar = NO, roads = own == ROAD_; float change = 0;
+        for (int j = 0; j < 8; ++j) {
+            const int r = j < 4 ? BAND : 5, dx = (j&3) == 0 ? r : (j&3) == 1 ? -r : 0, dy = (j&3) == 2 ? r : (j&3) == 3 ? -r : 0, n = MAX(0, MIN(OH-1, y+dy))*OW + MAX(0, MIN(OW-1, x+dx)), there = id[n];
+            if (j < 4) { byCabin |= there == CABIN || there == WHEEL; byCar |= there >= OWN && there <= ONCOMING; } else { roads &= there == ROAD_; change = fmaxf(change, fabsf(lit[n]-lit[i])); }
+        }
+        uint16_t b = 1 << R_ALL;
+        if (in_) b |= 1 << R_CABIN; else if (own == OWN) b |= 1 << R_OWN; else if (car) b |= 1 << R_CARS; else if (byCabin) b |= 1 << R_BESIDE; else if (byCar) b |= 1 << R_AROUND; else if (own == STANDS) b |= 1 << R_STANDS;
+        else if (own == ROAD_ && far_[i] < 25) b |= roads && change > 0.06f ? 1 << R_LIGHT : 1 << R_ROAD;
+        o[i] = b;
+    } });
+    free(id); free(lit); free(far_); return o;
+}
+struct score { double sum[REGIONS]; long n[REGIONS], wrong[REGIONS]; };
+static void add(struct score *s, const uint8_t *got, const uint8_t *want, const uint16_t *where) {
+    for (int i = 0; i < OW*OH; ++i) {
+        int most = 0, all = 0; for (int j = 0; j < 3; ++j) { const int d = abs(got[4*i+j] - want[4*i+j]); all += d; most = MAX(most, d); }
+        for (int r = 0; r < REGIONS; ++r) if (where[i] >> r & 1) { s->sum[r] += all/3.0; ++s->n[r]; s->wrong[r] += most > 24; }
+    }
+}
+static void keep(const char *folder, int d, BOOL seat, const char *what, const uint8_t *p) {
+    char f[1024]; if (snprintf(f, sizeof f, "%s/seat-%d-%s-%s.ppm", folder, d, seat ? "seat" : "chase", what) >= (int)sizeof f) return;
+    FILE *o = fopen(f, "wb"); if (!o) return; fprintf(o, "P6\n%d %d\n255\n", OW, OH); for (int i = 0; i < OW*OH; ++i) fwrite(p + 4*i, 1, 3, o); fclose(o);
+}
+static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, const char *folder) {
+    struct maker m[2] = {{0}}; struct score off[3] = {{{0}}}; float step[2][64]; int found[2] = {0}, ground[2] = {0}; BOOL ok = YES; const int frames = drives[d].frames;
+    for (int on = 0; on < 2; ++on) {
+        cabin = on; if (!ready(&m[on], dev, queue, YES)) return NO;
+        m[on].keys = [dev newBufferWithLength:m[on].keys.length options:MTLResourceStorageModeShared]; if (!m[on].keys) return NO; // (to read the step from)
+    }
+    struct shot a = {0};
+    for (int n = 0; n < frames; ++n) @autoreleasepool {
+        const struct moment now = moment_of(d, n, seat), before = moment_of(d, n-1, seat); uint8_t *p = draw(&now); const struct shot b = shoot(dev, &now, &before, p); const BOOL scored = n >= frames - SCORED;
+        if (n) {
+            const struct moment half = moment_of(d, n-0.5f, seat); uint8_t *want = scored ? draw(&half) : NULL; uint16_t *where = scored ? regions_(&half) : NULL;
+            if (scored) add(&off[2], p, want, where); // (the newer frame shown in place of a generated one)
+            for (int on = 0; on < 2; ++on) {
+                uint8_t *q = make(&m[on], a, b, 513); if (!q) return NO;
+                const uint32_t *w = (const uint32_t *)m[on].keys.contents + 4*DW*DH + 4; // CAM_AT
+                step[on][n] = ((const float *)w)[11]; if (scored) { found[on] += (w[36] & 2u) != 0; ground[on] += (*(const uint32_t *)m[on].held[m[on].now].contents & 1u) != 0; add(&off[on], q, want, where); }
+                if (folder && n == frames-1) keep(folder, d, seat, on ? "with" : "without", q);
+                free(q);
+            }
+            if (folder && n == frames-1) { keep(folder, d, seat, "newer", p); keep(folder, d, seat, "true", want); }
+            free(want); free(where);
+        }
+        free(p); a = b;
+    }
+    printf("%s, %s\n", drives[d].what, seat ? "from the driver's seat" : "from behind the car");
+    for (int on = 0; on <= HAS_CABIN; ++on) printf("  %-8s step found in %d of %d, the last %.2f of %.2f m, the ground in %d\n", on ? "with" : "without", found[on], SCORED, step[on][frames-1], drives[d].step, ground[on]);
+    printf("  %-24s %8s   newer frame      without           with\n", "levels off, plainly wrong", "pixels");
+    for (int r = 0; r < REGIONS; ++r) {
+        const double n = off[0].n[r] ? off[0].n[r] : 1; if (off[0].n[r] < 400) continue;
+        const double e[3] = { off[0].sum[r]/n, off[1].sum[r]/n, off[2].sum[r]/n }, w[3] = { 100*off[0].wrong[r]/n, 100*off[1].wrong[r]/n, 100*off[2].wrong[r]/n };
+        const BOOL fine = !HAS_CABIN || (e[1] <= e[0] + 0.5 && w[1] <= w[0] + 1.0); ok &= fine;
+        printf("  %-24s %8ld  %6.2f %5.1f%%  %6.2f %5.1f%%", names_[r], off[0].n[r]/SCORED, e[2], w[2], e[0], w[0]); if (HAS_CABIN) printf("  %6.2f %5.1f%%  %s", e[1], w[1], fine ? "ok" : "WORSE"); printf("\n");
+    }
+    if (HAS_CABIN) { // The step itself has to be right, and from the seat the whole picture nearer to the truth for it.
+        const BOOL right = found[1] == SCORED && fabsf(step[1][frames-1] - drives[d].step) < 0.02f*drives[d].step + 0.004f, nearer = !seat || off[1].sum[R_ALL] < off[0].sum[R_ALL];
+        if (!right) printf("  the camera's step is not found\n"); if (!nearer) printf("  no nearer to the true picture\n"); ok &= right && nearer;
+    }
+    return ok;
+}
+int main(int count, char **args) { @autoreleasepool {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> queue = [dev newCommandQueue]; if (!queue || count < 3) return 2;
+    const BOOL ok = run(dev, queue, atoi(args[1]), !strcmp(args[2], "seat"), count > 3 ? args[3] : NULL); printf("  %s\n", !HAS_CABIN ? "measured only" : ok ? "passed" : "FAILED"); return !ok;
+} }
+OBJC
+} > "$tmp/seat.m"
+xcrun clang -O2 -fobjc-arc -framework Foundation -framework Metal "$tmp/seat.m" -o "$tmp/seat"
+bad=0
+for d in $drives; do
+    for v in $views; do
+        if [ -n "$out" ]; then "$tmp/seat" "$d" "$v" "$out" || bad=1; else "$tmp/seat" "$d" "$v" || bad=1; fi
+    done
+done
+[ "$bad" = 0 ] || exit 1
+echo 'FG driver seat checks passed'

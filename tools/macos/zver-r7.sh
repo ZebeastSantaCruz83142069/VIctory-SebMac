@@ -146,6 +146,8 @@ export VICTORY_METAL_CPU_PICTURES=1
 export VICTORY_METAL_CONSERVATIVE_GRID=40x23
 export VICTORY_METAL_NARROW_OR=1
 export VICTORY_FRAMEGEN_CAMERA=1
+# The step of the camera is found from what goes past it, not from its own car or, from the driver's seat, the cabin.
+export VICTORY_FRAMEGEN_CABIN=1
 export VICTORY_FRAMEGEN_PLANE=1
 export VICTORY_FRAMEGEN_LIGHT=1
 # The road the camera's own car hides is remembered: the pictures in between keep it whole behind the car.
