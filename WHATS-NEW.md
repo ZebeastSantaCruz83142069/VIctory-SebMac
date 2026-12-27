@@ -1,5 +1,13 @@
 # VIctory-SebMac release history
 
+## v0.1.7 · R7 Visual and VIctory Launcher 1.1.10
+
+R7 limits the wait for a late frame-generation callback. Press **F7** in the game to open the [Victory-SebMac Mod Menu](docs/mod-menu.md). The launcher adds optional chip and memory presets and detects more stale shader caches.
+
+M1 Pro and M2 Pro have separate profiles. Max presets cover M1 through M5. The M3, M4 and M5 Max profiles request experimental 1440p presentation and ray-traced contact shading on visible surfaces. Check [preset requirements](launcher/app/README.md#presets-for-your-mac) before enabling them.
+
+[Measurement report](docs/benchmarks-v0.1.7.md) · [Changes and limitations](docs/changes-v0.1.7.md) · [Setup](docs/sebmac-setup.md)
+
 ## v0.1.6 · R7 Visual and VIctory Launcher 1.1.9
 
 Check for releases in **Builds**. R7 skips the studio intro, hides the pointer during play and updates Metal, storage reads and Wine device handling. [Driving benchmarks](docs/benchmarks-v0.1.6.md) · [Changes and limitations](docs/changes-v0.1.6.md) · [Setup](docs/sebmac-setup.md)
