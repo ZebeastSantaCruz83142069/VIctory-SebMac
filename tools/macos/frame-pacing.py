@@ -43,7 +43,10 @@ def gaps(stamps):
     for p in (50, 95, 99):
         result[f"p{p}_ms"] = ordered[math.ceil(n * p / 100) - 1]
     result["mean_ms"] = round(sec * 1000 / n, 3)
-    for limit in (100, 125, 200, 500, 1000):
+    # The 1% low is the reciprocal of the mean of the longest ceil(n/100) intervals.
+    slow = ordered[-((n + 99) // 100):]
+    result["one_percent_low_fps"] = round(1000 * len(slow) / math.fsum(slow), 3)
+    for limit in (90, 100, 125, 200, 500, 1000):
         count = sum(x >= limit for x in values)
         result[f"ge{limit}"] = count
         result[f"ge{limit}_per_min"] = round(60 * count / sec, 3)
@@ -52,6 +55,7 @@ def gaps(stamps):
         x >= 250 and x - statistics.median(ticks[max(0, i - 15):i + 16]) >= 250
         for i, x in enumerate(ticks)
     )
+    result["local_25ms"] = hitches
     result["local_25ms_per_min"] = round(hitches * 60 / sec, 3)
     return result
 

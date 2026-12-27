@@ -43,6 +43,13 @@ else:
 # A missing visible neighbor must never remove the following long gap.
 display = pacing["gaps"]([2.1000, 2.1833, 0, 2.2749])
 assert display["intervals"] == 2 and display["max_ms"] == 91.6
+assert display["ge90"] == 1 and display["ge100"] == 0
+assert display["one_percent_low_fps"] == round(1000 / 91.6, 3)
+assert pacing["gaps"]([1, 1.0899, 1.1799, 1.2699])["ge90"] == 2
+# Include ties, and use two intervals at 101 samples. The longest gap crosses a missing callback.
+tail = pacing["gaps"]([i / 100 + 2 for i in range(99)] + [2.98, 3.08, 0, 3.38])
+assert tail["intervals"] == 101 and tail["equal_times"] == 1
+assert tail["one_percent_low_fps"] == 5.0 and tail["local_25ms"] == 2
 assert pacing["read"]([sample(1, "title", 2.0, 2.01)])[2] is None
 unordered, _, _ = pacing["read"]([
     sample(9, "title", 4.2, 4.31, " put 4.12 woke 4.13"),
