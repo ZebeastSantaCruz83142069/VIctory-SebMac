@@ -345,7 +345,7 @@ prepare_shaders() {
         /usr/bin/sw_vers -buildVersion 2>/dev/null || true
         env | LC_ALL=C grep '^VICTORY_' | LC_ALL=C grep -vE "^VICTORY_($apart)=" | LC_ALL=C sort
         # Match the complete set passed to the translator, including additional packs and libraries.
-        stat -L -f '%N %i %z %m' "$VICTORY_GAME_DIR"/*.exe "$VICTORY_GAME_DIR"/*.dll "$VICTORY_GAME_DIR"/*.rpf 2>/dev/null || true
+        stat -L -f '%N %i %z %Fm %Fc' "$VICTORY_GAME_DIR"/*.exe "$VICTORY_GAME_DIR"/*.dll "$VICTORY_GAME_DIR"/*.rpf 2>/dev/null || true
     } | /usr/bin/shasum -a 256 | cut -c1-64)
     metal=${VICTORY_METAL_CACHE:-$cache}
     # Every segment-aware bridge also identifies its active archive. v0.1.4
