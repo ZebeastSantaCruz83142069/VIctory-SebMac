@@ -19,7 +19,7 @@
 | R | Restore every control and effect to the launch profile and clear timing. |
 | Esc or F7 | Close the panel and keep the current choices. |
 
-Opening the panel temporarily stops gameplay input. Release held buttons, keys and sticks before resuming. Switching away closes the panel. Changes last for this process only. Quitting clears them. The menu does not write saves or edit the launcher's profile.
+Opening the panel temporarily stops gameplay input. Release held buttons, keys and sticks before resuming. Switching to another app closes the panel and pauses the lap timer. Your choices, first person included, are still on when you come back. Changes last for this process only. Quitting clears them. The menu does not write saves or edit the launcher's profile.
 
 ## Quick start at the track
 
@@ -102,6 +102,6 @@ Steering and throttle use the runtime's driving mode. **V** toggles it manually.
 
 The menu controls Metal display effects, GameInput and the native first-person camera. It cannot change money, health, wanted level, inventory, mission progress, time or weather. It cannot spawn vehicles, teleport the player, fly through walls or provide a free camera.
 
-If the picture stops updating, the display lease expires and the menu releases capture and clears its settings. Keep the packaged executable and its Metal bridge together. The race display needs the matching pair.
+If the picture stops reaching the screen for two seconds, or one is lost, the panel closes and gives the controls back. Every choice stays as it was. Earlier builds cleared them all. Only if the menu itself cannot be drawn on pictures that keep coming, for two seconds with the game in front, does everything return to the launch profile, because nothing else could switch it off. Keep the packaged executable and its Metal bridge together. They must match.
 
 If no panel appears, check the selected runtime, the Controls toggle and custom switches, then quit and relaunch the game. With the game focused, release all keys and try **Fn + F7** once. The panel requires native Metal. If a display effect cannot load, the panel marks it **Unavailable**. Use the launcher toggle to disable the shortcuts for the next session.

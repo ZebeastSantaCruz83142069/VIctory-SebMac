@@ -83,7 +83,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 53
+#define ABI 54
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1907,26 +1907,32 @@ static u64 mod_snapshot(void)
     return mod_menu_word ? atomic_load_explicit(mod_menu_word, memory_order_relaxed) : 0;
 }
 
+// What became of a picture, in the low two bits of its ticket (ABI 54): it never reached the screen (no drawable, a
+// failed command buffer), it did with the menu's layer on it, or that layer could not be drawn. The input thread keeps
+// the player's choices through the first and gives them up only when the last goes on: nothing could undo them then.
+enum { MOD_LOST, MOD_SEEN, MOD_BARE };
 // Order by submission, not callback arrival. Failures revoke capture immediately.
 // Only a later positive presentation may re-enable it, including after a resize.
 static u64 mod_ticket(void)
 {
     static _Atomic u64 serial;
-    return mod_menu_word ? atomic_fetch_add_explicit(&serial, 2, memory_order_relaxed) + 2 : 0;
+    return mod_menu_word ? atomic_fetch_add_explicit(&serial, 4, memory_order_relaxed) + 4 : 0;
 }
-static void mod_feedback(u64 ticket, BOOL visible)
+static void mod_feedback(u64 ticket, unsigned outcome)
 {
     if (!ticket) return;
     _Atomic u64 *word = mod_menu_word + 1;
     u64 last = atomic_load_explicit(word, memory_order_relaxed);
     while (last < ticket && !atomic_compare_exchange_weak_explicit(
-        word, &last, ticket | (visible ? 1 : 0), memory_order_relaxed, memory_order_relaxed)) {}
+        word, &last, ticket | outcome, memory_order_relaxed, memory_order_relaxed)) {}
 }
-static u64 mod_encoded(BOOL valid)
+// MOD_SEEN is only a promise here: its ticket is reported once the picture is on the screen.
+static u64 mod_encoded(unsigned outcome)
 {
     u64 ticket = mod_ticket();
-    if (!valid) { mod_feedback(ticket, NO); return 0; }
-    return ticket;
+    if (outcome == MOD_SEEN) return ticket;
+    mod_feedback(ticket, outcome);
+    return 0;
 }
 // Keep R7's 1080p allocations. Reconstruct directly at the fitted drawable's
 // actual pixel count. No extra texture, resized layer or additional present.
@@ -2180,7 +2186,7 @@ static void mod_label(CGContextRef ctx, NSString *s, double x, double baseline, 
     CFRelease(line);
     CFRelease(font);
 }
-// ABI 53. The Rust control order is also checked by tests/mod-menu-layout.sh.
+// The Rust control order is also checked by tests/mod-menu-layout.sh.
 // The holes carry no value. Drive setup can show a fifth, derived "Custom" state.
 static const uint8_t mod_start[] = {0, 5, 12, 18, 23, 28};
 static const uint8_t mod_shift[] = {
@@ -2621,13 +2627,11 @@ static u64 mod_draw_planes(id<MTLRenderCommandEncoder> e, id<MTLTexture> target,
 
 // The command buffers used for presentation retain the textures they read.
 // Publish a new one whenever text changes. Never rewrite an in-flight texture.
-static BOOL mod_draw_panel(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, u64 state)
+static unsigned mod_draw_panel(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, u64 state)
 {
-    if (!e || !target || !overlay_pipeline) return NO;
-    if (!(state >> 63)) {
-        if (mod_value(state, 0)) return mod_draw_race(e, target, state);
-        return YES;
-    }
+    if (!e || !target) return MOD_LOST;
+    if (!overlay_pipeline) return MOD_BARE;
+    if (!(state >> 63)) return (!mod_value(state, 0) || mod_draw_race(e, target, state)) ? MOD_SEEN : MOD_BARE;
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     const struct mod_layout fit = mod_fit(target.width, target.height, atomic_load(&layer_scale));
     static BOOL cachedWide;
@@ -2638,19 +2642,19 @@ static BOOL mod_draw_panel(id<MTLRenderCommandEncoder> e, id<MTLTexture> target,
     os_unfair_lock_unlock(&lock);
     if (!panel) {
         panel = mod_panel(state, mod_pipeline() != nil, fit.wide);
-        if (!panel) return NO;
+        if (!panel) return MOD_BARE;
         os_unfair_lock_lock(&lock);
         key = state;
         cachedWide = fit.wide;
         cached = panel;
         os_unfair_lock_unlock(&lock);
     }
-    if (fit.w < 1.0 || fit.h < 1.0) return NO;
+    if (fit.w < 1.0 || fit.h < 1.0) return MOD_BARE;
     [e setViewport:(MTLViewport){fit.x, fit.y, fit.w, fit.h, 0.0, 1.0}];
     [e setRenderPipelineState:overlay_pipeline];
     [e setFragmentTexture:panel atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    return YES;
+    return MOD_SEEN;
 }
 // MOD_MENU_END
 
@@ -7405,7 +7409,7 @@ static double fg_work_put, fg_work_woke; // the frame at work: told of, and begu
 // `half` > 0: the title's frame of a pair with VICTORY_FRAMEGEN_PACE=seen, to be shown so long after the generated one.
 static BOOL fg_unavailable(int slot)
 {
-    mod_encoded(NO);
+    mod_encoded(MOD_LOST);
     if (slot == -1) atomic_fetch_add(&fg_n_lost, 1);
     else atomic_fetch_add(&fg_n_skipped, 1);
     return NO;
@@ -7461,7 +7465,7 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
         const u64 mod_frame = mod_encoded(mod_draw_panel(e, target, mods));
         // Use this submission's ticket. Delayed errors cannot revoke a newer visible frame.
         if (mod_frame) [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            if (done.status == MTLCommandBufferStatusError) mod_feedback(mod_frame, NO);
+            if (done.status == MTLCommandBufferStatusError) mod_feedback(mod_frame, MOD_LOST);
         }];
         if (!own) [e updateFence:fence afterStages:MTLRenderStageFragment];
         [e endEncoding];
@@ -7478,7 +7482,7 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
                 double at = shown.presentedTime, told = (double)now_ns() * 1e-9;
                 if (rhythm == 2) { if (generated) fg_turn_seen(couple, at, hand); else fg_turn_shown(couple, at, half); }
                 fg_presented(generated, at);
-                if (at > 0.0) mod_feedback(mod_frame, YES);
+                if (at > 0.0) mod_feedback(mod_frame, MOD_SEEN);
                 if (fg_times()) fprintf(stderr, "victory_metal: framegen times: %llu %s handed %.4f hold %.4f shown %.4f own %d pace %d told %.4f half %.4f put %.4f woke %.4f drawable %.4f through %.4f side %d\n",
                                         n, generated ? "made" : "title", handed, hold, at, own, rhythm, told, half, put, woke, drawable_at, through_at, side);
             }];
@@ -7492,7 +7496,7 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
             }];
         } else if (mod_frame) {
             [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-                if (shown.presentedTime > 0.0) mod_feedback(mod_frame, YES);
+                if (shown.presentedTime > 0.0) mod_feedback(mod_frame, MOD_SEEN);
             }];
         }
         if (half > 0.0) {} // below
@@ -7918,7 +7922,7 @@ static NTSTATUS present(void *p)
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
         if (!drawable) {
-            mod_encoded(NO);
+            mod_encoded(MOD_LOST);
             a->cpu_ns = now_ns() - start;
             return 0;
         }
@@ -7941,7 +7945,7 @@ static NTSTATUS present(void *p)
         atomic_fetch_add(&bp_presents, 1);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         if (!commands) {
-            mod_encoded(NO);
+            mod_encoded(MOD_LOST);
             pthread_mutex_unlock(&submit_lock);
             a->cpu_ns = now_ns() - start;
             return 0;
@@ -7987,7 +7991,7 @@ static NTSTATUS present(void *p)
         }
         const u64 mod_frame = mod_encoded(mod_draw_panel(encoder, target, mods));
         if (mod_frame) [drawable addPresentedHandler:^(id<MTLDrawable> shownFrame) {
-            if (shownFrame.presentedTime > 0.0) mod_feedback(mod_frame, YES);
+            if (shownFrame.presentedTime > 0.0) mod_feedback(mod_frame, MOD_SEEN);
         }];
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
@@ -8000,7 +8004,7 @@ static NTSTATUS present(void *p)
             if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done, 0, 0, present_at, present_shown, present_committed, 0);
             bp_cb_note(done);
             if (done.status == MTLCommandBufferStatusError) {
-                mod_feedback(mod_frame, NO);
+                mod_feedback(mod_frame, MOD_LOST);
                 note_revoked(done);
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)

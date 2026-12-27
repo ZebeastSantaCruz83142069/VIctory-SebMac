@@ -23,8 +23,8 @@ assert offsets == numbers(bridge,'mod_shift[]','{','}')
 assert counts[2] == 4
 counts[2] += 1   # Custom can be displayed, not selected as a preset.
 assert counts == numbers(bridge,'mod_count[]','{','}')
-assert re.search(r'const ABI: u64 = 53;', gpu)
-assert re.search(r'^#define ABI 53$', bridge, re.M)
+assert re.search(r'const ABI: u64 = 54;', gpu)
+assert re.search(r'^#define ABI 54$', bridge, re.M)
 assert '(u64)row << 56' in Path("tools/macos/tests/mod-menu.sh").read_text()
 print(f"F7 schema agrees across Rust and Metal, {len(pages)} pages, {len(counts)} rows")
 PY

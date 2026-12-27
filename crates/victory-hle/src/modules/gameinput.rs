@@ -650,14 +650,14 @@ impl Hub {
         };
         let mut state = self.state();
         if let Some(menu) = &mut state.mods {
-            let panel_ready = menu.panel_ready(feedback, now());
-            // While in the background both overlay words can be zero even
-            // when loss of presentation feedback resets a camera request.
+            let panel = menu.panel(feedback, now());
+            // Asked apart from the word: that is zero in the background.
             let first = menu.first_person();
-            if let Some(word) = menu.keys(foreground, panel_ready, &mut keys, &mut scripted) {
+            if let Some(word) = menu.keys(foreground, panel, &mut keys, &mut scripted) {
                 victory_gpu::set_mod_menu(word);
             }
             if first != menu.first_person() {
+                tracing::info!(on = menu.first_person(), "mod menu: first person");
                 victory_loader::cockpit::request(menu.first_person());
             }
         }
@@ -2072,7 +2072,7 @@ mod tests {
             !self.0.lock().unwrap().background
         }
         fn panel_feedback(&self) -> u64 {
-            3
+            5 // the first ticket, on the screen with the menu's layer
         }
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().scripted.clone()

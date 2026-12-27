@@ -18,7 +18,7 @@ pub(super) const F8: u8 = 0x77;
 pub(super) const F9: u8 = 0x78;
 const TAB: u8 = 9;
 const BACK: u8 = 8;
-// ABI 53. Row order is for navigation. Picture values keep their original
+// ABI 54. Row order is for navigation. Picture values keep their original
 // bit positions for MVFG, the direct path, the FPS counter and QHD.
 // Zero-length entries are actions. Setup displays the matching preset.
 const PAGES: [usize; 5] = [0, 5, 12, 18, 23];
@@ -225,6 +225,21 @@ impl PadGuard {
     }
 }
 
+/// What became of the newest pictures, as far as the menu goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Panel {
+    /// One reached the screen lately, with the menu's layer on it.
+    Shown,
+    /// None has: another app, Space or window is in front, a long load, a lost picture.
+    Hidden,
+    /// They are made, but the menu's layer cannot be drawn on them.
+    Broken,
+}
+
+/// How long a picture on the screen vouches for the menu, and how long one
+/// that cannot be drawn is waited for before the choices are given up.
+const LEASE_US: u64 = 2_000_000;
+
 #[derive(Default)]
 pub(super) struct Menu {
     values: [u8; ROWS],
@@ -252,6 +267,7 @@ pub(super) struct Menu {
     mouse: Guard,
     feedback: u64,
     feedback_at: Option<u64>,
+    broken_since: Option<u64>,
     last_poll: Option<u64>,
     mouse_rearm: bool,
     jump_since: [Option<u64>; PADS + 1],
@@ -272,8 +288,7 @@ impl Menu {
 
     /// A missing or stalled compositor must never keep an invisible panel in
     /// control of the pad. Use the input clock only, independent of Metal time.
-    pub(super) fn panel_ready(&mut self, feedback: u64, at_us: u64) -> bool {
-        const LEASE_US: u64 = 2_000_000;
+    pub(super) fn panel(&mut self, feedback: u64, at_us: u64) -> Panel {
         let gap = self
             .last_poll
             .replace(at_us)
@@ -287,10 +302,14 @@ impl Menu {
             self.feedback = feedback;
             self.feedback_at = Some(at_us);
         }
-        self.feedback & 1 != 0
-            && self
-                .feedback_at
-                .is_some_and(|t| at_us.saturating_sub(t) < LEASE_US)
+        let fresh = self
+            .feedback_at
+            .is_some_and(|t| at_us.saturating_sub(t) < LEASE_US);
+        match self.feedback & 3 {
+            1 if fresh => Panel::Shown,
+            2 if fresh => Panel::Broken,
+            _ => Panel::Hidden,
+        }
     }
 
     pub(super) fn capturing(&self) -> bool {
@@ -360,14 +379,14 @@ impl Menu {
         self.notice = self.last_poll.map(|t| (action, t.saturating_add(1_500_000)));
     }
 
-    fn step(&mut self, down: Keys) {
+    fn step(&mut self, down: Keys, shown: bool) {
         let pressed = |vk| down.has(vk) && !self.previous.has(vk);
         let now = self.last_poll.unwrap_or(0);
         if self.notice.is_some_and(|(_, until)| now >= until)
             || [ESC, F7, LEFT, RIGHT, UP, DOWN, TAB, BACK, ENTER, b'1', b'2', b'3', b'4', b'5'].into_iter().any(pressed) {
             self.notice = None;
         }
-        if pressed(F7) || (down.command_shift() && pressed(b'M')) {
+        if shown && (pressed(F7) || (down.command_shift() && pressed(b'M'))) {
             self.open = !self.open;
             if self.open {
                 self.timer.suspend(now);
@@ -413,6 +432,7 @@ impl Menu {
                 }
             }
         } else if self.timed() && !down.system_modifier() {
+            // A host clock: a mark counts even while the picture is late.
             if pressed(F8) || pressed(b'7') {
                 self.timer.split(now);
             } else if pressed(F9) || pressed(b'8') {
@@ -427,7 +447,7 @@ impl Menu {
     pub(super) fn keys(
         &mut self,
         foreground: bool,
-        panel_ready: bool,
+        panel: Panel,
         keys: &mut Vec<KeyState>,
         scripted: &mut Vec<KeyState>,
     ) -> Option<u64> {
@@ -461,22 +481,38 @@ impl Menu {
             }
             Keys::default()
         };
-        // Losing the renderer clears all settings. A held throttle must
-        // not jump from a capped value to full input on that transition.
-        let reset_controls = !panel_ready
+        // The choices are the player's, first person included. They outlast
+        // every picture that is hidden, late or lost. Give them up only in
+        // front of pictures that go on without the menu's layer: nothing
+        // could switch them off again.
+        let shown = panel == Panel::Shown;
+        let now = self.last_poll.unwrap_or(0);
+        let mut give_up = false;
+        if foreground && panel == Panel::Broken {
+            let since = *self.broken_since.get_or_insert(now);
+            give_up = now.saturating_sub(since) >= LEASE_US && self.values != [0; ROWS];
+        } else {
+            self.broken_since = None;
+        }
+        // A held throttle must not jump from a capped value to full input.
+        let reset_controls = give_up
             && (self.values[WHEEL..FIRST_PERSON].iter().any(|&v| v != 0)
                 || self.values[VIEW_KEYS..=JUMP].iter().any(|&v| v != 0));
-        if !panel_ready {
-            self.notice = None;
-            self.open = false;
-            self.row = 0;
+        if give_up {
+            tracing::warn!("mod menu: cannot be drawn, every choice is back to the launch profile");
             self.reset();
-        } else if focus_change {
+            self.row = 0;
+        }
+        if focus_change {
+            self.timer.suspend(now);
+        }
+        if focus_change || !shown {
             self.notice = None;
-            self.timer.suspend(self.last_poll.unwrap_or(0));
             self.open = false;
-        } else {
-            self.step(down);
+        }
+        // The poll that takes an open panel away still belongs to it.
+        if !focus_change && (shown || !was_open) {
+            self.step(down, shown);
         }
         if self.open {
             // Remember the chord separately so a fresh M with the same
@@ -516,7 +552,7 @@ impl Menu {
             }
             // Preserve the ready panel's prefix shortcut. With no panel,
             // reserve only a complete chord, including its release.
-            let shortcut = raw.command_shift() && (panel_ready || raw.has(b'M'));
+            let shortcut = raw.command_shift() && (shown || raw.has(b'M'));
             if shortcut && raw.has(b'M') {
                 self.held.remember_chord(raw);
             }
@@ -711,7 +747,7 @@ mod tests {
     fn consumed(menu: &mut Menu, foreground: bool, physical: &[u8], script: &[u8]) -> Option<u64> {
         let mut keys = sample(physical);
         let mut scripted = sample(script);
-        let word = menu.keys(foreground, true, &mut keys, &mut scripted);
+        let word = menu.keys(foreground, Panel::Shown, &mut keys, &mut scripted);
         assert!(
             keys.is_empty() && scripted.is_empty(),
             "{keys:?} {scripted:?}"
@@ -751,25 +787,34 @@ mod tests {
 
     #[test]
     fn only_fresh_successful_presentations_allow_menu_capture() {
+        use Panel::{Broken, Hidden, Shown};
         let mut m = Menu::default();
-        assert!(!m.panel_ready(0, 0));
-        assert!(m.panel_ready(3, 500));
-        assert!(m.panel_ready(3, 2_000_499));
-        assert!(!m.panel_ready(3, 2_000_500));
-        assert!(!m.panel_ready(2, 2_000_501));
-        assert!(m.panel_ready(5, 2_000_502));
-        assert!(!m.panel_ready(6, 2_000_503));
-        assert!(!m.panel_ready(5, 2_000_504));
-        assert!(m.panel_ready(9, 2_000_505));
+        for (feedback, at, panel) in [
+            (0, 0, Hidden),
+            (5, 500, Shown),
+            (5, 2_000_499, Shown),
+            (5, 2_000_500, Hidden),
+            (4, 2_000_501, Hidden),
+            (9, 2_000_502, Shown),
+            (12, 2_000_503, Hidden), // a lost picture revokes at once
+            (9, 2_000_504, Hidden),  // and an older ticket says nothing new
+            (17, 2_000_505, Shown),
+            (22, 2_000_506, Broken),
+            (22, 4_000_505, Broken),
+            (22, 4_000_506, Hidden), // silence is no proof of a broken menu
+            (25, 4_000_507, Shown),
+        ] {
+            assert_eq!(m.panel(feedback, at), panel, "{feedback} at {at}");
+        }
     }
 
     #[test]
     fn a_ticket_seen_after_a_long_poll_gap_needs_a_successor() {
         let mut m = Menu::default();
-        assert!(m.panel_ready(3, 100));
-        assert!(!m.panel_ready(5, 2_000_100));
-        assert!(!m.panel_ready(5, 2_008_100));
-        assert!(m.panel_ready(7, 2_016_100));
+        assert_eq!(m.panel(5, 100), Panel::Shown);
+        assert_eq!(m.panel(9, 2_000_100), Panel::Hidden);
+        assert_eq!(m.panel(9, 2_008_100), Panel::Hidden);
+        assert_eq!(m.panel(13, 2_016_100), Panel::Shown);
     }
 
     #[test]
@@ -777,11 +822,11 @@ mod tests {
         let mut menu = Menu::default();
         let chord = [0x5b, 0xa0, b'M'];
         let mut prefix = sample(&[0x5b, 0xa0, b'W']);
-        assert_eq!(menu.keys(true, false, &mut prefix, &mut vec![]), None);
+        assert_eq!(menu.keys(true, Panel::Hidden, &mut prefix, &mut vec![]), None);
         assert_eq!(prefix, sample(&[0x5b, 0xa0, b'W']));
         let mut keys = sample(&[0x5b, 0xa0, b'M', b'W', ENTER]);
         let mut script = sample(&[b'M', b'W']);
-        assert_eq!(menu.keys(true, false, &mut keys, &mut script), None);
+        assert_eq!(menu.keys(true, Panel::Hidden, &mut keys, &mut script), None);
         assert!(!menu.capturing());
         assert_eq!(keys, sample(&[b'W', ENTER]));
         assert_eq!(script, sample(&[b'W']));
@@ -791,7 +836,7 @@ mod tests {
         assert_eq!(consumed(&mut menu, true, &[0xa0], &[]), None);
         assert_eq!(consumed(&mut menu, true, &[], &[]), None);
         let mut ordinary = sample(&[0xa0, b'M', b'W']);
-        assert_eq!(menu.keys(true, true, &mut ordinary, &mut vec![]), None);
+        assert_eq!(menu.keys(true, Panel::Shown, &mut ordinary, &mut vec![]), None);
         assert_eq!(ordinary, sample(&[0xa0, b'M', b'W']));
         assert_eq!(consumed(&mut menu, true, &[], &[]), None);
         assert_eq!(consumed(&mut menu, true, &chord, &[]), Some(OPEN));
@@ -807,10 +852,10 @@ mod tests {
         let chord = [0x5b, 0xa0, b'M'];
         assert_eq!(consumed(&mut m, true, &chord, &[]), Some(OPEN));
         let mut prefix = sample(&chord[..2]);
-        assert_eq!(m.keys(true, false, &mut prefix, &mut vec![]), Some(0));
+        assert_eq!(m.keys(true, Panel::Hidden, &mut prefix, &mut vec![]), Some(0));
         let mut keys = sample(&chord);
         let mut scripted = sample(&[b'M']);
-        assert_eq!(m.keys(true, false, &mut keys, &mut scripted), None);
+        assert_eq!(m.keys(true, Panel::Hidden, &mut keys, &mut scripted), None);
         assert!(keys.is_empty() && scripted.is_empty());
     }
 
@@ -841,29 +886,92 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_panel_cannot_capture_controls_or_leave_effects_behind() {
+    fn a_missing_panel_cannot_capture_controls_and_loses_no_choice() {
         let mut menu = Menu::default();
         let mut keys = sample(&[F7, ENTER]);
-        assert_eq!(menu.keys(true, false, &mut keys, &mut vec![]), None);
+        assert_eq!(menu.keys(true, Panel::Hidden, &mut keys, &mut vec![]), None);
         assert_eq!(keys.len(), 2);
         assert!(!menu.capturing());
-        assert_eq!(menu.keys(true, true, &mut vec![], &mut vec![]), None);
+        assert_eq!(menu.keys(true, Panel::Shown, &mut vec![], &mut vec![]), None);
         tap(&mut menu, F7);
         tap(&mut menu, DOWN);
         tap(&mut menu, RIGHT);
         assert!(menu.open);
-        assert_eq!(menu.keys(true, false, &mut vec![], &mut vec![]), Some(0));
-        assert!(!menu.open);
-        let mut keys = sample(&[ENTER]);
-        assert_eq!(menu.keys(true, false, &mut keys, &mut vec![]), None);
-        assert_eq!(keys.len(), 1);
-        assert!(!menu.capturing());
+        let chosen = (1 << 56) | (1 << SHIFTS[1]);
+        for panel in [Panel::Hidden, Panel::Broken] {
+            let mut keys = sample(&[ENTER]);
+            assert_eq!(menu.keys(true, panel, &mut keys, &mut vec![]), Some(chosen));
+            assert!(keys.is_empty() && !menu.open);
+            // Return belonged to the panel until it is let go. Then it is the game's.
+            let mut keys = sample(&[ENTER]);
+            assert_eq!(menu.keys(true, panel, &mut keys, &mut vec![]), None);
+            assert!(keys.is_empty() && !menu.capturing());
+            assert_eq!(menu.keys(true, panel, &mut vec![], &mut vec![]), None);
+            let mut keys = sample(&[ENTER]);
+            assert_eq!(menu.keys(true, panel, &mut keys, &mut vec![]), None);
+            assert_eq!(keys.len(), 1);
+            assert_eq!(menu.keys(true, Panel::Shown, &mut vec![], &mut vec![]), None);
+            tap(&mut menu, F7);
+            assert_eq!(menu.word(), OPEN | chosen);
+        }
+    }
+
+    /// As in a real session: the game kept drawing for two minutes and
+    /// nothing reached the screen, then it came back.
+    #[test]
+    fn choices_first_person_and_the_lap_outlast_a_picture_nobody_can_see() {
+        for foreground in [false, true] {
+            let mut m = Menu::default();
+            m.values[HUD] = 1;
+            m.values[THROTTLE] = 2;
+            m.values[FIRST_PERSON] = 1;
+            m.values[PAGES[4]] = 1;
+            let chosen = m.values;
+            let word = m.word();
+            let mut feedback = 5;
+            let mut at = 0;
+            let mut poll = |m: &mut Menu, front: bool, feedback: u64, held: &[u8]| {
+                at += 8000;
+                let panel = m.panel(feedback, at);
+                let mut keys = sample(held);
+                m.keys(front, panel, &mut keys, &mut vec![]);
+                (panel, keys.len())
+            };
+            assert_eq!(poll(&mut m, true, feedback, &[]).0, Panel::Shown);
+            poll(&mut m, true, feedback, &[F8]);
+            poll(&mut m, true, feedback, &[]);
+            let mut last = Panel::Shown;
+            for _ in 0..121 * 125 {
+                last = poll(&mut m, foreground, feedback, &[]).0;
+                assert!(m.first_person());
+            }
+            assert_eq!(last, Panel::Hidden);
+            assert_eq!(m.values, chosen);
+            // A host clock: paused by leaving the game, not by a late picture.
+            let running = m.timer.read(m.last_poll.unwrap()).0;
+            assert_eq!(running >> 60, if foreground { 1 } else { 2 });
+            assert_eq!(running & 0xfffff, if foreground { 12_100 } else { 1 });
+            // A mark counts even before the next picture is up.
+            poll(&mut m, true, feedback, &[]);
+            assert_eq!(poll(&mut m, true, feedback, &[b'7']), (Panel::Hidden, 0));
+            assert_eq!(m.timer.read(m.last_poll.unwrap()).1 & 4095, u64::from(foreground));
+            feedback += 4;
+            assert_eq!(poll(&mut m, true, feedback, &[]).0, Panel::Shown);
+            assert_eq!(m.word(), word);
+            // One lost picture with the panel open closes it, and no more.
+            poll(&mut m, true, feedback, &[F7]);
+            assert!(m.open);
+            poll(&mut m, true, feedback + 3, &[]);
+            assert!(!m.open && m.first_person());
+            assert_eq!(m.values, chosen);
+        }
     }
 
     #[test]
-    fn stale_controls_need_release_even_with_the_panel_closed() {
+    fn a_menu_that_cannot_be_drawn_gives_every_choice_up_with_the_controls_at_rest() {
         let mut m = Menu::default();
         m.values[THROTTLE] = 1;
+        m.values[FIRST_PERSON] = 1;
         let input = PadState {
             right_trigger: 1.0,
             ..Default::default()
@@ -872,35 +980,59 @@ mod tests {
         m.apply(0, &mut shown, 0, true, 0);
         assert_eq!(shown.right_trigger, 0.35);
         let mut pads = [None; PADS];
-        for (first, ready) in [(true, false), (false, false), (false, true)] {
+        // When, what the display says, given up by then, and whether what
+        // is held still plays.
+        for (at, panel, gone, plays) in [
+            (0, Panel::Broken, false, true),
+            (1_999_999, Panel::Broken, false, true),
+            (2_000_000, Panel::Shown, false, true), // it was only a moment
+            (3_000_000, Panel::Broken, false, true),
+            (4_999_999, Panel::Broken, false, true),
+            (5_000_000, Panel::Broken, true, false),
+            (5_008_000, Panel::Broken, true, false),
+            (5_016_000, Panel::Shown, true, false),
+        ] {
+            m.last_poll = Some(at);
+            let before = m.values;
             let mut keys = sample(&[b'W']);
-            let change = m.keys(true, ready, &mut keys, &mut vec![]);
-            assert_eq!(change, first.then_some(0));
-            assert_eq!(m.capturing(), first);
-            assert!(keys.is_empty());
+            let change = m.keys(true, panel, &mut keys, &mut vec![]);
+            assert_eq!(m.values == [0; ROWS], gone, "at {at}");
+            assert_eq!(change, (before != m.values).then_some(0));
+            assert_eq!(keys.len(), usize::from(plays));
             pads[0] = Some(input);
             m.guard_pads(&mut pads, PadSources::default(), false);
-            assert_eq!(pads[0], Some(PadState::default()));
+            assert_eq!(pads[0], Some(if plays { input } else { PadState::default() }));
         }
-        let _ = m.keys(true, true, &mut vec![], &mut vec![]);
+        assert!(!m.first_person());
+        let _ = m.keys(true, Panel::Shown, &mut vec![], &mut vec![]);
         pads[0] = Some(PadState::default());
         m.guard_pads(&mut pads, PadSources::default(), false);
         let mut keys = sample(&[b'W']);
-        let _ = m.keys(true, true, &mut keys, &mut vec![]);
+        let _ = m.keys(true, Panel::Shown, &mut keys, &mut vec![]);
         assert_eq!(keys.len(), 1);
         pads[0] = Some(input);
         m.guard_pads(&mut pads, PadSources::default(), false);
         assert_eq!(pads[0], Some(input));
+        // Another window in front is no reason, however long.
+        m.values[FIRST_PERSON] = 1;
+        for at in [6_000_000, 9_000_000, 90_000_000] {
+            m.last_poll = Some(at);
+            let _ = m.keys(false, Panel::Broken, &mut vec![], &mut vec![]);
+        }
+        assert!(m.first_person());
     }
 
     #[test]
-    fn loss_of_picture_only_options_keeps_controls_live() {
+    fn giving_up_picture_only_options_keeps_controls_live() {
         let mut m = Menu::default();
         m.values[PAGES[4]] = 1;
-        let mut keys = sample(&[b'W']);
-        assert_eq!(m.keys(true, false, &mut keys, &mut vec![]), Some(0));
-        assert!(!m.capturing());
-        assert_eq!(keys.len(), 1);
+        for (at, change) in [(0, None), (2_000_000, Some(0)), (2_008_000, None)] {
+            m.last_poll = Some(at);
+            let mut keys = sample(&[b'W']);
+            assert_eq!(m.keys(true, Panel::Broken, &mut keys, &mut vec![]), change);
+            assert!(!m.capturing());
+            assert_eq!(keys.len(), 1);
+        }
     }
 
     #[test]
@@ -993,7 +1125,7 @@ mod tests {
             let mut keys = sample(&[b'M', ESC, ENTER, UP, b'R', b'V']);
             let expected = keys.clone();
             let mut script = sample(&[RIGHT]);
-            assert_eq!(menu.keys(true, true, &mut keys, &mut script), None);
+            assert_eq!(menu.keys(true, Panel::Shown, &mut keys, &mut script), None);
             assert_eq!(keys, expected);
             assert_eq!(script, sample(&[RIGHT]));
         }
@@ -1013,7 +1145,7 @@ mod tests {
         assert_eq!(consumed(&mut menu, true, &held, &held), Some(1 << SHIFTS[HUD]));
         assert_eq!(consumed(&mut menu, true, &held[1..], &held[1..]), None);
         let mut keys = sample(&[b'W', b'D']);
-        assert_eq!(menu.keys(true, true, &mut keys, &mut Vec::new()), None);
+        assert_eq!(menu.keys(true, Panel::Shown, &mut keys, &mut Vec::new()), None);
         assert_eq!(keys, sample(&[b'D']));
         assert_eq!(consumed(&mut menu, true, &[], &[]), None);
         tap(&mut menu, F7);
@@ -1026,12 +1158,12 @@ mod tests {
         for resume in [false, true] {
             let mut m = Menu { resume_keys: resume, ..Default::default() };
             let mut moving = sample(&[b'W']);
-            assert_eq!(m.keys(true, true, &mut moving, &mut vec![]), None);
+            assert_eq!(m.keys(true, Panel::Shown, &mut moving, &mut vec![]), None);
             assert_eq!(moving, sample(&[b'W']));
             assert_eq!(consumed(&mut m, false, &[], &[]), None);
             for _ in 0..2 {
                 let mut keys = sample(&[F7, 0x5b, 0xa0, b'M', b'W']);
-                assert_eq!(m.keys(true, true, &mut keys, &mut vec![]), None);
+                assert_eq!(m.keys(true, Panel::Shown, &mut keys, &mut vec![]), None);
                 assert_eq!(keys, if resume { sample(&[b'W']) } else { Vec::new() });
                 assert!(!m.open);
                 // Neither mouse nor gamepad follows a keyboard opt-out.
@@ -1045,7 +1177,7 @@ mod tests {
             assert_eq!(consumed(&mut m, true, &[], &[]), None);
             let mut keys = sample(&[b'M', b'W', 0xa0, ENTER]);
             let original = keys.clone();
-            assert_eq!(m.keys(true, true, &mut keys, &mut vec![]), None);
+            assert_eq!(m.keys(true, Panel::Shown, &mut keys, &mut vec![]), None);
             assert_eq!(keys, original);
         }
     }
@@ -1063,7 +1195,7 @@ mod tests {
         for _ in 0..2 {
             let mut keys = sample(&[0xa0, b'M', DOWN, b'W']);
             let mut script = sample(&[ENTER]);
-            let _ = m.keys(true, true, &mut keys, &mut script);
+            let _ = m.keys(true, Panel::Shown, &mut keys, &mut script);
             assert_eq!(keys, sample(&[b'W']));
             assert!(script.is_empty());
             assert!(!m.open);
@@ -1071,7 +1203,7 @@ mod tests {
         let _ = consumed(&mut m, true, &[], &[]);
         let mut play = sample(&[0xa0, b'M', DOWN, ENTER]);
         let expected = play.clone();
-        let _ = m.keys(true, true, &mut play, &mut vec![]);
+        let _ = m.keys(true, Panel::Shown, &mut play, &mut vec![]);
         assert_eq!(play, expected);
     }
 
@@ -1306,7 +1438,7 @@ mod tests {
     fn native_view_keys_are_one_to_one_while_held_and_never_replay() {
         let mut m = Menu::default();
         let mut keys = sample(b"UONTG");
-        m.keys(true, true, &mut keys, &mut vec![]);
+        m.keys(true, Panel::Shown, &mut keys, &mut vec![]);
         assert_eq!(keys, sample(b"UONTG"));
         assert_eq!(apply(&mut m, 0, PadState::default(), true, 0).buttons, 0);
         consumed(&mut m, true, &[], &[]);
@@ -1340,7 +1472,7 @@ mod tests {
         tap(&mut m, b'R');
         tap(&mut m, ESC);
         let mut keys = sample(&[b'U']);
-        m.keys(true, true, &mut keys, &mut vec![]);
+        m.keys(true, Panel::Shown, &mut keys, &mut vec![]);
         assert_eq!(keys, sample(&[b'U']));
         assert_eq!(m.native_buttons, 0);
     }
@@ -1349,7 +1481,7 @@ mod tests {
     fn laps_are_opt_in_edge_triggered_and_can_be_cleared_independently() {
         let mut m = Menu::default();
         let mut forwarded = sample(&[F8, F9, b'7', b'8']);
-        m.keys(true, true, &mut forwarded, &mut vec![]);
+        m.keys(true, Panel::Shown, &mut forwarded, &mut vec![]);
         assert_eq!(forwarded.len(), 4);
         consumed(&mut m, true, &[], &[]);
         tap(&mut m, F7);
@@ -1382,8 +1514,8 @@ mod tests {
         m.last_poll = Some(22_000_000);
         consumed(&mut m, false, &[], &[]);
         assert_eq!(m.timer.read(23_000_000).0 >> 60, 2);
-        m.keys(true, false, &mut vec![], &mut vec![]);
-        assert_eq!(m.timer.read(23_000_000), (0, 0));
+        m.keys(true, Panel::Hidden, &mut vec![], &mut vec![]);
+        assert_eq!(m.timer.read(23_000_000).0 >> 60, 2);
     }
 
     #[test]
@@ -1399,7 +1531,7 @@ mod tests {
         tap(&mut m, ENTER);
         tap(&mut m, F7);
         let mut keys = sample(&[0x5b, b'T']);
-        m.keys(true, true, &mut keys, &mut vec![]);
+        m.keys(true, Panel::Shown, &mut keys, &mut vec![]);
         assert_eq!(m.native_buttons, 0);
         consumed(&mut m, true, &[b'T'], &[]);
         assert_eq!(m.native_buttons, 0);
@@ -1439,22 +1571,9 @@ mod tests {
         assert!(!m.first_person());
         tap(&mut m, RIGHT);
         assert!(m.first_person());
-        assert_eq!(m.keys(true, false, &mut vec![], &mut vec![]),Some(0));
-        assert!(!m.first_person());
-    }
-
-    #[test]
-    fn losing_the_panel_while_away_cancels_the_camera_request() {
-        let mut menu = Menu::default();
-        tap(&mut menu, F7);
-        tap(&mut menu, b'3');
-        tap(&mut menu, ENTER);
-        tap(&mut menu, ESC);
-        consumed(&mut menu, false, &[], &[]);
-        assert!(menu.first_person());
-        assert_eq!(menu.keys(false, false, &mut vec![], &mut vec![]), None);
-        assert!(!menu.first_person());
-        assert_eq!(menu.word(), 0);
+        let closed = m.word() & !OPEN;
+        assert_eq!(m.keys(true, Panel::Hidden, &mut vec![], &mut vec![]), Some(closed));
+        assert!(m.first_person());
     }
 
     #[test]

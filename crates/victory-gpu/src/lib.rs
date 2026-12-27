@@ -131,8 +131,9 @@ pub(crate) mod metal;
 
 /// A session-only snapshot for the Metal overlay. The input thread is the sole writer.
 /// The bridge reads the menu settings in one aligned word. No renderer calls or locks on the input thread.
-// The renderer owns the second word. The high bits order display callbacks and
-// the low bit means the drawable actually reached the screen with a usable overlay.
+// The renderer owns the second word. The high bits order display callbacks and the
+// low two say what became of that picture (ABI 54): 0 it never reached the screen,
+// 1 it did with a usable overlay, 2 the overlay could not be drawn.
 // ABI 52 adds a race readout, separate from the menu cache key.
 static MOD_MENU: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 

@@ -31,7 +31,7 @@ pub fn available() -> bool {
     INSTALLED.load(Ordering::Acquire)
 }
 
-/// Called on menu changes, including resetting on loss of renderer feedback.
+/// Called when the choice changes, including when the menu has to give it up.
 pub fn request(want: bool) {
     WANTED.store(want && available(), Ordering::Release);
 }

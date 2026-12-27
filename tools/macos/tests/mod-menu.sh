@@ -77,7 +77,7 @@ static void render(u64 value, BOOL original, BOOL blend, BOOL showHUD, BOOL bars
                 [e setFragmentBytes:&fps length:sizeof(fps) atIndex:0];
                 [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
             }
-            assert(mod_draw_panel(e, target, word));
+            assert(mod_draw_panel(e, target, word) == MOD_SEEN);
         }
         [e endEncoding]; [b commit]; [b waitUntilCompleted];
         assert(b.status == MTLCommandBufferStatusCompleted);
@@ -182,7 +182,7 @@ int main(int argc, char **argv) {
         }
         // Check before explicit pipeline warmup. Equal pixels alone can hide an extra draw.
         mod_menu_word = NULL;
-        assert(!mod_encoded(YES) && !mod_encoded(NO));
+        assert(!mod_encoded(MOD_SEEN) && !mod_encoded(MOD_LOST) && !mod_encoded(MOD_BARE));
         render(0,YES,NO,NO,NO,plain);
         render(0,NO,NO,NO,NO,actual);
         assert(!changed(plain,actual));
@@ -191,29 +191,46 @@ int main(int argc, char **argv) {
         assert(!changed(plain,actual));
         assert(!pipelineCalls && !effectCalls && !panelBuilds);
         atomic_store(&state[0],0);
-        assert(!mod_draw_panel(nil, nil, 0));
-        const u64 firstTicket = mod_encoded(YES);
-        assert(!atomic_load(&state[1]));
-        mod_feedback(firstTicket, YES);
-        assert(atomic_load(&state[1]) == (firstTicket | 1));
-        assert(!mod_encoded(NO));
-        mod_feedback(firstTicket, YES);
-        assert(!(atomic_load(&state[1]) & 1));
-        const u64 resumed = mod_encoded(YES);
-        mod_feedback(resumed, YES);
-        mod_feedback(firstTicket, NO);
-        assert(atomic_load(&state[1]) == (resumed | 1));
+        assert(mod_draw_panel(nil, nil, 0) == MOD_LOST);
+        const u64 firstTicket = mod_encoded(MOD_SEEN);
+        assert(firstTicket && !(firstTicket & 3) && !atomic_load(&state[1]));
+        mod_feedback(firstTicket, MOD_SEEN);
+        assert(atomic_load(&state[1]) == (firstTicket | MOD_SEEN));
+        assert(!mod_encoded(MOD_LOST));
+        mod_feedback(firstTicket, MOD_SEEN);
+        assert((atomic_load(&state[1]) & 3) == MOD_LOST);
+        const u64 resumed = mod_encoded(MOD_SEEN);
+        mod_feedback(resumed, MOD_SEEN);
+        mod_feedback(firstTicket, MOD_LOST);
+        assert(atomic_load(&state[1]) == (resumed | MOD_SEEN));
         // Command failure is associated with the original ticket. Neither a
         // stale positive callback nor a delayed error can roll back the result.
-        const u64 older = mod_encoded(YES), failed = mod_encoded(YES);
-        mod_feedback(failed, NO);
-        mod_feedback(older, YES);
-        mod_feedback(failed, YES);
-        assert(atomic_load(&state[1]) == failed);
-        const u64 recovered = mod_encoded(YES);
-        mod_feedback(recovered, YES);
-        mod_feedback(failed, NO);
-        assert(atomic_load(&state[1]) == (recovered | 1));
+        const u64 older = mod_encoded(MOD_SEEN), failed = mod_encoded(MOD_SEEN);
+        mod_feedback(failed, MOD_LOST);
+        mod_feedback(older, MOD_SEEN);
+        mod_feedback(failed, MOD_SEEN);
+        assert(atomic_load(&state[1]) == (failed | MOD_LOST));
+        const u64 recovered = mod_encoded(MOD_SEEN);
+        mod_feedback(recovered, MOD_SEEN);
+        mod_feedback(failed, MOD_LOST);
+        assert(atomic_load(&state[1]) == (recovered | MOD_SEEN));
+        // A menu that cannot be drawn is told apart from a picture that was
+        // lost, and at once. The next good picture takes it back.
+        assert(!mod_encoded(MOD_BARE));
+        assert(atomic_load(&state[1]) > recovered + 3 && (atomic_load(&state[1]) & 3) == MOD_BARE);
+        id<MTLRenderPipelineState> layer = overlay_pipeline;
+        overlay_pipeline = nil;
+        {
+            id<MTLCommandBuffer> b = [queue commandBuffer];
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = target;
+            id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:pass];
+            assert(mod_draw_panel(e, target, 1ull<<63) == MOD_BARE && mod_draw_panel(e, nil, 1ull<<63) == MOD_LOST);
+            [e endEncoding]; [b commit]; [b waitUntilCompleted];
+        }
+        overlay_pipeline = layer;
+        mod_feedback(mod_encoded(MOD_SEEN), MOD_SEEN);
+        assert((atomic_load(&state[1]) & 3) == MOD_SEEN && !panelBuilds);
         assert(mod_pipeline());
         for (int test = 0; test < 8; ++test) {
             render(0, YES, test & 1, test & 2, test & 4, plain);
