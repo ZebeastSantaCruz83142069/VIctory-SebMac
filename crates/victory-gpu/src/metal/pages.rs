@@ -257,6 +257,22 @@ static OWNERS: Mutex<Owners> = Mutex::new(Owners {
 /// D3D12 path's (`crate::shadow`, loose windows).
 const WINDOW: u64 = 4 << 20;
 
+/// Find a page with no owner inside an allocation reserved by a test.
+/// Loose windows outlive allocations. Keep a whole window around this page
+/// so a concurrent test cannot cover it by naming an adjacent allocation.
+#[cfg(all(test, victory_dxc_metal))]
+pub(super) fn uncovered_test_page(start: u64, len: u64) -> u64 {
+    let end = (start + len).min(TOP);
+    let mut at = start.next_multiple_of(WINDOW);
+    while at + WINDOW <= end {
+        if !is_page_covered(at) {
+            return at;
+        }
+        at += WINDOW;
+    }
+    panic!("test allocation has no unowned window")
+}
+
 fn owners() -> std::sync::MutexGuard<'static, Owners> {
     let mut o = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
     if o.level1.is_empty() {

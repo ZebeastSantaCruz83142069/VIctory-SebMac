@@ -48,19 +48,26 @@ final class GitHub: @unchecked Sendable {
         try Release.newest(in: Data("[\(entries.joined(separator: ", "))]".utf8), after: installed)
     }
     let before = ["v0.1.4", "V1.05", "v1.0.2", "v1.0.1", "v1.00"].map { GitHub.entry($0) }
-    let tagged = GitHub.entry("v0.1.6", assets: GitHub.zip("v0.1.6"))
-    let publicFeed = before + [tagged]
-    t.equal(Updates.installed, "v0.1.6", "the launcher names the released package")
-    for previous in ["V1.05", "v0.1.5", "v0.1.4", "v1.0.2"] {
+    let last = before + [GitHub.entry("v0.1.6", assets: GitHub.zip("v0.1.6"))]
+    let publicFeed = last + [GitHub.entry("v0.1.7", assets: GitHub.zip("v0.1.7"))]
+    t.equal(Updates.installed, "v0.1.7", "the launcher names the released package")
+    for previous in ["v0.1.6", "v1.0.6", "V1.05", "v0.1.5", "v0.1.4", "v1.0.2"] {
         let row = try newest(publicFeed, after: previous)
-        t.equal(row?.tag, "v0.1.6", "v0.1.6 follows \(previous)")
-        t.equal(row?.download?.lastPathComponent, "VIctory-SebMac-v0.1.6-macOS-arm64.zip", "download matches the Git tag")
+        t.equal(row?.tag, "v0.1.7", "v0.1.7 follows \(previous)")
+        t.equal(row?.download?.lastPathComponent, "VIctory-SebMac-v0.1.7-macOS-arm64.zip", "download matches the Git tag")
     }
-    t.equal(try newest(publicFeed, after: "v0.1.6"), nil, "earlier 1.0 tags cannot trigger a downgrade")
-    t.equal(try newest(publicFeed, after: "v1.0.6"), nil, "the development label and the release are equivalent")
-    t.equal(try newest(publicFeed + [GitHub.entry("v1.0.6")], after: "v0.1.6"), nil, "the development label cannot prompt an update")
-    t.equal(try newest(publicFeed + [GitHub.entry("v0.1.7")], after: "v0.1.6")?.tag, "v0.1.7", "next stable tag")
-    t.equal(try newest(publicFeed + [GitHub.entry("v1.0.7")], after: "v0.1.6")?.tag, "v1.0.7", "later 1.x releases remain eligible")
+    // Until it is public: a v0.1.6 launcher sees neither a draft nor a preview of it.
+    for hidden in [GitHub.entry("v0.1.7", assets: GitHub.zip("v0.1.7")).replacingOccurrences(of: #""draft": false"#, with: #""draft": true"#),
+                   GitHub.entry("v0.1.7", assets: GitHub.zip("v0.1.7")).replacingOccurrences(of: #""prerelease": false"#, with: #""prerelease": true"#),
+                   GitHub.entry("v0.1.7-rc1", assets: GitHub.zip("v0.1.7-rc1"))] {
+        t.equal(try newest(last + [hidden], after: "v0.1.6"), nil, "nothing to offer yet")
+    }
+    t.equal(try newest(publicFeed, after: Updates.installed), nil, "earlier 1.0 tags cannot trigger a downgrade")
+    t.equal(try newest(last, after: "v1.0.6"), nil, "the development label and the release are equivalent")
+    t.equal(try newest(last + [GitHub.entry("v1.0.6")], after: "v0.1.6"), nil, "the development label cannot prompt an update")
+    t.equal(try newest(publicFeed + [GitHub.entry("v0.1.8")], after: Updates.installed)?.tag, "v0.1.8", "next stable tag")
+    t.equal(try newest(publicFeed + [GitHub.entry("v0.1.10"), GitHub.entry("v0.1.9")], after: Updates.installed)?.tag, "v0.1.10", "ten comes after nine")
+    t.equal(try newest(publicFeed + [GitHub.entry("v1.0.7")], after: Updates.installed)?.tag, "v1.0.7", "later 1.x releases remain eligible")
     t.equal(try newest(before, after: "v1.0.6"), nil, "nothing from before v1.0.6 is an update")
     t.equal(try newest(before, after: "V1.05"), nil, "not for an earlier launcher either")
     t.equal(try newest(before + [GitHub.entry("v1.0.6")], after: "V1.05")?.tag, "v1.0.6", "the first development tag is also recognized")

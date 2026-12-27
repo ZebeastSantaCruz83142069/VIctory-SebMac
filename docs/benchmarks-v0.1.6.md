@@ -2,7 +2,7 @@
 
 [Release notes](changes-v0.1.6.md) · [Installation](sebmac-setup.md) · [Validation checklist](r7-validation.md) · [Earlier V1.05 playtest](changes-v1.05.md#benchmark-method)
 
-This report records the verified measurements available for **VIctory-SebMac v0.1.6** (`rt-016`, staged from `15a8a48e`; runtime sources match `HEAD` because later commits touch only `launcher/app/Resources/start.sh`, `tools/macos/tests/r7-package.py`, and release documentation). It covers a clean cold-start world boot (`first16r`), cold shader preparation (`prep016`, `prep106`, and `prep105`), the bounded Wine memory-query microbenchmark, automated GPU/runtime/launcher checks, and earlier non-comparable driving runs for context.
+This report records the verified measurements available for **VIctory-SebMac v0.1.6** (`rt-016`, staged from `15a8a48e`; runtime sources match the v0.1.6 release tag because later commits touch only `launcher/app/Resources/start.sh`, `tools/macos/tests/r7-package.py`, and release documentation). It covers first play after normal preparation (`first16r`), shader preparation from empty application caches (`prep016`, `prep106`, and `prep105`), the bounded Wine memory-query microbenchmark, automated GPU/runtime/launcher checks, and earlier non-comparable driving runs for context.
 
 **Matched-route scope note:** Full unattended A/B scripted highway drives comparing `rt-016` (`15a8a48e`) against published `V1.05` (`e4c2aec5`) were deferred after visual verification of `first16r` booting cleanly into the world. Every earlier driving run below is explicitly separated as non-comparable.
 
@@ -29,7 +29,11 @@ Key R7 profile (`tools/macos/zver-r7.sh`) changes from `V1.05` (`rt-public105`) 
 
 See [R7 defaults in v0.1.6](macos.md#r7-defaults-in-v016) for the full list.
 
-## Cold-start world verification (`first16r`)
+<a id="cold-start-world-verification-first16r"></a>
+
+## First play after normal preparation (`first16r`)
+
+The application caches were prepared before play. The OS-level Metal cache was shared with other sessions, so these measurements do not establish an OS-cold launch.
 
 `first16r` ran the release `rt-016` (`15a8a48e`) runtime from an independent clone of the idle seed prefix (`h-seed`) and the freshly prepared `prep016` cache, with `VICTORY_MOUSE=0`, `1280 × 720` render to `1920 × 1080` output (`drawable=4112 × 2580`), on `100 W` AC power (`13/13` polled ticks, `80% → 80%`, `battery_w = 0.0 W`, thermal state `0`). It stayed continuously in the foreground with zero touches (`idle = 98.5 s` prior) until a single trackpad gesture triggered the strict unattended abort at `22.3 s` into the world. **This verifies clean startup, rendering, storage checks, and initial world pacing; it is not a highway driving benchmark.**
 
@@ -58,7 +62,7 @@ Per-5 s world summaries (`dt`: real FPS / `gpu_ms` / `worst_ms` / `pipelines_wai
 
 ## Shader preparation
 
-Three clean cold preparation passes completed from empty translation and Metal archive directories on the M1 Max (`macOS 26.6.2`, build `25G83`). Each processed `25,985` shader containers and built all `3,202` matched pipelines out of `28,164` pipelines in the pack (`25,471` graphics and `2,693` compute; `63` depth-stencil, `12` rasterizer, and `91` blend states named). All three reported `3202 of 3202 ready for Metal` and `warm reuse verified`.
+Three preparation passes completed from empty translation and Metal archive directories on the M1 Max (`macOS 26.6.2`, build `25G83`). Each processed `25,985` shader containers and built all `3,202` matched pipelines out of `28,164` pipelines in the pack (`25,471` graphics and `2,693` compute; `63` depth-stencil, `12` rasterizer, and `91` blend states named). All three reported `3202 of 3202 ready for Metal` and `warm reuse verified`.
 
 | Run | Runtime (commit) | Shader cache key | Translate (s) | Translated / refused | Untracked lane-mask join | Pipelines (s) | Ready | Archive segments | Hits / misses / added | Saves (failed) | Archive saved (MB) | Add / save beside builds (s) | Clock duration (s) | Lock-to-exit (s) |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

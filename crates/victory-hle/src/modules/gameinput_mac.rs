@@ -182,10 +182,9 @@ pub(super) struct Refocus {
 impl Refocus {
     /// Takes out of `held` (virtual keys the host reports down while
     /// `focused`, none without it) the keys held across a focus change.
-    pub(super) fn filter(&mut self, focused: bool, held: &mut Vec<u8>) {
+    pub(super) fn filter(&mut self, focused: bool, held: &mut Vec<u8>, menu_enabled: bool) {
         let on = *self.on.get_or_insert_with(|| {
-            let on = std::env::var("VICTORY_INPUT_REFOCUS")
-                .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
+            let on = super::mods::refocus_enabled();
             if on {
                 tracing::info!(
                     "input refocus: keys down when the focus comes back wait for their release (VICTORY_INPUT_REFOCUS)"
@@ -197,11 +196,14 @@ impl Refocus {
             return;
         }
         if focused && !self.focused && !held.is_empty() {
-            tracing::info!(keys = ?held, "input refocus: keys left out until released");
+            tracing::info!(count = held.len(), "input refocus: keys left out until released");
             self.ignored = held.clone();
         }
         self.focused = focused;
         self.ignored.retain(|k| held.contains(k));
+        if menu_enabled && !self.ignored.is_empty() {
+            super::mods::refocus_chord(held, &mut self.ignored);
+        }
         held.retain(|k| !self.ignored.contains(k));
     }
 }
@@ -674,6 +676,13 @@ impl Rearm {
             _ => Some(pad),
         }
     }
+
+    fn synthetic_rest(&self) -> [bool; PADS] {
+        std::array::from_fn(|i| {
+            let s = &self.slots[i];
+            s.stage == Stage::Rest || (s.stage == Stage::Second && s.second.is_none())
+        })
+    }
 }
 
 /// `VICTORY_PAD_RUMBLE` (its value): `0` or `off` drops the title's rumble.
@@ -711,6 +720,10 @@ pub(super) struct PadRearm {
 
 #[cfg(windows)]
 impl PadRearm {
+    pub(super) fn synthetic_rest(&self) -> [bool; PADS] {
+        self.rearm.synthetic_rest()
+    }
+
     fn on(&mut self) -> bool {
         if let Some(on) = self.on {
             return on;
@@ -971,15 +984,16 @@ impl Mac {
         mac
     }
 
-    /// Host pads' sticks through the dead zone.
-    pub(super) fn dead_zones(&self, pads: &mut [Option<PadState>; PADS]) {
+    /// Apply the configured stick dead zone. Report whether zero now denotes rest.
+    pub(super) fn dead_zones(&self, pads: &mut [Option<PadState>; PADS]) -> bool {
         if self.dead_zone <= 0.0 {
-            return;
+            return false;
         }
         for pad in pads.iter_mut().flatten() {
             (pad.left_x, pad.left_y) = dead_zone(pad.left_x, pad.left_y, self.dead_zone);
             (pad.right_x, pad.right_y) = dead_zone(pad.right_x, pad.right_y, self.dead_zone);
         }
+        true
     }
 
     /// Device `index`'s gamepad state as its next reading shows it.
@@ -1041,6 +1055,11 @@ pub(super) fn merged(a: PadState, b: PadState) -> PadState {
 /// The one pad: `base` (the keyboard's stand-in) and every host pad.
 pub(super) fn one_pad(base: PadState, pads: &[Option<PadState>; PADS]) -> PadState {
     pads.iter().flatten().fold(base, |all, &pad| merged(all, pad))
+}
+
+#[cfg(test)]
+pub(super) fn with_dead_zone_for_tests(dead_zone: f32) -> Mac {
+    Mac { dead_zone, ..Mac::default() }
 }
 
 #[cfg(test)]
@@ -1172,13 +1191,37 @@ mod tests {
     }
 
     #[test]
+    fn returning_with_modifiers_does_not_turn_a_menu_chord_into_map() {
+        for enabled in [false, true] {
+            let mut r = Refocus { on: Some(true), ..Refocus::default() };
+            let mut read = |focused, mut keys: Vec<u8>| {
+                r.filter(focused, &mut keys, enabled);
+                keys
+            };
+            assert!(read(false, vec![]).is_empty());
+            assert!(read(true, vec![0x5b, 0xa0, b'W']).is_empty());
+            let keys = read(true, vec![0x5b, 0xa0, b'W', b'M', b'D']);
+            assert_eq!(keys, if enabled { vec![b'D'] } else { vec![b'M', b'D'] });
+            let keys = read(true, vec![b'M']);
+            assert_eq!(keys, if enabled { vec![] } else { vec![b'M'] });
+            assert!(read(true, vec![]).is_empty());
+            assert_eq!(read(true, vec![b'M', b'W']), [b'M', b'W']);
+            assert!(read(false, vec![]).is_empty());
+            assert!(read(true, vec![0x5c]).is_empty());
+            assert_eq!(read(true, vec![0x5c, 0xa1, b'W']), [0xa1, b'W']);
+            let keys = read(true, vec![0x5c, 0xa1, b'M', b'W']);
+            assert_eq!(keys, if enabled { vec![b'W'] } else { vec![0xa1, b'M', b'W'] });
+        }
+    }
+
+    #[test]
     fn keys_held_across_a_focus_change_wait_for_their_release() {
         let mut refocus = Refocus {
             on: Some(true),
             ..Refocus::default()
         };
         let mut keys = |focused, mut held: Vec<u8>| {
-            refocus.filter(focused, &mut held);
+            refocus.filter(focused, &mut held, false);
             held
         };
         assert_eq!(keys(true, vec![]), [0u8; 0]);
@@ -1197,7 +1240,7 @@ mod tests {
             ..Refocus::default()
         };
         let mut held = vec![b'W'];
-        off.filter(true, &mut held);
+        off.filter(true, &mut held, false);
         assert_eq!(held, [b'W']);
     }
 
@@ -1308,6 +1351,26 @@ mod tests {
             t += 8_000;
         }
         (asked, shown)
+    }
+
+    #[test]
+    fn forced_and_sampled_rest_are_distinguishable() {
+        let mut r = Rearm::default();
+        let input = Some(Some((held(), 7)));
+        assert_eq!(r.slot(0, input, Probe::Off, 0), Some(held()));
+        r.hung = true;
+        assert_eq!(r.slot(0, None, Probe::Off, 1), Some(PadState::default()));
+        assert_eq!(r.synthetic_rest(), [true, false, false, false]);
+        r.hung = false;
+        let neutral = Some(Some((PadState::default(), 8)));
+        assert_eq!(r.slot(0, neutral, Probe::Off, 2), Some(PadState::default()));
+        assert_eq!(r.synthetic_rest(), [false; PADS]);
+        r.slots[0].stage = Stage::Second;
+        assert_eq!(r.slot(0, None, Probe::Off, 3), Some(PadState::default()));
+        assert!(r.synthetic_rest()[0]);
+        let actual = Probe::Reading(PadState::default(), 9);
+        assert_eq!(r.slot(0, None, actual, 4), Some(PadState::default()));
+        assert!(!r.synthetic_rest()[0]);
     }
 
     #[test]

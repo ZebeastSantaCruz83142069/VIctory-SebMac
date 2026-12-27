@@ -14,6 +14,34 @@
 
 import Foundation
 
+/// Only the v0.1.7 R7 runtime supplies the overlay and enables it by default.
+/// Use the feature recorded in the manifest-covered provenance. Early local builds may share the tag.
+enum ModMenu: Equatable {
+    case enabled, disabled, custom, unavailable
+
+    static let id = "controls.modMenu"
+    static let name = "VICTORY_MOD_MENU"
+    static let requirement = "Choose an R7 v0.1.7 build that includes the Mod Menu. Earlier builds don’t include it."
+
+    static func available(in build: Build?) -> Bool { build?.supportsModMenu == true }
+
+    static func matches(_ change: Change) -> Bool {
+        switch change {
+        case .env(let key, _), .unset(let key): key == name
+        case .xml: false
+        }
+    }
+
+    /// A custom line may have a value outside the two choices offered by Controls.
+    static func state(for change: Change) -> ModMenu {
+        switch change {
+        case .env(_, "1"): .enabled
+        case .env(_, "0"), .unset: .disabled
+        default: .custom
+        }
+    }
+}
+
 enum Catalogue {
     static let all: [Setting] = (display + frames + graphics + effects + light + controls + sound + performance + stability + start).map {
         var setting = $0
@@ -143,12 +171,24 @@ enum Catalogue {
     /// For the game's own settings: we know their names, not yet what they do here.
     private static let own = "In-game option. Its effect on this Mac hasn’t been measured."
 
+    // The preview matches these opt-ins against Compose's final changes.
+    private static let qhd = (id: "display.qhd", request: Change.env("VICTORY_METAL_UPSCALE_QHD", "1"))
+    private static let contact = (id: "graphics.contactRays", request: Change.env("VICTORY_METAL_CONTACT_RAYS", "1"))
+
+    static func visualRequest(for setting: Setting) -> Change? {
+        switch setting.id {
+        case qhd.id: qhd.request
+        case contact.id: contact.request
+        default: nil
+        }
+    }
+
     // MARK: Display
 
     private static let display: [Setting] = [
         Setting(
             id: outputID, page: .display, group: "Resolution and scaling", title: "Output resolution",
-            help: "Sets the final image size, including menus and text. Higher resolutions exceed the game’s memory budget.",
+            help: "Sets the game’s picture and interface size before scaling to the window. Larger game buffers can exceed the memory budget.",
             kind: .choice([
                 Option(value: "1280x720", label: "1280 × 720"),
                 Option(value: "1664x936", label: "1664 × 936"),
@@ -178,6 +218,11 @@ enum Catalogue {
                 with[renderID] = value
                 return picture(with)
             }),
+        Setting(
+            id: qhd.id, page: .display, group: "Resolution and scaling", title: "1440p and higher upscaling",
+            help: "Request experimental scaling of the 1080p scene before the HUD. The fitted picture must be at least 2560 × 1440. Pixel Art bypasses this filter. The game keeps its 1080p buffers.",
+            kind: .toggle, standard: "0", needs: ("display.output", ["1920x1080"]), alsoNeeds: ("display.smooth", ["1"]),
+            emit: { _, _ in [qhd.request] }),
         Setting(
             id: "display.upscaler", page: .display, group: "Resolution and scaling", title: "Upscaler",
             help: "Choose how the game scales the rendered scene to the output size.",
@@ -358,7 +403,7 @@ enum Catalogue {
             standard: "0", note: own, emit: xmlWhole("anisotropicFiltering")),
         Setting(
             id: "graphics.texture", page: .graphics, group: "Textures", title: "Texture detail by distance",
-            help: "Finer textures farther away need more memory and more loading.",
+            help: "Coarser textures in the distance may save memory at the cost of detail. Memory presets leave this choice alone.",
             kind: .choice([
                 Option(value: "0.5", label: "Finest"), Option(value: "0.75", label: "Finer"), Option(value: "1", label: "As on the console"),
                 Option(value: "1.5", label: "Coarser"), Option(value: "2", label: "Coarsest"),
@@ -394,6 +439,11 @@ enum Catalogue {
             id: "graphics.smokeshadow", page: .graphics, group: "Shadows", title: "Shadows of smoke and dust",
             help: "Off: smoke and dust throw no shadow, which is less work.",
             kind: .toggle, standard: "1", note: own, emit: xmlFlag("shadowParticleShadows")),
+        Setting(
+            id: contact.id, page: .graphics, group: "Shadows", title: "Ray-traced contact shading",
+            help: "Request experimental contact shading on visible surfaces only. It needs Metal ray tracing and fresh depth data. Use Series S and set Light from walls and ground to Worked out from the picture.",
+            kind: .toggle, standard: "0", needs: ("graphics.console", ["series-s"]), alsoNeeds: standIn,
+            emit: { _, _ in [contact.request] }),
         Setting(
             id: "graphics.corners", page: .graphics, group: "Shadows", title: "Darker corners and creases",
             help: "How finely the shade in corners is worked out.",
@@ -513,7 +563,7 @@ enum Catalogue {
             kind: .toggle, standard: "1", emit: env("VICTORY_EXPOSURE_REALTIME")),
         Setting(
             id: "light.source", page: .light, group: "Light in the shade", title: "Light from walls and ground",
-            help: "The console traces this light with hardware this Mac does not have, so this build makes its own.",
+            help: "Estimate indirect light from the scene. Turning this off also disables ray-traced contact shading.",
             kind: .choice([
                 Option(value: "estimate", label: "Worked out from the picture"),
                 Option(value: "0", label: "None", note: "Expect very dark rooms and shade, and fewer frames a second."),
@@ -549,6 +599,12 @@ enum Catalogue {
     private static let dualSense: (id: String, values: Set<String>) = ("controls.playstation", ["1"])
 
     private static let controls: [Setting] = [
+        Setting(
+            id: ModMenu.id, page: .controls, group: "In-game overlay", title: "Victory-SebMac Mod Menu",
+            help: "With the game frontmost, press F7 or Fn+F7 to open the overlay. Command+Shift+M also works if Wine forwards it. The game does not pause.",
+            kind: .toggle, standard: "1",
+            note: "Use the arrow keys to move and change values. Enter advances, R resets, and Esc or F7 closes the menu.",
+            emit: env(ModMenu.name)),
         Setting(
             id: "controls.rumble", page: .controls, group: "Controller", title: "Rumble",
             help: "The controller vibrates. It is off because a vibration that gets stuck can stop the controller from answering: switch it off again if that happens.",
@@ -679,24 +735,34 @@ enum Catalogue {
             kind: .toggle, standard: "1", emit: { _, _ in [.unset("VICTORY_METAL_NOBOUNDS"), .unset("VICTORY_METAL_NOBOUNDS_ALL")] }),
         Setting(
             id: "performance.textures", page: .performance, group: "Memory", title: "Texture cache",
-            help: "What you turn back to is sharp sooner. Less helps when other apps need memory.",
+            help: "A smaller cache leaves less room for previously seen textures. They may take longer to sharpen when you turn back.",
             kind: .choice([
-                Option(value: "1024", label: "1 GB"), Option(value: "2048", label: "2 GB"), Option(value: "4096", label: "4 GB"), Option(value: "8192", label: "8 GB"),
+                Option(value: "512", label: "512 MB"), Option(value: "1024", label: "1 GB"), Option(value: "2048", label: "2 GB"),
+                Option(value: "4096", label: "4 GB"), Option(value: "8192", label: "8 GB"),
             ]),
             standard: "4096", emit: env("VICTORY_KEPT_MIPS_MB")),
         Setting(
             id: "performance.files", page: .performance, group: "Memory", title: "File cache",
-            help: "Saves unpacking the same file twice in a row.",
+            help: "Keeps unpacked files in memory. A smaller cache can mean unpacking the same file again.",
             kind: .choice([
                 Option(value: "0", label: "None"), Option(value: "256", label: "256 MB"), Option(value: "512", label: "512 MB"),
                 Option(value: "1024", label: "1 GB"), Option(value: "2048", label: "2 GB"),
             ]),
             standard: "512", emit: env("VICTORY_DSTORAGE_INFLATE_CACHE")),
         Setting(
-            id: "performance.graphics", page: .performance, group: "Memory", title: "Graphics memory limit",
-            help: "Above this, unused graphics memory is given back at once instead of being kept for later.",
+            id: "performance.shaders", page: .performance, group: "Memory", title: "Keep shader code on disk",
+            help: "Reads the code of a shader from the disk when it is needed, instead of holding all of it in memory.",
+            kind: .toggle, standard: "0", emit: env("VICTORY_SPILL_SHADERS")),
+        Setting(
+            id: "performance.compact", page: .performance, group: "Memory", title: "Compact graphics buffers",
+            help: "Reduces geometry buffering and releases unused graphics memory sooner. The GPU may do less work in parallel.",
+            kind: .toggle, standard: "0",
+            emit: { _, _ in [.env("VICTORY_METAL_MESH_PULL_AHEAD", "0"), .env("VICTORY_METAL_KEEP_HEAPS", "0,0,0")] }),
+        Setting(
+            id: "performance.graphics", page: .performance, group: "Memory", title: "Graphics memory budget",
+            help: "Automatic uses the Mac’s memory size. Above the budget, Metal releases empty heaps sooner. Active graphics data and total memory use can still exceed it.",
             kind: .choice([
-                Option(value: "0", label: "No limit"), Option(value: "12", label: "12 GB"), Option(value: "16", label: "16 GB"), Option(value: "24", label: "24 GB"),
+                Option(value: "0", label: "Automatic"), Option(value: "12", label: "12 GB"), Option(value: "16", label: "16 GB"), Option(value: "24", label: "24 GB"),
             ]),
             standard: "0", emit: env("VICTORY_METAL_BUDGET_GB")),
         Setting(

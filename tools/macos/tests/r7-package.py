@@ -15,6 +15,7 @@ if not __debug__:
 ROOT = Path(__file__).resolve().parents[3]
 pack = runpy.run_path(str(ROOT / "tools/macos/pack-r7.py"))
 launcher = ROOT / "launcher/scripts/ZverR7.sh"
+staging_only = sys.argv[1:] == ["--staging-only"]
 
 # The launcher and its start script must know the release that the packer writes, and call it the newest.
 app = ROOT / "launcher/app"
@@ -88,6 +89,25 @@ def staged_build(src, runtime, env):
     wine_stamp.write_text("0" * 64 + "\n")
     refused("Wine patch set differs")
     wine_stamp.write_text(regular)
+    for name in ("tools/macos/zver-r7.sh", "tools/macos/forjavi-play.sh", "tools/macos/metal-contact-rays.sh"):
+        source = src / name
+        saved = source.read_bytes()
+        source.write_bytes(saved + b"\n# unsaved release change\n")
+        refused("uncommitted changes")
+        source.write_bytes(saved)
+    # An early runtime with the right release name and fresh checksums must
+    # never advertise controls it does not implement.
+    for name, missing in ((pack["BINARY"], "VICTORY_MOD_MENU"),
+                          (pack["BINARIES"][2], "VICTORY_METAL_CONTACT_RAYS"),
+                          (pack["BINARIES"][2], "VICTORY_METAL_UPSCALE_QHD"),
+                          (pack["BINARIES"][2], "VICTORY_FRAMEGEN_HAND")):
+        binary = src / name
+        content = binary.read_bytes()
+        binary.write_bytes(content.replace(missing.encode(), b"earlier"))
+        stamp(original)
+        refused("Missing runtime feature")
+        binary.write_bytes(content)
+    stamp(original)
     changed_patch = src / "tools/macos/patches/ntdll-storage-region.patch"
     saved = changed_patch.read_bytes()
     changed_patch.write_bytes(saved + b"changed")
@@ -136,6 +156,14 @@ def staged_build(src, runtime, env):
 
     with patch.dict(pack["stage"].__globals__, freeze=replace_wine):
         refused("Binary changed during staging")
+    for changed in ("tools/macos/victory.sh", "tools/macos/forjavi-play.sh", "tools/macos/zver-r7.sh",
+                    "target/dxc-d3dmetal", pack["FRAMEWORK"] + "/Resources/libdxcompiler.dylib"):
+        def replace_file(folder):
+            pack["freeze"](folder)
+            (folder.parents[1] / changed).write_text("replacement after preflight\n")
+
+        with patch.dict(pack["stage"].__globals__, freeze=replace_file):
+            refused("Binary changed during staging")
     wine_stamp.write_text(optional)
     # A bridge-only rebuild may use an older executable with identical sources.
     (src / "tools/macos/metal-bridge.sh").write_text("# revised bridge\n")
@@ -159,7 +187,8 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
     lock = home / "Library/Caches/victory-macos/harness/wine.lock"
     env = dict(HOME=base, SEBMAC_RUNTIME=str(runtime), PATH="/usr/bin:/bin")
     launch = ["/bin/sh", launcher]
-    reject(launch, env, "Missing R7 runtime")
+    if not staging_only:
+        reject(launch, env, "Missing R7 runtime")
     for rel in [*pack["FILES"], *pack["WINE_FILES"]]:
         if rel == pack["WINE"]:
             continue
@@ -167,6 +196,11 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
         p.parent.mkdir(exist_ok=True, parents=True)
         if rel.startswith("tools/"):
             shutil.copy2(ROOT / rel, p)
+        elif rel == pack["BINARY"]:
+            p.write_text("synthetic VICTORY_MOD_MENU\n")
+        elif rel == pack["BINARIES"][2]:
+            p.write_text("synthetic Victory-SebMac Mod Menu VICTORY_FRAMEGEN_HAND "
+                         "VICTORY_METAL_UPSCALE_QHD VICTORY_METAL_CONTACT_RAYS\n")
         elif rel.endswith("/wineserver"):
             p.write_text('#!/bin/sh\n[ "$1" = -w ] && touch "$HOME/WAITED"\n')
         elif rel in pack["EXECUTABLES"]:
@@ -210,7 +244,15 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
     else:
         raise AssertionError("overwrote an existing runtime")
     assert f"Runtime release {pack['RELEASE']}" in (runtime / "PROVENANCE.txt").read_text().splitlines()
+    assert "Runtime feature mod-menu-v1" in (runtime / "PROVENANCE.txt").read_text().splitlines()
+    assert "Runtime feature max-visuals-v1" in (runtime / "PROVENANCE.txt").read_text().splitlines()
+    assert "export VICTORY_MOD_MENU=1" in (runtime / "tools/macos/zver-r7.sh").read_text().splitlines()
     assert not list(runtime.rglob("bcpack-tables.bin"))
+    if staging_only:
+        subprocess.run(["/usr/bin/shasum", "-a", "256", "-c", "--status", "RELEASE.sha256"],
+                       cwd=runtime, env=env, check=True)
+        print("Synthetic runtime staging and damage checks passed. No launcher checks requested.")
+        sys.exit(0)
     commands = [[*launch, "--dry-run"]]
     if len(sys.argv) > 1:
         bundles = Path(sys.argv[1]).resolve()

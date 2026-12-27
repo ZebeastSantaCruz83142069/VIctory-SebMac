@@ -11,6 +11,7 @@ struct PlayPage: View {
     @State private var free: Int64?
     /// A profile the player chose while the present one has changes that are saved nowhere.
     @State private var wanted: Profile?
+    @State private var switchFailure: String?
 
     static let words: CGFloat = 560
     private static let maxWidth: CGFloat = 1060
@@ -66,6 +67,9 @@ struct PlayPage: View {
         .task(id: app.runner.state) {
             free = (try? Paths.home.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity.map(Int64.init)
         }
+        .alert("Couldn’t switch profiles", isPresented: Binding(get: { switchFailure != nil }, set: { if !$0 { switchFailure = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(switchFailure ?? "") }
         .confirmationDialog("Switch to “\(wanted?.name ?? "")”?", isPresented: Binding(get: { wanted != nil }, set: { if !$0 { wanted = nil } }), presenting: wanted) { profile in
             Button("Switch") { use(profile) }
             Button("Cancel", role: .cancel) {}
@@ -79,6 +83,7 @@ struct PlayPage: View {
     private var stage: some View {
         let state = app.runner.state
         let missing = app.build == nil && state == .idle
+        let needsChoice = missing && !app.builds.isEmpty
         let warning = state.isFailed || missing
         return VStack(alignment: .leading, spacing: 0) {
             Text("VIctory-SebMac")
@@ -97,7 +102,7 @@ struct PlayPage: View {
                 } else {
                     Circle().fill(Theme.good).frame(width: 7, height: 7).accessibilityHidden(true)
                 }
-                Text(missing ? "No build found" : LookWords.headline(state))
+                Text(needsChoice ? "Choose a build" : missing ? "No build found" : LookWords.headline(state))
                     .foregroundStyle(warning ? Theme.warn : Theme.dim)
                 if state == .idle && !missing && app.profile.changes > 0 {
                     Text("·").foregroundStyle(Theme.faint)
@@ -119,7 +124,9 @@ struct PlayPage: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: Self.words, alignment: .leading)
             if state != .idle || missing {
-                Text(LookWords.detail(state, LookWords.missingBuild))
+                Text(needsChoice
+                     ? "Select a local build in Builds and choose Verify files before playing."
+                     : LookWords.detail(state, LookWords.missingBuild))
                     .font(.system(size: 15)).foregroundStyle(Theme.text)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -138,6 +145,25 @@ struct PlayPage: View {
             }
             .padding(.top, 28)
             if state.isFailed { picker.padding(.top, 12) }
+            // The selected profile describes the next launch, never an already running game.
+            if state == .idle, !missing, let menu = Catalogue.byID[ModMenu.id] {
+                let tip = LookWords.modMenuTip(app.nextLaunch.modMenu)
+                Button { LookState.shared.show(menu, in: app) } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "keyboard")
+                        Text(tip).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                        chevron
+                    }
+                    .font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.dim)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(InlineButton())
+                .accessibilityLabel("Mod Menu settings")
+                .accessibilityValue(tip)
+                .accessibilityHint("Shows the in-game shortcuts and availability in Controls")
+                .help("View Mod Menu settings in Controls")
+                .padding(.top, 10)
+            }
         }
     }
 
@@ -168,7 +194,9 @@ struct PlayPage: View {
     private var picker: some View {
         Menu {
             let own = app.profiles.filter { !$0.builtIn }
-            Section("Presets") { ForEach(app.profiles.filter(\.builtIn)) { item($0) } }
+            Section("Presets") { ForEach(Presets.looks) { item($0) } }
+            Section("Chip presets") { ForEach(Presets.chips) { item($0) } }
+            Section("Memory presets") { ForEach(Presets.memories) { item($0) } }
             if !own.isEmpty { Section("Yours") { ForEach(own) { item($0) } } }
             Section { Button("Manage profiles…") { app.page = .profiles } }
         } label: {
@@ -195,43 +223,83 @@ struct PlayPage: View {
     }
 
     private func item(_ profile: Profile) -> some View {
-        Toggle(isOn: Binding(get: { profile.id == app.profile.id || (profile.builtIn && profile.name == app.profile.name) }, set: { _ in
-            if isEdited { wanted = profile } else { use(profile) }
+        Toggle(isOn: Binding(get: { app.uses(profile) }, set: { _ in
+            let target = app.selection(profile)
+            if isEdited { wanted = target } else { use(target) }
         })) {
             Text(profile.name)
-            if !profile.about.isEmpty { Text(profile.about) }
+            let about = LookWords.profileAbout(profile, in: app)
+            if !about.isEmpty { Text(about) }
         }
     }
 
     private func use(_ profile: Profile) {
-        app.profile = profile
-        ProfileStore.saveCurrent(profile)
         wanted = nil
+        do { try app.activateProfile(profile) }
+        catch { switchFailure = error.localizedDescription }
     }
 
     /// The present values are saved in no profile.
-    private var isEdited: Bool {
-        guard let saved = app.profiles.first(where: { $0.id == app.profile.id }) ?? app.profiles.first(where: { $0.name == app.profile.name }) else {
-            return !(app.profile.values.isEmpty && app.profile.extra.isEmpty)
-        }
-        return saved.values != app.profile.values || saved.extra != app.profile.extra
-    }
+    private var isEdited: Bool { app.profileIsEdited }
 
     // MARK: The panels
 
+    /// Include a visual requested only in All switches. Compose has already filtered this build.
+    @MainActor
+    static func reviewSettings(in app: AppModel, launch: Compose.Result) -> [Setting] {
+        Catalogue.all.filter { setting in
+            if app.isChanged(setting) { return true }
+            guard let request = Catalogue.visualRequest(for: setting) else { return false }
+            return launch.changes.contains(request)
+        }
+    }
+
+    /// A switch in the launch options is a request. The renderer decides per frame.
+    @MainActor
+    static func visualRow(_ setting: Setting, in app: AppModel, launch: Compose.Result)
+        -> (detail: String, value: String, advanced: Bool)? {
+        guard let request = Catalogue.visualRequest(for: setting) else { return nil }
+        if app.unavailable(setting) { return ("Saved in profile", "Unavailable", false) }
+
+        let requested = launch.changes.contains(request)
+        let parent = LookWords.blocking(setting, app.profile.values)
+        // A blocked or absent control emitted nothing for a custom line to replace.
+        if launch.overridden.contains(setting.id) || (requested && (parent != nil || !app.isChanged(setting))) {
+            return ("All switches", requested ? "Requested" : "Not requested", true)
+        }
+        if requested { return (setting.page.title, "Requested", false) }
+        if let parent { return ("Blocked in profile by \(parent.title)", "Inactive", false) }
+        return (setting.page.title, "Inactive", false)
+    }
+
     @ViewBuilder private var differences: some View {
-        let notes = Compose.run(app.profile).notes
-        let changed = app.changed
+        let launch = app.nextLaunch
+        let notes = launch.notes
+        let changed = Self.reviewSettings(in: app, launch: launch)
         if !changed.isEmpty || !app.profile.extra.isEmpty || !notes.isEmpty {
             Card("Changes from tested settings") {
                 ForEach(changed) { setting in
                     let values = app.profile.values
-                    Button { LookState.shared.show(setting, in: app) } label: {
-                        row(setting.title, "\(setting.page.title) · tested with \(LookWords.label(setting, setting.standard, values))",
-                            LookWords.label(setting, LookWords.used(setting, values), values))
+                    let visual = Self.visualRow(setting, in: app, launch: launch)
+                    let overridden = visual?.advanced ?? launch.overridden.contains(setting.id)
+                    Button {
+                        if overridden { app.page = .advanced } else { LookState.shared.show(setting, in: app) }
+                    } label: {
+                        let chosen = LookWords.label(setting, LookWords.used(setting, values), values)
+                        if let visual {
+                            row(setting.title, visual.detail, visual.value)
+                        } else if app.unavailable(setting) {
+                            row(setting.title, "Saved for R7 v0.1.7", "Unavailable")
+                        } else if overridden {
+                            row(setting.title, "\(setting.page.title) · profile value \(chosen)", "Override in All switches")
+                        } else if setting.id == ModMenu.id {
+                            row(setting.title, "Controls · On by default in R7 v0.1.7", chosen)
+                        } else {
+                            row(setting.title, "\(setting.page.title) · tested with \(LookWords.label(setting, setting.standard, values))", chosen)
+                        }
                     }
                     .buttonStyle(RowButton())
-                    .accessibilityHint("Goes to this setting")
+                    .accessibilityHint(overridden ? "Opens All switches" : "Goes to this setting")
                     if setting.id != changed.last?.id || !app.profile.extra.isEmpty { Rectangle().fill(Theme.line).frame(height: 1).padding(.leading, 20) }
                 }
                 if !app.profile.extra.isEmpty {
@@ -248,7 +316,7 @@ struct PlayPage: View {
 
     /// What the last start could not do; what the profile itself says stands below already.
     @ViewBuilder private var lastStart: some View {
-        let known = Compose.run(app.profile).notes
+        let known = app.nextLaunch.notes
         let notes = app.runner.notes.filter { !known.contains($0) }
         if !notes.isEmpty {
             Card("About the last start") {

@@ -5,6 +5,18 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension LookWords {
+    /// Show the build limitation in both the picker and collapsed preset cards.
+    @MainActor
+    static func profileAbout(_ profile: Profile, in app: AppModel) -> String {
+        guard profile.builtIn, profile.values.contains(where: { entry in
+            guard entry.value == "1", let setting = Catalogue.byID[entry.key] else { return false }
+            return Catalogue.visualRequest(for: setting) != nil && app.unavailable(setting)
+        }) else { return profile.about }
+        return "This build skips 1440p upscaling and contact shading. " + profile.about
+    }
+}
+
 struct ProfilesPage: View {
     @Environment(AppModel.self) private var app
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -16,6 +28,8 @@ struct ProfilesPage: View {
     @State private var open: Set<UUID> = []
     @State private var said: (title: String, lines: [String], good: Bool)?
 
+    private let suggested = Presets.suggested(memory: ThisMac.memory, chip: ThisMac.chip)
+
     private enum Naming: Equatable { case new, rename(Profile), copy(Profile) }
 
     var body: some View {
@@ -26,10 +40,15 @@ struct ProfilesPage: View {
             }
         } content: {
             if let said { message(said) }
-            if isEdited { present }
+            if app.profileIsEdited { present }
             let own = app.profiles.filter { !$0.builtIn }
             if !own.isEmpty { section("Your profiles", own) }
-            section("Presets", app.profiles.filter(\.builtIn))
+            section("Presets", Presets.looks)
+            section("Chip presets", Presets.chips,
+                    "\(LookWords.mac). Suggestions match the model name and never apply automatically. Only an M1 Max is available for testing. You can pair one chip with one memory preset. A regular or custom profile replaces both.",
+                    columns: 2)
+            section("Memory presets", Presets.memories,
+                    LookWords.memoryHelp(ThisMac.memory) + " Memory presets adjust caching and buffers. To trade distant detail for lower memory use, try “Texture detail by distance” in Graphics.")
         }
         .alert(naming.map(title) ?? "", isPresented: Binding { naming != nil } set: { if !$0 { naming = nil } }) {
             TextField("Name", text: $name)
@@ -40,16 +59,16 @@ struct ProfilesPage: View {
             Button("Delete", role: .destructive) { if let deleting { delete(deleting) } }
             Button("Cancel", role: .cancel) {}
         } message: { Text("The profile is removed for good. Export it first if you may want it again. The settings in use do not change.") }
-        .alert("Switch to “\(wanted?.name ?? "")”?", isPresented: Binding { wanted != nil } set: { if !$0 { wanted = nil } }) {
-            Button("Switch") { if let wanted { use(wanted) } }
+        .alert("Switch to “\(wanted?.name ?? "")”?", isPresented: Binding(get: { wanted != nil }, set: { if !$0 { wanted = nil } }), presenting: wanted) { target in
+            Button("Switch") { use(target) }
             Button("Cancel", role: .cancel) {}
-        } message: { Text("Switching will discard your edits to “\(app.profile.name)”. Choose “Save as new…” first to keep them.") }
+        } message: { _ in Text("Switching will discard your edits to “\(app.profile.name)”. Choose “Save as new…” first to keep them.") }
     }
 
     // MARK: Pieces
 
     private var present: some View {
-        let origin = origin(of: app.profile)
+        let origin = app.profileOrigin
         return Card("Current settings") {
             HStack(spacing: 16) {
                 VStack(alignment: .leading, spacing: 5) {
@@ -69,10 +88,11 @@ struct ProfilesPage: View {
         }
     }
 
-    private func section(_ title: String, _ profiles: [Profile]) -> some View {
+    private func section(_ title: String, _ profiles: [Profile], _ note: String = "", columns: Int = 3) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             SectionTitle(text: title).padding(.leading, 3)
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14, alignment: .top), count: 3),
+            if !note.isEmpty { Text(note).font(.system(size: 13)).foregroundStyle(Theme.dim).padding(.leading, 3) }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14, alignment: .top), count: columns),
                       alignment: .leading, spacing: 14) {
                 ForEach(profiles) { card($0) }
             }
@@ -80,19 +100,21 @@ struct ProfilesPage: View {
     }
 
     private func symbol(_ profile: Profile) -> String {
-        switch profile.builtIn ? profile.name : "" {
+        if Presets.chips.contains(where: { $0.id == profile.id }) { return "cpu" }
+        return switch profile.builtIn ? profile.name : "" {
         case "Standard": "checkmark.seal"
         case "More frames": "gauge.with.needle"
         case "Most frames": "bolt"
         case "Best picture": "mountain.2"
         case "Clean picture": "sparkles"
         case "PlayStation controller": "gamecontroller"
+        case let name where name.hasSuffix(" memory"): "memorychip"
         default: Page.profiles.symbol
         }
     }
 
     private func card(_ profile: Profile) -> some View {
-        let used = origin(of: app.profile)?.id == profile.id && isSame(profile, app.profile)
+        let used = app.uses(profile)
         let changes = changes(profile)
         let expanded = open.contains(profile.id)
         let shape = RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
@@ -100,6 +122,7 @@ struct ProfilesPage: View {
             HStack(spacing: 6) {
                 Image(systemName: symbol(profile)).font(.system(size: 19, weight: .medium))
                     .foregroundStyle(used ? Theme.text : Theme.faint).accessibilityHidden(true)
+                if suggested.contains(profile.id) { Tag(text: "Suggested", symbol: "lightbulb", tone: .plain) }
                 Spacer()
                 Menu {
                     if !profile.builtIn { Button("Rename…") { ask(.rename(profile), suggestion: profile.name) } }
@@ -116,21 +139,28 @@ struct ProfilesPage: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(profile.name).font(.system(size: 16, weight: .semibold)).lineLimit(2)
                     .help(profile.name)
-                if !profile.about.isEmpty {
-                    Text(profile.about).font(.system(size: 13)).foregroundStyle(Theme.dim)
+                let about = LookWords.profileAbout(profile, in: app)
+                if !about.isEmpty {
+                    Text(about).font(.system(size: 13)).foregroundStyle(Theme.dim)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 0)
             HStack(spacing: 6) {
-                if used {
+                if used && Presets.isPart(profile) {
+                    Button("Stop using") { choose(profile) }
+                        .buttonStyle(QuietButton())
+                        .accessibilityLabel("Stop using \(profile.name)")
+                        .help("Stop using \(profile.name) and switch to \(app.selection(profile).name)")
+                } else if used {
                     Label("In use", systemImage: "checkmark.circle.fill")
                         .font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.good)
                         .frame(height: 33)
                 } else {
-                    Button("Use") { if isEdited { wanted = profile } else { use(profile) } }
+                    Button("Use") { choose(profile) }
                         .buttonStyle(QuietButton())
                         .accessibilityLabel("Use \(profile.name)")
+                        .help("Switch to \(app.selection(profile).name)")
                 }
                 Spacer(minLength: 0)
                 if !changes.isEmpty {
@@ -186,10 +216,19 @@ struct ProfilesPage: View {
 
     // MARK: What a profile holds
 
+    /// Each card describes its own saved choices, independently of the active profile.
+    @MainActor
+    static func savedValue(_ setting: Setting, values: Values, in app: AppModel) -> String? {
+        guard let value = values[setting.id], value != setting.standard else { return nil }
+        let label = LookWords.label(setting, value, values)
+        guard Catalogue.visualRequest(for: setting) != nil else { return label }
+        return app.unavailable(setting) ? "\(label) · unavailable here" : "\(label) · saved"
+    }
+
     private func changes(_ profile: Profile) -> [(title: String, value: String)] {
         var found = Catalogue.all.compactMap { setting -> (title: String, value: String)? in
-            guard let value = profile.values[setting.id], value != setting.standard else { return nil }
-            return (setting.title, LookWords.label(setting, value, profile.values))
+            guard let value = Self.savedValue(setting, values: profile.values, in: app) else { return nil }
+            return (setting.title, value)
         }
         if !profile.extra.isEmpty { found.append(("Lines of your own", "\(profile.extra.count)")) }
         return found
@@ -200,16 +239,6 @@ struct ProfilesPage: View {
         let count = changes(profile).count + max(profile.extra.count - 1, 0)
         return LookWords.count(count)
     }
-
-    /// The saved profile the present one came from. A preset is known by its name too: its identity may change with an update.
-    private func origin(of profile: Profile) -> Profile? {
-        app.profiles.first { $0.id == profile.id } ?? app.profiles.first { $0.builtIn && $0.name == profile.name }
-    }
-
-    private func isSame(_ a: Profile, _ b: Profile) -> Bool { a.values == b.values && a.extra == b.extra }
-
-    /// The present settings are saved in no profile. Untouched standard ones are no loss.
-    private var isEdited: Bool { origin(of: app.profile).map { !isSame($0, app.profile) } ?? !(app.profile.values.isEmpty && app.profile.extra.isEmpty) }
 
     // MARK: Doing
 
@@ -222,9 +251,13 @@ struct ProfilesPage: View {
         naming = what
     }
 
+    private func choose(_ profile: Profile) {
+        let target = app.selection(profile)
+        if app.profileIsEdited { wanted = target } else { use(target) }
+    }
+
     private func use(_ profile: Profile) {
-        app.profile = profile
-        ProfileStore.saveCurrent(profile)
+        attempt { try app.activateProfile(profile) }
     }
 
     private func finishNaming() {
@@ -235,7 +268,7 @@ struct ProfilesPage: View {
                 let made = Profile(name: name, about: app.profile.builtIn ? "" : app.profile.about, values: app.profile.values, extra: app.profile.extra)
                 try ProfileStore.save(made)
                 reload()
-                use(app.profiles.first { $0.id == made.id } ?? made)
+                try app.activateProfile(app.profiles.first { $0.id == made.id } ?? made)
             case .rename(var profile):
                 let used = app.profile.id == profile.id
                 profile.name = name

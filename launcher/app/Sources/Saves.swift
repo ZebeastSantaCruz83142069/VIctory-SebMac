@@ -6,6 +6,7 @@
 // the launcher's pages and to the game's own menu, not to a save.
 
 import CryptoKit
+import Darwin
 import Foundation
 
 struct SaveBackup: Identifiable, Hashable {
@@ -163,17 +164,22 @@ enum Saves {
             throw SaveError("This backup cannot be read. Nothing was changed.")
         }
         try check(backup, manifest)
-        try withoutGame {
+        try withoutGame { checkOwner in
             guard isFolder(Paths.data), !isLink(Paths.data), !isLink(Paths.saves) else {
                 throw SaveError("The game's save folder is missing or is a link. Nothing was changed.")
             }
             // Nothing is pruned here: the oldest automatic backup may be the very one that is wanted.
+            try checkOwner()
             try backUp(note: "Before a restore", automatic: true, keep: .max)
+            try checkOwner()
+            if isFolder(Paths.saves), try !hasVerifiedCopy(Paths.saves) {
+                throw SaveError("The current saves have no verified backup. Nothing was restored.")
+            }
 
             // The new state is built beside the old one and checked there. Then two renames change them over: a stop at any
             // point leaves either the old saves or the new ones, never a mix.
             let new = Paths.data / ".saves-new-\(getpid())", old = Paths.data / ".saves-old-\(getpid())"
-            defer { try? files.removeItem(at: new) }
+            defer { if (try? checkOwner()) != nil { try? files.removeItem(at: new) } }
             do {
                 try files.copyItem(at: backup.url / "saves", to: new)
                 for file in manifest.saves where try sum(new / String(file.path.dropFirst("saves/".count))) != file.sha256 {
@@ -182,95 +188,240 @@ enum Saves {
             } catch { throw SaveError("The backup could not be copied. Your saves were not changed. (\(error.localizedDescription))") }
             let had = isFolder(Paths.saves)
             do {
+                try checkOwner()
                 if had { try files.moveItem(at: Paths.saves, to: old) }
                 try beforeSwap?()
+                try checkOwner()
                 try files.moveItem(at: new, to: Paths.saves)
             } catch {
-                if had, !files.fileExists(atPath: Paths.saves.path) { try? files.moveItem(at: old, to: Paths.saves) }
+                try checkOwner()
+                if had, !files.fileExists(atPath: Paths.saves.path) { try files.moveItem(at: old, to: Paths.saves) }
                 throw SaveError("The saves could not be changed over. Your old ones are back in place. (\(error.localizedDescription))")
             }
+            try checkOwner()
             try? files.removeItem(at: old)
         }
     }
 
-    /// If the Mac or the launcher stopped in the middle of a restore: its lock away, the old saves back in place when the new ones
-    /// are not, and the leftovers away. A restore holds the lock from before its first step until after its last one: while
-    /// anybody else holds it, everything stays as it is.
+    /// Keep the same exclusion through inspection, both renames and recovery.
+    /// Callers such as AppModel.load() must never tidy after losing admission.
     static func finishInterrupted() {
-        if files.fileExists(atPath: Paths.lock.path) {
-            let owner = Paths.lock / "owner"
-            guard let text = try? String(contentsOf: owner, encoding: .utf8), text.hasSuffix(lockMark),
-                  let pid = pid_t(text.dropLast(lockMark.count)), isGone(pid, owner) else { return }
-            try? files.removeItem(at: owner)
-            rmdir(Paths.lock.path)
-        }
-        for name in (try? files.contentsOfDirectory(atPath: Paths.data.path)) ?? [] {
-            guard let mark = [".saves-old-", ".saves-new-"].first(where: name.hasPrefix) else { continue }
-            if mark == ".saves-old-", !files.fileExists(atPath: Paths.saves.path) {
-                try? files.moveItem(at: Paths.data / name, to: Paths.saves)
-            } else {
-                try? files.removeItem(at: Paths.data / name)
-            }
-        }
+        // A normal visit to Saves should never compete with Play for a lock.
+        // This check grants no access. Recovery checks again after admission.
+        var info = stat()
+        if lstat(Paths.lock.path, &info) != 0, errno == ENOENT,
+           (try? pendingRestore().isEmpty) == true { return }
+        try? withoutGame(recoveryOnly: true) { _ in }
     }
 
-    /// What follows the launcher's number in the lock of a restore. No game and no other tool writes that.
-    private static let lockMark = " launcher-restore\n"
+    // Legacy launchers may unlink a PID-first restore on a failed probe.
+    private static func restoring(_ pid: pid_t) -> String { "restore-v1 \(pid)\n" }
 
-    /// Whether the launcher that wrote `file` has ended. Its number may belong to another program by now: that one is another
-    /// user's, or it is younger than the file.
-    private static func isGone(_ pid: pid_t, _ file: URL) -> Bool {
-        var about = stat(), program = proc_bsdinfo()
-        guard lstat(file.path, &about) == 0 else { return false }
+    /// A failed probe alone cannot distinguish a dead process from inaccessible metadata.
+    private static func isGone(_ pid: pid_t, _ owner: stat) -> Bool {
+        guard pid > 0 else { return false }
+        var program = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &program, size) == size else { return true }
-        return program.pbi_uid != getuid() || Int(program.pbi_start_tvsec) > about.st_ctimespec.tv_sec + 1
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &program, size) == size else {
+            // PID 1 is always launchd on macOS and can never own a user restore.
+            return pid == 1 || (kill(pid, 0) == -1 && errno == ESRCH)
+        }
+        return program.pbi_uid != getuid() || Int(program.pbi_start_tvsec) > owner.st_ctimespec.tv_sec + 1
+    }
+
+    static func pendingRestore() throws -> [String] {
+        do {
+            return try files.contentsOfDirectory(atPath: Paths.data.path).filter {
+                $0.hasPrefix(".saves-old-") || $0.hasPrefix(".saves-new-")
+            }
+        } catch CocoaError.fileReadNoSuchFile { return [] }
+    }
+
+    /// Reject ambiguous staging sets before touching the last complete copy.
+    private static func recover(_ names: [String], check: () throws -> Void) throws {
+        let uncertain = SaveError("An interrupted restore needs attention. The game must stay closed.")
+        var old: URL?, new: URL?, source: pid_t?
+        for name in names {
+            let previous = name.hasPrefix(".saves-old-")
+            let suffix = name.dropFirst(".saves-old-".count)
+            let path = Paths.data / name
+            guard let pid = pid_t(suffix), pid > 0, suffix == String(pid),
+                  source == nil || source == pid, isFolder(path), !isLink(path) else { throw uncertain }
+            source = pid
+            if previous { old = path } else { new = path }
+        }
+        var info = stat()
+        if lstat(Paths.saves.path, &info) == 0 {
+            guard info.st_mode & S_IFMT == S_IFDIR, old == nil || new == nil else { throw uncertain }
+            // If the last rename completed there must be a known-good copy of
+            // both states. An empty or unrelated folder is not proof of success.
+            if let old {
+                guard try !list(Paths.saves).isEmpty, try hasVerifiedCopy(Paths.saves),
+                      try hasVerifiedCopy(old) else { throw uncertain }
+            }
+        } else {
+            guard errno == ENOENT, let old else { throw uncertain }
+            _ = try list(old)
+            try check()
+            try files.moveItem(at: old, to: Paths.saves)
+        }
+        for path in [new, old].compactMap({ $0 }) where isFolder(path) {
+            try check()
+            try files.removeItem(at: path)
+        }
     }
 
     /// The checks make a restore fail here.
     nonisolated(unsafe) static var beforeSwap: (() throws -> Void)?
 
+    /// Compare every relative path, byte count and checksum with a copy
+    /// whose own bytes can still be read. Used only for a restore or recovery.
+    private static func hasVerifiedCopy(_ root: URL) throws -> Bool {
+        let entries = try list(root)
+        if entries.isEmpty { return true }
+        let expected = try entries.map {
+            Manifest.File(path: "saves/" + $0.path, bytes: $0.bytes, sha256: try sum(root / $0.path))
+        }.sorted { $0.path < $1.path }
+        return backups().contains { backup in
+            guard let stored = try? manifest(backup.url),
+                  stored.saves.sorted(by: { $0.path < $1.path }) == expected else { return false }
+            return (try? check(backup, stored)) != nil
+        }
+    }
+
     /// Every file of a backup against its manifest, and nothing in it that the manifest does not name.
     private static func check(_ backup: SaveBackup, _ manifest: Manifest) throws {
         let damaged = SaveError("This backup is damaged: a file is missing or was changed. Nothing was restored.")
-        guard !manifest.saves.isEmpty, let found = try? list(backup.url / "saves") else { throw damaged }
+        guard isFolder(backup.url), !isLink(backup.url), !isLink(backup.url / "backup.json"),
+              !manifest.saves.isEmpty, let found = try? list(backup.url / "saves"),
+              found.count == manifest.saves.count else { throw damaged }
         guard Set(found.map { "saves/\($0.path)" }) == Set(manifest.saves.map(\.path)) else { throw damaged }
         for file in manifest.saves where try sum(backup.url / file.path) != file.sha256 { throw damaged }
     }
 
     // MARK: The game
 
-    /// Holds the lock that every start of the game takes, for as long as `body` runs. Another owner's lock is never touched.
-    private static func withoutGame(_ body: () throws -> Void) throws {
-        let running = SaveError("The game is running. Quit it first, then restore.")
-        try? files.createDirectory(at: Paths.lock.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard mkdir(Paths.lock.path, 0o755) == 0 else {
-            throw files.fileExists(atPath: Paths.lock.path) ? running : SaveError("The launcher cannot tell whether the game is running. Nothing was changed.")
+    /// Never release an abandoned restore and try to reacquire its name.
+    /// Serialize recovery on the original owner inode while wine.lock still excludes Play.
+    private static func withoutGame(recoveryOnly: Bool = false, _ body: (() throws -> Void) throws -> Void) throws {
+        let running = SaveError("The game is running or another restore is in progress. Try again after it ends.")
+        let changed = SaveError("The session owner could not be verified. Check the restore before playing.")
+        let root = Paths.lock.deletingLastPathComponent()
+        for path in ["Library", "Library/Caches", "Library/Caches/victory-macos", "Library/Caches/victory-macos/harness"] {
+            guard !isLink(Paths.home / path) else { throw changed }
         }
-        let owner = Paths.lock / "owner", mine = "\(getpid())\(lockMark)"
+        if !isFolder(root) { try files.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+        let fresh = mkdir(Paths.lock.path, 0o700) == 0
+        if !fresh {
+            guard errno == EEXIST else { throw changed }
+            guard recoveryOnly else { throw running }
+        }
+        let dir = open(Paths.lock.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dir >= 0 else { throw changed }
+        defer { close(dir) }
+        let flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+        let owner = openat(dir, "owner", flags | (fresh ? O_RDWR | O_CREAT | O_EXCL : O_RDONLY), mode_t(0o600))
+        guard owner >= 0 else { throw changed }
+        defer { close(owner) }
+        var directory = stat(), marker = stat()
+        guard fstat(dir, &directory) == 0, directory.st_uid == getuid(),
+              fstat(owner, &marker) == 0, marker.st_mode & S_IFMT == S_IFREG,
+              marker.st_uid == getuid(), marker.st_nlink == 1 else { throw changed }
+        func contents() -> String? {
+            var bytes = [UInt8](repeating: 0, count: 64)
+            let count = pread(owner, &bytes, 64, 0)
+            guard count > 0, count < 64 else { return nil }
+            return String(bytes: bytes.prefix(count), encoding: .utf8)
+        }
+        let expected: String
+        if fresh {
+            expected = restoring(getpid())
+        } else {
+            guard let text = contents(),
+                  let pid = text.split(whereSeparator: { $0 == " " || $0 == "\n" }).compactMap({ pid_t($0) }).first,
+                  text == restoring(pid) || text == "\(pid) launcher-restore\n",
+                  isGone(pid, marker) else { throw running }
+            expected = text
+        }
+        guard flock(owner, LOCK_EX | LOCK_NB) == 0 else { throw running }
+        if fresh {
+            let written = expected.withCString { Darwin.write(owner, $0, expected.utf8.count) }
+            guard written == expected.utf8.count else { throw changed }
+        }
+        func sameDirectory() -> Bool {
+            var path = stat()
+            return lstat(Paths.lock.path, &path) == 0 && path.st_dev == directory.st_dev && path.st_ino == directory.st_ino
+        }
+        func check() throws {
+            var path = stat()
+            guard sameDirectory(), fstatat(dir, "owner", &path, AT_SYMLINK_NOFOLLOW) == 0,
+                  path.st_dev == marker.st_dev, path.st_ino == marker.st_ino, path.st_nlink == 1,
+                  contents() == expected else { throw changed }
+        }
+        try check()
+        var release = fresh
         defer {
-            if (try? String(contentsOf: owner, encoding: .utf8)) == mine { try? files.removeItem(at: owner) }
-            rmdir(Paths.lock.path)
+            if release, (try? check()) != nil, unlinkat(dir, "owner", 0) == 0, sameDirectory() {
+                rmdir(Paths.lock.path)
+            }
         }
-        try mine.write(to: owner, atomically: false, encoding: .utf8)
-        if isGameRunning() { throw running }
-        try body()
+        var ancestor = Paths.home
+        for component in Paths.data.pathComponents.dropFirst(Paths.home.pathComponents.count) {
+            ancestor = ancestor / component
+            guard !isLink(ancestor) else { throw changed }
+        }
+        let pending = try pendingRestore()
+        if recoveryOnly && fresh && pending.isEmpty { return }
+        guard !isGameRunning() else { throw running }
+        try check()
+        if !pending.isEmpty {
+            guard isFolder(Paths.data), !isLink(Paths.data) else { throw changed }
+            // A recovery itself can crash. Its owner PID need not be the staging PID.
+            try recover(pending, check: check)
+        }
+        release = true
+        try check()
+        try body(check)
     }
 
-    /// Wine or the game, started by whomever. When the look itself fails, that counts as running.
+    static let sessionNamePattern = "wine|wine64|wineserver|wineserver64|wine-preloader|wine64-preloader|victory[.]exe|game_scarlett_master[.]exe"
+    static let sessionLinePattern = #"(^|[[:space:]/\\"])victory[.]exe"?[[:space:]]+run([[:space:]]|$)|(^|[[:space:]/\\"])game_scarlett_master[.]exe"?([[:space:]]|$)|/wine-cx/bin/wine(server)?(64)?"?([[:space:]]|$)"#
+
+    static func probeBlocks(_ reason: Process.TerminationReason, _ status: Int32) -> Bool {
+        reason != .exit || status != 1
+    }
+
+    // A path in an inspection command is not a running game. Check the executable
+    // independently of argv and leave all ambiguous or failed probes blocked.
+    static func isInspector(_ executable: String) -> Bool {
+        executable == "/usr/bin/pgrep" || executable == "/usr/bin/stat"
+    }
+
     nonisolated(unsafe) static var isGameRunning: () -> Bool = {
-        func matches(_ arguments: [String]) -> Bool {
-            let look = Process()
-            look.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        func probe(_ tool: String, _ arguments: [String]) -> (Process, String)? {
+            let look = Process(), pipe = Pipe()
+            look.executableURL = URL(fileURLWithPath: tool)
             look.arguments = arguments
-            look.standardOutput = FileHandle.nullDevice
+            look.standardOutput = pipe
             look.standardError = FileHandle.nullDevice
-            guard (try? look.run()) != nil else { return true }
+            guard (try? look.run()) != nil else { return nil }
+            let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
             look.waitUntilExit()
-            return look.terminationStatus != 1
+            guard let text = String(data: bytes, encoding: .utf8) else { return nil }
+            return (look, text.trimmingCharacters(in: .newlines))
         }
-        return matches(["-x", "wine|wine64|wineserver|wineserver64|wine-preloader|wine64-preloader"])
-            || matches(["-f", "victory[.]exe run|game_scarlett_master[.]exe|/wine-cx/bin/wine(server)?( |$)"])
+        guard let (names, _) = probe("/usr/bin/pgrep", ["-ix", Saves.sessionNamePattern]),
+              !Saves.probeBlocks(names.terminationReason, names.terminationStatus),
+              let (lines, pids) = probe("/usr/bin/pgrep", ["-if", Saves.sessionLinePattern]) else { return true }
+        if !Saves.probeBlocks(lines.terminationReason, lines.terminationStatus) { return false }
+        guard lines.terminationReason == .exit, lines.terminationStatus == 0, !pids.isEmpty else { return true }
+        for entry in pids.split(separator: "\n") {
+            guard let pid = Int32(entry), pid > 0,
+                  let (ps, name) = probe("/bin/ps", ["-p", String(pid), "-o", "comm="]),
+                  ps.terminationReason == .exit, ps.terminationStatus == 0,
+                  Saves.isInspector(name) else { return true }
+        }
+        return false
     }
 
     // MARK: Files

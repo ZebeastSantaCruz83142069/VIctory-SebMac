@@ -46,6 +46,8 @@ METALFX_DITHER | 1;0 | The dots at the edges of shadows are evened out before Me
 METALFX_CLEAN_INPUT | 1;0 | Broken pixels (negative or endless brightness) are cleaned before MetalFX takes the picture, so that they do not spread. | Shares the wire or dither pass when available. Otherwise it adds one pass per frame.
 METAL_SHARPEN_LIMIT | 1;0 | Keeps the sharpening from drawing bright or dark rims at hard edges. |
 METAL_SHARPEN_TILE | 1;0 | The sharpening reads each pixel once for a whole tile. The same picture, faster. |
+METAL_UPSCALE_QHD | 0;1 | Requests a bounded cubic filter on the 1080p scene before the HUD. | Experimental. Needs Smooth scaling and a fitted picture of at least 2560 × 1440. Pixel Art and blended frames bypass the filter.
+METAL_CONTACT_RAYS | 0;1 | Requests short Metal rays against visible surfaces only. | Experimental. Requires Apple GPU family 9 support, Metal ray tracing and fresh depth data from the R7 lighting estimate.
 METAL_PRESENT_SHARP | 1;0 | How the finished picture is fitted to the display: smooth and slightly sharpened (1, also when not set) or pixel by pixel (0). |
 METAL_PRESENT_ASPECT | fit | Keeps the picture in 16:9 with black bars. Without it the picture is stretched to the whole display. |
 METAL_FULLSCREEN | 1;0 | The game goes to full screen with its first picture. |
@@ -64,7 +66,12 @@ FRAMEGEN_PAIR | 1;0 | Real and generated frame are handed to the display as a pa
 FRAMEGEN_QUEUE | 1;0 | Frames go to the display by a queue of their own, so that none is left out. | It cannot be compared by GPU time, only by real frames a second.
 FRAMEGEN_FREE | 1;0 | Finished frames are handed to the display without waiting for the thread that sends the game's work to the GPU. | It needs _QUEUE.
 FRAMEGEN_FIRST | 1;0 | The thread that hands frames to the display goes before all others, so that none comes late. |
+MOD_MENU | 1;0 | Press F7 in the game to change the view and controls for this session. | Requires the v0.1.7 R7 runtime. On a media keyboard use Fn+F7.
+FRAMEGEN_HAND | 1;0 | Limit the wait for a generated frame when the display takes too long to report it. | Uses 14–35 ms with _PAIR=1, _QUEUE=1 and _PACE=seen.
 FRAMEGEN_LIGHT | 1;0 | Keeps your car's own shadow whole in generated frames. | It needs _CAMERA and _PLANE. Faint outlines remain.
+FRAMEGEN_UNCOVER | 1;0 | Reduce streaks behind fast-moving poles when both frames show the same background. | Needs _ROAD. Set to 0 for the earlier behavior.
+FRAMEGEN_TRACK | 1;0 | Preserve moving detail such as lines on a rear window when both frames agree on its position. | Needs _ROAD. Set to 0 for the earlier behavior.
+FRAMEGEN_COALESCE | 1;0 | Combine matching pixel updates when moving objects project onto the same area. | Needs _ROAD. Use 0 for separate updates.
 FRAMEGEN_DETAIL | 1;0 | Generated frames keep the fine detail of the real ones. | It needs _ROAD.
 FRAMEGEN_SHADE | 1;0 | Road under trees keeps its spots of light and shade in generated frames, without torn patches behind your car. | It needs _ROAD.
 FRAMEGEN_LAMP | 1;0 | At night the road in generated frames stays lit where your car's light falls on it, without a dark strip behind the car. | It needs _ROAD.
@@ -96,7 +103,7 @@ POSTFX_DARK_EDGES | 0 | 0 leaves out the dark band around the picture. | The nex
 POSTFX_DOF | 0 | 0 leaves out the blur of what is near or far (depth of field). | The next start translates some programs again.
 POSTFX_HEAT_HAZE | 0 | 0 leaves out the shimmer of hot air. | The next start translates some programs again.
 POSTFX_AIM_VIGNETTE | 0 | 0 leaves out the darkening while aiming or moving fast. |
-AMBIENT | estimate;1;0 | The soft light from all around, in place of the ray tracing this GPU cannot do: worked out from the picture (estimate), constant (1) or none (0). |
+AMBIENT | estimate;1;0 | Replaces the game’s indirect lighting with a scene estimate (estimate), constant light (1) or no light (0). |
 AMBIENT_FLOOR | 0 to 1 | The least soft light a dark place gets. Higher makes shadows and rooms brighter. |
 AMBIENT_SKY | gain,least,power;off | How strongly the soft light follows the sky: its gain, the least of it at night, and its curve. |
 AMBIENT_LEVEL | number | The strength of the soft light while it does not follow the sky (0.6). |
@@ -113,8 +120,8 @@ DEPTH_TWIN_GROUPS | 1;0 | Refresh depth maps after grouped writes, including lam
 METAL_NIGHT_CONTACT | 1;0 | Stabilize night shading where objects meet the ground. Uses the Standard sky settings. |
 METAL_AMBIENT_OPT | depth,g84,area | Sample small lights across each cell to reduce flicker. Without area, keep the older sparse sampling. |
 EXPOSURE_REALTIME | 1;0 | The eye gets used to light and dark in real time. Without it, white after a cut lasts for many seconds. |
-ALPHA_LIGHT | 0;scale | The ray-traced light in fog, glass and hair. This GPU cannot make it; 0 clears it, so that no wrong light shows. |
-RAY_SKIP | activate,shadow | Leaves out two ray tracing steps that only show coloured noise on this GPU. |
+ALPHA_LIGHT | 0;scale | Controls the game’s lighting in fog, glass and hair. Set to 0 to clear it. |
+RAY_SKIP | activate,shadow | Skips two of the game’s original ray tracing steps. Contact shading is a separate pass. |
 MOUSE | 1;0 | The mouse moves the camera, aims and shoots. 0 turns it off. |
 MOUSE_SENS | above 0 | How fast the mouse turns the camera. 1 is the normal speed. |
 AUTO_DRIVE | 1;0 | The mouse changes to driving by itself when you sit in a car. 0 turns that off. |

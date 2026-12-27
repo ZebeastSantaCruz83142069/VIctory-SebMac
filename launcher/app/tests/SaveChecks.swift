@@ -1,10 +1,61 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Saves, profiles and the list of switches, in a home made up for this run.
 
+import Darwin
 import Foundation
+
+// Static comm and full argv strings only. Exercise the actual POSIX EREs without running pgrep.
+@MainActor private func processLineChecks(_ t: Checks) {
+    func matches(_ pattern: String, _ text: String) -> Bool {
+        var re = regex_t()
+        guard regcomp(&re, pattern, REG_EXTENDED | REG_ICASE | REG_NOSUB) == 0 else {
+            t.expect(false, "invalid session pattern")
+            return true
+        }
+        defer { regfree(&re) }
+        let result = regexec(&re, text, 0, nil, 0)
+        if result != 0 && result != REG_NOMATCH { t.expect(false, "session pattern evaluation failed") }
+        return result != REG_NOMATCH
+    }
+
+    let cases: [(String, String, String, Bool)] = [
+        ("quoted game", "loader", #""Z:\Game Files\GAME_SCARLETT_MASTER.EXE" --test"#, true),
+        ("quoted layer", "loader", #""Z:\Release One\Victory.exe" run --execute"#, true),
+        ("unquoted layer", "loader", "/Release One/victory.exe run --execute", true),
+        ("Wine in bundle", "loader", #""/Applications/Old Build.app/Contents/Resources/wine-cx/bin/wine" tool.exe"#, true),
+        ("unquoted bundle", "loader", "/Applications/Old Build.app/Contents/Resources/wine-cx/bin/wine tool.exe", true),
+        ("old server", "wineserver64", "/opt/wine/bin/wineserver64 -p", true),
+        ("old preloader", "wine64-preloader", "/opt/wine/bin/wine64-preloader tool.exe", true),
+        ("old wrapper", "sh", #"/bin/sh ./tools/macos/forjavi-play.sh recomendado "Z:\Game Files\game_scarlett_master.exe" series-x"#, true),
+        ("old play helper", "sh", #"/bin/sh ./tools/macos/play-main-mac.sh Z:\Games\game_scarlett_master.exe"#, true),
+        ("settings helper", "VIctoryLauncher", "/Applications/VIctory Launcher.app/Contents/MacOS/VIctoryLauncher --game-settings input.xml output.xml", false),
+        ("own bundle", "sh", "/bin/sh /Applications/VIctory Launcher.app/Contents/Resources/start.sh --launcher-v1 --dry-run", false),
+        ("search command", "pgrep", "/usr/bin/pgrep -if victory.exe run", false),
+        ("search by path", "pgrep", "/usr/bin/pgrep -f /build/target/wine-cx/bin/wineserver", false),
+        ("path argument", "stat", "/usr/bin/stat /build/target/wine-cx/bin/wine", false),
+        ("substring", "other", "/bin/notvictory.exe runner", false),
+        ("similar helper", "winecheck", "/opt/wine/bin/winecheck game_scarlett_master.exe.bak", false)
+    ]
+    for (label, name, line, busy) in cases {
+        let found = matches("^(\(Saves.sessionNamePattern))$", name)
+            || (matches(Saves.sessionLinePattern, line) && !Saves.isInspector("/usr/bin/" + name))
+        t.equal(found, busy, "session detection \(label)")
+    }
+    t.expect(!Saves.isInspector("/tmp/stat") && !Saves.isInspector("pgrep") && !Saves.isInspector(""),
+             "a similar executable or ambiguous process cannot clear the session gate")
+    let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    let script = try? String(contentsOf: here / "Resources/start.sh", encoding: .utf8)
+    t.expect(script?.contains("require_absent -ix '\(Saves.sessionNamePattern)'") == true, "shell checks the same executable names")
+    t.expect(script?.contains("require_absent -if '\(Saves.sessionLinePattern)'") == true, "shell checks the same arguments")
+    t.expect(!Saves.probeBlocks(.exit, 1), "only a normal no-match allows admission")
+    t.expect(Saves.probeBlocks(.uncaughtSignal, 1), "signal one is not a no-match")
+    t.expect(Saves.probeBlocks(.exit, 2), "a probe error blocks admission")
+    t.expect(Saves.probeBlocks(.exit, 0), "a matched process blocks admission")
+}
 
 @MainActor
 func saveChecks(_ t: Checks) async throws {
+    processLineChecks(t)
     let files = FileManager.default
     let game = "0009000000000001/00000000-0000-0000-0000-00007952987a"
     let running = Saves.isGameRunning
@@ -101,12 +152,78 @@ func saveChecks(_ t: Checks) async throws {
     t.expect(isTidy(), "and it is afterwards")
 
     // A launcher that was ended in the middle of a restore leaves its lock: it must not stop every later start. Only that one.
-    for (text, goes) in [("99999999 launcher-restore\n", true), ("1 launcher-restore\n", true), ("\(getpid()) launcher-restore\n", false), ("99999999 game\n", false), ("99999999 launcher-restore 2\n", false), ("", false)] {
+    for (text, goes) in [("restore-v1 99999999\n", true), ("restore-v1 \(getpid())\n", false), ("99999999 launcher-restore\n", true), ("1 launcher-restore\n", true), ("\(getpid()) launcher-restore\n", false), ("99999999 game\n", false), ("99999999 launcher-restore 2\n", false), ("", false)] {
         try put(text, Paths.lock / "owner")
         _ = Saves.present()
         t.equal(!files.fileExists(atPath: Paths.lock.path), goes, "the lock “\(text.dropLast())” \(goes ? "is taken away" : "stays")")
         try? files.removeItem(at: Paths.lock)
     }
+
+    // A dead restore owner stays in place until the idle gate succeeds.
+    // No repair, release or recursive admission on an uncertain probe.
+    let marker = Paths.lock / "owner"
+    let dead = "restore-v1 99999998\n" // a second crash during recovery of the earlier PID
+    let interrupted = Paths.data / ".saves-old-99999999"
+    try files.moveItem(at: Paths.saves, to: interrupted)
+    try put(dead, marker)
+    Saves.isGameRunning = { true }
+    Saves.finishInterrupted()
+    t.equal(try String(contentsOf: marker, encoding: .utf8), dead, "busy recovery preserves the owner")
+    t.equal(content(interrupted), second, "busy recovery preserves the last complete copy")
+    Saves.isGameRunning = { false }
+    let held = open(marker.path, O_RDONLY | O_CLOEXEC)
+    guard held >= 0 else { throw CocoaError(.fileReadUnknown) }
+    do {
+        defer { close(held) }
+        guard flock(held, LOCK_EX | LOCK_NB) == 0 else { throw CocoaError(.fileReadUnknown) }
+        Saves.finishInterrupted()
+        t.equal(content(interrupted), second, "a competing recovery cannot enter")
+        t.equal(try String(contentsOf: marker, encoding: .utf8), dead, "a losing recovery cannot unlock")
+    }
+    // The same text on a replacement inode is a different claim.
+    Saves.isGameRunning = {
+        do { try Data(dead.utf8).write(to: marker, options: .atomic); return false }
+        catch { return true }
+    }
+    Saves.finishInterrupted()
+    Saves.isGameRunning = { false }
+    t.equal(content(interrupted), second, "changed identity blocks recovery")
+    t.equal(try String(contentsOf: marker, encoding: .utf8), dead, "replacement owner stays")
+    AppModel().load()
+    t.equal(content(Paths.saves), second, "startup recovers under its own claim")
+    t.expect(isTidy(), "successful recovery releases the original claim")
+
+    let foreign = t.folder / "foreign-owner"
+    try put(dead, foreign)
+    try files.createDirectory(at: Paths.lock, withIntermediateDirectories: true)
+    try files.createSymbolicLink(at: marker, withDestinationURL: foreign)
+    Saves.finishInterrupted()
+    t.equal(try files.destinationOfSymbolicLink(atPath: marker.path), foreign.path, "linked owner stays")
+    try files.removeItem(at: Paths.lock)
+    try put("untouched", Paths.data / ".saves-new-unrelated/one")
+    Saves.finishInterrupted()
+    t.equal(try String(contentsOf: Paths.data / ".saves-new-unrelated/one", encoding: .utf8), "untouched", "unknown staging folder preserved")
+    try files.removeItem(at: Paths.data / ".saves-new-unrelated")
+
+    // A surviving old folder can be the last good copy. Do not remove
+    // it on the strength of a directory name or an empty replacement.
+    let lastOld = Paths.data / ".saves-old-99999990"
+    try files.moveItem(at: Paths.saves, to: lastOld)
+    try files.createDirectory(at: Paths.saves, withIntermediateDirectories: false)
+    Saves.finishInterrupted()
+    t.equal(content(lastOld), second, "an empty replacement does not consume the old saves")
+    try put("incomplete", Paths.saves / "unexpected")
+    Saves.finishInterrupted()
+    t.equal(content(lastOld), second, "an unknown replacement leaves the last complete copy")
+    try files.removeItem(at: Paths.saves)
+    try files.copyItem(at: lastOld, to: Paths.saves)
+    try put("missing from every backup", lastOld / "additional")
+    Saves.finishInterrupted()
+    t.expect(files.fileExists(atPath: (lastOld / "additional").path), "a known replacement does not erase an unverified original")
+    try files.removeItem(at: lastOld / "additional")
+    Saves.finishInterrupted()
+    t.expect(isTidy(), "a completed and independently backed-up swap can recover")
+    t.equal(content(Paths.saves), second, "recovering a completed swap preserves the installed saves")
 
     // Damaged, incomplete and foreign backups.
     if let mine {
@@ -201,7 +318,78 @@ private func profileChecks(_ t: Checks, put: @escaping (String, URL) throws -> V
         t.throwing("a preset cannot be changed") { try ProfileStore.save(preset) }
         t.throwing("a preset cannot be deleted") { try ProfileStore.delete(preset) }
     }
+    t.throwing("a pair of presets cannot be changed") { try ProfileStore.save({ var pair = Presets.pairs[0]; pair.builtIn = false; return pair }()) }
     t.equal(ProfileStore.freeName("Night drive", among: ProfileStore.all()), "Night drive 2", "a free name")
+    for name in ["M1 Pro", "m2 pró", "M1 MAX", "M2 Max", "M3 Max", "M4 Max", "M5 Max", "M1", "M2"] {
+        var previous = Profile(name: name)
+        let file = ProfileStore.folder / "\(previous.id.uuidString).json"
+        try JSONEncoder().encode(previous).write(to: file)
+        previous.values[setting.id] = other
+        try ProfileStore.save(previous)
+        t.equal(ProfileStore.all().first { $0.id == previous.id }, previous, "edit the older custom \(name) in place")
+        try ProfileStore.select(previous)
+        t.equal(ProfileStore.current(), previous, "a custom \(name) stays custom after reopening")
+        t.throwing("cannot create a second \(name)") { try ProfileStore.save(Profile(name: name)) }
+        try ProfileStore.delete(previous)
+        var renamed = mine
+        renamed.name = name
+        t.throwing("cannot rename a different profile to \(name)") { try ProfileStore.save(renamed) }
+    }
+
+    for preset in Presets.chips + Presets.memories + Presets.pairs {
+        ProfileStore.saveCurrent(preset)
+        t.equal(ProfileStore.current(), preset, "\(preset.name) reopens with its identity and settings")
+    }
+    // Decode fixed identities independently of the pair builder, including the last old and first new chips.
+    for (number, label) in [(7, "Pro chip"), (8, "Max chip"), (9, "16 GB memory"), (10, "32 GB memory"), (11, "64 GB memory"),
+                            (101, "Pro · 16 GB"), (102, "Pro · 32 GB"), (103, "Pro · 64 GB"),
+                            (111, "Max · 16 GB"), (112, "Max · 32 GB"), (113, "Max · 64 GB"),
+                            (12, "M1 Pro"), (13, "M2 Pro"), (131, "M2 Pro · 16 GB"), (18, "M5 Max"), (183, "M5 Max · 64 GB"),
+                            (19, "M1"), (20, "M2"), (191, "M1 · 16 GB"), (192, "M1 · 32 GB"), (193, "M1 · 64 GB"),
+                            (201, "M2 · 16 GB"), (202, "M2 · 32 GB"), (203, "M2 · 64 GB")] {
+        let uuid = UUID(uuidString: String(format: "5EB3AC00-0000-4000-8000-%012d", number))!
+        var old = Profile(name: "Earlier name")
+        old.id = uuid
+        old.builtIn = true
+        old.values = ["graphics.lod": "0.92"]
+        old.extra = ["VICTORY_KEPT_MIPS_MB=2048"]
+        ProfileStore.saveCurrent(old)
+        let bytes = try Data(contentsOf: Paths.support / "current.json")
+        let restored = ProfileStore.current()
+        t.equal(restored?.id, uuid, "preserves saved identity \(number)")
+        t.equal(restored?.name, label, "restores \(label) without applying the detected chip")
+        t.equal(restored?.values, old.values, "keeps the edited values for \(label)")
+        t.equal(restored?.extra, old.extra, "keeps overrides for \(label)")
+        let after = try Data(contentsOf: Paths.support / "current.json")
+        t.equal(after, bytes, "reading \(label) writes nothing")
+    }
+    var legacy = Presets.pairs[0]
+    legacy.id = UUID()
+    legacy.about = "Previous release"
+    ProfileStore.saveCurrent(legacy)
+    t.equal(ProfileStore.current(), Presets.pairs[0], "a legacy built-in pair resolves by name")
+    legacy.builtIn = false
+    ProfileStore.saveCurrent(legacy)
+    t.equal(ProfileStore.current(), legacy, "a custom namesake keeps its identity")
+    let legacyPicker = AppModel()
+    legacyPicker.profiles = Presets.all + [legacy]
+    legacyPicker.profile = legacy
+    t.expect(legacyPicker.uses(legacy) && !legacyPicker.uses(Presets.chips[0]), "a custom copy never checks the hardware controls")
+    t.equal(legacyPicker.selection(Presets.memories[1]), Presets.memories[1], "a custom copy contributes no hidden chip")
+
+    var edited = Presets.pairs[0]
+    edited.name = "Old pair name"
+    edited.about = "Old description"
+    edited.values["performance.compact"] = nil
+    edited.values["performance.textures"] = "1024"
+    edited.extra = ["VICTORY_KEPT_MIPS_MB=2048", "-VICTORY_SPILL_SHADERS"]
+    ProfileStore.saveCurrent(edited)
+    let before = try Data(contentsOf: Paths.support / "current.json")
+    let reopened = ProfileStore.current()
+    t.equal(reopened?.name, Presets.pairs[0].name, "a stable id takes precedence over an old name")
+    t.equal(reopened?.values, edited.values, "upgrading never fills in a removed value")
+    t.equal(reopened?.extra, edited.extra, "upgrading keeps explicit switch overrides")
+    t.equal(try Data(contentsOf: Paths.support / "current.json"), before, "reading a legacy selection never rewrites it")
 
     ProfileStore.saveCurrent(mine)
     t.equal(ProfileStore.current(), mine, "the profile of the next start comes back")
@@ -229,6 +417,11 @@ private func profileChecks(_ t: Checks, put: @escaping (String, URL) throws -> V
         try put(text, file)
         return try ProfileStore.read(import: file, among: [])
     }
+    let menuOff = try read(#"{"name":"No overlay","values":{"controls.modMenu":"0","controls.rumble":"1"}}"#)
+    t.equal(menuOff.profile.values, ["controls.modMenu": "0", "controls.rumble": "1"], "an imported toggle preserves other controller choices")
+    t.expect(menuOff.notes.isEmpty, "the off switch is a valid profile setting")
+    let menuOn = try read(#"{"name":"Default overlay","values":{"controls.modMenu":"1"}}"#)
+    t.expect(menuOn.profile.values.isEmpty && menuOn.notes.isEmpty, "explicit on imports as the R7 default")
     for (text, what) in [("", "an empty file"), ("hello", "a text"), ("[1,2]", "a list"), ("{\"name\":\"x\"}", "a file without values"), ("{\"name\":5,\"values\":{}}", "a name that is no text")] {
         t.expect(reason { _ = try read(text) }?.contains("not a profile") == true, "\(what) is refused")
     }
@@ -251,6 +444,29 @@ private func profileChecks(_ t: Checks, put: @escaping (String, URL) throws -> V
     t.expect(files.fileExists(atPath: damaged.deletingPathExtension().appendingPathExtension("damaged").path), "and set aside")
     t.expect(ProfileStore.current() == nil, "a damaged present profile is none")
     t.equal(ProfileStore.preferences(), Preferences(), "damaged preferences are the usual ones")
+    let firstRecovery = Paths.support / "current.damaged"
+    t.equal(try String(contentsOf: firstRecovery, encoding: .utf8), "not json", "initial recovery snapshot")
+    try put("second damaged snapshot", Paths.support / "current.json")
+    t.expect(ProfileStore.current() == nil, "a second unreadable selection is set aside")
+    t.equal(try String(contentsOf: firstRecovery, encoding: .utf8), "not json", "keep the first recovery bytes")
+    let recovered = try files.contentsOfDirectory(at: Paths.support, includingPropertiesForKeys: nil)
+        .filter { $0.lastPathComponent.hasPrefix("current.") && $0.pathExtension == "damaged" }
+    t.equal(recovered.count, 2, "independent recovery copies")
+    t.expect(try recovered.contains { try String(contentsOf: $0, encoding: .utf8) == "second damaged snapshot" }, "keep later recovery bytes")
+
+    // A nonempty directory prevents an atomic current.json write, even when tests run as root.
+    let obstructed = Paths.support / "current.json"
+    try files.createDirectory(at: obstructed, withIntermediateDirectories: false)
+    try put("untouched", obstructed / "marker")
+    let picker = AppModel()
+    let original = picker.profile, target = Presets.pairs[0]
+    t.throwing("a failed switch reports the problem") { try picker.activateProfile(target) }
+    t.equal(picker.profile, original, "a failed write cannot change the active profile")
+    t.equal(try String(contentsOf: obstructed / "marker", encoding: .utf8), "untouched", "the unexpected directory is intact")
+    try files.removeItem(at: obstructed)
+    try picker.activateProfile(target)
+    t.equal(ProfileStore.current(), target, "retry persists the exact pair")
+    t.equal(picker.profile, target, "the visible and reopened profiles agree")
     // Files of another version: what is missing or unknown gets its usual value, the rest stays.
     try put("{\"keepBackups\": 7, \"lastPage\": \"no such page\", \"later\": [1]}", Paths.support / "preferences.json")
     preferences = Preferences()
@@ -287,6 +503,7 @@ private func switchChecks(_ t: Checks) throws {
     }
     // Check the dry-run values, including switches explicitly disabled by R7.
     let profile = [
+        "VICTORY_MOD_MENU": "1", "VICTORY_FRAMEGEN_HAND": "1",
         "VICTORY_HIDE_CURSOR": "1", "VICTORY_SKIP_INTRO": "1", "VICTORY_DSTORAGE_CHECK": "1", "VICTORY_VM_REGION_SHORT": "1",
         "VICTORY_METAL_PULL_IN_TITLE": "1", "VICTORY_METAL_PULL_ONCE": "1", "VICTORY_METAL_R8_ATOMICS": "1",
         "VICTORY_ARGS_PLAN": "1", "VICTORY_SLOT_NULLS": "1", "VICTORY_TYPED_VIEW_SWEEP": "1200",
@@ -296,7 +513,7 @@ private func switchChecks(_ t: Checks) throws {
     ]
     for (name, value) in profile {
         t.expect(all.contains { $0.name == name && $0.state == .used && $0.installed == value && !$0.isKept },
-                 "\(name) matches the packaged v0.1.6 profile")
+                 "\(name) matches the packaged v0.1.7 profile")
     }
     t.expect(!all.contains { $0.what.hasPrefix("0.6;") || $0.what.hasPrefix("0.6 (") }, "version numbers stay intact in switch descriptions")
     for setting in Catalogue.all {

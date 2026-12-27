@@ -68,7 +68,7 @@ code=$(cat "$WINEPREFIX/stop" 2>/dev/null || echo 0); rm -f "$WINEPREFIX/stop"; 
 X
     for tool in target/wine-cx/bin/wine target/wine-cx/bin/wineserver tools/macos/play-main-mac.sh tools/macos/victory.sh target/dxc-d3dmetal \
         target/metal-forja/x86_64-unix/victory_metal.so target/metal-forja/x86_64-windows/victory_metal.dll \
-        target/wine-cx/lib/wine/x86_64-unix/ntdll.so target/wine-cx/lib/wine/x86_64-unix/winemac.so \
+        target/wine-cx/lib/wine/x86_64-unix/winebus.so target/wine-cx/lib/wine/x86_64-unix/ntdll.so target/wine-cx/lib/wine/x86_64-unix/winemac.so \
         target/wine-cx/lib/wine/x86_64-windows/winemac.drv target/wine-cx/lib/external/D3DMetal.framework/Versions/A/D3DMetal \
         target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib; do
         mkdir -p "$1/${tool%/*}"
@@ -157,7 +157,19 @@ X
     cp "$b/RELEASE.sha256" "$top/complete"
     grep -v 'zver-r7.sh' "$top/complete" > "$b/RELEASE.sha256"
     t=$(run "$h" -- "$b" "$o" "$g"); has 'an incomplete manifest' "$t" 'PROBLEM The build is incomplete'
+    echo 'Runtime release v0.1.7' > "$b/PROVENANCE.txt"
+    grep -v '/winebus.so$' "$top/complete" > "$b/RELEASE.sha256"
+    (cd "$b" && shasum -a 256 PROVENANCE.txt >> RELEASE.sha256)
+    t=$(run "$h" -- --dry-run "$b" "$o" "$g"); has 'a v0.1.7 missing its controller driver entry' "$t" 'PROBLEM The build is incomplete'
+    echo 'Runtime release v0.1.6' >> "$b/PROVENANCE.txt"
+    t=$(run "$h" -- --dry-run "$b" "$o" "$g"); has 'conflicting versions' "$t" 'Ambiguous build metadata'
+    rm "$b/PROVENANCE.txt"
     mv "$top/complete" "$b/RELEASE.sha256"
+    mv "$b/target/wine-cx/bin" "$b/target/wine-cx/real-bin"
+    ln -s real-bin "$b/target/wine-cx/bin"
+    t=$(run "$h" -- --dry-run "$b" "$o" "$g"); has 'redirected Wine folder' "$t" 'Redirected folder'
+    rm "$b/target/wine-cx/bin"
+    mv "$b/target/wine-cx/real-bin" "$b/target/wine-cx/bin"
     chmod 644 "$b/target/wine-cx/bin/wineserver"
     t=$(run "$h" -- "$b" "$o" "$g"); has 'a non-executable server' "$t" 'PROBLEM The build cannot run'
     chmod 755 "$b/target/wine-cx/bin/wineserver"; nothing_left 'a broken runtime'
@@ -171,11 +183,11 @@ X
     nothing_left 'a wrong game folder'
     t=$(run "$h" VL_APP=/nowhere -- "$b" "$o" "$g"); has 'no launcher program' "$t" 'PROBLEM The launcher'; nothing_left 'no launcher program'
 
-    # Only matching local inputs are used. A held lock ends the starts that get past this check.
-    local support="$h/Library/Application Support/VIctory-SebMac/bcpack-tables.bin" past='PROBLEM Another VIctory session runs' stopped='PROBLEM Missing or incompatible BCPack tables'
+    # Test table selection in a gated dry run without reaching play.
+    local support="$h/Library/Application Support/VIctory-SebMac/bcpack-tables.bin" past='# environment' stopped='PROBLEM Missing or incompatible BCPack tables'
     local donor="$b-before-x y/launcher/app/Resources" oldapp="$h/Applications/VIctory Launcher.app/Contents/Resources"
-    mkdir -p "$donor" "$oldapp" "$lock"; echo "$$ test-owner x" > "$lock/owner"
-    tables() { t=$(run "$h" CHECK_EXTERNAL_TABLES=1 -- "$b" "$o" "$g"); has "$1" "$t" "$2"; }
+    mkdir -p "$donor" "$oldapp"
+    tables() { t=$(run "$h" CHECK_EXTERNAL_TABLES=1 -- --dry-run "$b" "$o" "$g"); has "$1" "$t" "$2"; }
     tables 'no tables at all' "$stopped"
     echo invalid > "$support"; tables 'wrong tables of the player' "$stopped"
     echo synthetic > "$oldapp/bcpack-tables.bin"; tables 'previous launcher with matching tables' "$past"
@@ -192,10 +204,68 @@ X
     t=$(run "$h" "VL_BCPACK_TABLES=$donor/bcpack-tables.bin" -- --dry-run "$b" "$o" "$g"); has 'a damaged explicit choice is explained' "$t" 'PROBLEM The selected BCPack file'
     t=$(start="$template" run "$h" -- --dry-run "$b" "$o" "$g")
     has 'the real launcher refuses synthetic tables, including from a verified build' "$t" "$stopped"
-    rm "$lock/owner"; rmdir "$lock"; nothing_left 'missing or wrong tables'
+    nothing_left 'missing or wrong tables'
+
+    # A lost launcher must release the claim before doing any setup.
+    local ticket=00000000-0000-4000-8000-000000000001 runroot="$h/Library/Application Support/VIctory-SebMac/Launcher/run-v017"
+    t=$(run "$h" "VL_TICKET=$ticket" -- "$b" "$o" "$g" < /dev/null)
+    same 'unpaired launcher' "$?" 1
+    for mode in '' --dry-run; do
+        t=$(run "$h" -- $mode "$b" "${runroot%-v017}/options.txt" "$g" < /dev/null)
+        same 'missing pairing' "$?" 1
+        has 'old launcher call' "$t" 'matching launcher'
+    done
+    t=$(run "$h" -- --launcher-v1 "$b" "$o" "$g" < /dev/null)
+    same 'missing ticket' "$?" 1
+    nothing_left 'unpaired launch'
+    t=$(run "$h" "VL_TICKET=$ticket" -- --launcher-v1 "$b" "$runroot/options.txt" "$runroot/game-settings.txt" < /dev/null)
+    same 'launcher EOF' "$?" 130
+    [[ "$t" =~ ^READY\ $ticket(\ -?[0-9]+:[0-9]+){3}$ ]] && ok || no 'missing admission identities'
+    nothing_left 'cancelled before GO'
+
+    local interrupted="$p/drive_c/vmdata-zver-launcher/7952987A/.saves-old-98765"
+    mkdir "$interrupted" || exit 2
+    for mode in '' --dry-run; do
+        t=$(run "$h" -- $mode "$b" "$o" "$g")
+        same 'pending restore denied' "$?" 1
+        has 'pending restore message' "$t" 'interrupted restore'
+        hasnt 'no profile read first' "$t" 'STATE verify'
+        nothing_left 'pending restore'
+    done
+    rmdir "$interrupted" || exit 2
+
+    # Stop an actual child after admission, before it reads a single option.
+    # A competing dry run loses. Even identical owner bytes in a replacement
+    # directory do not let the old child's EXIT trap remove the successor.
+    sed '/^# The build: a real folder/i\
+: > "$HOME/admitted"\
+n=0; while [ ! -f "$HOME/continue" ] && [ "$n" -lt 200 ]; do sleep 0.05; n=$((n+1)); done\
+require_owner
+' "$start" > "$top/hold-start.sh" || exit 2
+    start="$top/hold-start.sh" run_direct "$h" -- --dry-run "$b" "$o" "$g" > "$top/holding" 2>&1 &
+    local held=$!
+    n=0
+    while [ ! -f "$h/admitted" ] && [ "$n" -lt 200 ]; do sleep 0.05; n=$((n+1)); done
+    [ -f "$h/admitted" ] && [ -f "$lock/owner" ] || exit 2
+    t=$(run "$h" -- --dry-run "$b" "$o" "$g")
+    same 'two competing previews' "$?" 1
+    has 'second preview refused' "$t" 'Another VIctory session runs'
+    mv "$lock" "$top/retired" && mkdir "$lock" && cp "$top/retired/owner" "$lock/owner" || exit 2
+    : > "$h/continue"
+    wait "$held"; same 'changed owner refused' "$?" 1
+    cmp -s "$lock/owner" "$top/retired/owner" && ok || no 'replaced claim was removed'
+    rm "$lock/owner" && rmdir "$lock" || exit 2
 
     # A held lock: of a running session, of one that has ended. Neither is removed.
     mkdir -p "$lock"; echo "$$ test-owner x" > "$lock/owner"; t=$(run "$h" -- "$b" "$o" "$g"); same 'held lock' "$?" 1; has 'held lock' "$t" 'Another VIctory session runs'
+    for mode in '' --dry-run; do
+        t=$(run "$h" -- $mode "$b" "$top/no-options" "$top/no-settings")
+        same 'exclusion before inputs' "$?" 1
+        has 'exclusion before inputs' "$t" 'Another VIctory session runs'
+        hasnt 'no profile evaluated' "$t" 'STATE verify'
+        t=$(run "$h" "VL_TICKET=$ticket" -- --launcher-v1 $mode "$b" "$o" "$g" < /dev/null)
+        has 'an identifier never grants admission' "$t" 'Another VIctory session runs'
+    done
     same 'held lock stays' "$(cat "$lock/owner")" "$$ test-owner x"
     echo '99999999 game' > "$lock/owner"; t=$(run "$h" -- "$b" "$o" "$g"); has 'left lock' "$t" 'left its lock behind'; same 'left lock stays' "$(cat "$lock/owner")" '99999999 game'
     rm "$lock/owner"; t=$(run "$h" -- "$b" "$o" "$g"); has 'lock without owner' "$t" 'Another VIctory session runs'; [ -d "$lock" ] && ok || no 'lock without owner removed'; rmdir "$lock"
@@ -268,14 +338,23 @@ check_shaders() {
 #!/bin/sh
 printf '%s|' "$@" >> "$HOME/translations.txt"; echo >> "$HOME/translations.txt"; env | sort > "$HOME/surroundings.txt"
 how=$(cat "$HOME/translator")
+await_server() {
+    echo $$ > "$HOME/translator-pid"
+    n=0
+    while [ ! -e "$HOME/server-stop" ] && [ "$n" -lt 200 ]; do sleep 0.05; n=$((n+1)); done
+    [ -e "$HOME/server-stop" ] || exit 13
+    rm "$HOME/server-stop"
+    exit 1
+}
 case "$how $*" in 'older '*--listed*) echo "error: unexpected argument '--listed' found" >&2; exit 2 ;; esac
 echo 'Z:\game view\common.rpf: 5 of 9 containers (55%), 1 s; all files so far: 0 cached, 5 translated, 0 refused' >&2
 echo 'Z:\game view\shaders.rpf: 1200 of 2400 containers (50%), 1 s; all files so far: 0 cached, 1200 translated, 0 refused' >&2
-case "$how" in slow) echo $$ > "$HOME/translator-pid"; exec sleep 30 ;; fails) exit 3 ;; ends) exit 0 ;; unrelated) echo "error: bad input" >&2; exit 2 ;; esac
+case "$how" in slow) await_server ;; fails) exit 3 ;; ends) exit 0 ;; unrelated) echo "error: bad input" >&2; exit 2 ;; esac
 key=0123456789abcdef
 if grep -qx 'next translator' "$1"; then key=fedcba9876543210; fi
 dir="$HOME/Library/Caches/a cache/shaders/$key/ab"
-sleep 1.2; mkdir -p "$dir"
+[ "$how" = flushing ] || sleep 1.2
+mkdir -p "$dir"
 echo cached > "$dir/cafe"
 printf '%s\n' "cache        Z:\\a cache\\shaders\\$key (1 MB)"
 echo 'containers   2400 in 1.2 s: 0 already cached, 2400 translated, 0 refused'
@@ -295,13 +374,34 @@ fi
 echo "victory_metal: archive directory $tag"
 dir="$HOME/Library/Caches/a Metal cache/$tag"
 mkdir -p "$dir/ir"
-if [ "$how" != ironly ]; then echo saved > "$dir/pipelines-test.metallib"; fi
+# A completed segment is immutable. Reusing it must not mask a stale marker
+# by changing the representative file's timestamp on every retry.
+archive="$dir/pipelines-test.metallib"
+case "$how" in
+    ironly) ;;
+    pending|delayed) echo saved > "$archive.tmp.1234.0" ;;
+    *) [ -s "$archive" ] || echo saved > "$archive" ;;
+esac
 case "$how" in
     partial) echo 'pipelines    25471 in the pack, 2.4 s: 4099 of 4100 ready for Metal'; exit 0 ;;
     none) echo 'pipelines    25471 in the pack, 2.4 s: 0 of 0 ready for Metal'; exit 0 ;;
     disk) echo 'victory_metal: pipeline archive: loaded 1; added 5, add failed 0; saves 2, failed 1' >&2 ;;
+    addfail) echo 'victory_metal: pipeline archive: loaded 1; added 5, add failed 1; saves 2, failed 0' >&2 ;;
 esac
 echo 'pipelines    25471 in the pack, 2.4 s: 4100 of 4100 ready for Metal'
+if [ "$how" = timeout ]; then echo 'victory_metal: pipeline archive: saves 0, failed 1 (writer timed out)' >&2; fi
+if [ "$how" = flushing ]; then await_server; fi
+X
+    # Model a slow save without racing a timer. The file becomes visible
+    # only when the launcher waits for the synthetic server to finish.
+    cat > "$b/target/wine-cx/bin/wineserver" <<'X'
+#!/bin/sh
+if [ "$1" = -k ]; then : > "$HOME/server-stop"; fi
+if [ "$1" = -w ] && grep -qx delayed "$HOME/translator"; then
+    for tmp in "$HOME/Library/Caches/a Metal cache"/metal-cache-v*/pipelines-test.metallib.tmp.1234.0; do
+        [ ! -f "$tmp" ] || mv "$tmp" "${tmp%.tmp.1234.0}" || exit 1
+    done
+fi
 X
     chmod 755 "$b/target/wine-cx/bin/wine"; (cd "$b" && find tools target -type f -exec shasum -a 256 {} + > RELEASE.sha256)
     # play: a start whose game ends at once. The numbers of the shaders are part of the states. Logs are named by the second:
@@ -331,7 +431,7 @@ X
     play; same 'the second start' "$states" "$without"; same 'prepared once' "$(passes)" 1; same 'the list of the runtime stays' "$(head -1 "$list")" 0123456789abcdef0123456789abcdef
 
     # Another pass only for what a translation depends on. What was prepared before stays known.
-    printf 'VICTORY_POSTFX_AIM_VIGNETTE=0\nVICTORY_LOD_SCALE=0.75\nVICTORY_FRAMEGEN=0\nVICTORY_METAL_FULLSCREEN=0\nVICTORY_PAD_RUMBLE=0\nVICTORY_RENDER_SIZE=960x540\n' > "$o"; play; same 'settings that change no shader' "$states" "$without"
+    printf 'VICTORY_POSTFX_AIM_VIGNETTE=0\nVICTORY_LOD_SCALE=0.75\nVICTORY_FRAMEGEN=0\nVICTORY_METAL_FULLSCREEN=0\nVICTORY_MOD_MENU=0\nVICTORY_PAD_RUMBLE=0\nVICTORY_RENDER_SIZE=960x540\n' > "$o"; play; same 'settings that change no shader' "$states" "$without"
     printf '0123456789abcdef0123456789abcdef\r\nincomplete' > "$list"
     echo 'VICTORY_POSTFX_DOF=0' > "$o"; play; same 'a setting that changes shaders' "$states" "$with"; play; same 'the same setting again' "$states" "$without"
     same 'local pipelines kept at the front' "$(head -1 "$list")" 0123456789abcdef0123456789abcdef
@@ -364,15 +464,22 @@ X
     same 'tried again every time' "$(passes)" 14
     mv "$cache" "$top/cache-between"; : > "$cache"; play; same 'no folder for the cache, status' "$code" 0; has 'no folder for the cache' "$t" 'NOTE The shaders could not be prepared'; has 'no folder for the cache' "$states" 'STATE playing'; rm "$cache"
 
-    # Called off in the middle, or only the rest left out.
-    echo slow > "$h/translator"
+    # Cancel midway, then skip while a complete-looking result is still being flushed.
     for how in TERM USR1; do
+        if [ "$how" = TERM ]; then echo slow > "$h/translator"; else echo flushing > "$h/translator"; fi
+        : > "$h/translator-pid"
         started=$(wc -l < "$b/runs/started.txt"); echo 0 > "$p/stop"; : > "$top/out5"
         run_direct "$h" -- "$b" "$o" "$g" > "$top/out5" 2>&1 & child=$!
-        n=0; while ! grep -q '^STATE shaders 1200 2400' "$top/out5" && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done
+        n=0
+        while [ $n -lt 200 ] && kill -0 "$child" 2>/dev/null; do
+            [ -s "$h/translator-pid" ] && grep -q '^STATE shaders 1200 2400' "$top/out5" && break
+            sleep 0.05; n=$((n+1))
+        done
         grep -q '^STATE shaders 1200 2400' "$top/out5" || no "$how missed the translator"
         kill -"$how" "$child" || no "could not signal the launcher with $how"
         wait "$child"; code=$?; t=$(cat "$top/out5"); [ ! -e "$lock" ] && ok || no "the lock after $how"
+        [ ! -s "$cache/prepared.txt" ] && ok || no "$how recorded an interrupted preparation"
+        [ ! -e "$cache/prepare-shaders.env" ] && ok || no "$how left a preparation plan"
         local pid
         pid=$(cat "$h/translator-pid")
         if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then no "missing translator PID for $how"
@@ -392,6 +499,25 @@ X
     play; same 'the same Metal bridge again' "$states" "$without"
     echo library > "$h/game view/another.dll"; play; same 'a new library in the game folder' "$states" "$with"
     echo changed >> "$h/game view/another.dll"; play; same 'a changed library in the game folder' "$states" "$with"
+    # A replacement can preserve both size and mtime. Only its inode differs.
+    printf 'Library\nchanged\n' > "$top/replacement.dll"
+    touch -r "$h/game view/another.dll" "$top/replacement.dll" && mv "$top/replacement.dll" "$h/game view/another.dll" || exit 2
+    play; same 'same-size replacement with preserved timestamp' "$states" "$with"
+    play; same 'unchanged replacement' "$states" "$without"
+    # A same-size rewrite can keep the inode and the integer part of mtime.
+    python3 -B - "$h/game view/another.dll" <<'PYTIME' || exit 2
+import os, sys
+os.utime(sys.argv[1], ns=(1700000000100000000,)*2)
+PYTIME
+    play; same 'input with a fractional timestamp' "$states" "$with"
+    python3 -B - "$h/game view/another.dll" <<'PYTIME' || exit 2
+import os, sys
+with open(sys.argv[1], "r+b") as f:
+    f.write(b"l")
+os.utime(sys.argv[1], ns=(1700000000900000000,)*2)
+PYTIME
+    play; same 'same second, same inode, changed input' "$states" "$with"
+    play; same 'rewritten input reused' "$states" "$without"
     echo 0123456789abcdef0123456789abcdef >> "$top/first-pipelines.txt"
     play; same 'new launcher list' "$states" "$with"; play; same 'same launcher list' "$states" "$without"
     printf '0123456789abcdef0123456789abcdef' > "$list"
@@ -403,7 +529,7 @@ X
     mkdir -p "$metal/metal-cache-v1-f1002"; echo old > "$metal/metal-cache-v1-f1002/pipelines-test.metallib"
     : > "$metal/metal-cache-v1-f1007/pipelines-test.metallib"
     echo unrelated > "$metal/metal-cache-v1-f1007/pipelines-another-profile.metallib"
-    for how in partial none disk unrelated; do
+    for how in partial none disk addfail timeout unrelated; do
         echo "$how" > "$h/translator"; attempts=$(passes); play
         same "$how, play still works" "$code" 0
         has "$how, no success marker" "$t" 'NOTE Not all shaders could be prepared'
@@ -425,28 +551,40 @@ X
     has 'changed translator, retry succeeded' "$(tail -1 "$cache/prepared.txt")" ' fedcba9876543210-'
     play; same 'changed translator, warm restart' "$states" "$without"
     same 'changed translator, two attempts' "$(passes)" "$((attempts + 2))"
+    mv "$updated" "${updated%/*}/.tmp-1234-0" || exit 2
+    play; same 'only a staged translation under the current key' "$states" "$with"
+    play; same 'repaired translation stays warm' "$states" "$without"
 
     # A different converter needs its own archive even while the shaders and
     # previous converter's archive are intact. An IR folder alone is insufficient.
+    local converted=metal-cache-v1-f1007-ir0123456789abcdef0123456789abcdef
     echo 'next converter' > "$b/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
     (cd "$b" && find tools target -type f -exec shasum -a 256 {} + > RELEASE.sha256)
     echo ironly > "$h/translator"; attempts=$(passes); play
     has 'converter changed, old archive ignored' "$t" 'NOTE Not all shaders could be prepared'
-    echo works > "$h/translator"; play
-    has 'converter changed, saved in correct archive' "$(tail -1 "$cache/prepared.txt")" ' metal-cache-v1-f1007-ir0123456789abcdef0123456789abcdef/pipelines-test.metallib'
+    echo pending > "$h/translator"; play
+    has 'converter changed, temporary archive ignored' "$t" 'NOTE Not all shaders could be prepared'
+    [ -s "$metal/$converted/pipelines-test.metallib.tmp.1234.0" ] && ok || no 'missing staged archive'
+    echo delayed > "$h/translator"; play
+    hasnt 'archive saved on server exit' "$t" 'NOTE Not all shaders could be prepared'
+    has 'converter changed, saved in correct archive' "$(tail -1 "$cache/prepared.txt")" " $converted/pipelines-test.metallib"
+    echo works > "$h/translator"
     play; same 'changed converter, warm restart' "$states" "$without"
-    same 'changed converter, two attempts' "$(passes)" "$((attempts + 2))"
+    same 'changed converter, three attempts' "$(passes)" "$((attempts + 3))"
 
-    # No switch that the translator reads may be left out of the comparison.
+    # No switch that the translator reads may be left out of the comparison. The crate's examples are programs of their own:
+    # their comments name switches of the game too.
     local apart=; eval "$(sed -n '/^apart=/p' "$start")"; from="$here/../../.."
-    read_by=$(grep -rhoE 'VICTORY_[A-Z0-9_]+' "$from/crates/victory-shader" "$from/crates/victory-gpu/src/shader_cache.rs" "$from/crates/victory-gpu/src/mac_switches.rs" "$from/apps/victory/src/translate.rs" | sort -u)
+    read_by=$(grep -rhoE 'VICTORY_[A-Z0-9_]+' "$from/crates/victory-shader/"{src,build.rs} \
+        "$from/crates/victory-gpu/src/"{shader_cache,mac_switches}.rs "$from/apps/victory/src/"{translate,prebuild}.rs | sort -u) ||
+        no 'could not scan all translator and pipeline sources'
     has 'the switches of the translator are found' "$read_by" VICTORY_POSTFX_DOF; [ -n "$apart" ] && ok || no 'no list of switches that do not count'
     same 'switches that change shaders but are not compared' "$(printf '%s\n' "$read_by" | grep -xE "VICTORY_($apart)")" ''
 
     # A current bridge that could not initialize its archive must never
     # use the pre-release fallback, even when older archives survive.
     local list release n=0; list=$(cat "$b/RELEASE.sha256")
-    for release in v0.1.4 V1.05 v0.1.6 v1.0.6; do
+    for release in v0.1.4 V1.05 v0.1.6 v1.0.6 v0.1.7; do
         n=$((n + 1)); echo "Runtime release $release" > "$b/PROVENANCE.txt"
         (echo "$list"; cd "$b" && shasum -a 256 PROVENANCE.txt) > "$b/RELEASE.sha256"
         echo "VICTORY_POSTFX_BLOOM=$n" > "$o"
@@ -459,10 +597,25 @@ X
 
     # Keep the representative file intact. A later save is harmless, but the
     # next preparation must remember both segments and detect damage to either.
-    local extra="$metal/metal-cache-v1-f1007-ir0123456789abcdef0123456789abcdef/pipelines-a.metallib"
+    local extra="$metal/$converted/pipelines-a.metallib"
     echo first > "$extra"; play; same 'additional segment after play' "$states" "$without"
     echo VICTORY_POSTFX_BLOOM=$((n + 1)) > "$o"; play; same 'both segments recorded' "$states" "$with"
     play; same 'two segments, warm restart' "$states" "$without"
+    # The current release must upgrade a three-field marker even if the
+    # representative archive and the translator cache are both present.
+    tail -1 "$cache/prepared.txt" | cut -d' ' -f1-3 > "$top/old-marker" || exit 2
+    mv "$top/old-marker" "$cache/prepared.txt" || exit 2
+    play; same 'marker without a segment inventory' "$states" "$with"
+    has 'repair records the earlier segment' "$(tail -1 "$cache/prepared.txt")" 'pipelines-a.metallib'
+    # Restore the exact missing inode after a failed repair. The old success
+    # must have been invalidated before the retry, even if every file is back.
+    mv "$extra" "$top/held-segment" || exit 2
+    echo partial > "$h/translator"; attempts=$(passes); play
+    has 'partial repair of missing segment' "$t" 'NOTE Not all shaders could be prepared'
+    mv "$top/held-segment" "$extra" || exit 2
+    echo works > "$h/translator"; play; same 'restoring a segment cannot revive a stale marker' "$states" "$with"
+    play; same 'complete repair stays warm' "$states" "$without"
+    same 'failed repair and one successful retry' "$(passes)" "$((attempts + 2))"
     printf x > "$extra"; play; same 'truncated earlier segment' "$states" "$with"
     play; same 'updated segment, warm restart' "$states" "$without"
     rm "$extra"; play; same 'missing earlier segment' "$states" "$with"

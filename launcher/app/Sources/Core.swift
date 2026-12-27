@@ -161,6 +161,20 @@ struct Preferences: Codable, Equatable {
     var lastPage = Page.play
 }
 
+/// The Mac the launcher runs on, as macOS names it.
+enum ThisMac {
+    /// Whole GB only, so a partial GB cannot bump a suggestion up to the next tier.
+    static let memory = Int(ProcessInfo.processInfo.physicalMemory >> 30)
+    /// "Apple M1 Max".
+    static let chip: String = {
+        var size = 0
+        guard sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0) == 0, size > 1 else { return "" }
+        var bytes = [UInt8](repeating: 0, count: size)
+        guard sysctlbyname("machdep.cpu.brand_string", &bytes, &size, nil, 0) == 0 else { return "" }
+        return String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+    }()
+}
+
 // MARK: State
 
 @MainActor @Observable
@@ -170,7 +184,7 @@ final class AppModel {
     var page = Page.play
     var search = ""
     /// What the next start uses.
-    var profile = Profile(name: "Standard")
+    var profile = Presets.looks[0]
     var profiles: [Profile] = []
     var preferences = Preferences()
     var builds: [Build] = []
@@ -179,7 +193,8 @@ final class AppModel {
     let updates = Updates()
 
     var build: Build? {
-        builds.first { $0.name == preferences.build } ?? builds.first { $0.installed } ?? builds.first
+        builds.first { $0.name == preferences.build } ?? builds.first { $0.installed }
+            ?? builds.first { !$0.requiresSelection }
     }
 
     // Tags do not sort by age: v0.1.4 follows v1.0.2. Keep an explicit choice or Installed
@@ -187,6 +202,9 @@ final class AppModel {
     var otherReleaseAvailable: Bool {
         build?.currentRelease == false && builds.contains { $0.currentRelease }
     }
+
+    var nextLaunch: Compose.Result { Compose.run(profile, for: build) }
+    var modMenuAvailable: Bool { ModMenu.available(in: build) }
 
     func value(_ setting: Setting) -> String { profile.values[setting.id] ?? setting.standard }
     func isChanged(_ setting: Setting) -> Bool { value(setting) != setting.standard }
@@ -201,9 +219,17 @@ final class AppModel {
         ProfileStore.saveCurrent(profile)
     }
 
-    /// Whether another setting keeps this one from acting.
+    func unavailable(_ setting: Setting) -> Bool {
+        switch setting.id {
+        case ModMenu.id: return !modMenuAvailable
+        case "display.qhd", "graphics.contactRays": return build?.supportsMaxVisuals != true
+        default: return false
+        }
+    }
+
+    /// Whether the selected runtime or another setting keeps this one from acting.
     func isIdle(_ setting: Setting) -> Bool {
-        !Catalogue.acts(setting, profile.values)
+        unavailable(setting) || !Catalogue.acts(setting, profile.values)
     }
 
     /// Whether the game of this session still runs: its log is there from the first second on.
@@ -221,6 +247,35 @@ final class AppModel {
 
     /// Settings that differ from the standard, in the catalogue's order.
     var changed: [Setting] { Catalogue.all.filter(isChanged) }
+
+    /// Play and Profiles must agree about unsaved edits and both halves of a selection.
+    var profileOrigin: Profile? {
+        profiles.first { $0.id == profile.id } ?? Presets.original(profile)
+    }
+
+    var profileIsEdited: Bool {
+        guard let saved = profileOrigin else { return !profile.values.isEmpty || !profile.extra.isEmpty }
+        return saved.values != profile.values || saved.extra != profile.extra
+    }
+
+    func uses(_ choice: Profile) -> Bool {
+        guard let saved = profileOrigin, !profileIsEdited else { return false }
+        let parts = Presets.parts(saved.id)
+        return choice.id == saved.id || choice.id == parts.chip?.id || choice.id == parts.memory?.id
+    }
+
+    /// Resolve the full target before asking about discarded edits. Only a confirmed
+    /// selection changes the current profile or its file.
+    func activateProfile(_ target: Profile) throws {
+        try ProfileStore.select(target)
+        profile = target
+    }
+
+    func selection(_ choice: Profile) -> Profile {
+        let current = profileOrigin ?? profile
+        if Presets.isPart(choice), uses(choice) { return Presets.dropping(choice, from: current) }
+        return Presets.using(choice, after: current)
+    }
 
     /// Reads everything from the disk. Called at the start and when the window comes back.
     func load() {

@@ -37,6 +37,8 @@ jobs:
           persist-credentials: false
       - run: zsh -n setup.sh
       - run: zsh tools/macos/tests/controller-build.sh
+      - run: sh tools/macos/tests/fg-turn.sh
+      - run: sh tools/macos/tests/fg-rear.sh --score-selftest
       - run: python3 -B tools/macos/tests/resource-retirement.py
       - run: bash launcher/build.sh
       - run: python3 -B tools/macos/tests/r7-package.py target/launchers.noindex
@@ -49,6 +51,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - run: sh tools/macos/tests/bridge-syntax.sh
       - name: Build and verify the Swift release launcher
         run: |
           bash launcher/app/build.sh target/launcher.noindex
@@ -61,6 +64,6 @@ jobs:
           test ! -L "$resources/bcpack-tables.bin"
       # The click suite uses accessibility APIs in an interactive Mac session.
       - name: Test profiles, builds, pages, sessions and saves
-        run: bash launcher/app/build.sh test target/launcher.noindex catalogue start page session save
+        run: bash launcher/app/build.sh test target/launcher.noindex catalogue start page session save update
       - name: Test startup and shader preparation with synthetic inputs
         run: bash launcher/app/tests/start-script.sh "target/launcher.noindex/VIctory Launcher.app/Contents/MacOS/VIctoryLauncher" target/launcher.noindex/shell-fixture

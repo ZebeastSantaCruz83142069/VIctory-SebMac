@@ -120,6 +120,7 @@ pub(super) struct State {
     armed: Option<f64>,
     presses: u32,
     pressed: Option<f64>,
+    blocked_hold: bool,
     lowest: Option<u64>,
     rise: Option<Rise>,
     closed: bool,
@@ -135,10 +136,22 @@ impl State {
             armed: None,
             presses: 0,
             pressed: None,
+            blocked_hold: false,
             lowest: None,
             rise: None,
             closed: false,
         }
+    }
+
+    /// Keep tracking the startup screens at the normal cadence. Once an
+    /// automatic pulse meets menu capture, never release its tail into play.
+    pub(super) fn routed_step(&mut self, now: f64, s: Sample, blocked: bool) -> (bool, Option<Event>) {
+        let (held, event) = self.step(now, s);
+        if matches!(event, Some(Event::Pressed { .. })) {
+            self.blocked_hold = false;
+        }
+        self.blocked_hold |= held && blocked;
+        if held && self.blocked_hold { (false, None) } else { (held, event) }
     }
 
     /// A look at the frames `now` seconds after input came up: whether the
@@ -256,6 +269,24 @@ mod tests {
 
     fn menu() -> Menu {
         parse("menu:Enter", key).unwrap()
+    }
+
+    #[test]
+    fn menu_capture_drops_whole_startup_pulses_without_shifting_the_next_one() {
+        let mut state = State::new(menu());
+        let screen = Sample { frames: SCREEN_FRAMES, draws: SCREEN_DRAWS, waiting: 0 };
+        assert_eq!(state.routed_step(1.0, screen, true), (false, None));
+        assert_eq!(state.routed_step(1.1, screen, false), (false, None));
+        let (down, event) = state.routed_step(4.0, screen, false);
+        assert!(down && matches!(event, Some(Event::Pressed { .. })));
+        // Capture begins mid-hold and ends before the original release.
+        assert!(!state.routed_step(4.05, screen, true).0);
+        assert!(!state.routed_step(4.1, screen, false).0);
+        assert!(state.routed_step(7.0, screen, false).0);
+        let world = Sample { frames: SCREEN_FRAMES + 1, draws: LIMIT + 1, waiting: 0 };
+        let (held, event) = state.routed_step(7.1, world, true);
+        assert!(!held && matches!(event, Some(Event::Closed { .. })));
+        assert!(!state.routed_step(10.0, world, false).0);
     }
 
     #[test]

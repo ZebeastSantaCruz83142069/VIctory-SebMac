@@ -335,7 +335,7 @@ mod host {
     };
     use windows_sys::Win32::System::Threading::CreateEventW;
 
-    use super::super::{KeyState, PADS, PadState, Source};
+    use super::super::{KeyState, PADS, PadState, Source, mods::PadSources};
     use super::effects::{self, Triggers};
     use super::{Sony, dongle_empty, in_path, mac, parse, serial_mac, slots};
 
@@ -432,8 +432,17 @@ mod host {
             }
             self.read.get(slot).copied().flatten()
         }
-        fn keys(&mut self) -> Vec<KeyState> {
-            self.inner.keys()
+        fn pad_sources(&self) -> PadSources {
+            PadSources { hid: self.assigned, ..self.inner.pad_sources() }
+        }
+        fn keys(&mut self, menu_enabled: bool, capturing: bool) -> Vec<KeyState> {
+            self.inner.keys(menu_enabled, capturing)
+        }
+        fn foreground(&self) -> bool {
+            self.inner.foreground()
+        }
+        fn panel_feedback(&self) -> u64 {
+            self.inner.panel_feedback()
         }
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.inner.scripted_keys()
@@ -445,8 +454,8 @@ mod host {
                 Some(_) => {}
             }
         }
-        fn mouse(&mut self) -> PadState {
-            self.inner.mouse()
+        fn mouse(&mut self, block_wheel: bool) -> PadState {
+            self.inner.mouse(block_wheel)
         }
         fn leave_mouse(&mut self) {
             self.inner.leave_mouse();

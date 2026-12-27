@@ -385,16 +385,10 @@ fn the_binding_contract_runs_on_metal_through_the_converter() {
     run_binding(m, BINDING, name);
 }
 
-/// The same shader built with no root signature, given one by
-/// `victory_shader::emit::root` (the Metal backend's way): the converter
-/// must read it as DXC's.
+/// The static sampler at s0 in binding-test.hlsl, also used for the converter's table.
 #[cfg(victory_dxc_metal)]
-#[test]
-fn a_root_signature_of_ours_binds_as_dxcs_does() {
-    use victory_shader::emit::root::{Param, ParamKind, RootLayout, RootSampler, Visibility, with_root_signature};
-    let name = "a_root_signature_of_ours_binds_as_dxcs_does";
-    let Some(m) = bridge(name) else { return };
-    let view = |kind, register, space| Param { kind, register, space, visibility: Visibility::All };
+fn binding_sampler() -> victory_shader::emit::root::RootSampler {
+    use victory_shader::emit::root::{RootSampler, Visibility};
     let linear = victory_shader::emit::StaticSampler {
         filter: 0x15,
         address: [1, 1, 1],
@@ -405,6 +399,19 @@ fn a_root_signature_of_ours_binds_as_dxcs_does() {
         min_lod: 0.0,
         max_lod: f32::MAX,
     };
+    RootSampler { sampler: linear, filter: 0x15, register: 0, space: 0, visibility: Visibility::All }
+}
+
+/// The same shader built with no root signature, given one by
+/// `victory_shader::emit::root` (the Metal backend's way): the converter
+/// must read it as DXC's.
+#[cfg(victory_dxc_metal)]
+#[test]
+fn a_root_signature_of_ours_binds_as_dxcs_does() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_root_signature_of_ours_binds_as_dxcs_does";
+    let Some(m) = bridge(name) else { return };
+    let view = |kind, register, space| Param { kind, register, space, visibility: Visibility::All };
     let layout = RootLayout {
         params: vec![
             view(ParamKind::Constants { dwords: 16 }, 0, 0),
@@ -415,7 +422,7 @@ fn a_root_signature_of_ours_binds_as_dxcs_does() {
             view(ParamKind::Uav, 0, 2),
             view(ParamKind::Srv, 1, 2),
         ],
-        samplers: vec![RootSampler { sampler: linear, filter: 0x15, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: vec![binding_sampler()],
         flags: RootLayout::flags_for(true),
     };
     let container = with_root_signature(BARE, &layout.serialize()).expect("container");
@@ -471,7 +478,8 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
         words[0x8000 / 4 + i] = 7 * i as u32;
     }
     // The top-level argument buffer, as the converter's reflection lays it
-    // out: 16 user-data dwords, then each root view's GPU address.
+    // out: 16 user-data dwords, each root view's GPU address, then the
+    // static sampler table. The heap sampler and s0 use separate bindings.
     let mut arguments = [0u8; 128];
     for (i, v) in [5u32, 3, 7].iter().enumerate() {
         arguments[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
@@ -479,6 +487,8 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
     for (i, offset) in [0x5000u64, 0x6000, 0x3000, 0x8000, 0x4000, 0x7000].iter().enumerate() {
         arguments[64 + i * 8..72 + i * 8].copy_from_slice(&at(*offset).to_le_bytes());
     }
+    let table = crate::descriptor::metal::static_sampler_table(&[binding_sampler()]).expect("static sampler table");
+    arguments[112..120].copy_from_slice(&table.to_le_bytes());
     let mut s = Stream::default();
     s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, ws.handle), &arguments, [1, 1, 1]);
     let serial = m.submit(&mut s).expect("submit");
@@ -1050,17 +1060,21 @@ fn title_memory_is_read_and_written_through_the_page_table() {
         Err(e) => panic!("pipeline: {e}"),
     };
     let (read, written, never) = (Memory::new(1 << 20), Memory::new(1 << 16), Memory::new(1 << 16));
-    let uncovered = Memory::new(1 << 16);
+    // A recycled address can be covered by an earlier test's loose root
+    // window even after VirtualFree. Keep the surrounding window private.
+    let backing = Memory::new(32 << 20);
+    let uncovered = pages::uncovered_test_page(backing.at as u64, backing.len as u64);
+    let offset = (uncovered as usize - backing.at as usize) / 4;
     for (k, w) in read.words().iter_mut().enumerate() {
         *w = 1000 + k as u32;
     }
-    uncovered.words().fill(77);
+    backing.words()[offset..offset + (1 << 14)].fill(77);
     // Title buffers over `read` and `written`; none over `uncovered`.
     for m in [&read, &written] {
         pages::name_buffer(m.at as u64, m.len as u64);
     }
     memory::wrap(read.at as usize, read.len);
-    memory::wrap(uncovered.at as usize, uncovered.len);
+    memory::wrap(uncovered as usize, 1 << 16);
     let heap = crate::descriptor::metal::MetalHeap::new(false, 8).expect("a view heap twin");
     let (table, _) = heap.memory().expect("the twin's page table");
     memory::wrap(written.at as usize, written.len);
@@ -1086,17 +1100,25 @@ fn title_memory_is_read_and_written_through_the_page_table() {
     let out = &written.words()[0x40..0x80];
     assert!(out.iter().all(|&w| w == 0xdead), "memory never wrapped misses: {:x?}", &out[..8]);
     // Wrapped, but no buffer covers it: reads miss, writes are dropped.
-    run(uncovered.at as u64, written.at as u64 + 0x300);
+    run(uncovered, written.at as u64 + 0x300);
     let out = &written.words()[0xc0..0x100];
     assert!(out.iter().all(|&w| w == 0xdead), "memory no buffer covers misses: {:x?}", &out[..8]);
-    run(from, uncovered.at as u64);
-    assert!(uncovered.words()[..64].iter().all(|&w| w == 77), "no write lands where no buffer covers");
+    run(from, uncovered);
+    assert!(backing.words()[offset..offset + 64].iter().all(|&w| w == 77), "no write lands where no buffer covers");
+    // Prove the wrap itself succeeded. Naming just this page must turn
+    // the same miss into a read of 77, and releasing it must undo that.
+    pages::name_buffer(uncovered, 1 << 16);
+    run(uncovered, written.at as u64 + 0x400);
+    pages::buffer_released(uncovered, 1 << 16);
+    assert!(written.words()[0x100..0x140].iter().all(|&w| w == 78), "the same page when named must be readable");
+    run(uncovered, written.at as u64 + 0x500);
+    assert!(written.words()[0x140..0x180].iter().all(|&w| w == 0xdead), "releasing the name must restore the miss");
     memory::unwrap(read.at as usize, 0);
     run(from, written.at as u64 + 0x200);
     let out = &written.words()[0x80..0xc0];
     assert!(out.iter().all(|&w| w == 0xdead), "a wrap gone misses: {:x?}", &out[..8]);
     memory::unwrap(written.at as usize, 0);
-    memory::unwrap(uncovered.at as usize, 0);
+    memory::unwrap(uncovered as usize, 0);
     for m in [&read, &written] {
         pages::buffer_released(m.at as u64, m.len as u64);
     }

@@ -61,19 +61,82 @@ struct SettingRow: View {
     @Environment(AppModel.self) private var app
 
     var body: some View {
+        if setting.id == ModMenu.id {
+            modMenu
+        } else {
+            standardRow
+        }
+    }
+
+    /// Only the launch toggle belongs to the profile. All live adjustments happen in the game.
+    private var modMenu: some View {
+        let launch = app.nextLaunch
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 16) {
+                Text(setting.title).font(.system(size: 15, weight: .semibold))
+                Spacer(minLength: 8)
+                if launch.modMenu == .unavailable {
+                    Tag(text: "Unavailable", symbol: "info.circle")
+                    Button("Choose build") { app.page = .builds }.buttonStyle(QuietButton())
+                } else if launch.hasModMenuOverride {
+                    Button("Review override") {
+                        LookState.shared.switchSearch = ModMenu.name
+                        app.page = .advanced
+                    }
+                    .buttonStyle(QuietButton())
+                } else {
+                    control(launch.modMenu == .enabled ? "1" : "0", [])
+                }
+            }
+            if launch.modMenu == .unavailable {
+                Text(ModMenu.requirement).foregroundStyle(Theme.dim)
+            } else {
+                if launch.hasModMenuOverride {
+                    Text("A line in All switches controls the overlay. Remove it to use the toggle.").foregroundStyle(Theme.warn)
+                } else {
+                    Text("This switch applies at the next launch. It’s on by default in R7 v0.1.7.").foregroundStyle(Theme.dim)
+                }
+                if launch.modMenu == .enabled {
+                    Text(setting.help).foregroundStyle(Theme.dim)
+                } else {
+                    Text(LookWords.modMenuTip(launch.modMenu)).foregroundStyle(Theme.dim)
+                }
+                line(setting.note, "keyboard")
+                line(LookWords.modMenuOptions, "slider.horizontal.3")
+            }
+        }
+        .font(.system(size: 13))
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
+        .background(Theme.accent.opacity(LookState.shared.target == setting.id ? 0.13 : 0),
+                    in: RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+        .accessibilityElement(children: .contain)
+    }
+
+    private var standardRow: some View {
         let values = app.profile.values, wanted = app.value(setting), changed = app.isChanged(setting)
         // The row shows what a start will use, which can differ from what was chosen.
         let value = LookWords.used(setting, values)
-        let idle = LookWords.idle(setting, values)
+        let unavailable = app.unavailable(setting)
+        let idle = unavailable ? "Requires a compatible R7 v0.1.7 runtime" : LookWords.idle(setting, values)
         let options = Catalogue.options(setting, values)
-        HStack(alignment: .center, spacing: 32) {
+        return HStack(alignment: .center, spacing: 32) {
             VStack(alignment: .leading, spacing: 5) {
                 Text(setting.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(idle == nil ? Theme.text : Theme.faint)
                 Text(setting.help).font(.system(size: 13)).foregroundStyle(idle == nil ? Theme.dim : Theme.faint)
                 if let note = options.first(where: { $0.value == value })?.note, !note.isEmpty { line(note, "checkmark.seal") }
                 if !setting.note.isEmpty { line(setting.note, "info.circle") }
                 if value != wanted { line("\(LookWords.label(setting, wanted, values)) does not fit this output size, so the nearest one is used.", "exclamationmark.triangle") }
-                if let idle, let required = LookWords.blocking(setting, values) {
+                if unavailable, let idle {
+                    Button { app.page = .builds } label: {
+                        Label(idle, systemImage: "arrow.up.right")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.selection)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Choose a build")
+                } else if let idle, let required = LookWords.blocking(setting, values) {
                     Button { LookState.shared.show(required, in: app) } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Image(systemName: "lock").font(.system(size: 11, weight: .medium))

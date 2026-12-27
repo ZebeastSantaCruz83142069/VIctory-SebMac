@@ -24,7 +24,7 @@ enum ProfileStore {
     /// The presets, then the player's own by name.
     static func all() -> [Profile] {
         let names = ((try? files.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(".json") }.sorted()
-        var ids = Set(Presets.all.map(\.id))
+        var ids = Set(Presets.every.map(\.id))
         let own = names.compactMap { name -> Profile? in
             guard var profile = read(folder / name, usual: Profile(name: ""), needs: ["id", "name", "values"]) else { return nil }
             // A file is named after its profile's identity. A copy made by hand is not one of ours: "Import…" takes it.
@@ -36,13 +36,19 @@ enum ProfileStore {
     }
 
     static func save(_ profile: Profile) throws {
-        guard !profile.builtIn, !Presets.all.contains(where: { $0.id == profile.id }) else {
+        guard !profile.builtIn, !Presets.every.contains(where: { $0.id == profile.id }) else {
             throw SaveError("A preset cannot be changed. Save it under a name of your own.")
         }
         var profile = profile
         profile.name = tidy(profile.name)
         guard !profile.name.isEmpty else { throw SaveError("A profile needs a name.") }
-        guard !all().contains(where: { $0.id != profile.id && same($0.name, profile.name) }) else {
+        // A new preset may share a name that was available in an older release.
+        // The existing file belongs to the player. Keep it editable by identity.
+        let profiles = all()
+        let keepsName = profiles.contains { !$0.builtIn && $0.id == profile.id && $0.name == profile.name }
+        guard !profiles.contains(where: {
+            $0.id != profile.id && !(keepsName && $0.builtIn) && same($0.name, profile.name)
+        }) else {
             throw SaveError("There is already a profile called “\(profile.name)”.")
         }
         try write(profile, folder / "\(profile.id.uuidString).json")
@@ -72,8 +78,22 @@ enum ProfileStore {
     // MARK: The next start
 
     /// The profile the next start uses, kept apart from the saved ones.
-    static func current() -> Profile? { read(currentFile, usual: Profile(name: ""), needs: ["id", "name", "values"]) }
-    static func saveCurrent(_ profile: Profile) { try? write(profile, currentFile) }
+    static func current() -> Profile? {
+        guard let saved = read(currentFile, usual: Profile(name: ""), needs: ["id", "name", "values"]) else { return nil }
+        // Refresh only the preset identity and description. Even a built-in id can carry
+        // edits, removed settings and switch overrides from a previous release.
+        guard var preset = Presets.original(saved) else { return saved }
+        preset.values = saved.values
+        preset.extra = saved.extra
+        return preset
+    }
+    static func saveCurrent(_ profile: Profile) { try? select(profile) }
+
+    /// A switch replaces the whole active snapshot. Commit it before changing the selection.
+    static func select(_ profile: Profile) throws {
+        do { try write(profile, currentFile) }
+        catch { throw SaveError("Couldn’t save your selection. The previous profile is still active. Check free space and folder permissions.") }
+    }
 
     static func preferences() -> Preferences { read(preferencesFile, usual: Preferences(), needs: []) ?? Preferences() }
     static func save(_ preferences: Preferences) { try? write(preferences, preferencesFile) }
@@ -163,8 +183,12 @@ enum ProfileStore {
             }
             if isWhole, let value = value(form) { return value }
         }
-        let aside = file.deletingPathExtension().appendingPathExtension("damaged")
-        try? files.removeItem(at: aside)
+        // Keep the first recovery file if a later version of the same profile is unreadable.
+        let stem = file.deletingPathExtension()
+        var aside = stem.appendingPathExtension("damaged")
+        if files.fileExists(atPath: aside.path) || (try? files.destinationOfSymbolicLink(atPath: aside.path)) != nil {
+            aside = stem.appendingPathExtension(UUID().uuidString).appendingPathExtension("damaged")
+        }
         try? files.moveItem(at: file, to: aside)
         return nil
     }

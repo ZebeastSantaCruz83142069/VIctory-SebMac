@@ -7,6 +7,10 @@
 //! 2026). The faults that only driving brings (streaming at speed, long
 //! frames, memory given away and taken again) need minutes of it.
 //!
+//! Put `# require-fresh-frames` on the first line to require a live player and
+//! advancing title frames. On loss the pilot releases the controls for the
+//! rest of the run. Each position report includes the latest title frame.
+//!
 //! The file is a list of steps, one a line (`#` starts a comment):
 //! - `at <s>`: nothing until so many seconds after the world came up;
 //! - `wait <s>`;
@@ -192,6 +196,39 @@ fn length((x, y): Point) -> f32 {
 struct Sample {
     place: [f32; 3],
     rows: [[f32; 3]; 3],
+}
+
+/// A stopped frame or the last remembered position cannot certify a drive.
+#[derive(Default)]
+struct FreshFrames {
+    last: Option<(u64, f64)>,
+    lost: bool,
+}
+
+impl FreshFrames {
+    /// Err is reported once. Until the first valid sample, give the world up
+    /// to eight seconds to load. Sample timing is independent of player speed.
+    fn accept(&mut self, t: f64, frame: u64, sample: Option<&Sample>) -> Result<bool, ()> {
+        if self.lost {
+            return Ok(false);
+        }
+        if self.last.is_none() && sample.is_none() && t <= 8.0 {
+            return Ok(false);
+        }
+        let valid = sample.is_some_and(|s| {
+            s.place.iter().chain(s.rows.iter().flatten()).all(|x| x.is_finite())
+        });
+        if !valid || frame == 0 || !t.is_finite() || self.last.is_some_and(|(old, at)| {
+            frame < old || t < at || t - at > 1.5
+        }) {
+            self.lost = true;
+            return Err(());
+        }
+        if self.last.is_none_or(|(old, _)| frame > old) {
+            self.last = Some((frame, t));
+        }
+        Ok(true)
+    }
 }
 
 /// Where the player was lately, and which of the entity's rows points ahead.
@@ -920,6 +957,7 @@ mod host {
         near: Option<(u32, Instant)>,
         /// When the others' places were last read.
         round: Instant,
+        freshness: Option<super::FreshFrames>,
     }
 
     /// The title's pools of vehicles and of people (`pools`, and `things` for
@@ -946,7 +984,10 @@ mod host {
         let file = std::env::var("VICTORY_PILOT").ok().filter(|f| !f.trim().is_empty())?;
         tracing::info!(file, "VICTORY_PILOT: walks and drives by the steps of this file");
         let read = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
-        Some(Mutex::new(Live { file, text: String::new(), read, world: None, pilot: Pilot::default(), near: None, round: read }))
+        Some(Mutex::new(Live {
+            file, text: String::new(), read, world: None, pilot: Pilot::default(), near: None, round: read,
+            freshness: None,
+        }))
     });
 
     pub(super) fn pad() -> PadState {
@@ -999,11 +1040,27 @@ mod host {
                     && text != self.text
                 {
                     self.pilot.load(&text);
+                    if text.lines().next() == Some("# require-fresh-frames") {
+                        self.freshness.get_or_insert_with(super::FreshFrames::default);
+                    }
                     self.text = text;
                 }
             }
             let t = self.world.map_or(0.0, |w| w.elapsed().as_secs_f64());
+            let frame = if self.freshness.is_some() { victory_gpu::queue::last_presented().0 } else { 0 };
             let sample = player::player().map(|p| Sample { place: p.place, rows: p.rows });
+            if let Some(fresh) = self.freshness.as_mut()
+                && !self.pilot.steps.is_empty()
+            {
+                match fresh.accept(t, frame, sample.as_ref()) {
+                    Ok(true) => {}
+                    Ok(false) => return PadState::default(),
+                    Err(()) => {
+                        tracing::warn!("pilot: paired source lost");
+                        return PadState::default();
+                    }
+                }
+            }
             // The title moves them once a frame, of 40 ms and more.
             if let Some(here) = sample.filter(|_| self.round.elapsed() >= Duration::from_millis(25)) {
                 self.round = Instant::now();
@@ -1011,7 +1068,11 @@ mod host {
             }
             let pad = self.pilot.pad(t, sample);
             for line in self.pilot.say.drain(..) {
-                tracing::info!("pilot: {line}");
+                if self.freshness.is_some() && line.starts_with("t ") {
+                    tracing::info!("pilot: {line} paired_frame={frame}");
+                } else {
+                    tracing::info!("pilot: {line}");
+                }
             }
             for ask in std::mem::take(&mut self.pilot.ask) {
                 match ask {
@@ -1052,6 +1113,39 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_samples_allow_still_positions_but_not_stale_frames() {
+        let mut watch = FreshFrames::default();
+        let s = Some(&Sample::default());
+        assert_eq!(watch.accept(1.0, 8, None), Ok(false));
+        assert_eq!(watch.accept(1.5, 8, s), Ok(true));
+        assert_eq!(watch.accept(2.5, 8, s), Ok(true));
+        assert_eq!(watch.accept(2.8, 10, s), Ok(true));
+        assert_eq!(watch.accept(4.0, 10, s), Ok(true));
+        assert_eq!(watch.accept(4.4, 10, s), Err(()));
+        assert_eq!(watch.accept(4.5, 11, s), Ok(false));
+    }
+
+    #[test]
+    fn strict_samples_reject_loss_time_gaps_and_bad_player_values() {
+        let good = Sample::default();
+        let mut bad = good;
+        bad.rows[0][1] = f32::NAN;
+        for (time, frame, sample) in [
+            (1.2, 20, None),
+            (1.3, 21, Some(&bad)),
+            (1.4, 19, Some(&good)),
+            (3.0, 22, Some(&good)),
+            (0.9, 23, Some(&good)),
+        ] {
+            let mut watch = FreshFrames::default();
+            assert_eq!(watch.accept(1.0, 20, Some(&good)), Ok(true));
+            assert_eq!(watch.accept(time, frame, sample), Err(()));
+            assert!(watch.lost);
+        }
+        assert_eq!(FreshFrames::default().accept(8.1, 25, None), Err(()));
+    }
 
     #[test]
     fn a_file_is_read_as_steps() {

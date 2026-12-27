@@ -150,6 +150,12 @@ export VICTORY_FRAMEGEN_PLANE=1
 export VICTORY_FRAMEGEN_LIGHT=1
 # The road the camera's own car hides is remembered: the pictures in between keep it whole behind the car.
 export VICTORY_FRAMEGEN_ROAD=1
+# Check both sides of a gap before replacing a post streak with the revealed surface.
+export VICTORY_FRAMEGEN_UNCOVER=1
+# Follow moving lines backed by neighboring samples in both pictures.
+export VICTORY_FRAMEGEN_TRACK=1
+# Combine writes to the same projected pixel within a full SIMD group.
+export VICTORY_FRAMEGEN_COALESCE=1
 # The picture itself (visual pass, 24 December 2026); each of them is off with =0.
 export VICTORY_FRAMEGEN_DETAIL=1  # generated frames: the fine detail of the real ones
 export VICTORY_FRAMEGEN_SHADE=1  # generated frames: road under trees keeps its spots of light and shade
@@ -158,6 +164,12 @@ export VICTORY_METALFX_WIRES=1  # wires and thin masts reach MetalFX as lines, n
 export VICTORY_METALFX_DITHER=1  # the dots at the edges of shadows are evened out before MetalFX
 export VICTORY_FRAMEGEN_QUEUE=1
 export VICTORY_FRAMEGEN_PACE=seen
+# Allow 14–35 ms for the display callback after the generated frame is ready and due.
+export VICTORY_FRAMEGEN_HAND=1
+# M3 Max through M5 Max opt into VICTORY_METAL_UPSCALE_QHD and
+# VICTORY_METAL_CONTACT_RAYS from their profiles. Standard leaves both off.
+# F7 opens the session menu. All visual and control effects start off.
+export VICTORY_MOD_MENU=1
 # Avoid recording controller activity or crash memory during ordinary play.
 export VICTORY_INPUT_WATCH=0
 export VICTORY_CRASH_TRAIL=0

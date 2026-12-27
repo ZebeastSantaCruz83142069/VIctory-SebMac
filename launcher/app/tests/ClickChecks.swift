@@ -242,7 +242,7 @@ final class Hand {
     let folder = t.folder / "once", current = ProfileStore.current()
     try files.createDirectory(at: folder, withIntermediateDirectories: true)
     let script = folder / "say.sh"
-    try Data("#!/bin/sh\ncat \"$2\" \"$3\" > '\(folder.path)/given.txt'\necho 'PROBLEM Only a check.'\nexit 1\n".utf8).write(to: script)
+    try admittedFixture("#!/bin/sh\ncat \"$2\" \"$3\" > '\(folder.path)/given.txt'\necho 'PROBLEM Only a check.'\nexit 1\n").write(to: script)
     let (builds, preferences, oldScript, oldProgram) = (app.builds, app.preferences, app.runner.script, app.runner.program)
     (app.builds, app.runner.script, app.runner.program) = ([Build(url: folder)], script, script)
     app.preferences.backupBeforePlay = false
@@ -304,7 +304,63 @@ final class Hand {
     ProfileStore.saveCurrent(app.profile)
     try? files.removeItem(at: folder)
     hand.window.orderOut(nil)
+    await presetChecks(t)
     await shortcutChecks(t)
+}
+
+/// A chip's preset and a memory's, one after the other, in a window tall enough for all of them.
+@MainActor private func presetChecks(_ t: Checks) async {
+    let app = AppModel.shared
+    let (page, profiles, profile) = (app.page, app.profiles, app.profile)
+    app.profiles = Presets.all
+    app.profile = Presets.all[2]
+    app.page = .profiles
+    let hand = Hand(height: 5250)
+    defer {
+        hand.window.orderOut(nil)
+        (app.page, app.profiles, app.profile) = (page, profiles, profile)
+        ProfileStore.saveCurrent(profile)
+    }
+    for _ in 0..<50 where hand.find("Use Standard", "AXButton") == nil { await hand.settle(100) }
+    let (chip, memory, less) = (Presets.chips[1], Presets.memories[2], Presets.memories[1])
+    t.equal(app.profile, Presets.all[2], "opening Profiles does not apply a suggestion")
+    let count = Presets.suggested(memory: ThisMac.memory, chip: ThisMac.chip).count
+    t.equal(hand.things().filter { $0.value == "Suggested" || $0.label == "Suggested" }.count, count, "only detected suggestions are marked")
+    t.expect(await hand.press("Use \(chip.name)", "AXButton"), "use a chip's preset")
+    t.equal(app.profile, chip, "it takes the place of another preset")
+    t.expect(await hand.press("Use \(memory.name)", "AXButton"), "use a memory's preset")
+    t.equal(app.profile.name, "Max · 64 GB", "the two are used together")
+    t.equal(ProfileStore.current(), app.profile, "the pair survives reopening")
+    t.expect(hand.find("Use \(chip.name)", "AXButton") == nil && hand.find("Use \(memory.name)", "AXButton") == nil, "both say they are in use")
+    t.expect(await hand.press("Use \(less.name)", "AXButton"), "another size of memory")
+    t.equal(app.profile.name, "Max · 32 GB", "the chip's preset stays")
+    t.expect(hand.find("Use \(memory.name)", "AXButton") != nil, "the size before it can be used again")
+    for model in Presets.chips.dropFirst(2) {
+        t.expect(await hand.press("Use \(model.name)", "AXButton"), "select \(model.name)")
+        t.equal(ProfileStore.current(), Presets.using(model, after: less), "\(model.name) preserves 32 GB")
+    }
+    t.expect(await hand.press("Use Pro chip", "AXButton"), "replace just the chip")
+    t.equal(app.profile, Presets.pairs[1], "replacing the chip keeps 32 GB")
+    t.expect(await hand.press("Stop using Pro chip", "AXButton"), "remove the active chip")
+    t.equal(ProfileStore.current(), less, "only the memory selection persists")
+    t.expect(await hand.press("Use Max chip", "AXButton"), "combine in reverse order")
+    t.expect(await hand.press("Stop using 32 GB memory", "AXButton"), "remove just the memory preset")
+    t.equal(ProfileStore.current(), chip, "only the chip selection persists")
+    t.expect(await hand.press("Stop using Max chip", "AXButton"), "remove the last part")
+    t.equal(ProfileStore.current(), Presets.looks[0], "removing the last part returns to Standard")
+    await hand.press("Use Pro chip", "AXButton")
+    await hand.press("Use 16 GB memory", "AXButton")
+    t.equal(app.profile, Presets.pairs[0], "experimental memory stays manually selectable")
+    for (name, index, pair) in [("M1", 9, 27), ("M2", 10, 30)] {
+        t.expect(await hand.press("Use \(name)", "AXButton"), "choose base \(name) explicitly")
+        t.equal(Presets.chips.firstIndex { $0.name == name }, index, "\(name) follows the existing chip cards")
+        t.equal(Presets.pairs.firstIndex { $0.id == app.profile.id }, pair, "\(name) keeps the 16 GB tier")
+        t.equal(ProfileStore.current()?.name, "\(name) · 16 GB", "the selected base pair persists")
+        t.expect(hand.find("Stop using \(name)", "AXButton") != nil && hand.find("Stop using 16 GB memory", "AXButton") != nil,
+                 "both active choices have accessible controls")
+    }
+    t.expect(await hand.press("Use Standard", "AXButton"), "back to Standard")
+    t.equal(app.profile, Presets.all[0], "Standard takes the place of both")
 }
 
 @MainActor private func shortcutChecks(_ t: Checks) async {
@@ -324,9 +380,28 @@ final class Hand {
     t.expect(!LookState.shared.searching, "the search leaves Return available on launch")
     t.expect(hand.find("Search settings", "AXTextField") != nil, "search stays accessible in a compact window")
     t.expect(hand.find("Review changes", "AXButton") == nil, "a clean profile needs no review action")
+    let menuTitle = "Victory-SebMac Mod Menu"
+    t.expect(hand.find("Mod Menu settings", "AXButton")?.value.contains("Requires R7 v0.1.7") == true, "an unidentified build shows the requirement")
+    t.expect(await hand.press("Mod Menu settings", "AXButton"), "the tip opens Controls")
+    t.expect(app.page == .controls && LookState.shared.target == ModMenu.id, "the tip targets the overlay setting")
+    t.expect(hand.find(menuTitle, "AXCheckBox") == nil, "older builds have no active overlay toggle")
+    app.builds = [Build(url: t.folder, currentRelease: true, supportsModMenu: true)]
+    await hand.settle(200)
+    t.expect(await hand.press(menuTitle, "AXCheckBox"), "disable the R7 overlay")
+    t.equal(ProfileStore.current()?.values, [ModMenu.id: "0"], "only the launch toggle is saved")
+    app.page = .play
+    await hand.settle(200)
+    t.expect(hand.find("Mod Menu settings", "AXButton")?.value.contains("Off") == true, "the disabled tip follows the profile")
+    t.expect(await hand.press("Mod Menu settings", "AXButton"), "return to the overlay toggle")
+    t.expect(await hand.press(menuTitle, "AXCheckBox"), "restore the default overlay")
+    t.equal(app.profile, Presets.looks[0], "turning the overlay back on restores Standard")
+    app.page = .play
+    await hand.settle(200)
+    t.expect(hand.find("Mod Menu settings", "AXButton")?.value.contains("Fn+F7") == true, "Play exposes the in-game shortcut")
     app.builds = []
     await hand.settle(250)
-    let guide = "https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.6/docs/sebmac-setup.md"
+    t.expect(hand.find("Mod Menu settings", "AXButton") == nil, "setup does not promise a live menu without a runtime")
+    let guide = "https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.7/docs/sebmac-setup.md"
     t.expect(hand.openedURLs.isEmpty, "an empty installation opens no site by itself")
     t.expect(await hand.press("Setup guide", "AXButton"), "the empty Play page offers setup")
     t.equal(hand.openedURLs.map(\.absoluteString), [guide], "the guide matches the release tag")

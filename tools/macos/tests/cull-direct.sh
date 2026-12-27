@@ -1,11 +1,10 @@
 #!/bin/sh
 # Direct meshlet cull on the bridge submit path. Synthetic data, Metal only.
 set -eu
-src="$(dirname "$0")/../metal-bridge.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 {
-    sed -n "/^cat <<'OBJC'$/,/^OBJC$/ { /^cat <</d; /^OBJC$/q; p; }" "$src"
+    sh "$(dirname "$0")/bridge-body.sh" core
     cat <<'C'
 #include <assert.h>
 #define HEADER(k,n) ((k) | ((u64)(n)<<16))
@@ -98,6 +97,6 @@ int main(void) {
 C
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Wno-unused-function \
     -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation \
-    -framework ImageIO -framework CoreGraphics -framework AppKit -o "$tmp/check"
+    -framework ImageIO -framework CoreGraphics -framework AppKit -framework CoreText -o "$tmp/check"
 VICTORY_METAL_CACHE="$tmp/cache" VICTORY_METAL_AB= VICTORY_METAL_INDIRECT_NO_CLAMP=0 \
     VICTORY_METAL_CLAMP_NO_SPLIT=1 VICTORY_METAL_SERIAL_COMPUTE=0 "$tmp/check"

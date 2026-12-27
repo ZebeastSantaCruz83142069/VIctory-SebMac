@@ -91,4 +91,4 @@ LAMP_TIMING=1 sh tools/macos/tests/lamp-area.sh
 sh tools/macos/tests/lamp-contact.sh
 ```
 
-For an offline check of the timing harness without running Metal, use `python3 -B tools/macos/tests/fg-compare.py --self --check`. The [source checks](../README.md#start-without-a-game) include the portable audio tests.
+For an offline check of the timing harness without running Metal, use `python3 -B tools/macos/tests/fg-compare.py --self --check`. The [source checks](../README.md#project) include the portable audio tests.

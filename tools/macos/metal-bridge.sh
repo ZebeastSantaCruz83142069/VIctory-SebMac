@@ -56,6 +56,7 @@ cat <<'OBJC'
 #include <pthread.h>
 #include <pthread/qos.h>
 
+#include <stddef.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -82,7 +83,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 50
+#define ABI 51
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1392,7 +1393,9 @@ static void fault_priority(void)
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; };
+static _Atomic u64 *mod_menu_word;
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; u64 mod_menu; };
+_Static_assert(offsetof(struct init_args, mod_menu) == 264 && sizeof(struct init_args) == 272, "Metal init ABI");
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1429,6 +1432,7 @@ static NTSTATUS init(void *p)
         completion_word = (_Atomic u64 *)(uintptr_t)a->completion;
         error_word = (_Atomic u64 *)(uintptr_t)a->errors;
         gpu_word = (_Atomic u64 *)(uintptr_t)a->gpu_ns;
+        mod_menu_word = (_Atomic u64 *)(uintptr_t)a->mod_menu;
         a->max_buffer = device.maxBufferLength;
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
@@ -1737,8 +1741,10 @@ static NSString *const PRESENT_SOURCE = @
     "    return bg;\n"
     "}\n";
 
-static int fps_overlay_enabled(void)
+static int fps_overlay_enabled(u64 state)
 {
+    unsigned mode = (state >> 20) & 15u;
+    if (mode == 1 || mode == 2) return mode == 1;
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("VICTORY_METAL_FPS_OVERLAY");
@@ -1767,7 +1773,7 @@ static uint8_t hud_char_code(char ch)
 
 static int fg_on(void);
 static double fg_real_fps(void);
-static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h, int generated_path)
+static BOOL prepare_fps_hud(struct fps_hud_uniform *hud, u64 state, float target_w, float target_h, int generated_path)
 {
     // Plain presents can move between the main and submit threads on a
     // resize. They serialize under submit_lock. The display queue has its
@@ -1775,6 +1781,11 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     struct history { u64 ts[64], last_update; int head, count; double disp_fps, disp_ms; };
     static struct history histories[2] = { { .disp_fps = -1.0 }, { .disp_fps = -1.0 } };
     struct history *h = &histories[generated_path];
+    if (!fps_overlay_enabled(state) || !fps_hud_pipeline) {
+        // A hidden interval is not a frame duration. Reset once per transition.
+        if (h->count) *h = (struct history){ .disp_fps = -1.0 };
+        return NO;
+    }
 
     u64 now = now_ns();
     h->ts[h->head] = now;
@@ -1842,6 +1853,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     } else {
         hud->color[0] = 1.00f; hud->color[1] = 0.38f; hud->color[2] = 0.35f; hud->color[3] = 1.0f;
     }
+    return YES;
 }
 
 static id<MTLRenderPipelineState> make_present_pipeline(void)
@@ -1887,6 +1899,366 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     return present_pipeline;
 }
 
+// MOD_MENU_BEGIN
+// GameInput publishes an entire session state in one aligned word. It owns all input,
+// including focus changes. The presentation thread only consumes snapshots.
+static u64 mod_snapshot(void)
+{
+    return mod_menu_word ? atomic_load_explicit(mod_menu_word, memory_order_relaxed) : 0;
+}
+
+// Order by submission, not callback arrival. Failures revoke capture immediately.
+// Only a later positive presentation may re-enable it, including after a resize.
+static u64 mod_ticket(void)
+{
+    static _Atomic u64 serial;
+    return mod_menu_word ? atomic_fetch_add_explicit(&serial, 2, memory_order_relaxed) + 2 : 0;
+}
+static void mod_feedback(u64 ticket, BOOL visible)
+{
+    if (!ticket) return;
+    _Atomic u64 *word = mod_menu_word + 1;
+    u64 last = atomic_load_explicit(word, memory_order_relaxed);
+    while (last < ticket && !atomic_compare_exchange_weak_explicit(
+        word, &last, ticket | (visible ? 1 : 0), memory_order_relaxed, memory_order_relaxed)) {}
+}
+static u64 mod_encoded(BOOL valid)
+{
+    u64 ticket = mod_ticket();
+    if (!valid) { mod_feedback(ticket, NO); return 0; }
+    return ticket;
+}
+// Keep R7's 1080p allocations. Reconstruct directly at the fitted drawable's
+// actual pixel count. No extra texture, resized layer or additional present.
+static BOOL qhd_requested(void)
+{
+    static dispatch_once_t once;
+    static BOOL enabled;
+    dispatch_once(&once, ^{
+        const char *q = getenv("VICTORY_METAL_UPSCALE_QHD");
+        const char *s = getenv("VICTORY_METAL_PRESENT_SHARP");
+        enabled = q && !strcmp(q, "1") && (!s || strcmp(s, "0"));
+    });
+    return enabled;
+}
+
+static BOOL qhd_fit(NSUInteger w, NSUInteger h, MTLViewport view)
+{
+    return w == 1920 && h == 1080 && view.width >= 2560 && view.height >= 1440;
+}
+
+// The Pixel art lens deliberately uses point sampling, even on a large screen.
+static BOOL qhd_for_look(u64 state) { return ((state >> 4) & 15) != 5; }
+
+struct mod_look { uint32_t settings, blend, sharp, qhd; float output[2]; };
+static NSString *const MOD_SOURCE =
+    @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct V { float4 position [[position]]; float2 uv; };\n"
+    "vertex V mod_vertex(uint id [[vertex_id]]) {\n"
+    "    float2 uv = float2((id << 1) & 2, id & 2);\n"
+    "    return V{float4(uv * float2(2, -2) + float2(-1, 1), 0, 1), uv};\n"
+    "}\n"
+    "struct Look { uint settings, blend, sharp, qhd; float2 output; };\n"
+    "// A bounded cubic reconstruction. Four center samples provide exact\n"
+    "// channel limits. Pair the two positive weights for each outer tap.\n"
+    "// Omit the four very small corner lobes, then restore the DC gain.\n"
+    "float3 qhd_image(texture2d<float> image, float2 uv) {\n"
+    "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
+    "    float2 size(image.get_width(), image.get_height());\n"
+    "    float2 at = saturate(uv) * size - 0.5f, cell = floor(at), f = at - cell;\n"
+    "    uint2 a = uint2(clamp(cell, float2(0), size - 1.0f));\n"
+    "    uint2 b = uint2(clamp(cell + 1.0f, float2(0), size - 1.0f));\n"
+    "    float3 c00 = image.read(a).rgb, c11 = image.read(b).rgb;\n"
+    "    float3 c10 = image.read(uint2(b.x, a.y)).rgb, c01 = image.read(uint2(a.x, b.y)).rgb;\n"
+    "    float3 low = min(min(c00, c10), min(c01, c11));\n"
+    "    float3 high = max(max(c00, c10), max(c01, c11));\n"
+    "    float2 side = 0.5f * f * (1.0f - f), core = 1.0f + side;\n"
+    "    float2 l = -side * (1.0f - f), r = -side * f;\n"
+    "    float2 z = f * (0.5f + f * (2.0f - 1.5f * f)) / core;\n"
+    "    float2 pos = cell + 0.5f, mid = pos + z;\n"
+    "    float3 sum = mix(mix(c00, c10, z.x), mix(c01, c11, z.x), z.y) * (core.x * core.y);\n"
+    "    float3 west = image.sample(lin, float2(pos.x - 1, mid.y) / size).rgb;\n"
+    "    float3 east = image.sample(lin, float2(pos.x + 2, mid.y) / size).rgb;\n"
+    "    float3 north = image.sample(lin, float2(mid.x, pos.y - 1) / size).rgb;\n"
+    "    float3 south = image.sample(lin, float2(mid.x, pos.y + 2) / size).rgb;\n"
+    "    sum += (west * l.x + east * r.x) * core.y + (north * l.y + south * r.y) * core.x;\n"
+    "    float3 base = clamp(sum / (1.0f - side.x * side.y), low, high);\n"
+    "    // Steepen only a single high-contrast step between two nearly level\n"
+    "    // surfaces. Preserve fine repeating lines and use one weight for RGB.\n"
+    "    constexpr float3 lum(0.2126f,0.7152f,0.0722f);\n"
+    "    float3 dx = ((c10-c00) + (c11-c01)) * 0.5f, dy = ((c01-c00) + (c11-c10)) * 0.5f;\n"
+    "    float gx = abs(dot(dx,lum)), gy = abs(dot(dy,lum));\n"
+    "    float vx = max(abs(dot(c10-c00,lum)),abs(dot(c11-c01,lum)));\n"
+    "    float vy = max(abs(dot(c01-c00,lum)),abs(dot(c11-c10,lum)));\n"
+    "    float plateau = gx > gy ?\n"
+    "        abs(dot(west-mix(c00,c01,z.y),lum)) + abs(dot(east-mix(c10,c11,z.y),lum)) :\n"
+    "        abs(dot(north-mix(c00,c10,z.x),lum)) + abs(dot(south-mix(c01,c11,z.x),lum));\n"
+    "    float gain = smoothstep(0.22f,0.54f,max(gx,gy)) * (1.0f-smoothstep(0.0f,0.085f,min(vx,vy)))\n"
+    "                 * (1.0f-smoothstep(0.0f,0.16f,plateau));\n"
+    "    float phase = gx > gy ? f.x : f.y;\n"
+    "    return clamp(base + (gx > gy ? dx : dy) * (gain * 0.55f * (smoothstep(0.0f,1.0f,phase)-phase)), low, high);\n"
+    "}\n"
+    "float3 sample_image(texture2d<float> p, float2 uv, bool sharp) {\n"
+    "    constexpr sampler linearClamp(filter::linear, address::clamp_to_edge);\n"
+    "    float2 size(p.get_width(), p.get_height());\n"
+    "    if (!sharp) return p.read(min(uint2(saturate(uv) * size), uint2(size) - 1)).rgb;\n"
+    "    float2 t = 1.0f / size;\n"
+    "    float3 c = p.sample(linearClamp, uv).rgb;\n"
+    "    float3 n = p.sample(linearClamp, uv - float2(0, t.y)).rgb;\n"
+    "    float3 s = p.sample(linearClamp, uv + float2(0, t.y)).rgb;\n"
+    "    float3 w = p.sample(linearClamp, uv - float2(t.x, 0)).rgb;\n"
+    "    float3 e = p.sample(linearClamp, uv + float2(t.x, 0)).rgb;\n"
+    "    return clamp(c + 0.1f * (4 * c - n - s - w - e),\n"
+    "                 min(c, min(min(n,s), min(w,e))), max(c, max(max(n,s), max(w,e))));\n"
+    "}\n"
+    "fragment float4 mod_fragment(V v [[stage_in]], texture2d<float> a [[texture(0)]],\n"
+    "                             texture2d<float> b [[texture(1)]], constant Look &h [[buffer(0)]]) {\n"
+    "    if (h.qhd && h.settings == 0) return float4(qhd_image(a, v.uv), 1);\n"
+    "    uint mode = h.settings & 15, lens = (h.settings >> 4) & 15, zoom = (h.settings >> 8) & 15;\n"
+    "    uint aim = (h.settings >> 12) & 15, guide = (h.settings >> 16) & 15;\n"
+    "    float aspect = h.output.x / h.output.y;\n"
+    "    float2 uv = v.uv - 0.5f;\n"
+    "    uv /= (zoom == 1 ? 1.25f : zoom == 2 ? 1.5f : zoom == 3 ? 2.0f : zoom == 4 ? 3.0f : 1.0f);\n"
+    "    if (lens == 1) uv.x = -uv.x;\n"
+    "    else if (lens == 2) uv *= (0.62f + 0.76f * dot(uv, uv));\n"
+    "    else if (lens == 3) {\n"
+    "        float2 q = uv * float2(aspect, 1);\n"
+    "        float r = length(q);\n"
+    "        float angle = r < 1e-6f ? 0 : atan2(q.y, q.x);\n"
+    "        angle = abs(fract(angle * 0.95492966f + 0.5f) - 0.5f) * 1.04719755f;\n"
+    "        uv = float2(cos(angle) / aspect, sin(angle)) * r;\n"
+    "        uv = 0.5f - abs(0.5f - uv);\n"
+    "    } else if (lens == 4) {\n"
+    "        float2 q = uv * float2(aspect, 1);\n"
+    "        float t = 2.8f * max(0.0f, 1 - length(q) * 2.0f);\n"
+    "        uv = float2(cos(t)*q.x - sin(t)*q.y, sin(t)*q.x + cos(t)*q.y) / float2(aspect, 1);\n"
+    "    } else if (lens == 5) {\n"
+    "        float2 grid = round(float2(180 * aspect, 180));\n"
+    "        uv = (floor((uv + 0.5f) * grid) + 0.5f) / grid - 0.5f;\n"
+    "    }\n"
+    "    uv += 0.5f;\n"
+    "    float3 c = (h.qhd && lens != 5) ? qhd_image(a, uv) : sample_image(a, uv, h.sharp != 0 && h.blend == 0 && lens != 5);\n"
+    "    if (h.blend) c = mix(c, sample_image(b, uv, false), 0.5f);\n"
+    "    float l = saturate(dot(c, float3(0.2126f, 0.7152f, 0.0722f)));\n"
+    "    if (mode == 1) c = mix(c, float3(1.12f*c.r + 0.14f*l, 0.94f*c.g + 0.02f, 0.76f*c.b + 0.04f), 0.8f);\n"
+    "    else if (mode == 2) c = float3(smoothstep(0.05f, 0.95f, l));\n"
+    "    else if (mode == 3) c = float3(0.06f, 1.0f, 0.34f) * sqrt(l) * 1.25f;\n"
+    "    else if (mode == 4) {\n"
+    "        float3 low = mix(float3(0.025f,0.01f,0.13f), float3(0.49f,0.03f,0.62f), smoothstep(0.0f,0.35f,l));\n"
+    "        float3 high = mix(float3(1,0.18f,0.04f), float3(1,0.96f,0.53f), smoothstep(0.60f,0.92f,l));\n"
+    "        c = mix(low, high, smoothstep(0.32f,0.65f,l));\n"
+    "    } else if (mode == 5) {\n"
+    "        float3 edge = abs(dfdx(c)) + abs(dfdy(c));\n"
+    "        c = 0.2f*c + (float3(0.07f,0.6f,1) + float3(1,0.07f,0.34f) * c.r) * saturate(length(edge)*10);\n"
+    "    } else if (mode == 6) c = floor(c * 5.0f + 0.5f) / 5.0f;\n"
+    "    else if (mode == 7) c = mix(float3(0.02f,0.08f,0.16f), float3(0.7f,1,0.94f), sqrt(l));\n"
+    "    else if (mode == 8) c = 1 - c;\n"
+    "    float2 pixel = abs(v.uv - 0.5f) * h.output;\n"
+    "    float scale = max(1.0f, h.output.y / 1080.0f);\n"
+    "    if (guide == 1 && min(abs(pixel.x - h.output.x/6), abs(pixel.y - h.output.y/6)) < scale)\n"
+    "        c = mix(c, float3(1), 0.48f);\n"
+    "    if (guide == 2 && pixel.y > 0.5f * h.output.x / 2.39f) c = 0;\n"
+    "    if (guide == 3 && pixel.x > h.output.y * (2.0f/3.0f)) c = 0;\n"
+    "    if (aim) {\n"
+    "        float2 u = pixel / scale;\n"
+    "        float r = length(u);\n"
+    "        float d = aim == 1 ? r - 2.0f : aim == 2 ? max(min(u.x,u.y) - 1.0f, abs(max(u.x,u.y)-8.0f)-4.0f) : abs(r-9.5f)-1;\n"
+    "        if (d < 1.6f) c = d > 0 ? float3(0.04f) : (aim == 3 ? float3(1,0.7f,0.22f) : float3(0.45f,1,0.91f));\n"
+    "    }\n"
+    "    return float4(saturate(c), 1);\n"
+    "}\n";
+
+// Warm this optional pipeline when the user opens the menu. The original pipelines,
+// including the plain present path, remain unchanged when effects are off.
+static id<MTLRenderPipelineState> mod_pipeline(void)
+{
+    static dispatch_once_t once;
+    static id<MTLRenderPipelineState> result;
+    dispatch_once(&once, ^{
+        NSError *err = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:MOD_SOURCE options:nil error:&err];
+        if (lib) {
+            MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+            p.vertexFunction = [lib newFunctionWithName:@"mod_vertex"];
+            p.fragmentFunction = [lib newFunctionWithName:@"mod_fragment"];
+            p.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            result = [device newRenderPipelineStateWithDescriptor:p error:&err];
+        }
+        if (!result) fprintf(stderr, "victory_metal: optional display effects unavailable: %s\n", err.localizedDescription.UTF8String ?: "pipeline");
+    });
+    return result;
+}
+static BOOL mod_effects(id<MTLRenderCommandEncoder> e, id<MTLTexture> picture, id<MTLTexture> blend,
+                        MTLViewport view, u64 state, BOOL qhd)
+{
+    uint32_t flags = state & 0xfffffu;
+    if (!e || !picture || (!flags && !qhd)) return NO;
+    qhd = qhd && qhd_for_look(flags);
+    id<MTLRenderPipelineState> pipe = mod_pipeline();
+    if (!pipe) return NO;
+    const char *sharp = getenv("VICTORY_METAL_PRESENT_SHARP");
+    struct mod_look arg = { flags, blend != nil, !sharp || strcmp(sharp, "0") != 0, qhd, { (float)view.width, (float)view.height } };
+    [e setRenderPipelineState:pipe];
+    [e setFragmentTexture:picture atIndex:0];
+    [e setFragmentTexture:blend ?: picture atIndex:1];
+    [e setFragmentBytes:&arg length:sizeof(arg) atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (qhd) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            fprintf(stderr, "victory_metal: VICTORY_METAL_UPSCALE_QHD=1: bounded cubic 1920x1080 to %.0fx%.0f before the overlay (encoded)\n", view.width, view.height);
+        });
+    }
+    return YES;
+}
+
+// Repaint only when the selection, a value or the panel layout changes.
+// A new texture lets previously submitted frames finish reading their own menu.
+#import <CoreText/CoreText.h>
+enum { MOD_W = 484, MOD_H = 684, MOD_WIDE_W = 680, MOD_WIDE_H = 350, MOD_ROWS = 14, MOD_SCALE = 2 };
+struct mod_layout { BOOL wide; double x, y, w, h; };
+
+// Prefer one column. On short windows choose the larger readable fit.
+// Reserve the longest FPS pill (24 characters with FG) even while hidden
+// so the counter row never moves under the user when cycling its value.
+static struct mod_layout mod_fit(double width, double height, double density)
+{
+    const double unit = (height >= 1200 * density ? 4 : height >= 800 * density ? 3 : 2) * density;
+    const double hudRight = (24 * 6 + 15) * unit + 6 * density;
+    const double hudBottom = fmin(19 * unit + 6 * density, floor(height / 3));
+    struct mod_layout best = {0};
+    double bestScale = 0;
+    for (int wide = 0; wide <= 1; ++wide) {
+        const double pw = wide ? MOD_WIDE_W : MOD_W, ph = wide ? MOD_WIDE_H : MOD_H;
+        const double pad = wide ? 12 : 18;
+        double scale = fmin(density, fmin(width / (pw + 2 * pad), height / (ph + 2 * pad)));
+        const double top = width - ceil((pw + pad) * scale) < hudRight ? hudBottom : 0;
+        scale = fmin(scale, (height - top) / (ph + pad));
+        if (scale <= bestScale) continue;
+        const double w = round(pw * scale), h = round(ph * scale);
+        best = (struct mod_layout){(BOOL)wide, width - w - round(pad * scale),
+            fmax(top, floor((height - h) * 0.5)), w, h};
+        bestScale = scale;
+        if (scale >= 0.875 * density) break;
+    }
+    return best;
+}
+static void mod_box(CGContextRef ctx, double x, double y, double w, double h, double radius, unsigned rgb, double alpha)
+{
+    CGPathRef path = CGPathCreateWithRoundedRect(CGRectMake(x, -y - h, w, h), radius, radius, NULL);
+    CGContextSetRGBFillColor(ctx, (rgb >> 16) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255., alpha);
+    CGContextAddPath(ctx, path);
+    CGContextFillPath(ctx);
+    CGPathRelease(path);
+}
+static void mod_label(CGContextRef ctx, NSString *s, double x, double baseline, double size, BOOL bold, BOOL right, unsigned rgb)
+{
+    CTFontRef font = CTFontCreateUIFontForLanguage(bold ? kCTFontUIFontEmphasizedSystem : kCTFontUIFontSystem, size, NULL);
+    if (!font) return;
+    NSDictionary *attributes = @{ (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
+        (__bridge NSString *)kCTForegroundColorFromContextAttributeName: @YES };
+    NSAttributedString *text = [[NSAttributedString alloc] initWithString:s attributes:attributes];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)text);
+    if (right) x -= CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+    CGContextSetRGBFillColor(ctx, (rgb >> 16) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255., 1);
+    CGContextSetTextPosition(ctx, x, -baseline);
+    CTLineDraw(line, ctx);
+    CFRelease(line);
+    CFRelease(font);
+}
+static id<MTLTexture> mod_panel(u64 state, BOOL effects, BOOL wide)
+{
+    NSString *const labels[] = { @"Color", @"Lens", @"Zoom", @"Aim marker", @"Framing", @"FPS counter",
+        @"Camera speed", @"Invert vertical look", @"Sprint forward", @"Repeat jump", @"Steering", @"Throttle limit",
+        @"Swap sticks", @"Reset all mods" };
+    NSArray *toggle = @[@"Off", @"On"];
+    NSArray *const options[] = {
+        @[@"Original", @"Sunset", @"Noir", @"Night vision", @"Heat map", @"Neon edges", @"Poster", @"Cyanotype", @"Negative"],
+        @[@"Normal", @"Mirror", @"Fisheye", @"Kaleidoscope", @"Vortex", @"Pixel art"],
+        @[@"1×", @"1.25×", @"1.5×", @"2×", @"3×"], @[@"Off", @"Dot", @"Cross", @"Ring"],
+        @[@"Full", @"Thirds", @"Cinema", @"4:3"], @[@"Profile", @"Show", @"Hide"],
+        @[@"Normal", @"0.4×", @"0.7×", @"1.5×", @"2×"], toggle, toggle, toggle,
+        @[@"Normal", @"Fine", @"Quick", @"Reverse"], @[@"Off", @"35%", @"60%", @"85%"], toggle, @[@"Enter"]
+    };
+    NSString *const hints[] = {
+        @"Heat map colors show picture brightness.", @"Distort the picture. A separate HUD stays in place.",
+        @"Zoom in around the center of the picture.", @"Add a fixed marker at the center of the picture.",
+        @"Show thirds or add black bars.", @"Override the profile’s FPS counter for this session.",
+        @"Adjust look speed after any stick swap.", @"Reverse vertical camera movement.",
+        @"On foot, push forward at least 80% to sprint.", @"On foot, hold jump for repeated presses.",
+        @"Driving only. Fine halves steering. Quick adds 50%.", @"Cap accelerator input while driving.",
+        @"Swap the two sticks before applying other changes.", @"Reset all mods and restore the profile FPS setting."
+    };
+    _Static_assert(sizeof(labels) / sizeof(*labels) == MOD_ROWS && sizeof(options) / sizeof(*options) == MOD_ROWS &&
+                   sizeof(hints) / sizeof(*hints) == MOD_ROWS, "mod menu items");
+    const unsigned row = (unsigned)(state >> 56) & 15u;
+    const unsigned pw = wide ? MOD_WIDE_W : MOD_W, ph = wide ? MOD_WIDE_H : MOD_H;
+    const unsigned width = pw * MOD_SCALE, height = ph * MOD_SCALE;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, width, height, 8, width * 4, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return nil;
+    CGContextClearRect(ctx, CGRectMake(0, 0, width, height));
+    CGContextScaleCTM(ctx, MOD_SCALE, MOD_SCALE);
+    // Anchor both layouts at the top without flipping Core Text glyphs.
+    CGContextTranslateCTM(ctx, 0, ph);
+    CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
+    // Opaque behind text. Only antialiased corners need straight-alpha conversion.
+    mod_box(ctx, 0, 0, pw, ph, wide ? 16 : 22, 0x0b1523, 1);
+    if (!wide) {
+        mod_box(ctx, 22, 22, 42, 5, 2.5, 0x5ee2c2, 1);
+        mod_box(ctx, 68, 22, 13, 5, 2.5, 0xffba73, 1);
+    }
+    mod_label(ctx, @"Victory-SebMac Mod Menu", wide ? 18 : 22, wide ? 28 : 60, wide ? 21 : 26, YES, NO, 0xf5fafc);
+    mod_label(ctx, @"Session only   ·   The game keeps running", wide ? pw - 18 : 23, wide ? 27 : 84, 15, NO, wide, 0xffcd93);
+    const double col = wide ? pw / 2 : pw;
+    const double inset = wide ? 18 : 24;
+    for (unsigned i = 0; i < MOD_ROWS; i++) {
+        const BOOL controls = i >= 6;
+        const double left = wide && controls ? col : 0;
+        if (i == 0 || i == 6) {
+            const double y = wide ? 52 : (controls ? 325 : 111);
+            mod_label(ctx, controls ? @"CONTROLS" : @"PICTURE", left + inset, y, 14, YES, NO, 0x98bace);
+            mod_box(ctx, left + inset + 98, y - 5, col - 2 * inset - 98, 1, 0, 0x30485c, 1);
+        }
+        const double top = wide ? (controls ? 60 + (i - 6) * 26 : 61 + i * 36)
+                                : 118 + i * 30 + (controls ? 34 : 0);
+        const double baseline = top + (wide ? 19 : 21);
+        BOOL focus = i == row;
+        unsigned value = (state >> (4*i)) & 15;
+        if (value >= options[i].count) value = 0;
+        if (focus) mod_box(ctx, left + inset - 10, top, col - 2 * inset + 20, wide ? 26 : 30, 8, 0x5ee2c2, 1);
+        const BOOL missing = !effects && i < 5;
+        unsigned ink = focus ? 0x071c22 : missing ? 0xffcd93 : value ? 0x65e7c7 : 0xc2d5e0;
+        mod_label(ctx, labels[i], left + inset, baseline, 16, focus || i == 13, NO, focus ? 0x071c22 : 0xf2f6fa);
+        NSString *choice = options[i][value];
+        if (missing) choice = @"Unavailable";
+        else if (focus && i != 13) choice = [NSString stringWithFormat:@"‹    %@    ›", choice];
+        mod_label(ctx, choice, left + col - inset, baseline, 16, focus || value, YES, ink);
+    }
+    const BOOL unavailable = !effects && row < 5;
+    NSString *hint = unavailable ? @"Picture effects are unavailable this session." : hints[row < MOD_ROWS ? row : 0];
+    mod_label(ctx, hint, inset, wide ? 295 : 600, 15, NO, NO, unavailable ? 0xffcd93 : 0xc2d5e0);
+    mod_box(ctx, 0, wide ? 310 : 618, pw, 1, 0, 0x30485c, 1);
+    NSString *keys = @"↑ ↓  Select     ← →  Change     Enter  Next value";
+    if (row == 13) keys = @"↑ ↓  Select     Enter  Reset all";
+    if (unavailable) keys = @"↑ ↓  Select";
+    mod_label(ctx, keys, inset, wide ? 335 : 643, 15, YES, NO, 0xe1ecf2);
+    mod_label(ctx, @"R  Reset all     Esc or F7  Close", wide ? pw - inset : inset, wide ? 335 : 666, 15, YES, wide, 0xe1ecf2);
+    uint8_t *pixel = CGBitmapContextGetData(ctx);
+    // The existing overlay pipeline takes straight alpha.
+    for (size_t i = 0; i < width * height; i++, pixel += 4)
+        if (pixel[3] && pixel[3] != 255) for (int k = 0; k < 3; k++) pixel[k] = (uint8_t)((pixel[k]*255u + pixel[3]/2u) / pixel[3]);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:width height:height mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> panel = [device newTextureWithDescriptor:desc];
+    [panel replaceRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0 withBytes:CGBitmapContextGetData(ctx) bytesPerRow:width*4];
+    CGContextRelease(ctx);
+    return panel;
+}
+
 // PRESENT_PLANES_BEGIN
 static BOOL same_plane(id<MTLTexture> a, id<MTLTexture> b)
 {
@@ -1924,6 +2296,54 @@ static void draw_planes(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, id
     if (bars) [e setViewport:(MTLViewport){0.0, 0.0, (double)target.width, (double)target.height, 0.0, 1.0}];
 }
 // PRESENT_PLANES_END
+
+// The frame-generator and direct paths each take one snapshot per presented
+// picture. Keep the unmodified path exact, including when the menu is visible.
+static u64 mod_draw_planes(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, id<MTLTexture> picture,
+                           id<MTLTexture> blend, id<MTLTexture> overlay, BOOL bars, MTLViewport view)
+{
+    const u64 state = mod_snapshot();
+    const BOOL qhd = qhd_requested() && picture && !blend && qhd_fit(picture.width, picture.height, view);
+    if (picture && (qhd || (state & 0xfffffu))) {
+        if (bars) [e setViewport:view];
+        if (mod_effects(e, picture, blend, view, state, qhd)) picture = nil;
+    }
+    draw_planes(e, target, picture, blend, overlay, bars, view);
+    return state;
+}
+
+// The command buffers used for presentation retain the textures they read.
+// Publish a new one whenever text changes. Never rewrite an in-flight texture.
+static BOOL mod_draw_panel(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, u64 state)
+{
+    if (!e || !target || !overlay_pipeline) return NO;
+    if (!(state >> 63)) return YES;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    const struct mod_layout fit = mod_fit(target.width, target.height, atomic_load(&layer_scale));
+    static BOOL cachedWide;
+    static u64 key;
+    static id<MTLTexture> cached;
+    os_unfair_lock_lock(&lock);
+    id<MTLTexture> panel = key == state && cachedWide == fit.wide ? cached : nil;
+    os_unfair_lock_unlock(&lock);
+    if (!panel) {
+        panel = mod_panel(state, mod_pipeline() != nil, fit.wide);
+        if (!panel) return NO;
+        os_unfair_lock_lock(&lock);
+        key = state;
+        cachedWide = fit.wide;
+        cached = panel;
+        os_unfair_lock_unlock(&lock);
+    }
+    if (fit.w < 1.0 || fit.h < 1.0) return NO;
+    [e setViewport:(MTLViewport){fit.x, fit.y, fit.w, fit.h, 0.0, 1.0}];
+    [e setRenderPipelineState:overlay_pipeline];
+    [e setFragmentTexture:panel atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    return YES;
+}
+// MOD_MENU_END
+
 
 // 3: present a picture and optional overlay. A missing picture leaves
 // the overlay on black. With no planes the whole viewport is black. The
@@ -2254,6 +2674,7 @@ static int fg_rhythm(u64 frame)
 // (afterMinimumDuration) counts in whole steps of 1/120 s and ends up to two steps of 1/240 s early, wherever the
 // picture before came, and has to be asked for before anyone knows that. `lead` is how much later than asked such
 // pictures have been coming, on average, and is asked for less. One title's frame waits at a time.
+// FG_TURN_BEGIN
 static os_unfair_lock fg_turn_lock = OS_UNFAIR_LOCK_INIT;
 static struct { id<CAMetalDrawable> drawable; double half; u64 pair, frame; } fg_turn; // its drawing is already scheduled
 static _Atomic int fg_turn_going; // it is being handed over
@@ -2263,6 +2684,22 @@ static u64 fg_timed_pair;                   // the newest pair whose title's fra
 static _Atomic u64 fg_n_lost, fg_n_hurried, fg_n_early; // frames of the title's never shown (the display thread was behind); those not waited for; those shown early
 static _Atomic u64 fg_newest; // the newest frame handed to the display thread (fg_seq)
 static u64 fg_at_work;       // the one it shows
+// With FRAMEGEN_QUEUE=1 and FRAMEGEN_PACE=seen, VICTORY_FRAMEGEN_HAND=1 bounds the wait for a generated
+// picture. On the reference display, some completed pictures did not appear until the next present. Waiting
+// for their callbacks could leave the screen unchanged for 100 to 180 ms. Start the timer after the GPU
+// finishes and the hold expires. A new timestamp for the preceding frame can extend the timer once.
+// Core Animation can hold its layer lock in a presented handler. Dispatch the next present outside it.
+// VICTORY_METAL_AB=hand enables this behavior in alternating blocks of AB_FRAMES presents.
+static double fg_due;        // when the title's frame handed over last is, or was, to be on the screen (0: not known)
+static u64 fg_shown_pair;    // ignore duplicate or older title timestamps, including unpaired frames
+static u64 fg_gone_pair;     // the newest pair whose title's frame was handed over
+static u64 fg_late_pair;     // the newest pair whose title's frame waits for its generated picture no longer
+static _Atomic u64 fg_n_unseen; // generated pictures the display was given and did not show in time
+enum { FG_LAGS = 15 };
+static double fg_made_when, fg_made_hold;  // when the generated picture of `fg_made_pair` is due, and how long after the title's frame before it
+static double fg_lags[FG_LAGS];            // how long after its time each of the last ones was heard of
+static u64 fg_made_pair, fg_lag_n;
+static double fg_clock(void);
 // The one that waits goes to the display if all it waits for is there, or (`now`) as it is.
 static void fg_turn_go(int now)
 {
@@ -2275,25 +2712,31 @@ static void fg_turn_go(int now)
         os_unfair_lock_lock(&fg_turn_lock);
     }
     id<CAMetalDrawable> d = fg_turn.drawable;
-    const int seen = fg_seen_pair >= fg_turn.pair;
+    const int seen = fg_seen_pair >= fg_turn.pair, late = !seen && !now && fg_late_pair >= fg_turn.pair;
     double at = seen && fg_seen_at > 0.0 ? fg_seen_at + fg_turn.half - fg_lead : 0.0;
-    if (!d || !(seen || now)) { os_unfair_lock_unlock(&fg_turn_lock); return; }
+    if (!d || !(seen || now || late)) { os_unfair_lock_unlock(&fg_turn_lock); return; }
     if (!seen) atomic_fetch_add(&fg_n_hurried, 1);
     // Two newer frames are here already: with a third the display thread would skip one. This one goes at once.
-    else if (at > 0.0 && atomic_load(&fg_newest) >= fg_turn.frame + 2) { at = 0.0; atomic_fetch_add(&fg_n_early, 1); }
+    if (at > 0.0 && atomic_load(&fg_newest) >= fg_turn.frame + 2) { at = 0.0; atomic_fetch_add(&fg_n_early, 1); }
     fg_turn.drawable = nil;
     if (at > 0.0) fg_timed_pair = fg_turn.pair;
+    fg_gone_pair = fg_turn.pair;
+    fg_due = at > 0.0 ? at + fg_lead : fg_clock();
     atomic_store(&fg_turn_going, 1);
     os_unfair_lock_unlock(&fg_turn_lock);
     if (at > 0.0) [d presentAtTime:at]; else [d present];
     atomic_store(&fg_turn_going, 0);
 }
-static void fg_turn_seen(u64 pair, double at)
+static dispatch_queue_t fg_hand_queue; // what is handed over after an answer of the display's (VICTORY_FRAMEGEN_HAND)
+static void fg_turn_seen(u64 pair, double at, int hand)
 {
     os_unfair_lock_lock(&fg_turn_lock);
-    if (pair > fg_seen_pair) { fg_seen_pair = pair; fg_seen_at = at; }
+    if (pair <= fg_seen_pair) { os_unfair_lock_unlock(&fg_turn_lock); return; }
+    fg_seen_pair = pair;
+    fg_seen_at = at;
+    if (hand && at > 0.0 && pair == fg_made_pair) fg_lags[fg_lag_n++ % FG_LAGS] = fmax(fg_clock() - fg_made_when, 0.0);
     os_unfair_lock_unlock(&fg_turn_lock);
-    fg_turn_go(0);
+    if (hand) dispatch_async(fg_hand_queue, ^{ fg_turn_go(0); }); else fg_turn_go(0);
 }
 // Before another picture is handed over: the one that waits goes first. The next frame of the title's is here before
 // the generated picture of this one is on the screen (at 18 frames a second 55 ms against 61), so this is not asked
@@ -2314,11 +2757,92 @@ static void fg_turn_first(void)
 static void fg_turn_shown(u64 pair, double at, double half)
 {
     os_unfair_lock_lock(&fg_turn_lock);
-    if (at > 0.0 && pair == fg_seen_pair && pair == fg_timed_pair && fg_seen_at > 0.0) {
+    if (!(at > 0.0) || pair <= fg_shown_pair || pair < fg_gone_pair) { os_unfair_lock_unlock(&fg_turn_lock); return; }
+    fg_shown_pair = pair;
+    if (half > 0.0 && pair == fg_seen_pair && pair == fg_timed_pair && fg_seen_at > 0.0) {
         double late = at - fg_seen_at - half;
         if (fabs(late) < 0.025) fg_lead = fmax(-0.0085, fmin(0.0085, fg_lead + 0.1 * late));
     }
+    fg_due = at; // (one without a generated picture, `half` 0, too)
     os_unfair_lock_unlock(&fg_turn_lock);
+}
+// When a generated picture is due: `hold` after the title's frame before it, or 0 if that has passed (or is not known).
+// A hold is at most two steps of a 60 Hz display; a time further away is a clock gone wrong. Under fg_turn_lock.
+static double fg_made_due(double hold, double now)
+{
+    const double at = fg_due > 0.0 ? fg_due + hold - fg_lead : 0.0;
+    return at <= now + 0.0005 || at > now + 0.1 ? 0.0 : at;
+}
+// How long past its time a generated picture is waited for: twice what the middle one of the last 15 took to be heard of, so
+// that none is given up on that is only on its way to a display with longer steps (60 Hz; a ProMotion display in Low Power
+// Mode). 14 ms at least, which is what it comes to at 120 Hz (the usual there is 6 ms), and 35 ms at most. Under fg_turn_lock.
+static double fg_seen_wait(void)
+{
+    double v[FG_LAGS];
+    if (fg_lag_n < FG_LAGS) return 0.014;
+    memcpy(v, fg_lags, sizeof v);
+    for (int i = 1; i < FG_LAGS; i++) for (int k = i; k > 0 && v[k] < v[k - 1]; k--) { const double t = v[k]; v[k] = v[k - 1]; v[k - 1] = t; }
+    return fmin(fmax(2.0 * v[FG_LAGS / 2], 0.014), 0.035);
+}
+// The GPU has finished the generated picture of `pair`, which is to be shown `hold` after the title's frame before it (one that
+// ended in an error is waited for as long). In how many seconds fg_made_late is to look for it.
+static double fg_made_done(u64 pair, double hold)
+{
+    os_unfair_lock_lock(&fg_turn_lock);
+    // Completion notifications can race with presentation or arrive after a newer pair.
+    if (pair <= fg_made_pair || pair <= fg_gone_pair || pair <= fg_seen_pair) {
+        os_unfair_lock_unlock(&fg_turn_lock);
+        return 0.0;
+    }
+    const double now = fg_clock();
+    fg_made_pair = pair; fg_made_hold = hold;
+    fg_made_when = fmax(fg_made_due(hold, now), now);
+    const double wait = fg_made_when - now + fg_seen_wait();
+    os_unfair_lock_unlock(&fg_turn_lock);
+    return wait;
+}
+// The wait for the generated picture of `pair` is over: if the display has not said that it showed it, its title's frame waits
+// no longer. Handing that over is what brings the picture before it to the screen. But the picture is due later than was known
+// when the GPU had finished it if the title's frame before it came to the screen late: then in how many seconds to look again.
+static double fg_made_late(u64 pair)
+{
+    os_unfair_lock_lock(&fg_turn_lock);
+    const int unseen = fg_seen_pair < pair && fg_gone_pair < pair && fg_late_pair < pair;
+    double more = 0.0;
+    if (unseen && pair == fg_made_pair && fg_made_hold >= 0.0) {
+        const double now = fg_clock(), due = fg_due > 0.0 ? fg_due + fg_made_hold - fg_lead : 0.0;
+        if (due > fg_made_when + 0.0005 && due < now + 0.1) { fg_made_when = due; more = due + fg_seen_wait() - now; }
+        if (more < 0.0005) more = 0.0;
+        fg_made_hold = -1.0; // Only one correction per pair, even if the display sends extra timestamps.
+    }
+    const int late = unseen && more == 0.0;
+    if (late) { fg_late_pair = pair; atomic_fetch_add(&fg_n_unseen, 1); }
+    os_unfair_lock_unlock(&fg_turn_lock);
+    if (late) fg_turn_go(0);
+    return more;
+}
+// FG_TURN_END
+static double fg_clock(void) { return (double)now_ns() * 1e-9; }
+static void fg_watch(u64 pair, double wait) // looks for the generated picture of `pair` in `wait` seconds
+{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * 1e9)), fg_hand_queue, ^{
+        const double more = fg_made_late(pair);
+        if (more > 0.0) fg_watch(pair, more);
+    });
+}
+static int fg_hand_now; // for the frame at work (the display thread's alone)
+static int fg_hand(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_FRAMEGEN_HAND");
+        on = v && !strcmp(v, "1") && fg_own_queue();
+        if (on) {
+            fg_hand_queue = dispatch_queue_create("victory hand over", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+            fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_HAND=1: a title's frame waits 14 ms for a generated picture that is due, or twice the display's usual delay, up to 35 ms\n");
+        }
+    }
+    return on && ab_for("hand");
 }
 // VICTORY_FRAMEGEN_PACE=even: the generated picture is held as with 0.80, the title's frame until the display's step
 // nearest to the middle of the pair. The display takes a wait that ends within one of its steps as over when the step
@@ -2481,6 +3005,25 @@ static int fg_road(void)
     const char *s = getenv("VICTORY_FRAMEGEN_ROAD");
     return s && strcmp(s, "1") == 0 && fg_light() && !atomic_load(&fg_road_refused);
 }
+// VICTORY_FRAMEGEN_UNCOVER=1 enables the correction only with the R7 road passes.
+static int fg_uncover(void)
+{
+    const char *s = getenv("VICTORY_FRAMEGEN_UNCOVER");
+    return s && strcmp(s, "1") == 0 && fg_road();
+}
+// Share the maximum of neighboring projections on complete 32-lane groups.
+// Partial groups and older shading language versions use the individual writes.
+static int fg_coalesce(void)
+{
+    const char *s = getenv("VICTORY_FRAMEGEN_COALESCE");
+    return s && strcmp(s, "1") == 0 && fg_road();
+}
+// VICTORY_FRAMEGEN_TRACK=1 enables the correction only with the R7 road passes.
+static int fg_track(void)
+{
+    const char *s = getenv("VICTORY_FRAMEGEN_TRACK");
+    return s && strcmp(s, "1") == 0 && fg_road();
+}
 // VICTORY_FRAMEGEN_DETAIL=1 (off by default; with VICTORY_FRAMEGEN_ROAD=1): a generated frame gets back the fine detail that sampling two
 // pictures between their pixels takes from it, within the colours around each pixel. Every other picture shown was softer than its neighbours.
 static int fg_detail(void)
@@ -2544,6 +3087,12 @@ static const char *MVFG_SOURCE =
     "#endif\n"
     "#ifndef LAMP_FG\n"
     "#define LAMP_FG 0\n"
+    "#endif\n"
+    "#ifndef UNCOVER_FG\n"
+    "#define UNCOVER_FG ROAD_FG\n"
+    "#endif\n"
+    "#ifndef TRACK_FG\n"
+    "#define TRACK_FG ROAD_FG\n"
     "#endif\n"
     "#ifndef DETAIL_FG\n"
     "#define DETAIL_FG 0\n"
@@ -2930,7 +3479,13 @@ static const char *MVFG_SOURCE =
     "    }\n"
     "    return key;\n"
     "}\n"
+    "#ifndef COALESCE_FG\n"
+    "#define COALESCE_FG 1\n"
+    "#endif\n"
     "kernel void mvfg_keys(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
+    "#if COALESCE_FG == 1 && STABLE_FG && ROAD_FG && __METAL_VERSION__ >= 300\n"
+    "                      uint lane [[thread_index_in_simdgroup]], uint groupWidth [[threads_per_simdgroup]],\n"
+    "#endif\n"
     "                      device atomic_uint *keys [[buffer(1)]], T dil [[texture(6)]])\n"
     "{\n"
     "    const K k = kc;\n"
@@ -2950,6 +3505,33 @@ static const char *MVFG_SOURCE =
     "#endif\n"
     "    const uint key = scatter_key(float4(v.xy, then, v.w));\n"
     "    const int2 f = int2(floor(pos));\n"
+    "#if COALESCE_FG == 1 && STABLE_FG && ROAD_FG && __METAL_VERSION__ >= 300\n"
+    "    // Count live interior footprints after the returns above. Never shuffle from an inactive lane.\n"
+    "    const bool inside = all(f >= int2(0)) && all(f < int2(k.rsz) - int2(1));\n"
+    "    const uint participating = simd_sum(inside ? 1u : 0u);\n"
+    "    if (groupWidth == 32u && participating == 32u) {\n"
+    "        const uint w = k.rsz.x, d = uint(f.y) * w + uint(f.x);\n"
+    "        const ushort prevLane = ushort(lane == 0u ? 0u : lane - 1u);\n"
+    "        const ushort nextLane = ushort(min(lane + 1u, 31u));\n"
+    "        const uint prevD = simd_shuffle(d, prevLane);\n"
+    "        const uint prevKey = simd_shuffle(key, prevLane);\n"
+    "        const uint nextD = simd_shuffle(d, nextLane);\n"
+    "        // Interior origins cannot wrap rows. Each shared column has addresses d and d+w\n"
+    "        // in its receiving lane. Pass the original key along a chain, never a prefix max.\n"
+    "        const bool takeLeft = lane != 0u && prevD + 1u == d;\n"
+    "        const bool giveRight = lane != 31u && d + 1u == nextD;\n"
+    "        if (takeLeft || giveRight) {\n"
+    "            const uint leftKey = takeLeft ? max(prevKey, key) : key;\n"
+    "            atomic_fetch_max_explicit(keys + d, leftKey, memory_order_relaxed);\n"
+    "            atomic_fetch_max_explicit(keys + d + w, leftKey, memory_order_relaxed);\n"
+    "            if (!giveRight) {\n"
+    "                atomic_fetch_max_explicit(keys + d + 1u, key, memory_order_relaxed);\n"
+    "                atomic_fetch_max_explicit(keys + d + w + 1u, key, memory_order_relaxed);\n"
+    "            }\n"
+    "            return;\n"
+    "        }\n"
+    "    }\n"
+    "#endif\n"
     "    for (int j = 0; j < 4; ++j) {\n"
     "        const int2 q = f + int2(j & 1, j >> 1);\n"
     "        if (q.x < 0 || q.y < 0 || q.x >= int(k.rsz.x) || q.y >= int(k.rsz.y))\n"
@@ -4127,6 +4709,22 @@ static const char *MVFG_SOURCE =
     "    }\n"
     "#endif\n"
     "    const float4 b0 = fetch(k, frameB, p);\n"
+    "#if CAMERA_FG && HALO_FG && LEFT_FG && UNCOVER_FG\n"
+    "    // A gap without a projected surface can borrow a post racing out of the frame.\n"
+    "    // Discard this single tap when both local views and the far tap agree.\n"
+    "    if (hole && !stood && !visB && inA && k.flags == (F_DEPTH_INVERTED | F_PLANE) && all(k.rszA == k.rsz) &&\n"
+    "        dot(v.xy, v.xy) > 1024.0f && any(abs(o.rgb - b0.rgb) > 24.0f) && all(abs(cB.rgb - b0.rgb) < 6.0f)) {\n"
+    "        const float d = rzB(r);\n"
+    "        // Keep a one-texel margin along the motion axis on both projection grids.\n"
+    "        const int2 axis = abs(v.x) >= abs(v.y) ? int2(1, 0) : int2(0, 1);\n"
+    "        const int2 lo = max(int2(0), r - axis), hi = min(int2(k.rsz) - 1, r + axis);\n"
+    "        const uint l = uint(lo.y) * k.rsz.x + uint(lo.x), h = uint(hi.y) * k.rsz.x + uint(hi.x);\n"
+    "        if (crossA.x > 1.15f * d && d > 0.0f && abs(rzA(r) - d) < 0.05f * d &&\n"
+    "            all(abs(fetch(k, frameA, p).rgb - b0.rgb) < 3.0f) &&\n"
+    "            (KEY_OF(keys[l]) | KEY_OF(keys[h]) | keys[KEYS_A(k) + l] | keys[KEYS_A(k) + h]) == 0u)\n"
+    "            o.rgb = b0.rgb;\n"
+    "    }\n"
+    "#endif\n"
     "    // Above the midpoint the separate HUD has no text in the picture, and\n"
     "    // neither ground probe applies. Keep edge pans on the full path.\n"
     "    if ((k.flags & F_PLANE) != 0u && r.y < int(k.rsz.y / 2u) && !offB) {\n"
@@ -4233,7 +4831,7 @@ static const char *MVFG_SOURCE =
     "        if (!pan) o = a0 * (1.0f - t) + b0 * t;\n"
     "    }\n"
     "    const bool thin = visA && visB && z0 > 15.0f && meters(k, v.z) < z0 * 0.9f;\n"
-    "    bool text_here = false, unlit_part = false;\n"
+    "    bool text_here = false, unlit_part = false, trackedLine = false;\n"
     "    // A contradictory flank restores both blend taps. Keep testing a stationary\n"
     "    // high-contrast glyph in the picture even if the wall behind it is distant.\n"
     "    if (du < 2.5f && rest && length(m) > 2.0f && !over &&\n"
@@ -4275,11 +4873,59 @@ static const char *MVFG_SOURCE =
     "        }\n"
     "#endif\n"
     "    }\n"
-    "    if (unlit_part)\n"
+    "#if CAMERA_FG && HALO_FG && TRACK_FG\n"
+    "    // A fine moving line can match the text test. Follow only a narrow ridge or\n"
+    "    // groove with two supporting taps. A broad reflection has its own motion.\n"
+    "    if (k.flags == (F_DEPTH_INVERTED | F_PLANE) && !filled && !hole && !offB && !stood &&\n"
+    "        visA && visB && pair_depth && validA && all(k.rsz == k.rszA) && dot(off, off) <= 4.0f &&\n"
+    "        du < 2.5f && rest &&\n"
+    "        length(mB(r) - v.xy) < 0.5f && dot(m, m) > 16.0f) {\n"
+    "        const float2 uA = c + t * m, uB = c - (1.0f - t) * m;\n"
+    "        const float2 dx = float2(3.0f, 0.0f), dy = dx.yx;\n"
+    "        if (all(min(uA, uB) >= 3.0f) && all(max(uA, uB) < lim - 3.0f) &&\n"
+    "            abs(rzA(int2(uA / scA)) - v.z) < 0.01f * v.z &&\n"
+    "            abs(rzB(int2(uB / sc)) - v.z) < 0.01f * v.z &&\n"
+    "            length(mB(int2(uB / sc)) - v.xy) < 0.5f) {\n"
+    "            const float3 lineB = bilinear(k, frameB, uB).rgb, lineA = bilinear(k, frameA, uA).rgb;\n"
+    "            // The same stripe can brighten between frames. Require the same\n"
+    "            // contrast direction and a bounded change in magnitude.\n"
+    "            const float3 da = lineA - a0.rgb, db = lineB - b0.rgb;\n"
+    "            const float dotAB = dot(da, db), aa = dot(da, da), bb = dot(db, db);\n"
+    "            const bool sameStripe = dotAB > 0.25f * max(aa, bb) && dotAB * dotAB > 0.98f * aa * bb;\n"
+    "            if ((all(abs(lineA - lineB) < 8.0f) || sameStripe) && any(abs(db) > 12.0f)) {\n"
+    "                bool thinLine = false;\n"
+    "                #pragma clang loop unroll(disable)\n"
+    "                for (int n = 0; n < 2 && !thinLine; ++n) {\n"
+    "                    const float2 d = n == 0 ? dy : dx;\n"
+    "                    thinLine = all(abs(fetch(k, frameB, int2(uB+d)).rgb - b0.rgb) < 10.0f) &&\n"
+    "                               all(abs(fetch(k, frameB, int2(uB-d)).rgb - b0.rgb) < 10.0f) &&\n"
+    "                               all(abs(fetch(k, frameA, int2(uA+d)).rgb - a0.rgb) < 10.0f) &&\n"
+    "                               all(abs(fetch(k, frameA, int2(uA-d)).rgb - a0.rgb) < 10.0f);\n"
+    "                    if (thinLine) {\n"
+    "                        // One bright sample on the ground can coincide at both ends of the motion.\n"
+    "                        // Require a neighbor along the line in the same direction in both frames.\n"
+    "                        const int2 along = n == 0 ? int2(1, 0) : int2(0, 1);\n"
+    "                        thinLine = (any(abs(fetch(k, frameA, int2(uA) + along).rgb - a0.rgb) > 10.0f) &&\n"
+    "                                    any(abs(fetch(k, frameB, int2(uB) + along).rgb - b0.rgb) > 10.0f)) ||\n"
+    "                                   (any(abs(fetch(k, frameA, int2(uA) - along).rgb - a0.rgb) > 10.0f) &&\n"
+    "                                    any(abs(fetch(k, frameB, int2(uB) - along).rgb - b0.rgb) > 10.0f));\n"
+    "                    }\n"
+    "                }\n"
+    "                if (thinLine) {\n"
+    "                    trackedLine = true;\n"
+    "                    o.rgb = mix(lineA, lineB, t);\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "#endif\n"
+    "    // Keep the motion-compensated sample on a confirmed line. Blending it\n"
+    "    // with stationary taps during a light change makes bright trim blink.\n"
+    "    if (!trackedLine && unlit_part)\n"
     "        o.rgb = backdropB;\n"
-    "    else if (text_here)\n"
+    "    else if (!trackedLine && text_here)\n"
     "        o = (a0 + b0) * 0.5f;\n"
-    "    else if (visA && visB && rest && !thin && !over) {\n"
+    "    else if (!trackedLine && visA && visB && rest && !thin && !over) {\n"
     "        const float3 dwv = abs(cA.rgb - cB.rgb);\n"
     "        const float dw = max(dwv.r, max(dwv.g, dwv.b));\n"
     "#if EDGE_FG\n"
@@ -5994,11 +6640,16 @@ static BOOL fg_pipelines(void)
                                         @"CUT_LOG_FG": @(cut_log), @"RIM_FG": @(fg_rim()), @"EDGE_FG": @(fg_edges()),
                                         @"CAMERA_FG": @(fg_camera()), @"PLANE_FG": @(fg_plane()), @"LIGHT_FG": @(fg_light()),
                                         @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road),
+                                        @"UNCOVER_FG": @(fg_uncover()),
+                                        @"TRACK_FG": @(fg_track()), @"COALESCE_FG": @(fg_coalesce()),
                                         @"DETAIL_FG": @(fg_detail()), @"SHADE_FG": @(fg_shade()), @"LAMP_FG": @(fg_lamp())};
             if (fg_camera()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_CAMERA=1: what stands still in the world follows the camera's own step\n");
             if (fg_plane()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_PLANE=1: with the HUD on its own plane no text is looked for in the frames\n");
             if (fg_light()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_LIGHT=1: the road under the camera's own car keeps the light of its place\n");
             if (road) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_ROAD=1: the road under the camera's own car is the one seen ahead of it before\n");
+            if (fg_uncover()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_UNCOVER=1: check the projection around newly visible surfaces\n");
+            if (fg_coalesce()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_COALESCE=1: combine overlapping motion keys on supported groups\n");
+            if (fg_track()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_TRACK=1: keep matching moving detail out of the screen text mask\n");
             if (fg_detail()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_DETAIL=1: generated frames keep the fine detail of the title's\n");
             if (fg_shade()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_SHADE=1: road under trees keeps its spots of light and shade\n");
             if (fg_lamp()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_LAMP=1: light that stands still on the screen stays where it is at night\n");
@@ -6376,6 +7027,12 @@ static void fg_report(void)
             atomic_load(&fg_n_wait), atomic_load(&fg_n_skipped),
             n ? (double)atomic_load(&fg_gpu_ns) * 1e-6 / (double)n : 0.0);
     if (atomic_load(&fg_n_lost) || atomic_load(&fg_n_hurried) || atomic_load(&fg_n_early)) fprintf(stderr, "victory_metal: framegen: %llu frames of the title's were never shown (the display thread was behind), %llu went to the display before the generated one was seen, %llu at once (two newer were waiting)\n", atomic_load(&fg_n_lost), atomic_load(&fg_n_hurried), atomic_load(&fg_n_early));
+    if (atomic_load(&fg_n_unseen)) {
+        os_unfair_lock_lock(&fg_turn_lock);
+        const double wait = fg_seen_wait();
+        os_unfair_lock_unlock(&fg_turn_lock);
+        fprintf(stderr, "victory_metal: framegen: %llu generated pictures not seen in time (VICTORY_FRAMEGEN_HAND=1; the wait is %.1f ms now)\n", atomic_load(&fg_n_unseen), wait * 1e3);
+    }
     if (atomic_load(&fg_n_crowded)) fprintf(stderr, "victory_metal: framegen: %llu frames found every slot still being shown (VICTORY_FRAMEGEN_QUEUE=1)\n", atomic_load(&fg_n_crowded));
     os_unfair_lock_lock(&fg_pace_lock);
     double off = fg_off_n ? fg_off_sum / (double)fg_off_n : 0.0, worst = fg_off_worst, pair = fg_off_n ? fg_pair_sum / (double)fg_off_n : 0.0;
@@ -6394,6 +7051,7 @@ static double fg_work_put, fg_work_woke; // the frame at work: told of, and begu
 // `half` > 0: the title's frame of a pair with VICTORY_FRAMEGEN_PACE=seen, to be shown so long after the generated one.
 static BOOL fg_unavailable(int slot)
 {
+    mod_encoded(NO);
     if (slot == -1) atomic_fetch_add(&fg_n_lost, 1);
     else atomic_fetch_add(&fg_n_skipped, 1);
     return NO;
@@ -6438,15 +7096,19 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
             atomic_fetch_add(&fg_reading[l], 1);
             [commands addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; atomic_fetch_sub(&fg_reading[l], 1); }];
         } else [e waitForFence:fence beforeStages:MTLRenderStageFragment];
-        draw_planes(e, target, picture, p >= 0 ? fg_ring[l] : nil, overlay, bars, view);
-        if (fps_overlay_enabled() && fps_hud_pipeline) {
-            struct fps_hud_uniform hud;
-            fill_fps_hud(&hud, (float)target.width, (float)target.height, 1);
+        const u64 mods = mod_draw_planes(e, target, picture, p >= 0 ? fg_ring[l] : nil, overlay, bars, view);
+        struct fps_hud_uniform hud;
+        if (e && prepare_fps_hud(&hud, mods, (float)target.width, (float)target.height, 1)) {
             [e setRenderPipelineState:fps_hud_pipeline];
             [e setVertexBytes:&hud length:sizeof(hud) atIndex:0];
             [e setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
             [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         }
+        const u64 mod_frame = mod_encoded(mod_draw_panel(e, target, mods));
+        // Use this submission's ticket. Delayed errors cannot revoke a newer visible frame.
+        if (mod_frame) [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status == MTLCommandBufferStatusError) mod_feedback(mod_frame, NO);
+        }];
         if (!own) [e updateFence:fence afterStages:MTLRenderStageFragment];
         [e endEncoding];
         if (fg_mvfg()) {
@@ -6457,15 +7119,26 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
             const u64 couple = fg_pair;
             const double put = fg_work_put, woke = fg_work_woke;
             const int side = atomic_load(&ab_b);
+            const int hand = rhythm == 2 && own && fg_hand_now;
             [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
                 double at = shown.presentedTime, told = (double)now_ns() * 1e-9;
-                if (rhythm == 2) { if (generated) fg_turn_seen(couple, at); else if (half > 0.0) fg_turn_shown(couple, at, half); }
+                if (rhythm == 2) { if (generated) fg_turn_seen(couple, at, hand); else fg_turn_shown(couple, at, half); }
                 fg_presented(generated, at);
+                if (at > 0.0) mod_feedback(mod_frame, YES);
                 if (fg_times()) fprintf(stderr, "victory_metal: framegen times: %llu %s handed %.4f hold %.4f shown %.4f own %d pace %d told %.4f half %.4f put %.4f woke %.4f drawable %.4f through %.4f side %d\n",
                                         n, generated ? "made" : "title", handed, hold, at, own, rhythm, told, half, put, woke, drawable_at, through_at, side);
             }];
             if (fg_times()) [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 fprintf(stderr, "victory_metal: framegen times: %llu gpu %.4f to %.4f\n", n, done.GPUStartTime, done.GPUEndTime);
+            }];
+            if (hand && generated) [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                (void)done;
+                const double wait = fg_made_done(couple, hold);
+                if (wait > 0.0) fg_watch(couple, wait);
+            }];
+        } else if (mod_frame) {
+            [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+                if (shown.presentedTime > 0.0) mod_feedback(mod_frame, YES);
             }];
         }
         if (half > 0.0) {} // below
@@ -6507,6 +7180,7 @@ static void *fg_thread(void *unused)
         pthread_mutex_unlock(&fg_mu);
         fg_at_work = seen;
         fg_show_own = fg_own_for(seen);
+        fg_hand_now = fg_hand();
         double hold = dt * 0.5 * pace;
         if (paired) {
             // Let the compositor space the two pictures. Don't add a
@@ -6527,7 +7201,12 @@ static void *fg_thread(void *unused)
         }
         // Above about 25 frames a second a mix adds judder, not smoothness. (mvfg: fg_submit decided, and generated.)
         if (fg_mvfg() ? g : (p >= 0 && dt > 0.04)) {
-            fg_show(fg_mvfg() ? -2 : p, l, hold, 0.0, 0);
+            if (!fg_show(fg_mvfg() ? -2 : p, l, hold, 0.0, 0)) {
+                // No intermediate picture was submitted. Do not wait or skip
+                // the real frame on the assumption that it was.
+                fg_show(-1, l, 0.0, 0.0, 0);
+                continue;
+            }
             // Half a frame on screen, unless the next frame is already here.
             struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
             u64 ns = (u64)until.tv_nsec + (u64)(dt * 0.5e9);
@@ -6880,6 +7559,7 @@ static NTSTATUS present(void *p)
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
         if (!drawable) {
+            mod_encoded(NO);
             a->cpu_ns = now_ns() - start;
             return 0;
         }
@@ -6901,6 +7581,12 @@ static NTSTATUS present(void *p)
         present_half();
         atomic_fetch_add(&bp_presents, 1);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        if (!commands) {
+            mod_encoded(NO);
+            pthread_mutex_unlock(&submit_lock);
+            a->cpu_ns = now_ns() - start;
+            return 0;
+        }
         // VICTORY_METAL_SHOT: arm on <folder>/go (record the next frame's passes), dump at the present after it.
         struct shot_item shots[40]; int nshots = 0; BOOL shooting = NO;
         if (shot_dir()) {
@@ -6932,15 +7618,18 @@ static NTSTATUS present(void *p)
         // After every encoder submitted before it, and before the next frame
         // overwrites the presented texture (all untracked).
         [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
-        draw_planes(encoder, target, shown, nil, overlay, bars, view);
-        if (fps_overlay_enabled() && fps_hud_pipeline) {
-            struct fps_hud_uniform hud;
-            fill_fps_hud(&hud, (float)target.width, (float)target.height, 0);
+        const u64 mods = mod_draw_planes(encoder, target, shown, nil, overlay, bars, view);
+        struct fps_hud_uniform hud;
+        if (encoder && prepare_fps_hud(&hud, mods, (float)target.width, (float)target.height, 0)) {
             [encoder setRenderPipelineState:fps_hud_pipeline];
             [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
             [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         }
+        const u64 mod_frame = mod_encoded(mod_draw_panel(encoder, target, mods));
+        if (mod_frame) [drawable addPresentedHandler:^(id<MTLDrawable> shownFrame) {
+            if (shownFrame.presentedTime > 0.0) mod_feedback(mod_frame, YES);
+        }];
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
         // (`gap_note`: the call, the drawable, and the commit.)
@@ -6952,6 +7641,7 @@ static NTSTATUS present(void *p)
             if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done, 0, 0, present_at, present_shown, present_committed, 0);
             bp_cb_note(done);
             if (done.status == MTLCommandBufferStatusError) {
+                mod_feedback(mod_frame, NO);
                 note_revoked(done);
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
@@ -6964,7 +7654,9 @@ static NTSTATUS present(void *p)
             snprintf(shots[nshots].name, 64, "window"); if (shot_copy(blit, target, &shots[nshots])) nshots++;
             [blit endEncoding];
         }
-        [commands presentDrawable:drawable];
+        // A missing render encoder already reported failure via mod_draw_panel.
+        // Commit any independent blits without presenting an unwritten drawable.
+        if (encoder) [commands presentDrawable:drawable];
         [commands commit];
         pthread_mutex_unlock(&submit_lock);
         if (shooting) {
@@ -6977,7 +7669,7 @@ static NTSTATUS present(void *p)
         a->width = target.width;
         a->height = target.height;
         a->cpu_ns = now_ns() - start;
-        a->ok = 1;
+        a->ok = encoder != nil;
     }
     return 0;
 }
@@ -9010,6 +9702,9 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
 // Adapted from VIctory Metal 404 (49001f3c, 5e37c7ec). Replace floor(log2(top))
 // with the float exponent, rebiasing by 16 - 127. Keep Zver's exp2, carry at
 // 511.5 and unpack: replacing those changed output on M1 Max at boundaries.
+OBJC
+sh "$here/metal-contact-rays.sh"
+cat <<'OBJC'
 #define PACK_RGB9E5 \
     "static inline uint pack9995(float3 c) {\n" \
     "    c = clamp(c, 0.0f, 65408.0f);\n" \
@@ -10422,7 +11117,7 @@ static int pull_batch_level(void)
     return level;
 }
 // VICTORY_METAL_AB=<cull|pad|tile16|merge|bounds|rcp|loops;
-// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, skip, gpu_times, display_free, display_first, display, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
+// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, skip, gpu_times, display_free, display_first, display, hand, sort, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void);
@@ -10435,7 +11130,7 @@ static int ab_by_frames(void)
     static int on = -1;
     if (on < 0) {
         static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "skip", "gpu_times",
-                                          "display_free", "display_first", "display"};
+                                          "display_free", "display_first", "display", "hand", "sort"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -12535,7 +13230,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
             if (direct_runs && scratch) dm_role = calloc(dmesh, sizeof(int32_t));
             if (pargs && scratch && pull_ring()) {
                 pull_draws = calloc(pargs, sizeof *pull_draws);
-                if (pull_draws && pull_sort() && pargs < 0xffffffffull) pull_next = calloc(pargs, sizeof(uint32_t));
+                if (pull_draws && pull_sort() && ab_for("sort") && pargs < 0xffffffffull) pull_next = calloc(pargs, sizeof(uint32_t));
                 if (pull_draws && indirect) pull_ind = calloc(indirect, sizeof(int32_t));
                 if (pull_draws && dmesh) pull_dir = calloc(dmesh, sizeof(int32_t));
             }
@@ -14271,6 +14966,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
             }
             case K_AMBIENT: {
                 if (len != 10) { ok = 0; break; }
+                contact_start();
                 __unsafe_unretained id<MTLComputePipelineState> ap = ambient_pipeline(o[0]);
                 if (!ap || !ambient_cells || !ambient_points || !o[4] || !o[5] || !o[6]) break;
                 static const MTLSize tgs[7] = {
@@ -14300,6 +14996,19 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 if (o[0] == 3) light_last.depth = store_depth;
                 if (o[0] == 4) light_last.now = 0;
                 ambient_gathered = store_depth ? o : NULL;
+                // Use the gather from this command stream only. A held
+                // estimate, an old depth grid or geometry-only fence is unsafe.
+                id<MTLBuffer> light_points = ambient_points;
+                struct contact_view eye;
+                if (use_depth && !late && !prep_gonly && !light_every() &&
+                    atomic_load(&contact_state) == 2 &&
+                    contact_camera((const void *)(uintptr_t)o[7], o[8], &eye)) {
+                    END_COMPUTE
+                    END_BLIT
+                    END_RENDER
+                    if (contact_run(commands, fence, g3 ? gfence : nil, ambient_depth, ambient_points, eye))
+                        light_points = contact_lit;
+                }
                 if (store_depth) ap = ambient_cached_gather;
                 if (use_depth) ap = ambient_cached_raise;
                 if (o[0] == 0) {
@@ -14320,7 +15029,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 [compute setComputePipelineState:ap];
                 RESET_COMPUTE_CACHE();
                 [compute setBuffer:ambient_cells offset:0 atIndex:0];
-                [compute setBuffer:ambient_points offset:0 atIndex:1];
+                [compute setBuffer:light_points offset:0 atIndex:1];
                 [compute setBytes:(const void *)(uintptr_t)o[7] length:o[8] atIndex:2];
                 if (o[1]) [compute setTexture:TOBJ(o[1]) atIndex:0];
                 if (o[2]) [compute setTexture:TOBJ(o[2]) atIndex:1];
@@ -15384,7 +16093,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/victory_metal.so -o "$so" \
-    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework ImageIO -framework CoreGraphics -framework AppKit
+    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework ImageIO -framework CoreGraphics -framework AppKit -framework CoreText
 codesign -s - -f "$so" 2>/dev/null
 
 "$cc" -O2 -shared -o "$dll" -x c - <<'C'

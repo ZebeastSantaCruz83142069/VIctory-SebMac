@@ -13,7 +13,24 @@ struct AdvancedPage: View {
     @State private var showStart = false
     @State private var removing = false
 
+    // Check build support only. Custom lines can override profile controls.
+    static func requirement(for name: String, in build: Build?) -> String? {
+        if name == ModMenu.name && !ModMenu.available(in: build) { return ModMenu.requirement }
+        if Compose.needsMaxVisuals(name) && build?.supportsMaxVisuals != true {
+            return "Choose a compatible R7 v0.1.7 build to use this switch."
+        }
+        return nil
+    }
+
+    static func lineProblem(_ line: String, in build: Build?) -> String? {
+        switch OwnLine.parse(line) {
+        case .env(let key, _), .unset(let key): requirement(for: key, in: build)
+        default: OwnLine.problem(line)
+        }
+    }
+
     var body: some View {
+        let build = app.build
         let present = present
         let found = Switches.find(search, filter, among: Switches.all)
         PageFrame("All switches", "Custom switches override profile settings. Remove a line to undo its override.") {
@@ -47,8 +64,16 @@ struct AdvancedPage: View {
                 // Lazy: there are hundreds of rows.
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(found) { item in
-                        SwitchRow(item: item, present: present[item.name] ?? .build, isOpen: open == item.name) {
-                            open = open == item.name ? nil : item.name
+                        if let requirement = Self.requirement(for: item.name, in: build) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(item.name).font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                Text(requirement).font(.system(size: 12)).foregroundStyle(Theme.dim)
+                            }
+                            .padding(16)
+                        } else {
+                            SwitchRow(item: item, present: present[item.name] ?? .build, isOpen: open == item.name) {
+                                open = open == item.name ? nil : item.name
+                            }
                         }
                         if item.id != found.last?.id { RowLine(inset: 16) }
                     }
@@ -76,7 +101,7 @@ struct AdvancedPage: View {
     /// What the next start gives each switch that differs from the build.
     private var present: [String: SwitchRow.Present] {
         var found: [String: SwitchRow.Present] = [:]
-        for change in Compose.run(app.profile).changes {
+        for change in app.nextLaunch.changes {
             switch change {
             case .env(let name, let value): found[name] = .set(value)
             case .unset(let name): found[name] = .away
@@ -113,7 +138,7 @@ private struct OwnLines: View {
                 }
             }
             line($fresh, label: "New line", hint: "NAME=value, or -NAME to take a switch away") {
-                Button("Add", action: add).buttonStyle(QuietButton()).disabled(OwnLine.parse(fresh) == nil)
+                Button("Add", action: add).buttonStyle(QuietButton()).disabled(!canAdd)
             }
             .onSubmit(add)
             .padding(.bottom, 4)
@@ -128,8 +153,11 @@ private struct OwnLines: View {
         }
     }
 
+    // Keep saved lines visible and removable when changing builds. Gate both Add and Return.
+    private var canAdd: Bool { AdvancedPage.lineProblem(fresh, in: app.build) == nil }
+
     private func add() {
-        guard OwnLine.parse(fresh) != nil else { return }
+        guard canAdd else { return }
         app.profile.extra.append(fresh.trimmingCharacters(in: .whitespaces))
         ProfileStore.saveCurrent(app.profile)
         fresh = ""
@@ -141,7 +169,7 @@ private struct OwnLines: View {
                 EntryField(label: label, hint: hint, isCode: true, text: text)
                 end()
             }
-            if !text.wrappedValue.isEmpty, let problem = OwnLine.problem(text.wrappedValue) {
+            if !text.wrappedValue.isEmpty, let problem = AdvancedPage.lineProblem(text.wrappedValue, in: app.build) {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.system(size: 12)).foregroundStyle(Theme.warn)
             }
         }
@@ -277,7 +305,7 @@ struct StartSheet: View {
     @State private var copied = false
 
     private var short: String {
-        let result = Compose.run(app.profile)
+        let result = app.nextLaunch
         let options = Compose.optionsFile(result), game = Compose.gameFile(result)
         var text = options.isEmpty ? "# No switch differs from the tested build.\n" : "# Switches\n" + options
         if !game.isEmpty { text += "\n# The game's own graphics settings\n" + game }

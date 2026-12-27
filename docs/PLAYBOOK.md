@@ -57,6 +57,8 @@ Field notes from another M1 Max: [docs/M1-MAX-FIELD-NOTES.md](M1-MAX-FIELD-NOTES
 
 ## 2. Hypotheses that did not hold
 
+For the v0.1.7 display and GPU experiments, see [Tried and not kept](benchmarks-v0.1.7.md#tried-and-not-kept).
+
 | idea | how we tested | number | why it did not work |
 |---|---|---|---|
 | **More parallel heap sync** (`HEAP_SYNC_PAR_MIN=512`; the default threshold is 4096 slots) | two owner drives against three base drives; compared at equal load (equal "told" slots) | "compare and write" 14.2 / 11.3 ms vs 6.7 / 7.2 / 5.5; at equal load ×1.8–2.3; heap-sync wait in the frame 15.0 / 12.0 vs 6.4–7.9 ms (owner's drives of 23 and 13 min, 14 Dec, against three base drives of 13 Dec) | Each share was about 20 µs, shorter than waking a worker [hyp.], and the workers are busy recording the title's lists. The submit thread waited for them. `HEAP_SYNC_REPORT=1` was on in the same drives; its share is not separated [est. ≤ 1 ms]. It did not work; the default stays 4096. |

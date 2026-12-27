@@ -15,8 +15,12 @@ struct Build: Identifiable, Hashable {
     /// When it was packed.
     var date = Date.distantPast
     var installed = false
+    /// A custom folder remains available for a deliberate choice or rollback.
+    var requiresSelection = false
     /// Set from the packer's provenance, never by sorting version strings.
     var currentRelease = false
+    var supportsModMenu = false
+    var supportsMaxVisuals = false
     /// What it is called in the launcher.
     var title = ""
     /// What this build is, in a few plain words.
@@ -28,7 +32,34 @@ enum Builds {
 
     /// The releases whose runtime prepares Metal pipelines, the newest first, by the name the packer writes into
     /// PROVENANCE.txt. pack-r7.py and start.sh know the same ones.
-    static let releases = ["v0.1.6", "V1.05", "v0.1.4"]
+    static let releases = ["v0.1.7", "v0.1.6", "V1.05", "v0.1.4"]
+    static let wineBus = "target/wine-cx/lib/wine/x86_64-unix/winebus.so"
+
+    /// Check components only within the chosen package. System paths above the
+    /// package may legitimately be aliases (for example /var on macOS).
+    private static func direct(_ path: String, in folder: URL) -> Bool {
+        var item = folder
+        for part in path.split(separator: "/", omittingEmptySubsequences: false) {
+            guard !part.isEmpty, part != ".", part != ".." else { return false }
+            item.appendPathComponent(String(part))
+            if (try? item.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != false { return false }
+        }
+        return true
+    }
+
+    private static func details(_ folder: URL) -> (release: String, menu: Bool, maxVisuals: Bool, text: String)? {
+        let file = folder / "PROVENANCE.txt"
+        if !FileManager.default.fileExists(atPath: file.path) { return ("", false, false, "") }
+        guard direct("PROVENANCE.txt", in: folder),
+              let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
+        let lines = text.split(separator: "\n")
+        let versions = lines.filter { $0.hasPrefix("Runtime release ") }
+        let menus = lines.filter { $0 == "Runtime feature mod-menu-v1" }
+        let visuals = lines.filter { $0 == "Runtime feature max-visuals-v1" }
+        guard versions.count <= 1, menus.count <= 1, visuals.count <= 1 else { return nil }
+        let version = versions.first.map { String($0.dropFirst("Runtime release ".count)) } ?? ""
+        return (version == "v1.0.6" ? "v0.1.6" : version, menus.count == 1, visuals.count == 1, text)
+    }
 
     /// What is known about the builds of December 2026, by the start of the manifest's SHA-256: the folder's name says only
     /// what was installed after it, and says that wrongly once a folder is copied.
@@ -71,26 +102,32 @@ enum Builds {
         // start.sh refuses a link in place of the folder, so it is not offered here.
         let values = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         guard values?.isDirectory == true, values?.isSymbolicLink != true,
+            direct("RELEASE.sha256", in: folder), direct("tools/macos/zver-r7.sh", in: folder),
             let list = try? Data(contentsOf: folder / "RELEASE.sha256"),
-            FileManager.default.fileExists(atPath: (folder / "tools/macos/zver-r7.sh").path)
+            let identity = details(folder)
         else { return nil }
         var build = Build(url: folder)
         build.installed = build.name == installedName
         build.manifest = String(hex(SHA256.hash(data: list)).prefix(12))
         build.date = (try? (folder / "RELEASE.sha256").resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-        let provenance = (try? String(contentsOf: folder / "PROVENANCE.txt", encoding: .utf8))?.prefix(4000)
-        if let found = provenance?.firstMatch(of: #/(?:Base commit|Checkout at staging|Source base) ([0-9a-f]{12})/#) {
+        if let found = identity.text.prefix(4000).firstMatch(of: #/(?:Base commit|Checkout at staging|Source base) ([0-9a-f]{12})/#) {
             build.commit = String(found.1)
         }
         let day = build.date.formatted(.dateTime.day().month(.abbreviated))
         let prefix = installedName + "-"
         let suffix = build.name.hasPrefix(prefix) ? String(build.name.dropFirst(prefix.count)) : ""
         let identifier = String(build.manifest.prefix(6))
+        // Keep named test and rollback folders out of automatic fallback. A numbered
+        // suffix grants no capabilities. Those still come from the package itself.
+        build.requiresSelection = !build.installed && suffix.wholeMatch(of: #/[vV][0-9]+\.[0-9]+(?:\.[0-9]+)?/#) == nil
         // Keep known labels tied to the manifest. A folder name alone says nothing about its contents.
         if let notes = known[build.manifest] {
             (build.title, build.about) = notes
-        } else if let lines = provenance?.split(separator: "\n"), let release = releases.first(where: { lines.contains("Runtime release \($0)") }) {
+        } else if releases.contains(identity.release) {
+            let release = identity.release
             build.currentRelease = release == releases[0]
+            build.supportsModMenu = build.currentRelease && identity.menu
+            build.supportsMaxVisuals = build.currentRelease && identity.maxVisuals
             // The packer produces unique manifests for local builds. A renamed folder alone cannot establish a version.
             build.title = suffix.isEmpty || suffix == release || suffix.hasPrefix("before-") ? "\(release) · \(identifier)" : suffix
             build.about = "Built from \(release) source. Prepares Metal pipelines before play."
@@ -139,11 +176,13 @@ enum Builds {
     static func check(_ build: Build) async -> Verdict {
         let folder = build.url
         return await Task.detached(priority: .userInitiated) { () -> Verdict in
-            guard let text = try? String(contentsOf: folder / "RELEASE.sha256", encoding: .utf8) else { return .unreadable }
+            guard (try? folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
+                  direct("RELEASE.sha256", in: folder), let identity = details(folder),
+                  let text = try? String(contentsOf: folder / "RELEASE.sha256", encoding: .utf8) else { return .unreadable }
             // A line is 64 digits, a space, a space or a star, and the path.
             let lines = text.split(separator: "\n").map { line -> (String, String)? in
                 guard let fields = line.wholeMatch(of: #/([0-9a-f]{64}) [ *](.+)/#),
-                    !fields.2.hasPrefix("/"), !fields.2.split(separator: "/").contains("..")
+                    !fields.2.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0.isEmpty || $0 == "." || $0 == ".." })
                 else { return nil }
                 return (String(fields.1), String(fields.2))
             }
@@ -151,8 +190,12 @@ enum Builds {
             let files = lines.compactMap { $0 }
             let paths = Set(files.map { $0.1 })
             guard paths.count == files.count else { return .unreadable }
-            let missing = required.subtracting(paths)
+            var needed = required
+            if build.currentRelease || identity.release == releases[0] { needed.formUnion([wineBus, "PROVENANCE.txt"]) }
+            let missing = needed.subtracting(paths)
             guard missing.isEmpty else { return .damaged(missing.sorted()) }
+            let redirected = needed.filter { !direct($0, in: folder) }
+            guard redirected.isEmpty else { return .damaged(redirected.sorted()) }
             let bad = Bad()
             let workers = 6
             DispatchQueue.concurrentPerform(iterations: workers) { worker in
@@ -172,7 +215,7 @@ enum Builds {
     }
 
     private static func digest(_ file: URL, path: String) -> String? {
-        if required.contains(path) {
+        if required.contains(path) || path == wineBus {
             guard let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .isExecutableKey]),
                 info.isRegularFile == true, info.isSymbolicLink != true, (info.fileSize ?? 0) > 0,
                 !executables.contains(path) || info.isExecutable == true

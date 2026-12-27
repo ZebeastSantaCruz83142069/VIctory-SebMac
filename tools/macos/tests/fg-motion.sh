@@ -221,6 +221,59 @@ static BOOL pan_edge(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLCompute
     }
     return YES;
 }
+// Compare the whole key buffer before color resolve. Exercise groups with
+// overlapping footprints, descending and ascending keys, holes and edges.
+static BOOL same_keys(id<MTLDevice> dev, id<MTLCommandQueue> queue,
+                      MTLCompileOptions *opts, id<MTLLibrary> combined) {
+    enum { W = 37, H = 29, COUNT = 6*W*H + 512 };
+    MTLCompileOptions *plain = [MTLCompileOptions new];
+    NSMutableDictionary *macros = [opts.preprocessorMacros mutableCopy];
+    macros[@"COALESCE_FG"] = @0;
+    plain.preprocessorMacros = macros;
+    NSError *err = nil;
+    id<MTLLibrary> separate = [dev newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE]
+                                                 options:plain error:&err];
+    if (!separate) { NSLog(@"%@", err); return NO; }
+    id<MTLBuffer> keys[2];
+    for (int side = 0; side < 2; ++side) {
+        id<MTLLibrary> lib = side ? combined : separate;
+        id<MTLComputePipelineState> pipe = [dev newComputePipelineStateWithFunction:
+            [lib newFunctionWithName:@"mvfg_keys"] error:&err];
+        if (!pipe) { NSLog(@"%@",err); return NO; }
+        float vectors[H][W][4];
+        for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+            float *v = vectors[y][x];
+            v[0] = y < 16 ? 2 : (x < 16 ? 10 : -8);
+            v[1] = y < 16 ? 0 : 2;
+            v[2] = 0.002f * (1 + (y & 1 ? x : W-1-x));
+            v[3] = y < 16 || (x + y) % 7 != 0;
+        }
+        id<MTLTexture> dil = texture(dev,W,H,MTLPixelFormatRGBA32Float,vectors,16);
+        keys[side] = [dev newBufferWithLength:COUNT*4 options:MTLResourceStorageModeShared];
+        if (!keys[side] || !dil) return NO;
+        memset(keys[side].contents, 0, COUNT*4);
+        struct fg_k k = { .rsz={W,H}, .rsz_a={W,H}, .osz={W*2,H*2}, .vscale={1,1},
+            .vscale_a={1,1}, .t=0.5f, .flags=1, .nearp=0.15f, .farp=10000 };
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+        [c setComputePipelineState:pipe];
+        [c setBytes:&k length:sizeof k atIndex:0];
+        [c setBuffer:keys[side] offset:0 atIndex:1];
+        [c setTexture:dil atIndex:6];
+        [c dispatchThreadgroups:MTLSizeMake((W+7)/8,(H+7)/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+        [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return NO; }
+    }
+    const uint32_t *a = keys[0].contents, *b = keys[1].contents;
+    unsigned written = 0;
+    for (int i = 0; i < COUNT; ++i) {
+        if (a[i] != b[i]) { NSLog(@"motion key %d differs: %u vs %u", i, a[i], b[i]); return NO; }
+        if (a[i]) ++written;
+    }
+    printf("Matching motion keys, %u nonzero words\n", written);
+    return written >= W*H/2;
+}
+
 // A fast foreground limb and a slower torso cross at the same pixel. Compare the actual
 // stable scatter winner, before the color resolve can hide a wrong motion field.
 static BOOL crossing(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
@@ -445,6 +498,7 @@ int main(void) {
         if (!lib) { NSLog(@"%@", err); return 1; }
         if (!camera && !moving_edge(dev, queue, lib)) return 1;
         if (halo && !crossing(dev, queue, lib)) return 1;
+        if (full && !same_keys(dev, queue, opts, lib)) return 1;
         if (camera && !full && !tile_notes(dev, queue, lib)) return 1;
         id<MTLComputePipelineState> pipe = [dev newComputePipelineStateWithFunction:
             [lib newFunctionWithName:@"mvfg_resolve_sdr"] error:&err];
@@ -610,6 +664,9 @@ OBJC
 // joints under the camera's own car and its shadow (which stand still on the screen), a wall with thin lines, posts that
 // sweep out of the picture. All passes run as fg_generate records them, pair after pair, 2.6 m a step: 130 km/h at 14 frames.
 enum { DW = 1280, DH = 720, OW = 1920, OH = 1080, KEYW = 4*DW*DH + 4 + 64, ROADW = 32*18*8 + OW*(OH - OH/2)/4, HELD = 1024 + 768*480 + 240*81*7 };
+// fg-night.sh also uses 960 x 540. Extra groups in mvfg_edges and mvfg_keys_a
+// would write tile notes into the next row, even if the pixel passes clip.
+enum { GX = (DW+7)/8, GY = (DH+7)/8, TX = (DW+63)/64, TY = (DH+63)/64 };
 #define LENS 0.7f   // half the picture's width at one metre
 #define DOWN 0.0875f // how far it looks down (a tangent)
 #define STEP 2.6f
@@ -712,17 +769,21 @@ static BOOL ready(struct maker *m, id<MTLDevice> dev, id<MTLCommandQueue> queue,
     if (!m->lib) { NSLog(@"%@", err); return NO; }
     if (!road && [m->lib newFunctionWithName:@"mvfg_road"]) { NSLog(@"the source turns its own switches on: VICTORY_FRAMEGEN_ROAD=0 would not be the generator without them"); return NO; }
     for (int i = 0; i < (road ? 22 : 12); ++i) if (!(m->pipe[i] = [dev newComputePipelineStateWithFunction:[m->lib newFunctionWithName:names[i]] error:&err])) { NSLog(@"%@: %@", names[i], err); return NO; }
-    m->keys = [dev newBufferWithLength:(KEYW + ROADW + 160*90*8)*4 options:MTLResourceStorageModePrivate];
-    for (int i = 0; i < 2; ++i) { m->held[i] = [dev newBufferWithLength:HELD*4 options:MTLResourceStorageModeShared]; memset(m->held[i].contents, 0, 4); }
-    return m->keys && m->held[0] && m->held[1];
+    m->keys = [dev newBufferWithLength:(KEYW + ROADW + GX*GY*8)*4 options:MTLResourceStorageModePrivate];
+    for (int i = 0; i < 2; ++i) {
+        m->held[i] = [dev newBufferWithLength:HELD*4 options:MTLResourceStorageModeShared];
+        if (!m->held[i]) return NO;
+        memset(m->held[i].contents, 0, 4);
+    }
+    return m->keys != nil;
 }
 static uint8_t *make(struct maker *m, struct shot a, struct shot b, uint32_t flags) {
     // (4: the picture in three parts, by rows of groups, as the bridge makes it.)
     static const int ROAD[13][3] = { {7,0,-1}, {1,6,21}, {14,2,8}, {3,12,9}, {13,-1,-1}, {15,4,-1}, {16,4,-1}, {17,-1,-1}, {18,-1,-1}, {19,-1,-1}, {20,-1,-1}, {10,-1,-1}, {4,-1,-1} };
     static const int PART[13][2] = { [5] = {0,30}, [6] = {30,37}, [12] = {67,68} };
     static const int PLAIN[10][3] = { {0,-1,-1}, {6,-1,-1}, {7,-1,-1}, {1,-1,-1}, {2,-1,-1}, {8,-1,-1}, {9,-1,-1}, {3,-1,-1}, {4,-1,-1}, {10,-1,-1} };
-    static const int GROUPS[22][3] = { {160,90,8}, {160,90,8}, {160,90,8}, {20,12,16}, {240,135,8}, {240,135,8}, {20,12,8}, {2,1,16}, {160,90,8}, {160,90,8}, {240,68,8}, {240,68,8},
-                                       {32,18,8}, {1,1,16}, {1,1,16}, {30,11,8}, {1,1,16}, {30,11,8}, {96,60,8}, {240,68,8}, {240,68,8}, {160,90,8} };
+    static const int GROUPS[22][3] = { {GX,GY,8}, {GX,GY,8}, {GX,GY,8}, {TX,TY,16}, {240,135,8}, {240,135,8}, {TX,TY,8}, {2,1,16}, {GX,GY,8}, {GX,GY,8}, {240,68,8}, {240,68,8},
+                                       {32,18,8}, {1,1,16}, {1,1,16}, {30,11,8}, {1,1,16}, {30,11,8}, {96,60,8}, {240,68,8}, {240,68,8}, {GX,GY,8} };
     struct fg_k k = { .rsz={DW,DH}, .rsz_a={DW,DH}, .osz={OW,OH}, .vscale={1,1}, .vscale_a={1,1}, .t=0.5f, .flags=flags, .nearp=NEARP, .farp=FARP };
     id<MTLTexture> (^scratch)(int, int, MTLPixelFormat) = ^(int w, int h, MTLPixelFormat f) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
@@ -738,6 +799,8 @@ static uint8_t *make(struct maker *m, struct shot a, struct shot b, uint32_t fla
         for (int i = 0; i < 3; ++i) {
             int pass = (m->road ? ROAD : PLAIN)[s][i];
             if (pass < 0 || (pass == 10 && !(flags & 512))) continue;
+            // As in fg_generate, both specialized SDR kernels overwrite flags.
+            if (pass == 10 && flags != 513) pass = 11;
             int rows = GROUPS[pass][1];
             if (pass == 4) {
                 const uint32_t from = m->road ? PART[s][0]*8 : 0; [c setBytes:&from length:4 atIndex:4];
@@ -790,10 +853,12 @@ static void score_midpoint(const struct scene *s, int n, const uint8_t *p, const
         if (abs(p[i]-target) <= 16) ++*hit;
     }
 }
+// The lower camera and the second wall give the cut detector a different depth field.
+static const struct scene cut_scene = { {0.16f, 0.17f, 0.20f}, 731, 0.8f, 0.9f, 2.9f, 2.9f, 0 };
 static BOOL drive(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
     int eligible = 0, hit = 0;
     static const struct scene plain = { {0.42f, 0.40f, 0.37f}, 100, 1, 2.1f, 6, 0, 0 }, text = { {0.42f, 0.40f, 0.37f}, 100, 1, 2.1f, 6, 0, 1 },
-                              other = { {0.16f, 0.17f, 0.20f}, 731, 0.8f, 0.9f, 2.9f, 2.9f, 0 }, bridge = { {0.42f, 0.40f, 0.37f}, 100, 1, 2.1f, 6, 0, 0, 100 + 15.5f*STEP + 4 };
+                              bridge = { {0.42f, 0.40f, 0.37f}, 100, 1, 2.1f, 6, 0, 0, 100 + 15.5f*STEP + 4 };
     enum { PAIRS = 22, SCORED = 5 }; // (a band, a dash and a post come by in one of five)
     double strip[2] = {0}, under[2] = {0}, side[2] = {0}, post[2] = {0}, open_[2] = {0}, words[2] = {0}; BOOL ok = YES;
     struct maker m[2] = {{0}}, fresh[2] = {{0}}, still[2] = {{0}}, below[2] = {{0}};
@@ -833,8 +898,8 @@ static BOOL drive(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
         free(want); a = b;
     }
     // A cut the title does not name: the newer frame is shown, and nothing of the road before it comes after.
-    struct shot b = take(dev, &other, 0), c = take(dev, &other, STEP), e = take(dev, &text, 0), f = take(dev, &text, STEP);
-    uint8_t *newer = paint(&other, 0), *want = paint(&text, 0.5f*STEP);
+    struct shot b = take(dev, &cut_scene, 0), c = take(dev, &cut_scene, STEP), e = take(dev, &text, 0), f = take(dev, &text, STEP);
+    uint8_t *newer = paint(&cut_scene, 0), *want = paint(&text, 0.5f*STEP);
     for (int road = 0; road <= 1; ++road) {
         // Poison the old light history. A later pair may otherwise re-use the peak
         // and the shade counters even though the cut itself displayed B exactly.

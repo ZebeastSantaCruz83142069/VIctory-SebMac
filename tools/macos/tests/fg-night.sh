@@ -5,6 +5,21 @@
 set -eu
 here=$(dirname "$0")
 src="$here/../metal-bridge.sh"
+# --reference reads only the original bridge's embedded shader and matching ABI.
+reference=
+ramps=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --reference) [ "$#" -ge 2 ] && [ -f "$2" ] || exit 2; reference=$2; shift ;;
+        --ramps) ramps=1 ;;
+        *) echo 'usage: sh fg-night.sh [--reference ORIGINAL_BRIDGE] [--ramps]' >&2; exit 2 ;;
+    esac
+    shift
+done
+if [ -n "$reference" ]; then
+    layout_() { sed -n '/^struct fg_k {/p; /^#define FG_CUT_PCT /p' "$1"; }
+    [ "$(layout_ "$src")" = "$(layout_ "$reference")" ] || { echo 'FG layout mismatch' >&2; exit 2; }
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 head_() {
@@ -14,6 +29,7 @@ head_() {
 #include <assert.h>
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 OBJC
     sed -n '/^struct fg_k {/p; /^#define FG_CUT_PCT /p; /^static const char \*MVFG_SOURCE =/,/^    ".*";$/p' "$src"
     sed -n '/^static id<MTLTexture> texture(/,/^}/p' "$here/fg-motion.sh"
@@ -76,6 +92,13 @@ xcrun clang -O2 -fobjc-arc -framework Foundation -framework Metal "$tmp/hold.m" 
 # drawn for that very moment. What lies on the road, or changes all at once, must come out as before.
 drive_() {
     head_
+    printf '#define NIGHT_RAMPS %s\n' "$ramps"
+    if [ -n "$reference" ]; then
+        sed -n '/^static const char \*MVFG_SOURCE =/,/^    ".*";$/p' "$reference" |
+            sed 's/^\(static const char \*\)MVFG_SOURCE =/\1NIGHT_REFERENCE =/'
+    else
+        echo 'static const char *NIGHT_REFERENCE = NULL;'
+    fi
     sed -n '/^\/\/ A drive drawn by the CPU/,/^static BOOL drive(/p' "$here/fg-motion.sh" | sed '$d' | sed "$1"
     cat <<'OBJC'
 enum { FRAMES = 23, SCORES = 5 };
@@ -109,6 +132,293 @@ static uint8_t *lit(const uint8_t *p, int l, const struct scene *s, float at) {
         for (int j = 0; j < 3; ++j) o[(y*OW+x)*4+j] = (uint8_t)fminf(p[(y*OW+x)*4+j]*v + 0.5f, 255); o[(y*OW+x)*4+3] = 255; } });
     return o;
 }
+// An exposure change affects the whole SDR image, including the car and sky.
+// Scale the cached CPU renders, never a generated picture. Keep alpha opaque.
+static uint8_t *exposed(const uint8_t *p, float gain) {
+    uint8_t *out = malloc(OW*OH*4); assert(out);
+    for (int i = 0; i < OW*OH*4; i += 4) {
+        for (int j = 0; j < 3; ++j) out[i+j] = (uint8_t)(p[i+j]*gain + 0.5f);
+        out[i+3] = 255;
+    }
+    return out;
+}
+static int luma(const uint8_t *p) { return (p[0] + 2*p[1] + p[2] + 2)/4; }
+// Pair 18 -> 19. The nearest left post leaves the picture in B, but still
+// crosses the wall at 18.5. Only the existing CPU renders define support.
+enum { NX_FLAT, NX_GAP, NX_POST, NX_RIM, NX_LINE, NX_COUNT };
+typedef struct { int n, miss, prior, fixed, lost; double error, before; } ExitStat;
+static void exit_count(ExitStat *s, int bad, int old, float error, float before) {
+    ++s->n; s->miss+=bad; s->prior+=old; s->fixed+=old && !bad; s->lost+=!old && bad;
+    s->error+=error; s->before+=before;
+}
+// Within the flat mask a wall point is genuinely hidden if A sees the
+// nearer post on that ray and its B projection falls outside the image.
+static BOOL exit_hidden(const struct scene *s, int x, int y) {
+    const float hw=OW*.5f, u=x+.5f-hw, v=y+.5f-OH*.5f;
+    float d[3]; ray(u/hw,v/hw,d);
+    const float z=-s->left/d[0], step=.5f*STEP/(1+DOWN*DOWN);
+    if (z<=step || d[1]*z<=-3 || d[1]*z>=s->high) return NO;
+    const float bx=hw+u*z/(z-step), by=OH*.5f+(v*z+hw*DOWN*step/LENS)/(z-step);
+    if (bx>=0 && bx<OW && by>=0 && by<OH) return NO;
+    const float ax=hw+u*z/(z+step), ay=OH*.5f+(v*z-hw*DOWN*step/LENS)/(z+step);
+    return ax>=0 && ax<OW && ay>=0 && ay<OH && post_at(s,18*STEP,(int)ax,(int)ay);
+}
+static float exit_rgb(const uint8_t *p, const uint8_t *mid, float gain) {
+    float e=0;
+    for (int c=0;c<3;++c) e=fmaxf(e,fabsf(p[c]-gain*mid[c]));
+    return e;
+}
+static BOOL exit_score(const struct scene *s, const uint8_t *q, const uint8_t *base,
+                       const uint8_t *a, const uint8_t *b, const uint8_t *mid, float ga, float gb) {
+    static const char *ids[]={"stable","hidden_wall","pole","pole_edge","wall_line"};
+    ExitStat stat[NX_COUNT]={0};
+    const float g=.5f*(ga+gb);
+    int alpha=0, confirmed=0, confirmedGap=0;
+    for (int y=0;y<OH/2;++y) for (int x=0;x<OW/8;++x) {
+        const int i=4*(y*OW+x), av=luma(a+i), bv=luma(b+i), mv=luma(mid+i);
+        const uint8_t *prior=(base?base:q)+i;
+        const int got=luma(q+i), was=luma(prior);
+        alpha+=(q[i+3]!=255 || prior[3]!=255);
+        const float e=fabsf(got-mv*g), old=fabsf(was-mv*g);
+        if (x>=2 && y>=2 && mv>=80 && abs(av-mv)<=2 && abs(bv-mv)<=2 &&
+            abs(luma(mid+i-8)-mv)<=3 && abs(luma(mid+i+8)-mv)<=3 &&
+            abs(luma(mid+i-8*OW)-mv)<=3 && abs(luma(mid+i+8*OW)-mv)<=3) {
+            const float lo=fminf(ga*av,gb*bv)-6, hi=fmaxf(ga*av,gb*bv)+6;
+            exit_count(stat+NX_FLAT,got<lo || got>hi,was<lo || was>hi,e,old);
+            const BOOL recovered=(was<lo || was>hi) && got>=lo && got<=hi &&
+                                 exit_rgb(q+i,mid+i,g)<=6;
+            confirmed+=recovered;
+            if (exit_hidden(s,x,y)) {
+                confirmedGap+=recovered;
+                const float rgb=exit_rgb(q+i,mid+i,g), ref=exit_rgb(prior,mid+i,g);
+                exit_count(stat+NX_GAP,rgb>6,ref>6,rgb,ref);
+            }
+        } else if (mv<=55) {
+            if (post_at(s,18.5f*STEP,x,y)) {
+                // Both endpoints miss for every gain pair. Freeze support
+                // across variants and reject a featureless black substitute.
+                if (0.5f*fminf(av,bv)-0.75f*mv<24) continue;
+                const float miss=fminf(ga*av,gb*bv)-g*mv;
+                const int k=luma(mid+i+4*6)>=mv+48 ? NX_RIM : NX_POST;
+                exit_count(stat+k,2*e>=miss || e>16*g,2*old>=miss || old>16*g,e,old);
+            } else if (abs(mid[i]-mid[i+2])<=2) {
+                const float rgb=exit_rgb(q+i,mid+i,g), ref=exit_rgb(prior,mid+i,g);
+                exit_count(stat+NX_LINE,rgb>6,ref>6,rgb,ref);
+            }
+        }
+    }
+    BOOL ok=!alpha;
+    for (int k=0;k<NX_COUNT;++k) {
+        const ExitStat r=stat[k];
+        const BOOL pole=k==NX_POST || k==NX_RIM;
+        BOOL pass=r.n>=100 && (!pole || 2*r.miss<r.n);
+        if (base && pole) pass &= r.lost==0;
+        if (base && ga==gb) {
+            if (k==NX_FLAT || k==NX_LINE) pass &= (k==NX_FLAT && r.prior ? confirmed>r.lost : r.miss<=r.prior);
+            if (k==NX_GAP) pass &= (r.prior ? r.fixed>r.lost && r.error<r.before : !r.miss);
+        }
+        printf("exit_probe render=%d pair=18 gain=%.2f/%.2f id=%s n=%d miss=%d mae=%.4f "
+               "ref_miss=%d ref_mae=%.4f fixed=%d lost=%d alpha=%d confirmed=%d status=%s\n",
+               DW,ga,gb,ids[k],r.n,r.miss,r.n?r.error/r.n:-1,base?r.prior:-1,
+               base && r.n?r.before/r.n:-1,base?r.fixed:-1,base?r.lost:-1,alpha,
+               base && k==NX_FLAT ? confirmed : base && k==NX_GAP ? confirmedGap : -1,
+               pass && !alpha?"ok":"FAIL");
+        ok &= pass;
+    }
+    return ok;
+}
+// make() has finished and flipped now. The opposite slot still holds the
+// history immediately before 18 -> 19. Replay only this pair, never the drive.
+static uint8_t *exit_replay(struct maker *other, const struct maker *live, struct shot a, struct shot b) {
+    const uint32_t *old=live->held[live->now ^ 1].contents;
+    if (!(old[0]&1u) || (old[0]&4u) || !old[1]) return NULL;
+    memcpy(other->held[other->now].contents,old,HELD*4);
+    uint8_t *q=make(other,a,b,513);
+    const uint32_t *now=other->held[other->now].contents;
+    if (!(now[0]&1u) || (now[0]&4u) || !now[1]) { free(q); return NULL; }
+    return q;
+}
+static BOOL exit_pair(const struct scene *s, const struct maker *live, struct maker *ref,
+                      struct shot a, struct shot b, const uint8_t *q, float gain,
+                      uint8_t *const pic[], const uint8_t *mid) {
+    BOOL ok=YES;
+    for (int ramp=0;ramp<=NIGHT_RAMPS;++ramp) @autoreleasepool {
+        const float gb=ramp?1.5f-gain:gain;
+        struct shot end=b;
+        uint8_t *extra=NULL;
+        if (ramp) {
+            // Change B alone. Leave the tested drive's keys and both history slots untouched.
+            uint8_t *p=exposed(pic[19],gb);
+            end.picture=texture(live->dev,OW,OH,MTLPixelFormatRGBA8Unorm,p,4);
+            free(p);
+            struct maker branch=*live;
+            branch.keys=[live->dev newBufferWithLength:live->keys.length options:MTLResourceStorageModePrivate];
+            for (int j=0;j<2;++j)
+                branch.held[j]=[live->dev newBufferWithLength:HELD*4 options:MTLResourceStorageModeShared];
+            if (!branch.keys || !branch.held[0] || !branch.held[1]) return NO;
+            extra=exit_replay(&branch,live,a,end);
+            if (!extra) return NO;
+        }
+        uint8_t *base=ref?exit_replay(ref,live,a,end):NULL;
+        if (ref && !base) { free(extra); return NO; }
+        ok &= exit_score(s,extra?extra:q,base,pic[18],pic[19],mid,gain,gb);
+        free(base); free(extra);
+    }
+    return ok;
+}
+// The ramp is linear in SDR codes between samples. Its midpoint is a useful
+// reference, not an exact blend requirement for moving or newly revealed pixels.
+static BOOL exposure_score(const uint8_t *q, const uint8_t *a, const uint8_t *b, const uint8_t *mid,
+                           float ga, float gb, int *moving, int *found) {
+    const float halfGain = (ga+gb)*0.5f;
+    double total = 0, steady = 0, span = 0, edge = 0, road = 0;
+    int fixed = 0, outside = 0, edges = 0, bright = 0, crushed = 0, ground = 0, alpha = 0;
+    for (int y = 0; y < OH; ++y) for (int x = 0; x < OW; ++x) {
+        const int i = 4*(y*OW+x), av = luma(a+i), bv = luma(b+i), mv = luma(mid+i);
+        const int got = luma(q+i);
+        const float want = mv*halfGain, error = fabsf(got-want);
+        total += error; alpha += q[i+3] != 255;
+        if (y >= 885 && x >= 480 && x < 1440) { road += error; ++ground; }
+        // Only a surface that agrees at all three times has a screen-space
+        // endpoint bound. A moving post can legitimately be darker than both.
+        // Exclude thin markings and antialiased boundaries from the flat test.
+        if (mv >= 80 && abs(av-mv) <= 2 && abs(bv-mv) <= 2 &&
+            x >= 2 && x < OW-2 && y >= 2 && y < OH-2 &&
+            abs(luma(mid+i-8)-mv) <= 3 && abs(luma(mid+i+8)-mv) <= 3 &&
+            abs(luma(mid+i-8*OW)-mv) <= 3 && abs(luma(mid+i+8*OW)-mv) <= 3) {
+            const float lo = fminf(av*ga,bv*gb), hi = fmaxf(av*ga,bv*gb);
+            outside += got < lo-6 || got > hi+6;
+            steady += error; span += hi-lo; ++fixed;
+        }
+        // Choose the dark side from the unexposed CPU midpoint so a blown-out
+        // edge cannot remove itself from the measurement. Include both axes.
+        if (mv > 55 || x < 4 || y < 4 || x >= OW-4 || y >= OH-4) continue;
+        const int dx = 4*4, dy = dx*OW;
+        if (luma(mid+i-dx) < mv+48 && luma(mid+i+dx) < mv+48 &&
+            luma(mid+i-dy) < mv+48 && luma(mid+i+dy) < mv+48) continue;
+        ++edges; edge += error;
+        bright += got > mv*fmaxf(ga,gb) + 40;
+        crushed += got <= 3 && mv*fminf(ga,gb) >= 12;
+        const float miss = fminf(ga*av,gb*bv) - want;
+        if (ga != gb && y < 860 && miss >= 24) {
+            ++*moving;
+            if (error < 0.5f*miss) ++*found;
+        }
+    }
+    // Broad budgets in 8-bit levels. On stable surfaces a copied endpoint
+    // misses by half the step. Require a clear improvement in either direction.
+    const BOOL ok = fixed > OW*OH/10 && edges > 1000 && ground && !alpha &&
+        total < 15.0*OW*OH && steady < 3.0*fixed + 0.25*span && outside*50 < fixed &&
+        road < 25.0*ground && edge < 30.0*edges && bright*5 < edges && crushed*20 < edges;
+    printf("  exposure %.2f -> %.2f  luma MAE %.2f  road %.2f  stable %.2f (%d/%d outside)  dark edge %.2f (%d bright, %d crushed of %d)  alpha errors %d  %s\n",
+           ga,gb,total/(OW*OH),road/(ground?ground:1),steady/(fixed?fixed:1),outside,fixed,
+           edge/(edges?edges:1),bright,crushed,edges,alpha,ok?"ok":"WRONG");
+    return ok;
+}
+// fg_generate invalidates a disconnected road buffer by clearing its first
+// word only. A reset also discards A's motion, but keeps both pictures and B's
+// measured step. Compare stale data against a completely empty history.
+static BOOL exposure_reset(struct maker *m, struct shot a, struct shot b, const void *warm, const uint8_t *newer) {
+    float (*wrong)[2] = malloc(DW*DH*sizeof *wrong); assert(wrong);
+    for (int i = 0; i < DW*DH; ++i) { wrong[i][0] = 48; wrong[i][1] = -24; }
+    struct shot stale = a;
+    stale.move = texture(m->dev,DW,DH,MTLPixelFormatRG32Float,wrong,sizeof *wrong);
+    // With no valid B vectors the cut pass has zero depth votes, even for
+    // matching geometry. A global brightness change must not override that.
+    struct shot missing = b;
+    for (int i = 0; i < DW*DH; ++i) { wrong[i][0] = (i/8)&1 ? NAN : -65504.0f; wrong[i][1] = 0; }
+    missing.move = texture(m->dev,DW,DH,MTLPixelFormatRG32Float,wrong,sizeof *wrong);
+    free(wrong);
+    memcpy(m->held[m->now].contents,warm,HELD*4);
+    uint8_t *fallback = make(m,a,missing,513);
+    if (!fallback) return NO;
+    const uint32_t *held = m->held[m->now].contents;
+    BOOL ok = !memcmp(fallback,newer,OW*OH*4) && !held[1];
+    printf("  exposure missing B motion, exact B and cleared age  %s\n",ok?"ok":"WRONG");
+    free(fallback);
+    for (int reset = 0; reset <= 1; ++reset) {
+        const uint32_t flags = 513u | (reset ? 1024u : 0u);
+        memset(m->held[m->now].contents,0,HELD*4);
+        uint8_t *clean = make(m,a,b,flags);
+        if (!clean) return NO;
+        uint32_t *old = m->held[m->now].contents;
+        memcpy(old,warm,HELD*4); old[0] = 0;
+        uint8_t *test = make(m,reset ? stale : a,b,flags);
+        if (!test) { free(clean); return NO; }
+        const uint32_t *now = m->held[m->now].contents;
+        const double diff = off_by(clean,test,0,0,OW,OH,NULL);
+        const BOOL same = (now[0]&1u) && !(now[0]&4u) && !now[1] && (!reset || !(now[0]&2u)) &&
+                          diff < 0.01 && off_by(test,newer,0,0,OW,OH,NULL) > 5;
+        printf("  exposure invalid history, reset %d  RGB delta %.5f  ground %u age %u  %s\n",reset,diff,now[0],now[1],same?"ok":"WRONG");
+        ok &= same;
+        free(clean); free(test);
+    }
+    return ok;
+}
+static BOOL exposure_cut(struct maker *m, struct shot a) {
+    struct scene other = cut_scene; other.light = 0.5f;
+    const struct shot b = take(m->dev,&other,0), c = take(m->dev,&other,STEP);
+    uint8_t *newer = malloc(OW*OH*4); assert(newer);
+    [b.picture getBytes:newer bytesPerRow:OW*4 fromRegion:MTLRegionMake2D(0,0,OW,OH) mipmapLevel:0];
+    uint8_t *cut = make(m,a,b,513);
+    const uint32_t *now = m->held[m->now].contents;
+    const BOOL ok = cut && !memcmp(cut,newer,OW*OH*4) && !now[1] && (!now[0] || (now[0]&4u));
+    free(cut); free(newer);
+    if (!ok) { printf("  exposure cut did not show B exactly or retained history\n"); return NO; }
+    uint8_t *after = make(m,b,c,513);
+    if (!after) return NO;
+    // Replay the same cut cold. The first post-cut pair may use B's new road.
+    for (int j = 0; j < 2; ++j) memset(m->held[j].contents,0,HELD*4);
+    cut = make(m,a,b,513);
+    uint8_t *cold = cut ? make(m,b,c,513) : NULL;
+    const double diff = cold ? off_by(after,cold,0,0,OW,OH,NULL) : INFINITY;
+    free(cut); free(after); free(cold);
+    printf("  exposure cut exact B, post-cut RGB delta %.5f  %s\n",diff,diff < 0.01?"ok":"WRONG");
+    return diff < 0.01;
+}
+// Branch from the warmed daylight drive. Reuse its pipelines and CPU truth,
+// with separate history and scratch storage so the original scores stay independent.
+static BOOL exposure_steps(const struct maker *day, struct shot a, uint8_t *const pic[], uint8_t *const want[],
+                           float (*const depth[])[1], float (*const move[])[2],
+                           const struct scene *s, struct maker *ref) {
+    const uint32_t *warm = day->held[day->now].contents;
+    if (!warm[0] || !warm[1]) { printf("  exposure missing warm road history\n"); return NO; }
+    struct maker m = *day;
+    m.keys = [m.dev newBufferWithLength:day->keys.length options:MTLResourceStorageModePrivate];
+    for (int j = 0; j < 2; ++j)
+        m.held[j] = [m.dev newBufferWithLength:HELD*4 options:MTLResourceStorageModeShared];
+    if (!m.keys || !m.held[0] || !m.held[1]) return NO;
+    int moving = 0, found = 0;
+    float ga = 1;
+    BOOL ok = YES;
+    for (int j = 0; j < SCORES; ++j) @autoreleasepool {
+        const int n = FRAMES-SCORES+j;
+        const float gb = j < SCORES-2 ? 0.5f : 1.0f; // down, hold, up, hold
+        uint8_t *p = exposed(pic[n],gb);
+        struct shot b = { texture(m.dev,OW,OH,MTLPixelFormatRGBA8Unorm,p,4),
+                          texture(m.dev,DW,DH,MTLPixelFormatR32Float,depth[n],4),
+                          texture(m.dev,DW,DH,MTLPixelFormatRG32Float,move[n],8) };
+        if (!j && !exposure_reset(&m,a,b,warm,p)) ok = NO;
+        free(p);
+        if (!j) memcpy(m.held[m.now].contents,warm,HELD*4);
+        uint8_t *q = make(&m,a,b,513);
+        if (!q) return NO;
+        const uint32_t *now = m.held[m.now].contents;
+        if (!(now[0]&1u) || (now[0]&4u) || !now[1]) {
+            printf("  exposure-only change lost ground or triggered a cut at frame %d\n",n); ok = NO;
+        }
+        ok &= exposure_score(q,pic[n-1],pic[n],want[n-1],ga,gb,&moving,&found);
+        if (n==19) ok &= (ga==0.5f && gb==ga && exit_pair(s,&m,ref,a,b,q,ga,pic,want[n-1]));
+        free(q); a = b; ga = gb;
+    }
+    // These dark details are absent at the same pixel in BOTH real pictures.
+    // Neither selecting one endpoint nor crossfading the screen can recover them.
+    const BOOL tracked = moving >= 100 && 3*found >= moving;
+    printf("  exposure moving dark edges with under half the better endpoint error: %d/%d  %s\n",
+           found,moving,tracked?"ok":"WRONG");
+    ok &= tracked;
+    return exposure_cut(&m,a) && ok;
+}
 int main(void) { @autoreleasepool {
     // most: how far off it may be beside the car, behind it and along the light's edge; or 0: no farther than before, but for "more".
     static const struct { const char *what; float most[3], more; } cases[] = {
@@ -118,6 +428,16 @@ int main(void) { @autoreleasepool {
         {"bands a step apart", {0}, 4}, {"flashes", {0}, 0.3f} };
     enum { CASES = sizeof cases/sizeof *cases };
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> queue = [dev newCommandQueue];
+    // Compile the optional reference once, synchronously before any candidate dispatch.
+    struct maker baseline={0}, *ref=NULL;
+    if (NIGHT_REFERENCE) {
+        const char *candidate=MVFG_SOURCE;
+        MVFG_SOURCE=NIGHT_REFERENCE;
+        const BOOL built=ready(&baseline,dev,queue,YES);
+        MVFG_SOURCE=candidate;
+        if (!built) return 1;
+        ref=&baseline;
+    }
     static const struct scene plain = { {0.42f, 0.40f, 0.37f}, 100, 1, 2.1f, 6, 0, 0 };
     uint8_t *pic[FRAMES], *want[FRAMES]; float (*depth[FRAMES])[1], (*move[FRAMES])[2]; int bad = 0;
     for (int n = 0; n < FRAMES; ++n) {
@@ -136,6 +456,8 @@ int main(void) { @autoreleasepool {
                 free(p);
                 if (n) {
                     uint8_t *q = make(&m, prior, now, 513); if (!q) return 1;
+                    if (l==0 && on && n==19)
+                        bad += !exit_pair(&plain,&m,ref,prior,now,q,1.0f,pic,want[n-1]);
                     if (want[n-1]) {
                         uint8_t *w = lit(want[n-1], l == 9 ? 0 : l, &plain, (n-0.5f)*STEP);
                         off[on][0] += (off_by(q, w, 480, 800, 720, 1075, NULL) + off_by(q, w, 1200, 800, 1440, 1075, NULL))/2/SCORES;
@@ -146,6 +468,8 @@ int main(void) { @autoreleasepool {
                     }
                     free(q);
                 }
+                if (l == 0 && on && n == FRAMES-1-SCORES)
+                    bad += !exposure_steps(&m,now,pic,want,depth,move,&plain,ref);
                 prior = now;
             }
         }
@@ -164,11 +488,11 @@ grep -q 'DW = 960, DH = 540' "$tmp/night-20.m"
 for n in 15 20; do
     xcrun clang -O2 -fobjc-arc -framework Foundation -framework Metal "$tmp/night-$n.m" -o "$tmp/night-$n"
 done
-"$tmp/night-15" > "$tmp/15.txt" 2>&1 & a=$!
-"$tmp/night-20" > "$tmp/20.txt" 2>&1 & b=$!
+# Each drive keeps full-resolution CPU references and GPU history. Run the
+# render sizes separately while still reporting both sets of results.
 ok=0
-wait "$a" || ok=1
-wait "$b" || ok=1
-cat "$tmp/15.txt" "$tmp/20.txt"
+for n in 15 20; do
+    "$tmp/night-$n" || ok=1
+done
 [ "$ok" = 0 ] || exit 1
 echo 'FG night checks passed'

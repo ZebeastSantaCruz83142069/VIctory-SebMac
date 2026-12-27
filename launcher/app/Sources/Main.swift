@@ -110,10 +110,18 @@ enum Modes {
     static func run(_ mode: String, _ arguments: [String]) -> Int32 {
         do {
             switch (mode, arguments.count) {
-            case ("--print-options", 1):
-                // A profile's file: prints what a start would be given.
+            case ("--print-options", 1), ("--print-options", 2):
+                // A profile alone describes the R7 defaults. With a build folder,
+                // resolve its capabilities just as Play does, without selecting it.
                 let profile = try JSONDecoder().decode(Profile.self, from: Data(contentsOf: URL(fileURLWithPath: arguments[0])))
-                let result = Compose.run(profile)
+                let result: Compose.Result
+                if arguments.count == 2 {
+                    let folder = URL(fileURLWithPath: arguments[1], isDirectory: true)
+                    guard let build = Builds.read(folder) else { throw SaveError("Cannot read the supplied build.") }
+                    result = Compose.run(profile, for: build)
+                } else {
+                    result = Compose.run(profile)
+                }
                 print(Compose.optionsFile(result), terminator: "")
                 print(Compose.gameFile(result).split(separator: "\n").map { "XML:\($0)\n" }.joined(), terminator: "")
                 result.notes.forEach { print("# \($0)") }
@@ -125,13 +133,13 @@ enum Modes {
                     if parts.count == 2 { wanted[parts[0]] = parts[1] }
                 }
                 try GameSettings.apply(wanted, to: URL(fileURLWithPath: arguments[1]), memory: URL(fileURLWithPath: arguments[2])).forEach { print($0) }
-            case ("--presets", 1):
+            case ("--presets", 1), ("--all-presets", 1):
                 // DIR: every preset as a file, for tests that start the game with it.
                 let folder = URL(fileURLWithPath: arguments[0], isDirectory: true)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                for preset in Presets.all {
+                for preset in (mode == "--all-presets" ? Presets.every : Presets.all) {
                     let name = preset.name.lowercased().replacingOccurrences(of: " ", with: "-")
                     try encoder.encode(preset).write(to: folder / "\(name).json")
                     print(name)

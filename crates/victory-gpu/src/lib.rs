@@ -128,6 +128,23 @@ mod native_format_reads;
 #[cfg(any(windows, test))]
 mod native_write_dests;
 pub(crate) mod metal;
+
+/// A session-only snapshot for the Metal overlay. The input thread is the sole writer.
+/// The bridge reads a single aligned word. No renderer calls or locks on the input thread.
+// The renderer owns the second word. The high bits order display callbacks and
+// the low bit means the drawable actually reached the screen with a usable overlay.
+static MOD_MENU: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Ordered presentation feedback for the input thread. Zero until the first display.
+pub fn mod_menu_feedback() -> u64 {
+    MOD_MENU[1].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Publish the current in-game menu selection and effects.
+pub fn set_mod_menu(state: u64) {
+    MOD_MENU[0].store(state, std::sync::atomic::Ordering::Relaxed);
+}
+
 // Streamed mip levels on the card only, under handles (`VICTORY_MIPS_ON_CARD`).
 pub mod mips;
 // mac: quicker keys on the recording path (`VICTORY_FAST_KEYS=1`); plain std.

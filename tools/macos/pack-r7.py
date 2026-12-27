@@ -2,6 +2,7 @@
 import argparse
 import datetime
 import hashlib
+import mmap
 import os
 from pathlib import Path
 import re
@@ -10,14 +11,14 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 # The launcher (Builds.releases) and its start.sh tell a runtime by this name.
-RELEASE = "v0.1.6"
+RELEASE = "v0.1.7"
 DEFAULT_DEST = Path.home() / "Library/Application Support/VIctory-SebMac/runtime-dev"
 BINARY = "target/x86_64-pc-windows-gnullvm/release/victory.exe"
 BINARIES = (BINARY, "target/metal-forja/x86_64-windows/victory_metal.dll",
             "target/metal-forja/x86_64-unix/victory_metal.so")
 # Keep in sync with the stamp inputs in build-stamped.sh.
 EXE_SOURCES = ("crates", "apps", "Cargo.toml", "Cargo.lock", ":(exclude,glob)crates/*/examples/**")
-BRIDGE_SOURCES = ("tools/macos/metal-bridge.sh", "tools/macos/metal-bridge-mach.sh", "tools/macos/gnullvm-cc.sh")
+BRIDGE_SOURCES = ("tools/macos/metal-bridge.sh", "tools/macos/metal-bridge-mach.sh", "tools/macos/metal-contact-rays.sh", "tools/macos/gnullvm-cc.sh")
 WINE = "target/wine-cx"
 FRAMEWORK = f"{WINE}/lib/external/D3DMetal.framework/Versions/A"
 WINE_STAMP = f"{WINE}/.victory-patches"
@@ -32,6 +33,7 @@ WINE_FILES = (
     *WINE_UPGRADE, f"{WINE}/bin/wine",
     f"{WINE}/lib/wine/x86_64-windows/winemac.drv",
     f"{FRAMEWORK}/D3DMetal", f"{FRAMEWORK}/Resources/libmetalirconverter.dylib",
+    f"{FRAMEWORK}/Resources/libdxcompiler.dylib",
 )
 EXECUTABLES = {
     f"{WINE}/bin/wine", f"{WINE}/bin/wineserver", "target/dxc-d3dmetal",
@@ -43,6 +45,25 @@ FILES = [
     "tools/macos/victory.sh", "tools/macos/cpu-load.py", "tools/macos/zver-r7.sh",
     "tools/macos/bounded-run.sh", "tools/macos/fps-window.py",
 ]
+WRAPPERS = tuple(name for name in FILES if name.startswith("tools/"))
+FEATURES = ("mod-menu-v1", "max-visuals-v1")
+
+
+def check_features(root):
+    """Guard against version labels or profile exports attached to old binaries."""
+    profile = (root / "tools/macos/zver-r7.sh").read_text().splitlines()
+    for switch in ("VICTORY_MOD_MENU", "VICTORY_FRAMEGEN_HAND"):
+        if [line for line in profile if line.startswith(f"export {switch}=")] != [f"export {switch}=1"]:
+            raise ValueError(f"Missing or conflicting profile default for {switch}")
+    for path, tokens in (
+        (BINARY, (b"VICTORY_MOD_MENU",)),
+        (BINARIES[2], (b"Victory-SebMac Mod Menu", b"VICTORY_FRAMEGEN_HAND",
+                       b"VICTORY_METAL_UPSCALE_QHD", b"VICTORY_METAL_CONTACT_RAYS")),
+    ):
+        with (root / path).open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            for token in tokens:
+                if image.find(token) < 0:
+                    raise ValueError(f"Missing runtime feature in {path}: {token.decode()}")
 
 
 def digest(path):
@@ -59,15 +80,14 @@ def splice(text, start, end, replacement):
     return text[:left] + replacement + text[right:]
 
 
-def freeze(folder):
-    """Make the staged scripts independent of Cargo, git and the source checkout."""
-    p = folder / "victory.sh"
-    s = splice(p.read_text(), "export PATH=", 'if [ -z "${WINE:-}" ]', "export FORJAVI_NO_BUILD=1\n")
+def frozen_wrappers(folder):
+    """Return the exact bytes allowed to differ from the source checkout."""
+    s = splice((folder / "victory.sh").read_text(), "export PATH=", 'if [ -z "${WINE:-}" ]', "export FORJAVI_NO_BUILD=1\n")
     s = splice(s, '    [ -x "$WINE" ] || WINE=', '\nfi', "")
     s = splice(s, "# FORJAVI_NO_BUILD=1:", "# VICTORY_SET=", 'target_dir="$ROOT/target"\n')
     s = splice(s, "# VICTORY_METAL=1:", "# mac: VICTORY_QOS",
                'set -- "$WINE" "$target_dir/$TARGET/release/victory.exe" "$@"\n')
-    p.write_text(s)
+    victory = s.encode()
 
     p = folder / "forjavi-play.sh"
     s = splice(p.read_text(), "#!/bin/sh", "R=$(cd", "#!/bin/sh\nset -e\n")
@@ -91,7 +111,13 @@ verdict() {
     s = s.replace('[ "${ZV_REBUILD:-0}" != 1 ] || rebuild', '')
     if 'wineserver" -k' in s or "|| rebuild" in s:
         raise ValueError("unexpected build or process control in frozen wrapper")
-    p.write_text(s)
+    return {"victory.sh": victory, "forjavi-play.sh": s.encode()}
+
+
+def freeze(folder):
+    """Make the staged scripts independent of Cargo, git and the source checkout."""
+    for name, content in frozen_wrappers(folder).items():
+        (folder / name).write_bytes(content)
     for script in folder.glob("*.sh"):
         subprocess.run(["sh", "-n", script], check=True)
 
@@ -142,9 +168,8 @@ def build_identity(source):
         ["git", "diff", "--quiet", built_from, commit, "--", *EXE_SOURCES], cwd=source
     ).returncode:
         raise ValueError("Executable sources changed since the previous build")
-    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--",
-                                *EXE_SOURCES, *BRIDGE_SOURCES, *WINE_SOURCES], cwd=source):
-        raise ValueError("Executable, bridge or Wine sources have uncommitted changes")
+    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], cwd=source):
+        raise ValueError("Checkout has uncommitted changes")
 
     # Check the stamp written by setup.sh. Accept either supported controller
     # build even if the build-time option is no longer set in the packer's shell.
@@ -168,22 +193,27 @@ def build_identity(source):
             raise ValueError("Invalid binary hashes in target/build-manifest.txt")
         expected[name] = value
     # Pin the upgraded components across the copy, including the stamp.
-    expected.update((name, digest(source / name)) for name in WINE_UPGRADE)
+    expected.update((name, digest(source / name)) for name in (*WINE_FILES, "target/dxc-d3dmetal", *WRAPPERS))
     return commit, expected
 
 
 def copy_runtime(source, dest, commit, expected):
-    dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=source)
+    frozen = frozen_wrappers(source / "tools/macos")
     for item in FILES:
         target = dest / item
         target.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["/bin/cp", "-cpRP", (source / item).resolve(), target], check=True)
     check_inputs(dest)
+    for name in WRAPPERS:
+        if digest(dest / name) != expected[name]:
+            raise ValueError(f"Wrapper changed before freezing: {name}")
     freeze(dest / "tools/macos")
     with (dest / "PROVENANCE.txt").open("x") as f:
         print("VIctory-SebMac R7", RELEASE, datetime.datetime.now(datetime.timezone.utc).isoformat(), file=f)
-        print("Checkout at staging", commit, "dirty" if dirty else "clean", file=f)
+        print("Checkout at staging", commit, "clean", file=f)
         print("Runtime release", RELEASE, file=f)
+        for feature in FEATURES:
+            print("Runtime feature", feature, file=f)
         print("Wine patch set", (dest / WINE_STAMP).read_text().strip(), file=f)
         for name in ["Cargo.lock", *BRIDGE_SOURCES, "tools/macos/zver-r7.sh"]:
             print(digest(source / name), name, file=f)
@@ -191,9 +221,12 @@ def copy_runtime(source, dest, commit, expected):
     # build manifest, even if another build finished while Wine was copied.
     hashes = {str(path.relative_to(dest)): digest(path) for path in sorted(dest.rglob("*"))
               if not path.is_symlink() and path.is_file()}
-    for name, value in expected.items():
+    staged = dict(expected)
+    staged.update(("tools/macos/" + name, hashlib.sha256(content).hexdigest()) for name, content in frozen.items())
+    for name, value in staged.items():
         if hashes.get(name) != value:
             raise ValueError(f"Binary changed during staging: {name}")
+    check_features(dest)
     if build_identity(source) != (commit, expected):
         raise ValueError("Checkout or build changed during staging")
     with (dest / "RELEASE.sha256").open("x") as manifest:

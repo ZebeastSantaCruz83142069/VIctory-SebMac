@@ -46,7 +46,7 @@ else
     stamp "$exe.stamp" "$head" "$st_exe"
 fi
 
-st_bridge=$(tree_state tools/macos/metal-bridge.sh tools/macos/metal-bridge-mach.sh tools/macos/gnullvm-cc.sh)
+st_bridge=$(tree_state tools/macos/metal-bridge.sh tools/macos/metal-bridge-mach.sh tools/macos/metal-contact-rays.sh tools/macos/gnullvm-cc.sh)
 echo "build-stamped: Metal bridge in target/$B (sources $st_bridge)"
 nice -n 10 sh tools/macos/metal-bridge.sh "target/$B" tools/macos/gnullvm-cc.sh
 stamp "target/$B/build.stamp" "$head" "$st_bridge"
