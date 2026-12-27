@@ -14,7 +14,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <stdlib.h>
 OBJC
     sed -n '/^struct fg_k {/p; /^#define FG_CUT_PCT /p; /^static const char \*MVFG_SOURCE =/,/^    ".*";$/p' "$src"
-    sed -n '/^static id<MTLTexture> texture(/,/^}/p; /^enum { DW = /p; /^static const float NEARP =/p; /^struct shot {/p' "$support"
+    sed -n '/^static id<MTLTexture> texture(/,/^}/p; /^enum { DW = /p; /^enum { GX = /p; /^static const float NEARP =/p; /^struct shot {/p' "$support"
     # Same library, constants and stage schedule. Make the cut tally CPU-visible.
     sed -n '/^struct maker {/,/^static uint8_t \*make(/p' "$support" | sed '/^static uint8_t \*make(/d;s/MTLResourceStorageModePrivate/MTLResourceStorageModeShared/g'
     sed -n '/^static uint8_t \*make(/,/^    if (cb.status /p' "$support"

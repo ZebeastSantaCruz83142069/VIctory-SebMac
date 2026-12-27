@@ -402,7 +402,10 @@ static void score(Stats *stats,Previous *prev,int pair,Pose a,Pose m,Pose b,
 // double image (unwarped half blend), using exactly the same profiles as G.
 typedef struct { unsigned n, duplicate, shifted, missing, control; } Edge;
 static int edge_signal(const uint8_t *p,const uint8_t *other,int i) {
-    return other?(cyan(p+i)+cyan(other+i))/2:cyan(p+i);
+    // Only positive cyan marks the bumper. A neutral road meeting a yellow
+    // stripe is a drop in signed cyan, but neither pixel is a bumper.
+    const int signal = other ? (cyan(p+i)+cyan(other+i))/2 : cyan(p+i);
+    return signal > 0 ? signal : 0;
 }
 static int peak(const uint8_t *p,const uint8_t *other,int origin,int stride,int *where) {
     int d[33], best=0;
@@ -421,7 +424,7 @@ static void profile(Edge *e, const uint8_t *A,const uint8_t *M,const uint8_t *B,
     int truth, actual, blend;
     const int i=4*(y*OW+x);
     if (peak(M,NULL,i,4*step,&truth)!=1 || abs(truth)>1) {
-        fprintf(stderr,"Invalid synthetic edge reference\n"); exit(2);
+        fprintf(stderr,"Invalid synthetic edge reference x=%d y=%d step=%d at=%d\n",x,y,step,truth); exit(2);
     }
     const int n=peak(G,NULL,i,4*step,&actual);
     ++e->n; e->missing+=n==0; e->duplicate+=n==2;
