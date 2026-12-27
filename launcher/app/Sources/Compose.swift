@@ -17,6 +17,11 @@ enum Compose {
         var hasModMenuOverride = false
     }
 
+    private static let qhd = "VICTORY_METAL_UPSCALE_QHD"
+    private static let contactRays = "VICTORY_METAL_CONTACT_RAYS"
+
+    static func needsMaxVisuals(_ name: String) -> Bool { name == qhd || name == contactRays }
+
     /// Apply runtime capabilities after resolving custom lines, without changing the
     /// saved profile. A profile on its own still describes the packaged R7 defaults.
     static func run(_ profile: Profile, for build: Build?) -> Result {
@@ -25,12 +30,12 @@ enum Compose {
             let before = result.changes.count
             let requested = result.changes.contains { change in
                 guard case .env(let key, "1") = change else { return false }
-                return key == "VICTORY_METAL_UPSCALE_QHD" || key == "VICTORY_METAL_CONTACT_RAYS"
+                return needsMaxVisuals(key)
             }
             result.changes.removeAll { change in
                 switch change {
                 case .env(let key, _), .unset(let key):
-                    return key == "VICTORY_METAL_UPSCALE_QHD" || key == "VICTORY_METAL_CONTACT_RAYS"
+                    return needsMaxVisuals(key)
                 case .xml: return false
                 }
             }
@@ -55,31 +60,49 @@ enum Compose {
         return result
     }
 
-    /// Resolve custom lines last, just like start.sh. Preserve the player's
-    /// lines and distinguish an incompatible request from hardware detection.
+    // Match resolution.rs parse_output without rewriting the player's switch.
+    private static func is1080p(_ output: String) -> Bool {
+        let sides = output.split(maxSplits: 1, omittingEmptySubsequences: false) { $0 == "x" || $0 == "X" }
+        return sides.count == 2 && UInt32(sides[0].trimmingCharacters(in: .whitespaces)) == 1920 &&
+            UInt32(sides[1].trimmingCharacters(in: .whitespaces)) == 1080
+    }
+
+    private static func cachesDepth(_ options: String) -> Bool {
+        // ambient_opt checks comma boundaries only on the first occurrence of "depth".
+        let first = options.split(separator: ",").first { $0.contains("depth") }
+        return options == "all" || first == "depth"
+    }
+
     private static func noteVisualRequirements(menuAvailable: Bool, result: inout Result) {
-        var env = [String: String]()
+        // start.sh sources zver-r7.sh before applying the final changes, including unsets.
+        var env = ["VICTORY_OUTPUT": Catalogue.standardOutput, "VICTORY_METAL_AMBIENT_OPT": "depth,g84,area"]
         for change in result.changes {
             switch change {
             case .env(let key, let value): env[key] = value
-            case .unset("VICTORY_OUTPUT"): env["VICTORY_OUTPUT"] = "1280x720" // forjavi-play.sh default
-            case .unset, .xml: break
+            case .unset(let key): env[key] = nil
+            case .xml: break
             }
         }
-        if env["VICTORY_METAL_UPSCALE_QHD"] == "1" {
-            if env["VICTORY_METAL_PRESENT_SHARP"] == "0" || (env["VICTORY_OUTPUT"] ?? "1920x1080") != "1920x1080" {
+        if env[qhd] == "1" {
+            let output = env["VICTORY_OUTPUT"] ?? "1280x720" // forjavi-play.sh after an explicit unset
+            if env["VICTORY_METAL_PRESENT_SHARP"] == "0" || !is1080p(output) {
                 result.notes.append("1440p upscaling needs 1920 × 1080 output and Smooth scaling. Your other settings take priority.")
             } else if menuAvailable && result.modMenu == .enabled {
                 result.notes.append("Choosing Pixel Art in the mod menu temporarily turns off 1440p upscaling. Switch lenses to restore it.")
             }
         }
-        if env["VICTORY_METAL_CONTACT_RAYS"] == "1" {
+        if env[contactRays] == "1" {
             // play-main-mac.sh defaults an unset VICTORY_AMBIENT to estimate.
             let light = (env["VICTORY_AMBIENT"] ?? "estimate").trimmingCharacters(in: .whitespaces).lowercased()
             if light != "estimate" && !light.hasPrefix("estimate:") {
                 result.notes.append("Contact shading needs Light from walls and ground set to Worked out from the picture. Your lighting choice takes priority.")
             } else if let console = env["VICTORY_CONSOLE"], !console.isEmpty, console != "series-s" {
                 result.notes.append("Ray-traced contact shading is supported only with the Series S profile.")
+            } else if env["VICTORY_METAL_LIGHT_EVERY"] == "2" {
+                // This mode forces the depth cache on but skips contact rays even on fresh frames.
+                result.notes.append("Contact shading needs fresh depth every frame. Remove VICTORY_METAL_LIGHT_EVERY=2 in All switches.")
+            } else if !cachesDepth(env["VICTORY_METAL_AMBIENT_OPT"] ?? "") {
+                result.notes.append("Contact shading needs the depth cache. Remove the VICTORY_METAL_AMBIENT_OPT override in All switches.")
             }
         }
     }

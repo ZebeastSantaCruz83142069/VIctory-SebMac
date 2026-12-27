@@ -25,7 +25,7 @@ func chipComposeCapabilityChecks(_ t: Checks) {
     @MainActor
     func check(_ name: String, _ build: Build?, _ values: Values, _ extra: [String], _ lines: [String],
                menu: ModMenu = .enabled, ownMenu: Bool = false, pixel: Bool = false,
-               lighting: Bool = false, scaling: Bool = false, series: Bool = false,
+               lighting: Bool = false, scaling: Bool = false, series: Bool = false, blockedBy: String? = nil,
                replaced: Set<String> = [], skipped: Bool = false, xml: String = "") {
         let profile = Profile(name: name, values: values, extra: extra)
         let result = Compose.run(profile, for: build)
@@ -39,7 +39,11 @@ func chipComposeCapabilityChecks(_ t: Checks) {
         let notes = result.notes.map { $0.lowercased() }
         let pixels = notes.filter { $0.contains("pixel art") || $0.contains("pixel-art") }
         let disabledLight = notes.filter { note in
-            note.contains("contact") && (note.contains("light") || note.contains("ambient"))
+            note.contains("contact") && !note.contains("victory_metal_") && (note.contains("light") || note.contains("ambient"))
+        }
+        for key in [depth, cadence] {
+            let count = notes.filter { $0.contains("contact") && $0.contains(key.lowercased()) }.count
+            t.equal(count, blockedBy == key ? 1 : 0, "\(name) contact conflict with \(key) \(result.notes)")
         }
         t.equal(pixels.count, pixel ? 1 : 0, "\(name) Pixel Art caveat \(result.notes)")
         t.equal(disabledLight.count, lighting ? 1 : 0, "\(name) lighting warning \(result.notes)")
@@ -149,6 +153,17 @@ func chipComposeCapabilityChecks(_ t: Checks) {
     check("empty console uses Series S", full, rays, [console + "="], [r + "=1", console + "="])
     check("raw output too small", full, qhd, ["VICTORY_OUTPUT=1664x936"],
           [q + "=1", "VICTORY_OUTPUT=1664x936"], scaling: true)
+    // The loader trims each number and accepts either separator. Keep the actual raw line.
+    for size in ["1920X1080", " 01920 X 01080", "1920 x 1080"] {
+        let output = "VICTORY_OUTPUT=" + size
+        check("restored output \(size)", full, qhd, ["-VICTORY_OUTPUT", output], [q + "=1", output], pixel: true)
+    }
+    for line in ["-VICTORY_OUTPUT", "VICTORY_OUTPUT=1920xx1080", "VICTORY_OUTPUT=19 20X1080"] {
+        check("final invalid or smaller output \(line)", full, qhd, ["VICTORY_OUTPUT=1920X1080", line],
+              [q + "=1", line], scaling: true)
+    }
+    check("uppercase output still needs smoothing", full, qhd, ["VICTORY_OUTPUT=1920X1080", smooth + "=0"],
+          [q + "=1", "VICTORY_OUTPUT=1920X1080", smooth + "=0"], scaling: true)
     check("restore smoothing only", full, rough, ["-" + smooth], ["-" + smooth], replaced: ["display.smooth"])
     check("restore smoothing and QHD", full, rough, [q + "=1", "-" + smooth],
           [q + "=1", "-" + smooth], pixel: true, replaced: ["display.smooth"])
@@ -158,6 +173,32 @@ func chipComposeCapabilityChecks(_ t: Checks) {
           [q + "=1", a + "=0", r + "=0"], pixel: true, replaced: ["graphics.contactRays"])
     check("only QHD cancelled", full, both, [a + "=0", "-" + q],
           [r + "=1", a + "=0", "-" + q], lighting: true, replaced: ["display.qhd"])
+
+    // R7 supplies depth,g84,area before overrides. The bridge checks the first "depth" match.
+    for line in ["-" + depth, depth + "=", depth + "=g84,area", depth + "=Depth", depth + "=area, depth",
+                 depth + "=all,area", depth + "=nodepth,depth"] {
+        check("no depth \(line)", full, rays, [depth + "=all", line], [r + "=1", line], blockedBy: depth)
+    }
+    for value in ["depth", "all", "g84,depth,area", "area,depth"] {
+        let line = depth + "=" + value
+        check("restore depth \(value)", full, rays, ["-" + depth, line], [r + "=1", line])
+    }
+    for line in ["-" + cadence, cadence + "=1", cadence + "=02", cadence + "= 2"] {
+        check("restore cadence \(line)", full, rays, [cadence + "=2", line], [r + "=1", line])
+    }
+    let alternate = cadence + "=2", noDepth = "-" + depth
+    check("raw rays on alternate frames", visuals, [:], [r + "=1", alternate],
+          [r + "=1", alternate], menu: .unavailable, blockedBy: cadence)
+    check("cadence forces depth but disables contact", full, both, [noDepth, alternate],
+          [q + "=1", r + "=1", noDepth, alternate], pixel: true, blockedBy: cadence)
+    check("restore cadence without depth", full, rays, [alternate, noDepth, "-" + cadence],
+          [r + "=1", noDepth, "-" + cadence], blockedBy: depth)
+    check("lighting takes priority", full, rays, [alternate, a + "=0"], [r + "=1", alternate, a + "=0"], lighting: true)
+    check("console takes priority", full, rays, [noDepth, console + "=series-x"],
+          [r + "=1", noDepth, console + "=series-x"], series: true)
+    check("cancel contact after conflict", full, rays, [alternate, "-" + r], [alternate, "-" + r],
+          replaced: ["graphics.contactRays"])
+    check("unavailable contact skips advice", menuOnly, rays, [noDepth, alternate], [noDepth, alternate], skipped: true)
 
     // Unrelated child switches and values containing names must never act as parents.
     check("dark suppresses lighting children", full,
@@ -219,7 +260,7 @@ func chipComposeCapabilityChecks(_ t: Checks) {
     t.equal(Catalogue.blocker(contact, x)?.parent.id, "graphics.console", "contact needs Series S")
     t.equal(Catalogue.blocker(up, rough)?.parent.id, "display.smooth", "QHD needs smoothing")
     let model = AppModel()
-    let saved = Profile(name: "Independent features", values: both)
+    let saved = Profile(name: "Independent features", values: both, extra: ["-" + q, q + "=1"])
     model.profile = saved
     let builds: [(Build?, Bool, Bool)] = [
         (full, true, true), (visuals, true, false), (menuOnly, false, true),
@@ -231,6 +272,16 @@ func chipComposeCapabilityChecks(_ t: Checks) {
         t.equal(model.isIdle(up), !canUseVisuals, "\(label) QHD availability")
         t.equal(model.isIdle(contact), !canUseVisuals, "\(label) contact availability")
         t.equal(model.isIdle(menu), !canUseMenu, "\(label) menu availability")
+        // Exercise the exact decisions for the switch rows, saved lines and Add/Return.
+        for (key, available) in [(q, canUseVisuals), (r, canUseVisuals), (m, canUseMenu), (depth, true), (cadence, true)] {
+            let reason = AdvancedPage.requirement(for: key, in: model.build)
+            t.equal(reason == nil, available, "\(label) advanced row \(key)")
+            for line in [key + "=1", key + "=0", "-" + key] {
+                t.equal(AdvancedPage.lineProblem(line, in: model.build), reason, "\(label) advanced line \(line)")
+            }
+        }
+        t.expect(AdvancedPage.lineProblem("VICTORY_KEYS=" + q + "=1", in: model.build) == nil, "\(label) opaque value")
+        t.expect(AdvancedPage.lineProblem("VICTORY_GAME_DIR=x", in: model.build) != nil, "\(label) reserved switch")
         t.equal(model.nextLaunch.modMenu, canUseMenu ? .enabled : .unavailable, "\(label) next menu")
         let lines = Compose.optionsFile(model.nextLaunch).split(separator: "\n").map(String.init).sorted()
         t.equal(lines, canUseVisuals ? [q + "=1", r + "=1"].sorted() : [], "\(label) next options")
@@ -240,4 +291,5 @@ func chipComposeCapabilityChecks(_ t: Checks) {
     t.expect(model.isIdle(contact) && !model.isIdle(up), "darkness blocks only contact")
     model.profile = Profile(name: "Only smoothing blocked", values: rough)
     t.expect(model.isIdle(up) && !model.isIdle(contact), "smoothing off blocks only QHD")
+    t.expect(AdvancedPage.requirement(for: q, in: model.build) == nil, "a blocked setting still permits raw overrides")
 }
