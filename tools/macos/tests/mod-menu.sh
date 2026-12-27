@@ -255,6 +255,13 @@ int main(int argc, char **argv) {
         }
         render(open,NO,NO,NO,NO,actual);
         assert(!changed(first,actual));
+        // A native camera request has no postprocessing or FPS side effect.
+        render(1ull<<22,NO,NO,NO,NO,actual);
+        assert(!changed(plain,actual));
+        for (u64 marker = 0; marker < 4; ++marker) {
+            assert(fps_overlay_enabled((marker<<22)|(1ull<<20)));
+            assert(!fps_overlay_enabled((marker<<22)|(2ull<<20)));
+        }
         render(1ull<<34,NO,NO,NO,NO,actual);
         assert(!changed(plain,actual));
         render(0,NO,NO,NO,NO,actual);

@@ -4,7 +4,7 @@
 
 ## Open it
 
-1. In VIctory Launcher 1.1.10, open **Builds**. Click **Refresh**, choose the separate **v0.1.7-F7-Race.noindex** build and check the **Selected** badge. A standard v0.1.7 runtime opens the earlier single-list menu. To roll back, quit the game and select the build you used before.
+1. In VIctory Launcher 1.1.10, open **Builds**. Click **Refresh**, select the build ending in **v0.1.7-F7-Cockpit.noindex** and check the **Selected** badge. A standard v0.1.7 runtime opens the earlier single-list menu. To roll back, quit the game and select the build you used before.
 2. Under **Controls → In-game overlay**, leave **Victory-SebMac Mod Menu** on. The switch is on by default. If you added a custom `VICTORY_MOD_MENU` line in **All switches**, that line takes precedence. Remove it to use the toggle.
 3. Press **Play**. Once the game is in front and has drawn a picture, tap **F7**. **⌘ Shift M** is an alternative when Wine forwards the Command key. Menu navigation requires a keyboard, even with a controller connected.
 
@@ -47,6 +47,18 @@ Other combinations show **Custom**. Selecting a preset replaces all seven Drive 
 
 ## 3 View
 
+### First person
+
+1. Park the vehicle. Press **F7**, then **3** on the number row to highlight **First person**.
+2. Press **Return** or **→** once to turn it **On**, then **Esc** to resume driving. Release the menu keys before you move.
+3. To return to the normal camera, press **F7 → 3 → Delete (⌫) → Esc**. **R** in the menu resets all controls, effects and timing too. To remove the feature entirely, quit and select **v0.1.7-F7-Race.noindex** in Builds.
+
+The camera starts off at every launch. The cockpit build asks the game’s own camera selector for the view from the character’s eyes. The same switch applies on foot. Steering, acceleration and right-stick look keep their current mappings. No phone, zoom or special driving input is needed. The title controls transitions and can choose a different view for scripted scenes. Changing cameras can briefly darken the picture. Turn the setting off before a mission or cutscene if the view behaves unexpectedly.
+
+This local option requires native Metal and the exact supported Series 1.0.2.1 build. The loader checks compatibility at launch. **Unavailable** means the check failed or the camera module was disabled. Normal driving and the other View controls are still available. The camera changes only this session.
+
+### Standard controller shortcuts
+
 **Native view keys** is off by default. Turn it on and close F7. These shortcuts send one ordinary controller button to the first active pad while held, including when a physical controller normally takes over from the keyboard.
 
 | Key | Button | Use |
@@ -56,10 +68,6 @@ Other combinations show **Custom**. Selecting a preset replaces all seven Drive 
 | G | D-pad down | Hold to bring up the vehicle view controls where available. |
 | N | View | Follow the title’s current View button assignment, normally the map. |
 | T | Right-stick click | Look behind, or use with the left trigger for the game’s close inspection view on foot. |
-
-**First-person limit.** The game can provide a temporary driver-eye perspective while using its phone. Where supported, the in-game option is **Settings → Camera → Phone Display → First Person**. This is a game setting that you choose yourself. Back out with **O** or **B** to return to driving. The phone may obscure the road and change steering. Only try it while parked. The [game camera guide](https://www.engadget.com/2321960/gta-6-how-to-switch-camera-views/) describes those stock views. Their behavior on this Mac build still needs in-game verification.
-
-The runtime supplies input and an overlay. It has no supported interface for locking the game camera to the driver, controlling field of view, or hiding the phone while retaining its perspective. There is no permanent cockpit mode. No third-party camera binary is bundled.
 
 **Driving pitch** scales vertical look in driving mode to 60%, 25% or horizontal only. **Invert driving pan** flips horizontal look in that mode. Neither moves the game’s eye position. Look speed and vertical inversion also apply on foot.
 
@@ -92,7 +100,7 @@ Steering and throttle use the runtime's driving mode. **V** toggles it manually.
 
 ## Limits and troubleshooting
 
-The menu operates on the Metal display and GameInput controls. It cannot change money, health, wanted level, inventory, mission progress, time or weather. It cannot spawn vehicles, teleport the player, fly through walls or provide a free camera.
+The menu controls Metal display effects, GameInput and the native first-person camera. It cannot change money, health, wanted level, inventory, mission progress, time or weather. It cannot spawn vehicles, teleport the player, fly through walls or provide a free camera.
 
 If the picture stops updating, the display lease expires and the menu releases capture and clears its settings. Keep the packaged executable and its Metal bridge together. The race display needs the matching pair.
 

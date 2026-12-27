@@ -83,7 +83,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 52
+#define ABI 53
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1743,7 +1743,7 @@ static NSString *const PRESENT_SOURCE = @
 
 static int fps_overlay_enabled(u64 state)
 {
-    unsigned mode = (state >> 20) & 15u;
+    unsigned mode = (state >> 20) & 3u; // 22 and 23 belong to the native camera.
     if (mode == 1 || mode == 2) return mode == 1;
     static int on = -1;
     if (on < 0) {
@@ -2116,7 +2116,7 @@ static BOOL mod_effects(id<MTLRenderCommandEncoder> e, id<MTLTexture> picture, i
 // Repaint only when the selection, a value or the panel layout changes.
 // A new texture lets previously submitted frames finish reading their own menu.
 #import <CoreText/CoreText.h>
-enum { MOD_W = 480, MOD_H = 524, MOD_WIDE_W = 606, MOD_WIDE_H = 352, MOD_ROWS = 27, MOD_SCALE = 2 };
+enum { MOD_W = 480, MOD_H = 524, MOD_WIDE_W = 606, MOD_WIDE_H = 352, MOD_ROWS = 28, MOD_SCALE = 2 };
 struct mod_layout { BOOL wide; double x, y, w, h; };
 
 // Prefer one column. On short windows choose the larger readable fit.
@@ -2180,14 +2180,14 @@ static void mod_label(CGContextRef ctx, NSString *s, double x, double baseline, 
     CFRelease(line);
     CFRelease(font);
 }
-// ABI 52. The Rust control order is also checked by tests/mod-menu-layout.sh.
+// ABI 53. The Rust control order is also checked by tests/mod-menu-layout.sh.
 // The holes carry no value. Drive setup can show a fifth, derived "Custom" state.
-static const uint8_t mod_start[] = {0, 5, 12, 17, 22, 27};
+static const uint8_t mod_start[] = {0, 5, 12, 18, 23, 28};
 static const uint8_t mod_shift[] = {
-    47,49,51,0,0, 35,41,30,37,43,32,39, 54,24,45,55,27, 34,28,29,12,16, 0,4,8,20,0
+    47,49,51,0,0, 35,41,30,37,43,32,39, 22,54,24,45,55,27, 34,28,29,12,16, 0,4,8,20,0
 };
 static const uint8_t mod_count[] = {
-    4,3,5,0,0, 4,4,4,4,4,4,4, 2,5,4,2,2, 2,2,2,4,4, 9,6,5,3,0
+    4,3,5,0,0, 4,4,4,4,4,4,4, 2,2,5,4,2,2, 2,2,2,4,4, 9,6,5,3,0
 };
 static unsigned mod_value(u64 state, unsigned index)
 {
@@ -2229,7 +2229,7 @@ static void mod_paint(CGContextRef ctx, u64 state, BOOL effects, BOOL wide)
     NSString *const labels[] = {
         @"Race display", @"Display position", @"Driving setup", @"Clear lap times", @"Reset handling",
         @"Steering curve", @"Steering rise", @"Steering gain", @"Throttle curve", @"Throttle rise", @"Throttle limit", @"Brake curve",
-        @"Native view keys", @"Look speed", @"Driving pitch", @"Invert driving pan", @"Invert vertical look",
+        @"First person", @"Native view keys", @"Look speed", @"Driving pitch", @"Invert driving pan", @"Invert vertical look",
         @"Swap sticks", @"Sprint forward", @"Repeat jump", @"Aim marker", @"Framing",
         @"Color", @"Lens", @"Zoom", @"FPS counter", @"Reset all mods"
     };
@@ -2244,7 +2244,7 @@ static void mod_paint(CGContextRef ctx, u64 state, BOOL effects, BOOL wide)
         @[@"Normal", @"Fine  0.5×", @"Quick  1.5×", @"Reversed"],
         curve, @[@"Instant", @"120 ms", @"260 ms", @"500 ms"],
         @[@"Off", @"35%", @"60%", @"85%"], curve,
-        toggle, @[@"Normal", @"0.4×", @"0.7×", @"1.5×", @"2×"], @[@"Normal", @"60%", @"25%", @"Horizontal only"], toggle, toggle,
+        toggle, toggle, @[@"Normal", @"0.4×", @"0.7×", @"1.5×", @"2×"], @[@"Normal", @"60%", @"25%", @"Horizontal only"], toggle, toggle,
         toggle, toggle, toggle, @[@"Off", @"Dot", @"Cross", @"Ring"], @[@"Full", @"Thirds", @"Cinema", @"4:3"],
         @[@"Original", @"Sunset", @"Noir", @"Night vision", @"Heat map", @"Neon edges", @"Poster", @"Cyanotype", @"Negative"],
         @[@"Normal", @"Mirror", @"Fisheye", @"Kaleidoscope", @"Vortex", @"Pixel art"],
@@ -2256,6 +2256,7 @@ static void mod_paint(CGContextRef ctx, u64 state, BOOL effects, BOOL wide)
         @"Shape the steering stick around center.", @"Build steering gradually with A or D.", @"Fine cuts steering travel in half.",
         @"Change how the accelerator responds.", @"Build up the gas when you press W or RT.",
         @"Set the most gas each press can give.", @"Shape the brake trigger independently.",
+        @"Drive from the seat or walk in first person.",
         @"U  Phone    O  Back    N  View    G  ↓    T  R3", @"Scale look input from the mouse or stick.",
         @"Reduce vertical look while driving.", @"Reverse left and right look in driving mode.", @"Flip up and down look on foot and in cars.",
         @"Exchange movement and camera sticks.", @"Push forward at least 80% to sprint.", @"Hold jump to repeat four times a second.",
@@ -2269,7 +2270,8 @@ static void mod_paint(CGContextRef ctx, u64 state, BOOL effects, BOOL wide)
         @"Each curve keeps full lock. V toggles drive mode.", @"Let go to straighten immediately.", @"Quick adds 50%. Reversed swaps left and right.",
         @"Analog only. Throttle rise also works with keys.", @"Letting go always releases the pedal.", @"The vehicle’s speed still depends on the road.",
         @"A full squeeze still gives full braking.",
-        @"First Person in Phone Display lasts during phone use.", @"At any speed you can still release to center.",
+        @"Esc to play. Turn off to restore the chase view.",
+        @"These keys use the standard game controls.", @"At any speed you can still release to center.",
         @"Horizontal only blocks vertical stick input.", @"Steering keeps its own direction.", @"Applied after the stick swap.",
         @"Other controls follow the swapped sticks.", @"Works on foot. Driving leaves the horn alone.", @"Works on foot. Release to stop.",
         @"No targeting or aim correction.", @"Cinema and 4:3 add black bars.",
@@ -2287,6 +2289,7 @@ static void mod_paint(CGContextRef ctx, u64 state, BOOL effects, BOOL wide)
     unsigned page = 0;
     while (mod_start[page+1] <= row) ++page;
     const int first = mod_start[page], end = mod_start[page+1];
+    const BOOL noCamera = (state & (1ull<<23)) != 0;
     const int pw = wide ? MOD_WIDE_W : MOD_W, ph = wide ? MOD_WIDE_H : MOD_H;
     const unsigned accent = 0xd4fa73, ink = 0xf4f6fb, muted = 0xb0b9c7, amber = 0xffba79;
     const unsigned rule = 0x333c46, base = 0x10151c;
@@ -2322,7 +2325,7 @@ static void mod_paint(CGContextRef ctx, u64 state, BOOL effects, BOOL wide)
     const double pitch = floor(room/(end-first));
     for (int i=first; i<end; i++) {
         const BOOL focus = (unsigned)i == row;
-        const BOOL disabled = !effects && i >= 20 && i <= 24;
+        const BOOL disabled = (!effects && i >= 21 && i <= 25) || (i == 12 && noCamera);
         const BOOL action = !mod_count[i];
         const unsigned value = mod_value(state,i);
         const double top = startY+(i-first)*pitch, h = pitch-1, mid = floor(top+h/2);
@@ -2334,7 +2337,7 @@ static void mod_paint(CGContextRef ctx, u64 state, BOOL effects, BOOL wide)
                 mod_arrow(ctx,right-163,mid,-1,accent);
                 mod_arrow(ctx,right-13,mid,1,accent);
             }
-        } else if ((i == 3 || i == 26) && (unsigned)i != row+1) {
+        } else if ((i == 3 || i == 27) && (unsigned)i != row+1) {
             mod_box(ctx,left+13,top-1,right-left-26,1,0,rule,1);
         }
         mod_label(ctx,labels[i],left+14,baseline,wide?16:18,focus,NO,disabled?muted:ink);
@@ -2342,9 +2345,13 @@ static void mod_paint(CGContextRef ctx, u64 state, BOOL effects, BOOL wide)
         const unsigned tone = disabled ? amber : focus ? accent : value ? ink : muted;
         mod_label(ctx,v,right-29,baseline,action?14:(wide?15:16),!action && (focus || value),YES,tone);
     }
-    BOOL disabled = !effects && row >= 20 && row <= 24;
+    BOOL disabled = !effects && row >= 21 && row <= 25;
     NSString *hint = disabled ? @"Scene effects unavailable" : hints[row];
     NSString *detail = disabled ? @"Other menu controls remain available." : details[row];
+    if (row == 12 && noCamera) {
+        hint = @"Native camera unavailable on this build.";
+        detail = @"The game keeps its own camera controls.";
+    }
     if (row == 2 && mod_value(state,2) == 3) detail = @"Wet practice softens pedals and limits gas to 85%.";
     if (row == 0 && mod_value(state,0) == 3) {
         hint = @"See steering, accelerator and brake input.";
@@ -2407,7 +2414,7 @@ static struct mod_layout mod_race_fit(double width, double height, double densit
     // The upper left is already occupied by the optional game FPS badge.
     const double unit = (height >= 1200*density ? 4 : height >= 800*density ? 3 : 2)*density;
     const double x = corner == 2 ? floor((width-w)*0.5) : width-w-pad;
-    const double top = x < 159*unit && mod_value(state,25) != 2 ? fmin(19*unit+pad, floor(height/3)) : pad;
+    const double top = x < 159*unit && mod_value(state,26) != 2 ? fmin(19*unit+pad, floor(height/3)) : pad;
     return (struct mod_layout){NO, x, corner ? height-hh-pad : top, w, hh};
 }
 

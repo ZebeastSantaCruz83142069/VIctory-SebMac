@@ -18,21 +18,21 @@ pub(super) const F8: u8 = 0x77;
 pub(super) const F9: u8 = 0x78;
 const TAB: u8 = 9;
 const BACK: u8 = 8;
-// ABI 52. Row order is for navigation. Picture values keep their original
+// ABI 53. Row order is for navigation. Picture values keep their original
 // bit positions for MVFG, the direct path, the FPS counter and QHD.
 // Zero-length entries are actions. Setup displays the matching preset.
-const PAGES: [usize; 5] = [0, 5, 12, 17, 22];
-const LENGTHS: [u8; 27] = [
+const PAGES: [usize; 5] = [0, 5, 12, 18, 23];
+const LENGTHS: [u8; 28] = [
     4, 3, 4, 0, 0,
     4, 4, 4, 4, 4, 4, 4,
-    2, 5, 4, 2, 2,
+    2, 2, 5, 4, 2, 2,
     2, 2, 2, 4, 4,
     9, 6, 5, 3, 0,
 ];
-const SHIFTS: [u8; 27] = [
+const SHIFTS: [u8; 28] = [
     47, 49, 51, 0, 0,
     35, 41, 30, 37, 43, 32, 39,
-    54, 24, 45, 55, 27,
+    22, 54, 24, 45, 55, 27,
     34, 28, 29, 12, 16,
     0, 4, 8, 20, 0,
 ];
@@ -48,14 +48,16 @@ const GAS: usize = 8;
 const GAS_RISE: usize = 9;
 const THROTTLE: usize = 10;
 const BRAKE: usize = 11;
-const VIEW_KEYS: usize = 12;
-const CAMERA: usize = 13;
-const PITCH: usize = 14;
-const FLIP_X: usize = 15;
-const INVERT: usize = 16;
-const SWAP: usize = 17;
-const SPRINT: usize = 18;
-const JUMP: usize = 19;
+const FIRST_PERSON: usize = 12;
+const NO_CAMERA: u64 = 1 << 23;
+const VIEW_KEYS: usize = 13;
+const CAMERA: usize = 14;
+const PITCH: usize = 15;
+const FLIP_X: usize = 16;
+const INVERT: usize = 17;
+const SWAP: usize = 18;
+const SPRINT: usize = 19;
+const JUMP: usize = 20;
 const RESET: usize = ROWS - 1;
 const SETUPS: [[u8; 7]; 4] = [
     [0; 7], // Stock
@@ -226,6 +228,7 @@ impl PadGuard {
 #[derive(Default)]
 pub(super) struct Menu {
     values: [u8; ROWS],
+    camera_unavailable: bool,
     handling: [race::Handling; PADS + 1],
     timer: race::Timer,
     native_buttons: u32,
@@ -259,6 +262,7 @@ impl Menu {
     pub(super) fn from_env() -> Option<Self> {
         let mut menu = Self::configured(std::env::var("VICTORY_MOD_MENU").ok().as_deref())?;
         menu.resume_keys = !refocus_enabled();
+        menu.camera_unavailable = !victory_loader::cockpit::available();
         Some(menu)
     }
 
@@ -293,12 +297,19 @@ impl Menu {
         self.capture
     }
 
+    pub(super) fn first_person(&self) -> bool {
+        !self.camera_unavailable && self.values[FIRST_PERSON] != 0
+    }
+
     fn word(&self) -> u64 {
         if self.away {
             return 0;
         }
         let mut word = (self.row as u64) << 56;
         if self.open {
+            if self.camera_unavailable {
+                word |= NO_CAMERA;
+            }
             word |= OPEN | (self.notice.map_or(0, |(code, _)| code) << 61);
         }
         for (i, &value) in self.values.iter().enumerate() {
@@ -383,7 +394,7 @@ impl Menu {
             } else if (self.row == RESET_DRIVE && pressed(ENTER)) || (self.row == SETUP && pressed(BACK)) {
                 self.set_setup(0);
                 self.confirm(2);
-            } else if LENGTHS[self.row] != 0 {
+            } else if LENGTHS[self.row] != 0 && (self.row != FIRST_PERSON || !self.camera_unavailable) {
                 let n = LENGTHS[self.row];
                 let old = if self.row == SETUP { self.setup() } else { self.values[self.row] };
                 let next = if pressed(BACK) {
@@ -452,7 +463,9 @@ impl Menu {
         };
         // Losing the renderer clears all settings. A held throttle must
         // not jump from a capped value to full input on that transition.
-        let reset_controls = !panel_ready && self.values[WHEEL..=JUMP].iter().any(|&v| v != 0);
+        let reset_controls = !panel_ready
+            && (self.values[WHEEL..FIRST_PERSON].iter().any(|&v| v != 0)
+                || self.values[VIEW_KEYS..=JUMP].iter().any(|&v| v != 0));
         if !panel_ready {
             self.notice = None;
             self.open = false;
@@ -883,7 +896,7 @@ mod tests {
     #[test]
     fn loss_of_picture_only_options_keeps_controls_live() {
         let mut m = Menu::default();
-        m.values[22] = 1;
+        m.values[PAGES[4]] = 1;
         let mut keys = sample(&[b'W']);
         assert_eq!(m.keys(true, false, &mut keys, &mut vec![]), Some(0));
         assert!(!m.capturing());
@@ -927,10 +940,10 @@ mod tests {
         tap(&mut m, b'5');
         tap(&mut m, RIGHT);
         tap(&mut m, ESC);
-        assert_eq!(m.word(), (22 << 56) | 1);
+        assert_eq!(m.word(), ((PAGES[4] as u64) << 56) | 1);
         tap(&mut m, F7);
         tap(&mut m, b'R');
-        assert_eq!(m.word(), OPEN | (22 << 56));
+        assert_eq!(m.word(), OPEN | ((PAGES[4] as u64) << 56));
     }
 
     #[test]
@@ -1246,7 +1259,7 @@ mod tests {
         tap(&mut m, TAB);
         assert_eq!(m.row, 0);
         consumed(&mut m, true, &[0xa0, TAB], &[]);
-        assert_eq!(m.row, 22);
+        assert_eq!(m.row, PAGES[4]);
         consumed(&mut m, true, &[], &[]);
         tap(&mut m, RIGHT);
         tap(&mut m, b'1');
@@ -1259,11 +1272,11 @@ mod tests {
         assert_eq!(m.setup(), 4);
         assert_eq!(m.values[WHEEL], 0);
         assert_eq!(m.values[GAS], 1);
-        assert_eq!(m.values[22], 1);
+        assert_eq!(m.values[PAGES[4]], 1);
         tap(&mut m, UP);
         tap(&mut m, ENTER);
         assert_eq!(m.setup(), 0);
-        assert_eq!(m.values[22], 1);
+        assert_eq!(m.values[PAGES[4]], 1);
         tap(&mut m, b'R');
         assert_eq!(m.values, [0; ROWS]);
     }
@@ -1299,6 +1312,7 @@ mod tests {
         consumed(&mut m, true, &[], &[]);
         tap(&mut m, F7);
         tap(&mut m, b'3');
+        tap(&mut m, DOWN); // Native view keys, below the camera itself.
         tap(&mut m, RIGHT);
         tap(&mut m, ESC);
         for (vk, bit) in VIEW_BUTTONS {
@@ -1381,6 +1395,7 @@ mod tests {
         m.last_poll = Some(1_500_010);
         assert_eq!(consumed(&mut m, true, &[], &[]), Some(OPEN));
         tap(&mut m, b'3');
+        tap(&mut m, DOWN); // Native view keys, below the camera itself.
         tap(&mut m, ENTER);
         tap(&mut m, F7);
         let mut keys = sample(&[0x5b, b'T']);
@@ -1391,5 +1406,72 @@ mod tests {
         consumed(&mut m, true, &[], &[]);
         consumed(&mut m, true, &[b'T'], &[]);
         assert_eq!(m.native_buttons, super::super::RIGHT_STICK);
+    }
+
+    #[test]
+    fn native_view_stays_on_when_closed_and_does_not_synthesize_any_input() {
+        let mut m = Menu::default();
+        assert!(!m.first_person());
+        tap(&mut m, F7);
+        tap(&mut m, b'3');
+        assert_eq!(m.row, FIRST_PERSON);
+        tap(&mut m, ENTER);
+        assert!(m.first_person());
+        tap(&mut m, ESC);
+        assert!(!m.capturing());
+        assert!(m.first_person());
+        assert_eq!(m.word() & 0x3f_ffff, 0);
+        assert_eq!(m.word() & (1 << 22), 1 << 22);
+        let pad = PadState { left_x: -0.55, right_x: 0.2, right_y: -0.3, right_trigger: 0.8, ..Default::default() };
+        for drive in [true, false] {
+            assert_eq!(apply(&mut m, 0, pad, drive, 180), pad);
+            assert_eq!(m.native_buttons, 0);
+        }
+        consumed(&mut m, false, &[], &[]);
+        assert!(m.first_person());
+        consumed(&mut m, true, &[], &[]);
+        tap(&mut m, F7);
+        tap(&mut m, BACK);
+        assert!(!m.first_person());
+        tap(&mut m, LEFT);
+        assert!(m.first_person());
+        tap(&mut m, b'R');
+        assert!(!m.first_person());
+        tap(&mut m, RIGHT);
+        assert!(m.first_person());
+        assert_eq!(m.keys(true, false, &mut vec![], &mut vec![]),Some(0));
+        assert!(!m.first_person());
+    }
+
+    #[test]
+    fn losing_the_panel_while_away_cancels_the_camera_request() {
+        let mut menu = Menu::default();
+        tap(&mut menu, F7);
+        tap(&mut menu, b'3');
+        tap(&mut menu, ENTER);
+        tap(&mut menu, ESC);
+        consumed(&mut menu, false, &[], &[]);
+        assert!(menu.first_person());
+        assert_eq!(menu.keys(false, false, &mut vec![], &mut vec![]), None);
+        assert!(!menu.first_person());
+        assert_eq!(menu.word(), 0);
+    }
+
+    #[test]
+    fn unsupported_build_cannot_enable_camera_and_still_has_the_view_shortcuts() {
+        let mut m = Menu { camera_unavailable: true, ..Default::default() };
+        tap(&mut m, F7);
+        tap(&mut m, b'3');
+        assert_ne!(m.word() & NO_CAMERA, 0);
+        for k in [ENTER, RIGHT, LEFT, BACK] {
+            tap(&mut m, k);
+            assert!(!m.first_person());
+            assert_eq!(m.values[FIRST_PERSON], 0);
+        }
+        tap(&mut m, DOWN);
+        tap(&mut m, RIGHT);
+        assert_eq!(m.values[VIEW_KEYS], 1);
+        tap(&mut m, F7);
+        assert_eq!(m.word() & NO_CAMERA, 0);
     }
 }

@@ -435,6 +435,21 @@ pub fn run(
     ) {
         println!("postfx         {line}");
     }
+    // Attach only within our own idle, identified title mapping. No
+    // camera access on input threads, outside native Metal, or in dry runs.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if execute
+        && std::env::var("VICTORY_MOD_MENU").as_deref() == Ok("1")
+        && std::env::var("VICTORY_GPU").is_ok_and(|gpu| gpu.eq_ignore_ascii_case("metal"))
+        && std::env::var("VICTORY_COCKPIT").as_deref() != Ok("0")
+    {
+        // SAFETY: the main module is mapped for the lifetime of the title,
+        // hashed before preparation, and no title thread has run yet.
+        match unsafe { victory_loader::cockpit::install(&image, &hash) } {
+            Ok(()) => println!("cockpit        native camera available through F7, initially off"),
+            Err(why) => println!("cockpit        disabled ({why})"),
+        }
+    }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {

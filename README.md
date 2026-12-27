@@ -29,6 +29,8 @@ The launcher's update checker follows stable releases. Download the **v0.1.7 pre
 
 ## Victory-SebMac Mod Menu
 
+**Local F7 Cockpit build** · In **Builds**, select **v0.1.7-F7-Cockpit.noindex**. Park before changing views. Press **F7 → 3 → Return → Esc** for first person and **F7 → 3 → ⌫ → Esc** for the normal view. [Camera requirements and rollback](docs/mod-menu.md#first-person)
+
 The menu requires the **v0.1.7 runtime** and native Metal. Leave **Controls → In-game overlay → Victory-SebMac Mod Menu** on. Start the game and press **F7** with the game in front. Use **Fn + F7** or **Globe + F7** if the top row controls media.
 
 | Key | Action |

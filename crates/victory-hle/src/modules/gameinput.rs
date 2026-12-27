@@ -651,8 +651,14 @@ impl Hub {
         let mut state = self.state();
         if let Some(menu) = &mut state.mods {
             let panel_ready = menu.panel_ready(feedback, now());
+            // While in the background both overlay words can be zero even
+            // when loss of presentation feedback resets a camera request.
+            let first = menu.first_person();
             if let Some(word) = menu.keys(foreground, panel_ready, &mut keys, &mut scripted) {
                 victory_gpu::set_mod_menu(word);
+            }
+            if first != menu.first_person() {
+                victory_loader::cockpit::request(menu.first_person());
             }
         }
         state.mouse = (!leave_mouse).then_some(mouse);
@@ -2867,6 +2873,7 @@ mod tests {
             hub.state().mods = Some(mods::Menu::default());
             menu_tap(hub, &host, mods::F7);
             menu_tap(hub, &host, b'3');
+            menu_tap(hub, &host, 0x28); // First person -> Native view keys
             menu_tap(hub, &host, 0x28);
             menu_tap(hub, &host, 0x0D); // camera speed 0.4
             menu_tap(hub, &host, mods::F7);
@@ -3059,6 +3066,7 @@ mod tests {
             hub.state().mods = Some(mods::Menu::default());
             menu_tap(hub, &host, mods::F7);
             menu_tap(hub, &host, b'3');
+            menu_tap(hub, &host, 0x28); // First person -> Native view keys
             menu_tap(hub, &host, 0x27);
             menu_tap(hub, &host, 0x1B);
             for (vk, button) in [(b'U', UP), (b'O', B), (b'N', VIEW), (b'G', DOWN), (b'T', RIGHT_STICK)] {
