@@ -4,17 +4,19 @@ R7 Visual and VIctory Launcher 1.1.10, build 14. This is a local review build. S
 
 ## Start, upgrade and rollback
 
-Keep the previous launcher, verified runtime and save backup. Build v0.1.7 in a separate folder. In **Builds**, refresh, select the new folder and choose **Verify files**. The launcher respects your saved selection when a newer build appears. To go back, quit the game, select the older folder and verify it. Switching builds shares the play prefix and leaves game progress in place.
+Keep the previous launcher, verified runtime and save backup. Build v0.1.7 in a separate folder. In **Builds**, refresh, select the new folder and choose **Verify files**. The launcher respects your saved selection when a newer build appears. A custom review folder needs an explicit selection. To go back, quit the game, select the older folder and verify it. Switching builds shares the play prefix and leaves game progress in place.
 
 - The launcher checks the runtime's feature list before offering the new menu and passing the two experimental display options. An earlier runtime can still use the compatible parts of a saved profile.
 - The runtime packer checks the build revision, binary hashes, Wine patch stamp and frozen startup scripts. It refuses a dirty checkout or an incomplete build. The distributable ZIP contains the launcher, source, documentation and notices. Keep the playable runtime private.
-- Shader preparation looks for rapid in-place changes to its inputs. Archive segments must belong to the selected archive. Let preparation finish before the first start or after a recovery.
+- Shader preparation looks for rapid in-place changes to its inputs. Archive segments must belong to the selected archive. A failed save of the early pipeline list is retried on the next save. Let preparation finish before the first start or after a recovery.
 
 ## Frame delivery
 
 With Metal frame generation, a generated picture can finish on the GPU while the display takes too long to report it. Waiting for that report can hold up the following real frame. R7 now gives the display a bounded wait after the picture is ready and due. The limit follows recent callback delays between 14 and 35 ms. It leaves display sync on.
 
 Set `VICTORY_FRAMEGEN_HAND=0` in **All switches** to compare with the previous scheduling behavior. Remove the override to return to the R7 default. Look at the count of unshown pictures alongside pauses and frame rate. A shorter wait cannot repair a bad interpolated image or establish that physical tearing has gone away.
+
+Two separate corrections address movement in the generated picture. One checks an opening behind a moving post before filling a dark streak. The other follows thin moving lines, including detail on a sloping rear window, when the two frames agree. Compare them independently with `VICTORY_FRAMEGEN_UNCOVER=0` and `VICTORY_FRAMEGEN_TRACK=0`. These switches leave the real frames alone. Moving reflections, fine glass detail and dust can still break up.
 
 ## Profiles and graphics
 
@@ -27,6 +29,8 @@ The three newest Max presets request two experimental effects. **1440p and highe
 With the compatible runtime selected and **Controls → In-game overlay** enabled, tap **F7** in the game. Use **Fn + F7** if your Mac uses the top row for media. The game keeps running. Stop somewhere safe before adjusting settings. Use the arrows to navigate and change a value, **R** to restore defaults and **Esc** to close. The [full controls and effects](mod-menu.md) describe which changes apply to a controller, a keyboard or the picture.
 
 The menu starts with all effects off. Changes last for this session only. It does not write to saves or grant currency, inventory, missions, teleports or invulnerability.
+
+After closing the menu or returning to the game, release any controls held while the menu was open. The input guard follows a connected controller if it changes slots. A simulated rest during recovery cannot clear a captured input.
 
 ## Validation and credits
 
