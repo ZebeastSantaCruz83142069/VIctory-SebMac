@@ -1,7 +1,7 @@
 //! Session-only mod menu. The hub samples it once per host poll, before
 //! scripted input is copied to a pad. It never injects events or pauses play.
 
-use super::{A, FALLBACK, KeyState, LEFT_STICK, PADS, PadState};
+use super::{A, KeyState, LEFT_STICK, PADS, PadState};
 
 pub(super) const F7: u8 = 0x76;
 const ESC: u8 = 0x1b;
@@ -54,12 +54,48 @@ impl Keys {
         (self.has(0x5b) || self.has(0x5c)) && (self.has(0xa0) || self.has(0xa1) || self.has(0x10))
     }
 
+    fn remember_chord(&mut self, raw: Self) {
+        self.insert(b'M');
+        for vk in MODIFIERS {
+            if raw.has(vk) {
+                self.insert(vk);
+            }
+        }
+    }
+
     fn without_held(mut self, held: &mut Self) -> Self {
         for (down, ignored) in self.0.iter_mut().zip(&mut held.0) {
             *ignored &= *down;
             *down &= !*ignored;
         }
         self
+    }
+}
+
+pub(super) fn refocus_enabled() -> bool {
+    std::env::var("VICTORY_INPUT_REFOCUS")
+        .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"))
+}
+
+const MODIFIERS: [u8; 5] = [0x5b, 0x5c, 0x10, 0xa0, 0xa1];
+
+/// Refocus can hide one or both modifiers before the menu sees this poll.
+/// Keep a chord that used a suppressed modifier out of play until release.
+#[cfg(any(windows, test))]
+pub(super) fn refocus_chord(held: &[u8], ignored: &mut Vec<u8>) {
+    if !held.contains(&b'M') || !ignored.iter().any(|vk| MODIFIERS.contains(vk)) {
+        return;
+    }
+    let mut raw = Keys::default();
+    for &vk in held {
+        raw.insert(vk);
+    }
+    if raw.command_shift() {
+        for &vk in held {
+            if (vk == b'M' || MODIFIERS.contains(&vk)) && !ignored.contains(&vk) {
+                ignored.push(vk);
+            }
+        }
     }
 }
 
@@ -75,7 +111,7 @@ struct Guard {
 }
 
 impl Guard {
-    fn filter(&mut self, pad: &mut PadState, capture: bool) {
+    fn filter(&mut self, pad: &mut PadState, capture: bool, stick_rest: f32) {
         if capture {
             self.buttons = pad.buttons;
         }
@@ -95,10 +131,41 @@ impl Guard {
             (&mut self.right_stick, &mut pad.right_x, &mut pad.right_y),
         ] {
             if capture || *held {
-                *held = x.abs().max(y.abs()) > 0.15;
+                *held = x.abs().max(y.abs()) > stick_rest;
                 *x = 0.0;
                 *y = 0.0;
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct PadSources {
+    pub(super) synthetic: [bool; PADS],
+    pub(super) hid: [Option<u64>; PADS],
+}
+
+/// A real sample may be hidden by capture before the title ever sees a pad.
+#[derive(Default)]
+struct PadGuard {
+    present: bool,
+    rearm: bool,
+    held: Guard,
+}
+
+impl PadGuard {
+    fn missing(&mut self, capture: bool) {
+        self.rearm |= self.present && capture;
+        self.present = false;
+    }
+
+    fn sample(&mut self, pad: &mut PadState, capture: bool, stick_rest: f32) {
+        self.present = true;
+        let rearm = std::mem::take(&mut self.rearm);
+        if *pad == PadState::default() {
+            self.held = Guard::default();
+        } else {
+            self.held.filter(pad, capture || rearm, stick_rest);
         }
     }
 }
@@ -110,15 +177,20 @@ pub(super) struct Menu {
     open: bool,
     away: bool,
     capture: bool,
+    resume_keys: bool,
+    returning: bool,
+    // The opener may release M before the modifiers, or vice versa.
+    open_chord: Keys,
     previous: Keys,
     held: Keys,
-    // Guards belong to physical sources (FALLBACK is the mouse). Repeat
-    // belongs to the logical pad after the one-pad merge.
-    guards: [Guard; PADS + 1],
+    // XInput owns a stable slot. HID may move when XInput comes back.
+    // Jump repeat still belongs to the logical pad after merging.
+    xinput: [PadGuard; PADS],
+    hid: [(Option<u64>, PadGuard); PADS],
+    mouse: Guard,
     feedback: u64,
     feedback_at: Option<u64>,
     last_poll: Option<u64>,
-    pad_rearm: [bool; PADS],
     mouse_rearm: bool,
     jump_since: [Option<u64>; PADS + 1],
     jump_gap: [bool; PADS + 1],
@@ -126,7 +198,9 @@ pub(super) struct Menu {
 
 impl Menu {
     pub(super) fn from_env() -> Option<Self> {
-        Self::configured(std::env::var("VICTORY_MOD_MENU").ok().as_deref())
+        let mut menu = Self::configured(std::env::var("VICTORY_MOD_MENU").ok().as_deref())?;
+        menu.resume_keys = !refocus_enabled();
+        Some(menu)
     }
 
     fn configured(value: Option<&str>) -> Option<Self> {
@@ -200,8 +274,8 @@ impl Menu {
     }
 
     /// Capture the whole closing sample, then only keys still held from it.
-    /// A foreground transition also requires release, even without the
-    /// optional host refocus filter. Never infer focus from scripted keys.
+    /// Background polls cannot prove a release. The host preference controls
+    /// ordinary keys on return. Keep captured menu keys out of both lists.
     pub(super) fn keys(
         &mut self,
         foreground: bool,
@@ -212,8 +286,23 @@ impl Menu {
         let old = self.word();
         let was_open = self.open;
         let raw = Keys::sample(keys, scripted);
-        let down = raw.without_held(&mut self.held);
-        let focus_change = !foreground || self.away;
+        self.returning = foreground && self.away;
+        let focus_change = !foreground || self.returning;
+        let down = if foreground {
+            raw.without_held(&mut self.held)
+        } else {
+            if was_open {
+                for vk in [F7, ESC, ENTER, LEFT, UP, RIGHT, DOWN, b'R'] {
+                    if self.previous.has(vk) {
+                        self.held.insert(vk);
+                    }
+                }
+                for (held, chord) in self.held.0.iter_mut().zip(self.open_chord.0) {
+                    *held |= chord;
+                }
+            }
+            Keys::default()
+        };
         // Losing the renderer clears all settings. A held throttle must
         // not jump from a capped value to full input on that transition.
         let reset_controls = !panel_ready && self.values[CAMERA..].iter().any(|&v| v != 0);
@@ -226,25 +315,50 @@ impl Menu {
         } else {
             self.step(down);
         }
+        if self.open {
+            // Remember the chord separately so a fresh M with the same
+            // modifiers still closes the panel without a second Win press.
+            if raw.command_shift() && raw.has(b'M') {
+                self.open_chord.remember_chord(raw);
+            }
+            for (held, current) in self.open_chord.0.iter_mut().zip(raw.0) {
+                *held &= current;
+            }
+        } else {
+            self.open_chord = Keys::default();
+        }
         self.previous = down;
         self.away = !foreground;
-        self.capture = focus_change || was_open || self.open || reset_controls;
+        self.capture = !foreground
+            || (self.returning && !self.resume_keys)
+            || was_open
+            || self.open
+            || reset_controls;
         if self.capture {
-            if !self.open {
+            if foreground && !self.open {
                 self.held = raw;
             }
             keys.clear();
             scripted.clear();
         } else {
-            // A consumed Win+Shift can still be physically down. Until
-            // rearmed, another M must not become a map tap on the pad.
-            let shortcut = raw.command_shift() && (panel_ready || self.held.command_shift());
+            if self.returning {
+                // A held F7, chord or background diagnostic key is not a
+                // fresh action. Ordinary physical keys may resume immediately.
+                if raw.has(F7) {
+                    self.held.insert(F7);
+                }
+                for key in scripted.iter() {
+                    self.held.insert(key.virtual_key);
+                }
+            }
+            // Preserve the ready panel's prefix shortcut. With no panel,
+            // reserve only a complete chord, including its release.
+            let shortcut = raw.command_shift() && (panel_ready || raw.has(b'M'));
             if shortcut && raw.has(b'M') {
-                self.held.insert(b'M');
+                self.held.remember_chord(raw);
             }
             let keep = |k: &KeyState| {
-                !self.held.has(k.virtual_key)
-                    && !(shortcut && matches!(k.virtual_key, 0x5b | 0x5c | 0x10 | 0xa0 | 0xa1))
+                !self.held.has(k.virtual_key) && !(shortcut && MODIFIERS.contains(&k.virtual_key))
             };
             keys.retain(keep);
             scripted.retain(keep);
@@ -259,33 +373,61 @@ impl Menu {
         (new != old).then_some(new)
     }
 
-    pub(super) fn guard_pads(&mut self, pads: &mut [Option<PadState>; PADS]) {
-        for (slot, pad) in pads.iter_mut().enumerate() {
-            if let Some(pad) = pad {
-                let rearm = std::mem::take(&mut self.pad_rearm[slot]);
-                self.guards[slot].filter(pad, self.capture || rearm);
+    pub(super) fn guard_pads(
+        &mut self,
+        pads: &mut [Option<PadState>; PADS],
+        sources: PadSources,
+        filtered: bool,
+    ) {
+        let capture = self.capture || self.returning;
+        // The configured radial dead zone already maps true rest to zero.
+        // Keep the noise allowance for unfiltered sticks and the mouse.
+        let stick_rest = if filtered { 0.0 } else { 0.15 };
+        // Move existing HID guards first. An absent connection keeps its
+        // last guard until a real report, even if XInput occupies that slot.
+        for (slot, &id) in sources.hid.iter().enumerate() {
+            if id.is_some()
+                && self.hid[slot].0 != id
+                && let Some(old) = self.hid.iter().position(|(owner, _)| *owner == id)
+            {
+                self.hid.swap(slot, old);
+            }
+        }
+        for (slot, sample) in pads.iter_mut().enumerate() {
+            let xinput = &mut self.xinput[slot];
+            let (owner, hid) = &mut self.hid[slot];
+            if let (Some(id), Some(pad)) = (sources.hid[slot], sample.as_mut()) {
+                xinput.missing(capture);
+                // Keep guards on this HID slot if reconnect assigned a new ID.
+                *owner = Some(id);
+                hid.sample(pad, capture, stick_rest);
+                continue;
+            }
+            hid.missing(capture);
+            match sample {
+                None => xinput.missing(capture),
+                Some(pad) if sources.synthetic[slot] => {
+                    // A watchdog zero is neither a release nor a disconnect.
+                    xinput.rearm |= capture;
+                    *pad = PadState::default();
+                }
+                Some(pad) => xinput.sample(pad, capture, stick_rest),
             }
         }
     }
 
-    // Only a previously active connection can go missing. A fresh
-    // connection that first reports rest is immediately usable.
-    pub(super) fn pad_missing(&mut self, slot: usize) {
-        self.pad_rearm[slot] |= self.capture;
-    }
-
-    pub(super) fn pad_at_rest(&mut self, slot: usize) {
-        self.pad_rearm[slot] = false;
-        self.guards[slot] = Guard::default();
+    pub(super) fn block_wheel(&self) -> bool {
+        self.capture || self.mouse_rearm || self.mouse.left_trigger
     }
 
     pub(super) fn guard_mouse(&mut self, sample: Option<PadState>) -> PadState {
+        let capture = self.capture || self.returning;
         let Some(mut mouse) = sample else {
-            self.mouse_rearm |= self.capture;
+            self.mouse_rearm |= capture;
             return PadState::default();
         };
         let rearm = std::mem::take(&mut self.mouse_rearm);
-        self.guards[FALLBACK].filter(&mut mouse, self.capture || rearm);
+        self.mouse.filter(&mut mouse, capture || rearm, 0.15);
         mouse
     }
 
@@ -426,6 +568,35 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_chord_cannot_become_map_sprint_or_handbrake() {
+        let mut menu = Menu::default();
+        let chord = [0x5b, 0xa0, b'M'];
+        let mut prefix = sample(&[0x5b, 0xa0, b'W']);
+        assert_eq!(menu.keys(true, false, &mut prefix, &mut vec![]), None);
+        assert_eq!(prefix, sample(&[0x5b, 0xa0, b'W']));
+        let mut keys = sample(&[0x5b, 0xa0, b'M', b'W', ENTER]);
+        let mut script = sample(&[b'M', b'W']);
+        assert_eq!(menu.keys(true, false, &mut keys, &mut script), None);
+        assert!(!menu.capturing());
+        assert_eq!(keys, sample(&[b'W', ENTER]));
+        assert_eq!(script, sample(&[b'W']));
+        // Feedback returning mid-hold must neither open nor leak a partial release.
+        assert_eq!(consumed(&mut menu, true, &chord, &[]), None);
+        assert_eq!(consumed(&mut menu, true, &[0xa0, b'M'], &[]), None);
+        assert_eq!(consumed(&mut menu, true, &[0xa0], &[]), None);
+        assert_eq!(consumed(&mut menu, true, &[], &[]), None);
+        let mut ordinary = sample(&[0xa0, b'M', b'W']);
+        assert_eq!(menu.keys(true, true, &mut ordinary, &mut vec![]), None);
+        assert_eq!(ordinary, sample(&[0xa0, b'M', b'W']));
+        assert_eq!(consumed(&mut menu, true, &[], &[]), None);
+        assert_eq!(consumed(&mut menu, true, &chord, &[]), Some(OPEN));
+        assert_eq!(consumed(&mut menu, true, &[], &[]), None);
+        // Explicit Enter can still advance once, even when both lists report it.
+        assert_eq!(consumed(&mut menu, true, &[ENTER], &[ENTER]), Some(OPEN | 1));
+        assert_eq!(consumed(&mut menu, true, &[ENTER], &[]), None);
+    }
+
+    #[test]
     fn losing_feedback_does_not_release_shortcut_modifiers_as_map() {
         let mut m = Menu::default();
         let chord = [0x5b, 0xa0, b'M'];
@@ -442,7 +613,10 @@ mod tests {
     fn a_new_control_held_during_a_disconnect_needs_release() {
         let mut m = Menu::default();
         tap(&mut m, F7);
-        m.pad_missing(0);
+        let mut connected = [Some(PadState::default()); PADS];
+        m.guard_pads(&mut connected, PadSources::default(), false);
+        connected[0] = None;
+        m.guard_pads(&mut connected, PadSources::default(), false);
         tap(&mut m, F7);
         let input = PadState {
             right_trigger: 1.0,
@@ -451,12 +625,13 @@ mod tests {
         let mut pads = [None; PADS];
         for _ in 0..2 {
             pads[0] = Some(input);
-            m.guard_pads(&mut pads);
+            m.guard_pads(&mut pads, PadSources::default(), false);
             assert_eq!(pads[0], Some(PadState::default()));
         }
-        m.pad_at_rest(0);
+        pads[0] = Some(PadState::default());
+        m.guard_pads(&mut pads, PadSources::default(), false);
         pads[0] = Some(input);
-        m.guard_pads(&mut pads);
+        m.guard_pads(&mut pads, PadSources::default(), false);
         assert_eq!(pads[0], Some(input));
     }
 
@@ -499,17 +674,17 @@ mod tests {
             assert_eq!(m.capturing(), first);
             assert!(keys.is_empty());
             pads[0] = Some(input);
-            m.guard_pads(&mut pads);
+            m.guard_pads(&mut pads, PadSources::default(), false);
             assert_eq!(pads[0], Some(PadState::default()));
         }
         let _ = m.keys(true, true, &mut vec![], &mut vec![]);
         pads[0] = Some(PadState::default());
-        m.guard_pads(&mut pads);
+        m.guard_pads(&mut pads, PadSources::default(), false);
         let mut keys = sample(&[b'W']);
         let _ = m.keys(true, true, &mut keys, &mut vec![]);
         assert_eq!(keys.len(), 1);
         pads[0] = Some(input);
-        m.guard_pads(&mut pads);
+        m.guard_pads(&mut pads, PadSources::default(), false);
         assert_eq!(pads[0], Some(input));
     }
 
@@ -639,6 +814,60 @@ mod tests {
         tap(&mut menu, F7);
         tap(&mut menu, F7);
         assert_eq!(menu.word(), 1);
+    }
+
+    #[test]
+    fn refocus_preference_applies_to_play_keys_only() {
+        for resume in [false, true] {
+            let mut m = Menu { resume_keys: resume, ..Default::default() };
+            let mut moving = sample(&[b'W']);
+            assert_eq!(m.keys(true, true, &mut moving, &mut vec![]), None);
+            assert_eq!(moving, sample(&[b'W']));
+            assert_eq!(consumed(&mut m, false, &[], &[]), None);
+            for _ in 0..2 {
+                let mut keys = sample(&[F7, 0x5b, 0xa0, b'M', b'W']);
+                assert_eq!(m.keys(true, true, &mut keys, &mut vec![]), None);
+                assert_eq!(keys, if resume { sample(&[b'W']) } else { Vec::new() });
+                assert!(!m.open);
+                // Neither mouse nor gamepad follows a keyboard opt-out.
+                let held = PadState { right_trigger: 1.0, ..Default::default() };
+                let mut pads = [Some(held), None, None, None];
+                m.guard_pads(&mut pads, PadSources::default(), false);
+                assert_eq!(pads[0], Some(PadState::default()));
+                assert_eq!(m.guard_mouse(Some(held)), PadState::default());
+            }
+            assert_eq!(consumed(&mut m, true, &[b'M'], &[]), None);
+            assert_eq!(consumed(&mut m, true, &[], &[]), None);
+            let mut keys = sample(&[b'M', b'W', 0xa0, ENTER]);
+            let original = keys.clone();
+            assert_eq!(m.keys(true, true, &mut keys, &mut vec![]), None);
+            assert_eq!(keys, original);
+        }
+    }
+
+    #[test]
+    fn focus_gap_is_not_a_release_of_menu_keys_or_a_partial_chord() {
+        let mut m = Menu { resume_keys: true, ..Default::default() };
+        assert_eq!(consumed(&mut m, true, &[0x5b, 0xa0, b'M'], &[]), Some(OPEN));
+        assert_eq!(
+            consumed(&mut m, true, &[0xa0, b'M', DOWN, b'W'], &[]),
+            Some(OPEN | (1 << 56))
+        );
+        assert_eq!(consumed(&mut m, false, &[], &[]), Some(0));
+        assert_eq!(consumed(&mut m, false, &[], &[]), None);
+        for _ in 0..2 {
+            let mut keys = sample(&[0xa0, b'M', DOWN, b'W']);
+            let mut script = sample(&[ENTER]);
+            let _ = m.keys(true, true, &mut keys, &mut script);
+            assert_eq!(keys, sample(&[b'W']));
+            assert!(script.is_empty());
+            assert!(!m.open);
+        }
+        let _ = consumed(&mut m, true, &[], &[]);
+        let mut play = sample(&[0xa0, b'M', DOWN, ENTER]);
+        let expected = play.clone();
+        let _ = m.keys(true, true, &mut play, &mut vec![]);
+        assert_eq!(play, expected);
     }
 
     #[test]

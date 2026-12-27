@@ -174,8 +174,12 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
-    /// Keys held down; none while the title's window lacks focus.
-    fn keys(&mut self) -> Vec<KeyState>;
+    /// Metadata for the same poll as the pad samples.
+    fn pad_sources(&self) -> mods::PadSources {
+        mods::PadSources::default()
+    }
+    /// Sample once. Only the state-driven startup rule yields to menu capture.
+    fn keys(&mut self, menu_enabled: bool, capturing: bool) -> Vec<KeyState>;
     /// Check focus independently of the key list, which can include a
     /// diagnostic script even when the window is in the background.
     fn foreground(&self) -> bool {
@@ -193,13 +197,48 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
     /// The mouse as part of the keyboard's stand-in pad: right stick and
     /// triggers; nothing while the title's window lacks focus.
-    fn mouse(&mut self) -> PadState {
+    fn mouse(&mut self, _block_wheel: bool) -> PadState {
         PadState::default()
     }
     /// macOS port: asked in place of [`Source::mouse`] while a pad is
     /// connected and the title does not read the stand-in: the pointer is
     /// left where it is, and the mouse starts afresh once the pad is gone.
     fn leave_mouse(&mut self) {}
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Wheel {
+    swaps: u32,
+    press: Option<(Instant, Instant)>,
+}
+
+#[cfg(any(windows, test))]
+impl Wheel {
+    /// A wheel Y is safe only if the corresponding aim can reach the title.
+    /// Drop both the active pulse and the queue when aim is captured.
+    fn pressed(&mut self, now: Instant, aiming: bool, notches: u32, blocked: bool) -> bool {
+        if blocked {
+            *self = Self::default();
+            return false;
+        }
+        self.swaps = if aiming { (self.swaps + notches).min(3) } else { 0 };
+        if let Some((up, done)) = self.press {
+            if now < up {
+                return true;
+            }
+            if now >= done {
+                self.press = None;
+            }
+        }
+        if self.press.is_none() && self.swaps > 0 {
+            self.swaps -= 1;
+            const HOLD: Duration = Duration::from_millis(250);
+            self.press = Some((now + HOLD, now + 2 * HOLD));
+            return true;
+        }
+        false
+    }
 }
 
 fn fallback(keys: &[KeyState], driving: bool) -> PadState {
@@ -574,32 +613,38 @@ impl Hub {
     fn poll(&self) {
         // macOS port: reading the mouse holds the pointer at the window's
         // middle, which with a pad connected is only in the way.
-        let (leave_mouse, check_focus, reset_mouse) = {
+        let (leave_mouse, menu_enabled, capturing, block_wheel) = {
             let state = self.state();
             (
                 self.leaves_mouse && state.any_pad,
                 state.mods.is_some(),
                 state.mods.as_ref().is_some_and(mods::Menu::capturing),
+                state.mods.as_ref().is_some_and(mods::Menu::block_wheel),
             )
         };
-        let (pads, mut keys, mut scripted, mouse, foreground, feedback) = {
+        let (pads, sources, mut keys, mut scripted, mouse, foreground, feedback) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            let keys = source.keys();
+            let sources = if menu_enabled {
+                source.pad_sources()
+            } else {
+                mods::PadSources::default()
+            };
+            let keys = source.keys(menu_enabled, capturing);
             let scripted = source.scripted_keys();
-            let foreground = !check_focus || source.foreground();
+            let foreground = !menu_enabled || source.foreground();
             // Discard queued wheel swaps and look smoothing, but sample held
             // mouse buttons for the release guard when the menu closes.
-            if leave_mouse || reset_mouse {
+            if leave_mouse || capturing {
                 source.leave_mouse();
             }
             let mouse = if leave_mouse {
                 PadState::default()
             } else {
-                source.mouse()
+                source.mouse(block_wheel)
             };
-            let feedback = if check_focus { source.panel_feedback() } else { 0 };
-            (pads, keys, scripted, mouse, foreground, feedback)
+            let feedback = if menu_enabled { source.panel_feedback() } else { 0 };
+            (pads, sources, keys, scripted, mouse, foreground, feedback)
         };
         let mut state = self.state();
         if let Some(menu) = &mut state.mods {
@@ -609,7 +654,7 @@ impl Hub {
             }
         }
         state.mouse = (!leave_mouse).then_some(mouse);
-        let events = state.poll(&self.devices, self.one_pad, pads, keys, &scripted);
+        let events = state.poll(&self.devices, self.one_pad, pads, sources, keys, &scripted);
         drop(state);
         self.deliver(events);
     }
@@ -654,41 +699,42 @@ impl State {
         &mut self,
         devices: &[Device; DEVICES],
         one_pad: bool,
-        pads: [Option<PadState>; PADS],
+        mut pads: [Option<PadState>; PADS],
+        sources: mods::PadSources,
         keys: Vec<KeyState>,
         scripted: &[KeyState],
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        // A wireless receiver answers for a switched-off pad with an all-zero
-        // report; ignore a slot until its current connection reports input.
+        // With a menu, only real, unguarded activity may take the keyboard's slot.
+        // Still observe every connected pad during capture, even before promotion.
+        if let Some(menu) = &mut self.mods {
+            let filtered = self.mac.dead_zones(&mut pads);
+            menu.guard_pads(&mut pads, sources, filtered);
+        }
+        // Ignore a wireless receiver's zero reports until its pad becomes active.
         let mut disconnected = false;
         let mut pads: [Option<PadState>; PADS] = std::array::from_fn(|slot| {
             let Some(pad) = pads[slot] else {
-                if self.seen_input[slot] && let Some(menu) = &mut self.mods {
-                    menu.pad_missing(slot);
-                }
                 disconnected |= self.seen_input[slot];
                 self.seen_input[slot] = false;
                 return None;
             };
             if pad != PadState::default() {
                 self.seen_input[slot] = true;
-            } else if let Some(menu) = &mut self.mods {
-                // A new connection can report neutral before it becomes a logical device.
-                menu.pad_at_rest(slot);
             }
             self.seen_input[slot].then_some(pad)
         });
-        self.mac.dead_zones(&mut pads);
         if let Some(menu) = &mut self.mods {
-            menu.guard_pads(&mut pads);
             if one_pad && disconnected {
                 // The merged device stays connected. Drop any unread press
                 // from the departed pad before sampling the survivors.
                 let _ = self.mac.latch(FALLBACK, None, now);
                 menu.release(FALLBACK);
             }
+        } else {
+            // Keep the original connection policy when the menu is disabled.
+            self.mac.dead_zones(&mut pads);
         }
         if one_pad {
             return self.poll_one_pad(devices, pads, keys, scripted, now, events);
@@ -890,7 +936,7 @@ fn host() -> Box<dyn Source> {
         fn pad(&mut self, _: usize) -> Option<PadState> {
             None
         }
-        fn keys(&mut self) -> Vec<KeyState> {
+        fn keys(&mut self, _: bool, _: bool) -> Vec<KeyState> {
             Vec::new()
         }
         fn rumble(&mut self, _: usize, _: u16, _: u16) {}
@@ -1643,15 +1689,20 @@ mod host {
             self.rearm.pad(slot, Some(Some((pad, packet))), now())
         }
 
-        fn keys(&mut self) -> Vec<KeyState> {
-            // macOS port: scripted keys also in the normal build, so a test
-            // run needs nobody at the keyboard (empty unless VICTORY_KEYS is set).
-            let mut down = scripted();
-            // Kept for `scripted_keys` in the same poll: `scripted` steps the
-            // `menu:` entries, once a poll.
-            self.scripted.clone_from(&down);
+        fn pad_sources(&self) -> mods::PadSources {
+            mods::PadSources {
+                synthetic: self.rearm.synthetic_rest(),
+                ..Default::default()
+            }
+        }
+
+        fn keys(&mut self, menu_enabled: bool, capturing: bool) -> Vec<KeyState> {
             let focused = focused();
             self.foreground = focused;
+            // Exclude only automatic startup pulses, before copying either list.
+            // Physical Enter and explicit timed entries retain their own edges.
+            let mut down = scripted(menu_enabled && (capturing || !focused));
+            self.scripted.clone_from(&down);
             let mut held = Vec::new();
             if focused {
                 // Left/right modifier keys only, as devices report them; no
@@ -1662,7 +1713,7 @@ mod host {
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
             }
-            self.refocus.filter(focused, &mut held);
+            self.refocus.filter(focused, &mut held, menu_enabled);
             down.extend(held);
             self.watch.keys(&down, now());
             down.into_iter().map(key_state).collect()
@@ -1678,9 +1729,9 @@ mod host {
             self.scripted.iter().copied().map(key_state).collect()
         }
 
-        fn mouse(&mut self) -> PadState {
+        fn mouse(&mut self, block_wheel: bool) -> PadState {
             // macOS port: with the pilot's (`VICTORY_PILOT`), if there is one.
-            super::merge_pad(self.mouse.read(), super::pilot::pad())
+            super::merge_pad(self.mouse.read(block_wheel), super::pilot::pad())
         }
 
         fn leave_mouse(&mut self) {
@@ -1710,7 +1761,7 @@ mod host {
     /// `Left`, `Right`, or `F7` for the optional mod menu.
     /// In every build, so that unattended runs can get past the title's
     /// prompts; unset, it holds nothing.
-    fn scripted() -> Vec<u8> {
+    fn scripted(block_startup: bool) -> Vec<u8> {
         // macOS port: `<seconds>:<key>[:<seconds held>]`; a key is held
         // 0.2 s unless the entry says how long (a stick direction needs
         // seconds at a frame or two per second). `menu:<key>[:<every>
@@ -1779,7 +1830,7 @@ mod host {
                 waiting,
             };
             for menu in menus.iter_mut() {
-                let (held, event) = menu.step(now.as_secs_f64(), sample);
+                let (held, event) = menu.routed_step(now.as_secs_f64(), sample, block_startup);
                 if let Some(event) = event {
                     tracing::info!("{}", menu.line(&event));
                 }
@@ -1802,11 +1853,7 @@ mod host {
         /// Speed in pixels a second, x right and y up.
         speed: (f32, f32),
         last: Option<Instant>,
-        /// Weapon swaps the wheel asked for and not yet pressed, and the
-        /// press under way: Y held until the first instant, then released
-        /// until the second.
-        swaps: u32,
-        press: Option<(Instant, Instant)>,
+        wheel: Wheel,
     }
 
     /// Wheel notches turned, from the low-level mouse hook ([`wheel_hook`]).
@@ -1870,7 +1917,7 @@ mod host {
             })
         }
 
-        fn read(&mut self) -> PadState {
+        fn read(&mut self, block_wheel: bool) -> PadState {
             let Some(sens) = Self::settings() else {
                 return PadState::default();
             };
@@ -1894,22 +1941,7 @@ mod host {
             // the wheel does nothing.
             let notches = WHEEL.swap(0, Ordering::Relaxed);
             let now = Instant::now();
-            if aiming {
-                self.swaps = (self.swaps + notches).min(3);
-            } else {
-                self.swaps = 0;
-            }
-            if let Some((up, done)) = self.press {
-                if now < up {
-                    pad.buttons |= Y;
-                } else if now >= done {
-                    self.press = None;
-                }
-            }
-            if self.press.is_none() && self.swaps > 0 {
-                self.swaps -= 1;
-                const HOLD: Duration = Duration::from_millis(250);
-                self.press = Some((now + HOLD, now + 2 * HOLD));
+            if self.wheel.pressed(now, aiming, notches, block_wheel) {
                 pad.buttons |= Y;
             }
             let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -1999,11 +2031,15 @@ mod tests {
     #[derive(Default)]
     struct FakeHost {
         pads: [Option<PadState>; PADS],
+        synthetic: [bool; PADS],
+        hid: [Option<u64>; PADS],
         keys: Vec<KeyState>,
         scripted: Vec<KeyState>,
         background: bool,
         rumble: Vec<(usize, u16, u16)>,
         mouse: PadState,
+        wheel: Wheel,
+        notches: u32,
         /// How often the mouse was read, and how often left alone.
         mouse_reads: (u32, u32),
     }
@@ -2014,7 +2050,11 @@ mod tests {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             self.0.lock().unwrap().pads[slot]
         }
-        fn keys(&mut self) -> Vec<KeyState> {
+        fn pad_sources(&self) -> mods::PadSources {
+            let h = self.0.lock().unwrap();
+            mods::PadSources { synthetic: h.synthetic, hid: h.hid }
+        }
+        fn keys(&mut self, _: bool, _: bool) -> Vec<KeyState> {
             self.0.lock().unwrap().keys.clone()
         }
         fn foreground(&self) -> bool {
@@ -2029,13 +2069,21 @@ mod tests {
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
         }
-        fn mouse(&mut self) -> PadState {
+        fn mouse(&mut self, block_wheel: bool) -> PadState {
             let mut host = self.0.lock().unwrap();
             host.mouse_reads.0 += 1;
-            host.mouse
+            let mut mouse = host.mouse;
+            let notches = std::mem::take(&mut host.notches);
+            if host.wheel.pressed(Instant::now(), mouse.left_trigger != 0.0, notches, block_wheel) {
+                mouse.buttons |= Y;
+            }
+            mouse
         }
         fn leave_mouse(&mut self) {
-            self.0.lock().unwrap().mouse_reads.1 += 1;
+            let mut host = self.0.lock().unwrap();
+            host.mouse_reads.1 += 1;
+            host.notches = 0;
+            host.wheel = Wheel::default();
         }
     }
 
@@ -2570,6 +2618,229 @@ mod tests {
         let result = pad(reading);
         release(reading);
         result
+    }
+
+    #[test]
+    fn a_pad_seen_only_during_capture_must_rearm_after_disconnect() {
+        for one in [false, true] {
+            let (hub, host) = fake_with(one);
+            hub.state().mods = Some(mods::Menu::default());
+            menu_tap(hub, &host, mods::F7);
+            let first = PadState { buttons: A, ..Default::default() };
+            let returning = PadState { right_trigger: 1.0, ..first };
+            host.lock().unwrap().pads[0] = Some(first);
+            hub.poll();
+            assert!(!hub.state().seen_input[0]);
+            host.lock().unwrap().pads[0] = None;
+            hub.poll();
+            menu_tap(hub, &host, mods::F7);
+            {
+                let mut h = host.lock().unwrap();
+                h.keys = vec![key(b'D')];
+                h.pads[0] = Some(returning);
+            }
+            for _ in 0..2 {
+                hub.poll();
+                assert_eq!(latest_pad(hub, FALLBACK), fallback(&[key(b'D')], false));
+                assert!(!hub.state().seen_input[0]);
+            }
+            {
+                let mut h = host.lock().unwrap();
+                h.keys.clear();
+                h.pads[0] = Some(PadState::default());
+            }
+            hub.poll();
+            host.lock().unwrap().pads[0] = Some(returning);
+            hub.poll();
+            assert_eq!(latest_pad(hub, if one { FALLBACK } else { 0 }), returning);
+        }
+    }
+
+    #[test]
+    fn hid_trigger_follows_its_connection_when_xinput_reclaims_a_slot() {
+        let (hub, host) = fake_with(true);
+        hub.state().mods = Some(mods::Menu::default());
+        let rest = PadState::default();
+        let held = PadState { right_trigger: 1.0, ..rest };
+        let sample = |slot: usize, id: u64, trigger: PadState, xbox: Option<PadState>| {
+            {
+                let mut h = host.lock().unwrap();
+                h.hid = [None; PADS];
+                h.hid[slot] = Some(id);
+                h.pads = [xbox, None, None, None];
+                h.pads[slot] = Some(trigger);
+            }
+            hub.poll();
+            latest_pad(hub, FALLBACK)
+        };
+        assert_eq!(sample(0, 7, held, None), held);
+        menu_tap(hub, &host, mods::F7);
+        menu_tap(hub, &host, mods::F7);
+        let xbox = PadState { buttons: B, ..rest };
+        assert_eq!(sample(1, 7, held, Some(xbox)), xbox);
+        assert_eq!(sample(1, 7, held, Some(held)), held);
+        assert_eq!(sample(1, 7, held, None), rest);
+        {
+            let mut h = host.lock().unwrap();
+            h.hid[1] = None;
+            h.pads[1] = None;
+        }
+        hub.poll();
+        assert_eq!(sample(1, 8, held, None), rest);
+        assert_eq!(sample(1, 8, rest, None), rest);
+        assert_eq!(sample(1, 8, held, None), held);
+    }
+
+    #[test]
+    fn guarded_aim_discards_wheel_but_preserves_interact() {
+        for lose_focus in [false, true] {
+            let (hub, host) = fake_with(true);
+            hub.state().mods = Some(mods::Menu::default());
+            let rest = PadState::default();
+            host.lock().unwrap().mouse.left_trigger = 1.0;
+            if lose_focus {
+                host.lock().unwrap().background = true;
+                hub.poll();
+                host.lock().unwrap().background = false;
+                hub.poll();
+            } else {
+                menu_tap(hub, &host, mods::F7);
+                menu_tap(hub, &host, mods::F7);
+            }
+            hub.poll();
+            host.lock().unwrap().notches = 2;
+            hub.poll();
+            assert_eq!(latest_pad(hub, FALLBACK), rest);
+            host.lock().unwrap().keys = vec![key(b'E')];
+            hub.poll();
+            assert_eq!(latest_pad(hub, FALLBACK).buttons, Y);
+            {
+                let mut h = host.lock().unwrap();
+                h.keys.clear();
+                h.pads[0] = Some(PadState { buttons: Y, ..rest });
+            }
+            hub.poll();
+            assert_eq!(latest_pad(hub, FALLBACK).buttons, Y);
+            {
+                let mut h = host.lock().unwrap();
+                h.pads[0] = None;
+                h.mouse = rest;
+            }
+            hub.poll();
+            assert_eq!(latest_pad(hub, FALLBACK), rest);
+            host.lock().unwrap().mouse.left_trigger = 1.0;
+            hub.poll();
+            assert_eq!(latest_pad(hub, FALLBACK).buttons, 0);
+            host.lock().unwrap().notches = 1;
+            hub.poll();
+            assert_eq!(latest_pad(hub, FALLBACK).buttons, Y);
+        }
+    }
+
+    #[test]
+    fn disabled_menu_preserves_wheel_movement_and_map() {
+        let (hub, host) = fake_with(true);
+        {
+            let mut h = host.lock().unwrap();
+            h.mouse.left_trigger = 1.0;
+            h.notches = 1;
+            h.keys = vec![key(mods::F7), key(b'D'), key(b'M')];
+        }
+        hub.poll();
+        let shown = latest_pad(hub, FALLBACK);
+        assert_eq!(shown.left_trigger, 1.0);
+        assert_eq!(shown.left_x, 1.0);
+        assert_eq!(shown.buttons, Y | VIEW);
+    }
+
+    #[test]
+    fn wheel_guard_cancels_an_active_press_and_the_queue() {
+        let mut wheel = Wheel::default();
+        let now = Instant::now();
+        assert!(wheel.pressed(now, true, 3, false));
+        assert!(!wheel.pressed(now, true, 1, true));
+        assert!(!wheel.pressed(now, true, 0, false));
+        assert!(!wheel.pressed(now + Duration::from_secs(1), true, 0, false));
+    }
+
+    #[test]
+    fn synthetic_rest_never_releases_captured_input() {
+        for one in [false, true] {
+            let (hub, host) = fake_with(one);
+            let slot = if one { FALLBACK } else { 0 };
+            hub.state().mods = Some(mods::Menu::default());
+            let held = PadState {
+                buttons: A,
+                right_trigger: 1.0,
+                left_y: 0.8,
+                ..Default::default()
+            };
+            let poll = |pad, synthetic, background, keys: &[u8]| {
+                {
+                    let mut h = host.lock().unwrap();
+                    h.pads[0] = Some(pad);
+                    h.synthetic[0] = synthetic;
+                    h.background = background;
+                    h.keys = keys.iter().copied().map(key).collect();
+                }
+                hub.poll();
+                latest_pad(hub, slot)
+            };
+            let rest = PadState::default();
+            assert_eq!(poll(held, false, false, &[]), held);
+            assert_eq!(poll(held, false, false, &[mods::F7]), rest);
+            // Recovery publishes zero through focus loss and the returning poll.
+            assert_eq!(poll(rest, true, true, &[]), rest);
+            assert_eq!(poll(rest, true, false, &[b'W']), rest);
+            assert_eq!(poll(held, false, false, &[b'W']), rest);
+            assert_eq!(poll(rest, true, false, &[b'W']), rest);
+            assert_eq!(poll(held, false, false, &[b'W']), rest);
+            let keyboard = || {
+                let state = hub.state();
+                match &state.slots[KEYBOARD].history.back().unwrap().value {
+                    Value::Keys(keys) => keys.clone(),
+                    _ => unreachable!(),
+                }
+            };
+            assert!(keyboard().is_empty());
+            let extra = PadState { buttons: A | B, ..held };
+            assert_eq!(poll(extra, false, false, &[b'W']), PadState { buttons: B, ..rest });
+            assert_eq!(poll(rest, false, false, &[]), rest);
+            assert_eq!(poll(held, false, false, &[]), held);
+            let _ = poll(rest, false, false, &[b'W']);
+            assert_eq!(keyboard(), vec![key(b'W')]);
+        }
+    }
+
+    #[test]
+    fn filtered_stick_requires_real_rest_and_drift_cannot_take_the_keyboard_slot() {
+        let (hub, host) = fake();
+        {
+            let mut state = hub.state();
+            state.mods = Some(mods::Menu::default());
+            state.mac = mac::with_dead_zone_for_tests(0.15);
+        }
+        let stick = |left_x| {
+            host.lock().unwrap().pads[0] = Some(PadState { left_x, ..Default::default() });
+            hub.poll();
+        };
+        stick(0.01);
+        assert!(hub.state().slots[FALLBACK].connected);
+        menu_tap(hub, &host, mods::F7);
+        stick(0.25);
+        menu_tap(hub, &host, mods::F7);
+        stick(0.25);
+        assert!(hub.state().slots[FALLBACK].connected);
+        stick(0.0);
+        stick(0.25);
+        let active = latest_pad(hub, 0);
+        assert!(active.left_x > 0.0 && active.left_x < 0.15);
+        menu_tap(hub, &host, mods::F7);
+        menu_tap(hub, &host, mods::F7);
+        assert_eq!(latest_pad(hub, 0), PadState::default());
+        stick(0.0);
+        stick(0.25);
+        assert_eq!(latest_pad(hub, 0), active);
     }
 
     #[test]
