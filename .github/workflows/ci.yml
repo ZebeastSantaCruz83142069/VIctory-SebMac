@@ -50,6 +50,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - run: sh tools/macos/tests/bridge-syntax.sh
       - name: Build and verify the Swift release launcher
         run: |
           bash launcher/app/build.sh target/launcher.noindex
