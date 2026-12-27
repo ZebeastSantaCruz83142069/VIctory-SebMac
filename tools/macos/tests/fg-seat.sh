@@ -3,24 +3,25 @@
 # Generated frames of a drive seen from the driver's seat, and from behind the car: by day, under street lamps, slowly and in a
 # bend, with a car ahead and one coming the other way. Requires macOS with Metal; no game. The CPU draws every picture, the one
 # half way between two of them too, so what a generated frame should show is known exactly.
-# Usage: sh tools/macos/tests/fg-seat.sh [--bridge FILE] [--drive 0|1|2|3] [--view seat|chase] [--out FOLDER]
-# Each drive runs without VICTORY_FRAMEGEN_CABIN=1 and with it on the same pictures. All eight run one after the other unless
+# Usage: sh tools/macos/tests/fg-seat.sh [--bridge FILE] [--drive 0|1|2|3|4] [--view seat|chase] [--out FOLDER]
+# Each drive runs with the values of v0.1.7 (VICTORY_FRAMEGEN_CABIN=0, _SHADE=1, _TRAFFIC=0: "before") and with those of R7 now
+# (1, 2 and 2: "now") on the same pictures. All ten run one after the other unless
 # --drive or --view picks some of them; they do not depend on each other and may run side by side.
-# --bridge: the generator of another bridge of the same layout. One without that switch is only measured, not judged.
+# --bridge: the generator of another bridge of the same layout. One without the first of them is only measured, not judged.
 # --out: pictures of the last pair (the older frame, the true middle, the generated ones) as PPM. Drawings, nothing of a game.
 set -eu
 umask 077
 here=$(cd "$(dirname "$0")" && pwd -P)
 src="$here/../metal-bridge.sh"
-drives='0 1 2 3'
+drives='0 1 2 3 4'
 views='seat chase'
 out=
-usage() { echo 'usage: sh fg-seat.sh [--bridge FILE] [--drive 0|1|2|3] [--view seat|chase] [--out FOLDER]' >&2; exit 2; }
+usage() { echo 'usage: sh fg-seat.sh [--bridge FILE] [--drive 0|1|2|3|4] [--view seat|chase] [--out FOLDER]' >&2; exit 2; }
 while [ "$#" -gt 0 ]; do
     [ "$#" -ge 2 ] || usage
     case "$1" in
         --bridge) [ -f "$2" ] || usage; src=$2 ;;
-        --drive) case "$2" in [0-3]) drives=$2 ;; *) usage ;; esac ;;
+        --drive) case "$2" in [0-4]) drives=$2 ;; *) usage ;; esac ;;
         --view) case "$2" in seat|chase) views=$2 ;; *) usage ;; esac ;;
         --out) [ -d "$2" ] || usage; out=$2 ;;
         *) usage ;;
@@ -52,8 +53,8 @@ OBJC
 #define LAMP_X 4.0f
 #define LAMP_HIGH 8.0f
 #define FAR_AWAY 9000.0f
-static const struct drive { const char *what; float step, turn, x; int night, frames; } drives[4] = {
-    {"day, 2.0 m a frame", 2.0f, 0, 0, 0, 23}, {"night, 2.0 m a frame", 2.0f, 0, 0, 1, 23}, {"night, 0.5 m a frame", 0.5f, 0, 0, 1, 14}, {"night, a bend at 1.2 m", 1.2f, 0.5f, -3, 1, 32} };
+static const struct drive { const char *what; float step, turn, x; int night, frames; } drives[5] = {
+    {"day, 2.0 m a frame", 2.0f, 0, 0, 0, 23}, {"night, 2.0 m a frame", 2.0f, 0, 0, 1, 23}, {"night, 0.5 m a frame", 0.5f, 0, 0, 1, 14}, {"night, a bend at 1.2 m", 1.2f, 0.5f, -3, 1, 32}, {"night, 0.8 m a frame", 0.8f, 0, 0, 1, 36} };
 enum { SCORED = 4, BAND = 12 };
 struct pose { float x, z, yaw; };
 struct moment { struct pose car[3]; float wheel, sway[2]; BOOL night, seat; }; // car[0]: the camera's own
@@ -251,7 +252,7 @@ static void keep(const char *folder, int d, BOOL seat, const char *what, const u
 static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, const char *folder) {
     struct maker m[2] = {{0}}; struct score off[3] = {{{0}}}; float step[2][64]; int found[2] = {0}, ground[2] = {0}; BOOL ok = YES; const int frames = drives[d].frames;
     for (int on = 0; on < 2; ++on) {
-        cabin = on; if (!ready(&m[on], dev, queue, YES)) return NO;
+        cabin = on; shade = on ? 2 : 1; traffic = on ? 2 : 0; if (!ready(&m[on], dev, queue, YES)) return NO;
         m[on].keys = [dev newBufferWithLength:m[on].keys.length options:MTLResourceStorageModeShared]; if (!m[on].keys) return NO; // (to read the step from)
     }
     struct shot a = {0};
@@ -264,7 +265,7 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
                 uint8_t *q = make(&m[on], a, b, 513); if (!q) return NO;
                 const uint32_t *w = (const uint32_t *)m[on].keys.contents + 4*DW*DH + 4; // CAM_AT
                 step[on][n] = ((const float *)w)[11]; if (scored) { found[on] += (w[36] & 2u) != 0; ground[on] += (*(const uint32_t *)m[on].held[m[on].now].contents & 1u) != 0; add(&off[on], q, want, where); }
-                if (folder && n == frames-1) keep(folder, d, seat, on ? "with" : "without", q);
+                if (folder && n == frames-1) keep(folder, d, seat, on ? "now" : "before", q);
                 free(q);
             }
             if (folder && n == frames-1) { keep(folder, d, seat, "newer", p); keep(folder, d, seat, "true", want); }
@@ -273,8 +274,8 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
         free(p); a = b;
     }
     printf("%s, %s\n", drives[d].what, seat ? "from the driver's seat" : "from behind the car");
-    for (int on = 0; on <= HAS_CABIN; ++on) printf("  %-8s step found in %d of %d, the last %.2f of %.2f m, the ground in %d\n", on ? "with" : "without", found[on], SCORED, step[on][frames-1], drives[d].step, ground[on]);
-    printf("  %-24s %8s   newer frame      without           with\n", "levels off, plainly wrong", "pixels");
+    for (int on = 0; on <= HAS_CABIN; ++on) printf("  %-8s step found in %d of %d, the last %.2f of %.2f m, the ground in %d\n", on ? "now" : "before", found[on], SCORED, step[on][frames-1], drives[d].step, ground[on]);
+    printf("  %-24s %8s   newer frame       before            now\n", "levels off, plainly wrong", "pixels");
     for (int r = 0; r < REGIONS; ++r) {
         const double n = off[0].n[r] ? off[0].n[r] : 1; if (off[0].n[r] < 400) continue;
         const double e[3] = { off[0].sum[r]/n, off[1].sum[r]/n, off[2].sum[r]/n }, w[3] = { 100*off[0].wrong[r]/n, 100*off[1].wrong[r]/n, 100*off[2].wrong[r]/n };
@@ -283,6 +284,9 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
     }
     if (HAS_CABIN) { // The step itself has to be right, and from the seat the whole picture nearer to the truth for it.
         const BOOL right = found[1] == SCORED && fabsf(step[1][frames-1] - drives[d].step) < 0.02f*drives[d].step + 0.004f, nearer = !seat || off[1].sum[R_ALL] < off[0].sum[R_ALL];
+        // The road near the car goes with the car's speed, and an oncoming car is where it was (by day; at night only its lamps show).
+        const double road = off[1].sum[R_ROAD]/fmax(off[1].n[R_ROAD], 1); const BOOL runs = road < 1.2, there = d || off[1].sum[R_CARS] < 0.7*off[0].sum[R_CARS];
+        if (!runs) printf("  the road near the car does not go with it\n"); if (!there) printf("  the other cars are not where they were\n"); ok &= runs && there;
         if (!right) printf("  the camera's step is not found\n"); if (!nearer) printf("  no nearer to the true picture\n"); ok &= right && nearer;
     }
     return ok;

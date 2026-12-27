@@ -102,6 +102,7 @@ def staged_build(src, runtime, env):
                           (pack["BINARIES"][2], "VICTORY_METAL_UPSCALE_QHD"),
                           (pack["BINARIES"][2], "VICTORY_FRAMEGEN_ORDER"),
                           (pack["BINARIES"][2], "VICTORY_FRAMEGEN_CABIN"),
+                          (pack["BINARIES"][2], "VICTORY_FRAMEGEN_TRAFFIC"),
                           (pack["BINARIES"][2], "VICTORY_FRAMEGEN_HAND")):
         binary = src / name
         content = binary.read_bytes()
@@ -202,7 +203,7 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
             p.write_text("synthetic VICTORY_MOD_MENU\n")
         elif rel == pack["BINARIES"][2]:
             p.write_text("synthetic Victory-SebMac Mod Menu VICTORY_FRAMEGEN_HAND VICTORY_FRAMEGEN_ORDER "
-                         "VICTORY_FRAMEGEN_CABIN "
+                         "VICTORY_FRAMEGEN_CABIN VICTORY_FRAMEGEN_TRAFFIC "
                          "VICTORY_METAL_UPSCALE_QHD VICTORY_METAL_CONTACT_RAYS\n")
         elif rel.endswith("/wineserver"):
             p.write_text('#!/bin/sh\n[ "$1" = -w ] && touch "$HOME/WAITED"\n')

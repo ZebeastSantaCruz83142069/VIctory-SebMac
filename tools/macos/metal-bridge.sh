@@ -3650,12 +3650,23 @@ static int fg_detail(void)
     const char *s = getenv("VICTORY_FRAMEGEN_DETAIL");
     return s && strcmp(s, "1") == 0 && fg_road();
 }
-// VICTORY_FRAMEGEN_SHADE=1 (off by default; with VICTORY_FRAMEGEN_ROAD=1): road in the spotted shade of trees keeps its spots as the title
-// drew them. They were taken for a change of the car's own shadow and left marbled patches behind the car in every generated frame.
+// VICTORY_FRAMEGEN_SHADE=1 or 2 (off by default; with VICTORY_FRAMEGEN_ROAD=1): road in the spotted shade of trees keeps its spots as the
+// title drew them. They were taken for a change of the car's own shadow and left marbled patches behind the car in every generated frame.
+// With 1 all road that is darker than the brightest beside the car counts as that shadow, and stays where the newer frame has it: between
+// street lamps, and by day beside white lines, that is nearly all of it. 2 keeps only what has the shadow's edge there in both frames.
 static int fg_shade(void)
 {
     const char *s = getenv("VICTORY_FRAMEGEN_SHADE");
-    return s && strcmp(s, "1") == 0 && fg_road();
+    return s && fg_road() ? (strcmp(s, "2") == 0 ? 2 : strcmp(s, "1") == 0) : 0;
+}
+// VICTORY_FRAMEGEN_TRAFFIC=1 or 2 (off by default; with VICTORY_FRAMEGEN_CAMERA=1): a thing that comes closer or goes away by itself, the
+// other cars above all, is generated where it was at that time and not in the middle of its way over the screen: it covers the longer part
+// of that way while it is nearer. How much closer it came is measured from how its motion changes over it. With 2, what moves over the
+// screen like the world behind it and comes no closer, a car ahead in a bend, is no longer taken for that world either.
+static int fg_traffic(void)
+{
+    const char *s = getenv("VICTORY_FRAMEGEN_TRAFFIC");
+    return s && fg_camera() ? (strcmp(s, "2") == 0 ? 2 : strcmp(s, "1") == 0) : 0;
 }
 // VICTORY_FRAMEGEN_LAMP=1 (off by default; with VICTORY_FRAMEGEN_ROAD=1): light that stands still on the screen, a pool of it the
 // camera's own car drives in at night, stays where it is. Road that came out of the dark into it was drawn as dark as it was
@@ -3729,6 +3740,9 @@ static const char *MVFG_SOURCE =
     "#endif\n"
     "#ifndef CABIN_FG\n"
     "#define CABIN_FG CAMERA_FG\n"
+    "#endif\n"
+    "#ifndef TRAFFIC_FG\n"
+    "#define TRAFFIC_FG CAMERA_FG\n"
     "#endif\n"
     "#ifndef PLANE_FG\n"
     "#define PLANE_FG 0\n"
@@ -3851,25 +3865,41 @@ static const char *MVFG_SOURCE =
     "}\n"
     "// A turn or a step forward carries what stands still over the picture in a bend. How far from the middle of the\n"
     "// straight line it is at half time: at: its place in B, v: its motion from B to A. What moves by itself takes\n"
-    "// part as far as it moves with the picture; the camera's own car does not.\n"
-    "static inline float2 bend(const K k, const device uint *keys, float2 at, float rz, float2 v, thread float &then)\n"
+    "// part as far as it moves with the picture; the camera's own car does not. (v: that motion, its depth in B, and how many\n"
+    "// times as far away it was in A if it moves by itself: what comes closer goes the longer part of its way over the picture\n"
+    "// in the second half of the time.)\n"
+    "static inline float2 bend(const K k, const device uint *keys, float2 at, float4 v, thread float &then)\n"
     "{\n"
-    "    then = rz;\n"
+    "    const float rz = v.z;\n"
+    "#if TRAFFIC_FG\n"
+    "    const float times = v.w > 4.0f ? v.w - 4.0f : 1.0f; // (4 more where that is measured)\n"
+    "    const float2 alone = v.xy * (0.5f * (times - 1.0f) / (times + 1.0f) * (4.0f * k.t * (1.0f - k.t)));\n"
+    "    const float apart = 0.5f + 0.5f * times;\n"
+    "#else\n"
+    "    const float2 alone = float2(0.0f);\n"
+    "    const float apart = 1.0f;\n"
+    "#endif\n"
+    "    then = rz / apart;\n"
     "    if ((keys[CAM_AT(k) + CAM_GOOD] & 2u) == 0u)\n"
-    "        return float2(0.0f);\n"
+    "        return alone;\n"
     "    const float2 s = float2(k.rsz);\n"
     "    const float4 q = float4(to_unit(at, s), 1.0f, 1.0f / meters(k, rz));\n"
     "    const float3 a = carried(cam_of(k, keys, CAM_B_A), q), h = carried(cam_of(k, keys, CAM_B_HALF), q);\n"
     "    if (a.z < 0.1f || h.z < 0.1f)\n"
-    "        return float2(0.0f);\n"
+    "        return alone;\n"
     "    const float2 pa = to_pixel(a.xy / a.z, s), step = pa - at;\n"
-    "    const float with = saturate(1.5f - 2.0f * length(v - step) / max(length(step), 1.0f));\n"
+    "    float with = saturate(1.5f - 2.0f * length(v.xy - step) / max(length(step), 1.0f));\n"
+    "#if TRAFFIC_FG > 1\n"
+    "    // (A car ahead moves over the picture as the world far behind it does in a turn, and yet comes no closer.)\n"
+    "    if (v.w > 4.0f)\n"
+    "        with *= 1.0f - smoothstep(0.3f, 0.7f, abs(times - a.z) / max(abs(a.z - 1.0f), 0.04f));\n"
+    "#endif\n"
     "    // (Its depth at the time made: what stands still in the world was farther away than it is in B, or nearer. Beside\n"
     "    // the camera's own car that decides which of the two is in front.)\n"
-    "    then = rz / mix(1.0f, h.z, with);\n"
-    "    return (to_pixel(h.xy / h.z, s) - 0.5f * (at + pa)) * (with * 4.0f * k.t * (1.0f - k.t));\n"
+    "    then = rz / mix(apart, h.z, with);\n"
+    "    return (to_pixel(h.xy / h.z, s) - 0.5f * (at + pa)) * (with * 4.0f * k.t * (1.0f - k.t)) + alone * (1.0f - with);\n"
     "}\n"
-    "static inline float2 bend(const K k, const device uint *keys, float2 at, float rz, float2 v) { float then; return bend(k, keys, at, rz, v, then); }\n"
+    "static inline float2 bend(const K k, const device uint *keys, float2 at, float4 v) { float then; return bend(k, keys, at, v, then); }\n"
     "// Where a texel of A stands at the time made, if it stands still in the world: what it moved into A is what the\n"
     "// camera's step into A gives its place and depth. v: its motion as B's points have it (from B to A), and B's\n"
     "// depth; off: its bend.\n"
@@ -3963,9 +3993,11 @@ static const char *MVFG_SOURCE =
     "    // supplied a sentinel here, retain the nearest neighbor as the fallback.\n"
     "    float2 bm = float2(0.0f);\n"
     "    bool measured = false;\n"
+    "    int2 from = nearest; // (the texel that motion is of)\n"
     "    if (bd > -1.0f) {\n"
     "        const bool own = bd > 0.0f && prepDepth(o) == bd;\n"
     "        bm = mT(k, mvB, own ? o : nearest, k.rsz, k.vscale, measured);\n"
+    "        if (own && measured) from = o;\n"
     "        if (own && !measured && any(nearest != o)) bm = mT(k, mvB, nearest, k.rsz, k.vscale, measured);\n"
     "    }\n"
     "    bool edge = false;\n"
@@ -3997,6 +4029,7 @@ static const char *MVFG_SOURCE =
     "                    if (e > best) {\n"
     "                        best = e;\n"
     "                        bm = candidate;\n"
+    "                        from = q;\n"
     "                        // Keep distinct motion on the front surface. When a nearer limb crosses\n"
     "                        // this point, still search for its motion to match the dilated depth.\n"
     "                        // A valid zero is distinct when the camera follows a subject over a moving backdrop.\n"
@@ -4031,7 +4064,32 @@ static const char *MVFG_SOURCE =
     "        }\n"
     "#endif\n"
     "    }\n"
-    "    dil.write(float4(bm, max(bd, 0.0f), 1.0f), uint2(o));\n"
+    "    float apart = 1.0f;\n"
+    "#if TRAFFIC_FG\n"
+    "    // How many times as far away it was in A. A thing that keeps its shape tells: its motion times its distance changes over\n"
+    "    // it as its place in A does, by just as many metres as it has come closer. (What turns or swings does not fit that.)\n"
+    "    if (bd > 0.0f && dot(bm, bm) > 9.0f) {\n"
+    "        const float z = meters(k, prepDepth(from));\n"
+    "        float3 sum = float3(0.0f);\n"
+    "        for (int i = 0; i < 8; ++i) {\n"
+    "            const int far = (i < 4 ? 3 : 8) * max(int(k.rsz.y + 360u) / 720, 1), way = (i & 2) != 0 ? -far : far;\n"
+    "            const int2 d = (i & 1) != 0 ? int2(0, way) : int2(way, 0), q = from + d;\n"
+    "            if (any(q < 0) || any(q >= int2(k.rsz))) continue;\n"
+    "            bool valid;\n"
+    "            const float2 n = mT(k, mvB, q, k.rsz, k.vscale, valid);\n"
+    "            const float zq = meters(k, rzB(q));\n"
+    "            if (!valid || abs(zq - z) > 0.25f * z || length(n - bm) > 0.75f * float(far) + 1.0f) continue;\n"
+    "            const float2 u = n * zq - bm * z, e = float2(d) + n - bm;\n"
+    "            sum += float3(dot(u, e), dot(e, e), dot(u, u));\n"
+    "        }\n"
+    "        if (sum.y > 16.0f) {\n"
+    "            const float gone = -sum.x / sum.y, left = max(sum.z - gone * gone * sum.y, 0.0f);\n"
+    "            const float fits = 1.0f - smoothstep(0.1f, 0.5f, left / max(sum.z, 0.01f * z * z));\n"
+    "            if (fits > 0.0f) apart = 4.0f + clamp(1.0f + fits * gone / z, 0.5f, 2.0f);\n"
+    "        }\n"
+    "    }\n"
+    "#endif\n"
+    "    dil.write(float4(bm, max(bd, 0.0f), apart), uint2(o));\n"
     "#if CAMERA_FG\n"
     "    const bool any_ = simd_any(edge);\n"
     "    if (simd_is_first())\n"
@@ -4122,7 +4180,7 @@ static const char *MVFG_SOURCE =
     "    float2 pos = float2(o) + (1.0f - k.t) * v.xy;\n"
     "    float then = v.z;\n"
     "#if CAMERA_FG\n"
-    "    pos += bend(k, (const device uint *)keys, float2(o) + 0.5f, v.z, v.xy, then);\n"
+    "    pos += bend(k, (const device uint *)keys, float2(o) + 0.5f, v, then);\n"
     "#endif\n"
     "#if !LIGHT_FG\n"
     "    then = v.z;\n"
@@ -4181,7 +4239,7 @@ static const char *MVFG_SOURCE =
     "    float2 pos = float2(o) + (1.0f - k.t) * v.xy;\n"
     "    float then = v.z;\n"
     "#if CAMERA_FG\n"
-    "    pos += bend(k, (const device uint *)keys, float2(o) + 0.5f, v.z, v.xy, then);\n"
+    "    pos += bend(k, (const device uint *)keys, float2(o) + 0.5f, v, then);\n"
     "#endif\n"
     "#if !LIGHT_FG\n"
     "    then = v.z;\n"
@@ -4515,7 +4573,7 @@ static const char *MVFG_SOURCE =
     "            }\n"
     "            if (HALO_FG > 1 && newer != 0 && speed > 14.0f && apart > 6.0f) {\n"
     "                float then;\n"
-    "                const float2 pos = seat + (1.0f - k.t) * m + bend(k, plain, seat, rz, m, then);\n"
+    "                const float2 pos = seat + (1.0f - k.t) * m + bend(k, plain, seat, float4(m, rz, 1.0f), then);\n"
     "                const uint own = KEY_DEPTH(scatter_key(float4(m, then, 1.0f)));\n"
     "                for (int i = 1; i <= HALO_FAR && float(i) < reach + 1.5f; ++i) {\n"
     "                    const int2 c = int2(floor(pos + step * float(i)));\n"
@@ -4846,7 +4904,7 @@ static const char *MVFG_SOURCE =
     "    const float4 v = chosen(keys, dil, r, k.rsz);\n"
     "    float sum[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };\n"
     "    if ((keys[CAM_AT(k) + CAM_GOOD] & 2u) != 0u && (k.flags & F_HDR) == 0u && v.w >= 0.5f && KEY_OF(keys[r.y * k.rsz.x + r.x]) != 0u && dot(v.xy, v.xy) > 16.0f) {\n"
-    "        const float2 mid = float2(r) + 0.5f, off = bend(k, keys, mid - (1.0f - k.t) * v.xy, v.z, v.xy);\n"
+    "        const float2 mid = float2(r) + 0.5f, off = bend(k, keys, mid - (1.0f - k.t) * v.xy, v);\n"
     "        const float2 pb = mid - (1.0f - k.t) * v.xy - off, qb = pb * sc;\n"
     "        const float3 a = carried(cam_of(k, keys, CAM_B_A), float4(to_unit(pb, s), 1.0f, 1.0f / meters(k, max(v.z, 1e-9f))));\n"
     "        if (a.z > 0.1f) {\n"
@@ -4994,9 +5052,9 @@ static const char *MVFG_SOURCE =
     "        }\n"
     "    } else {\n"
     "        const float2 at = (float2(p) + 0.5f) / sc - (1.0f - t) * v.xy;\n"
-    "        off = bend(k, keys, at, v.z, v.xy);\n"
+    "        off = bend(k, keys, at, v);\n"
     "        if (dot(off, off) > 4.0f)\n"
-    "            off = bend(k, keys, at - off, v.z, v.xy);\n"
+    "            off = bend(k, keys, at - off, v);\n"
     "    }\n"
     "#endif\n"
     "    if (hole && !stood && (k.flags & F_NOCORE) == 0u) {\n"
@@ -5164,7 +5222,7 @@ static const char *MVFG_SOURCE =
     "                if (n.w < 0.5f || zn <= bz)\n"
     "                    continue;\n"
     "#if CAMERA_FG\n"
-    "                const float2 no = bend(k, keys, (float2(p) + 0.5f) / sc - (1.0f - t) * n.xy, n.z, n.xy) * sc;\n"
+    "                const float2 no = bend(k, keys, (float2(p) + 0.5f) / sc - (1.0f - t) * n.xy, n) * sc;\n"
     "#else\n"
     "                const float2 no = float2(0.0f);\n"
     "#endif\n"
@@ -5277,7 +5335,7 @@ static const char *MVFG_SOURCE =
     "#endif\n"
     "            if (within) {\n"
     "                const float4 back = meters(k, l.z) > meters(k, h.z) ? l : h;\n"
-    "                const float2 way = stood ? off : bend(k, keys, (float2(p) + 0.5f) / sc - (1.0f - t) * back.xy, back.z, back.xy);\n"
+    "                const float2 way = stood ? off : bend(k, keys, (float2(p) + 0.5f) / sc - (1.0f - t) * back.xy, back);\n"
     "                float3 lo = float3(1e6f), hi = float3(-1e6f);\n"
     "                for (int i = 0; i < 4; ++i) {\n"
     "                    const int2 q = clamp(r + along * (i < 2 ? -(sides[0] + 2 * i) : sides[1] + 2 * i - 4), int2(0), last);\n"
@@ -5319,7 +5377,7 @@ static const char *MVFG_SOURCE =
     "            }\n"
     "        }\n"
     "        if (much > 0.0f) {\n"
-    "            const float2 no = bend(k, keys, at - (1.0f - t) * thing.xy, thing.z, thing.xy) * sc, tm = thing.xy * sc;\n"
+    "            const float2 no = bend(k, keys, at - (1.0f - t) * thing.xy, thing) * sc, tm = thing.xy * sc;\n"
     "            const float2 eA = c + t * tm - no, eB = c - (1.0f - t) * tm - no;\n"
     "            const float zt = meters(k, thing.z) * 0.95f - 0.05f;\n"
     "            float gA = saturate(min(min(eA.x, lim.x - eA.x), min(eA.y, lim.y - eA.y)) / few), gB = saturate(min(min(eB.x, lim.x - eB.x), min(eB.y, lim.y - eB.y)) / few);\n"
@@ -6428,12 +6486,20 @@ static const char *MVFG_SOURCE =
     "        // shade run by. Not on a highway: there it is a gantry or a bridge.)\n"
     "        float2 u = float2(0.0f);\n"
     "        float top = 0.0f;\n"
+    "#if SHADE_FG > 1\n"
+    "        float3 best = float3(0.0f); // (the third brightest of a row: white paint is no sunlit road, all the rest was dark against it)\n"
+    "#endif\n"
     "        if (now[0] != 0u && linked && lane >= LIT_H * 3u / 10u && cam_of(kc, keys, CAM_B_A).w.w < SPOT_WAY)\n"
     "            for (int x = max(side.x - 40, 0) + int(lane % 3u) * 2; x <= min(side.y + 40, int(LIT_W) - 1); x += 6) {\n"
     "                const uint c = RAW_AT + 3u * (lane * LIT_W + uint(x)) + 2u;\n"
     "                const float a = float(as_type<half2>(was[c]).y), b = float(as_type<half2>(now[c]).y);\n"
     "                if (min(a, b) > 0.0f) u += float2(min(abs(a - b), 0.5f), 1.0f);\n"
+    "#if SHADE_FG > 1\n"
+    "                best = b > best.x ? float3(b, best.xy) : b > best.y ? float3(best.x, b, best.y) : float3(best.xy, max(best.z, b));\n"
+    "                top = best.z;\n"
+    "#else\n"
     "                top = max(top, b);\n"
+    "#endif\n"
     "            }\n"
     "        spots[lane] = u; sunny[lane] = top;\n"
     "    }\n"
@@ -6932,6 +6998,14 @@ static const char *MVFG_SOURCE =
     "        sum += ((j & 1u) != 0u ? f.x : 1.0f - f.x) * (j > 1u ? f.y : 1.0f - f.y) * float((m[RAW_AT + 3u * ((i.y + (j >> 1)) * LIT_W + i.x + (j & 1u))] >> 12) & 255u);\n"
     "    return sum / 255.0f;\n"
     "}\n"
+    "// Whether ground carried here from another place of the screen lay there in the same shade of the car as it does here: how close\n"
+    "// both places are to that shadow, how bright the ground was there, how bright this place is in the brighter one of the two\n"
+    "// frames, and how bright the other frame shows that ground, 99 where it does not. (Logarithms.)\n"
+    "static inline float same_shade(float mine, float theirs, float is, float here, float other)\n"
+    "{\n"
+    "    const float into = smoothstep(0.2f, 0.45f, mine - theirs) * smoothstep(0.08f, 0.2f, is - min(here, other)), out = smoothstep(0.2f, 0.45f, theirs - mine) * smoothstep(0.08f, 0.2f, (other < 99.0f ? other : here) - is);\n"
+    "    return 1.0f - max(into, out);\n"
+    "}\n"
     "static inline uint spots_at(const K k, int2 p, constant uint *was, constant uint *now, T frameA, T frameB, T depthB, T depthA, texture2d<float, access::write> outImg,\n"
     "                            float2 qa, float2 qb, float2 slope, float ra, float rb)\n"
     "{\n"
@@ -6940,8 +7014,20 @@ static const char *MVFG_SOURCE =
     "    const float2 ea = min(qa, lim - qa), eb = min(qb, lim - qb);\n"
     "    if (!okA && !okB && min(min(ea.x, ea.y), min(eb.x, eb.y)) > 1.0f) // (hidden in both: what hides it is what shows here)\n"
     "        return 0u;\n"
-    "    const float wa = okA ? (1.0f - k.t) * clamp(min(ea.x, ea.y) / 48.0f, 0.0f, 1.0f) * (1.0f - own_at(was, qa, lim)) * open_part(lie_at(was, qa, lim)) : 0.0f, wb = okB ? k.t * clamp(min(eb.x, eb.y) / 48.0f, 0.0f, 1.0f) * (1.0f - own_at(now, qb, lim)) * open_part(lie_at(now, qb, lim)) : 0.0f;\n"
     "    const float4 y = fetch(k, frameB, p);\n"
+    "#if SHADE_FG > 1\n"
+    "    // (What stays dark is not always that shadow: road between two street lamps does, and road beside white paint is dark\n"
+    "    // against it. So nothing is held for being dark. A sample is left out where its place is in that shadow and this one is\n"
+    "    // not, or the other way round, and the brightness says so as well; one that is left is enough.)\n"
+    "    const float3 x = fetch(k, frameA, p).rgb, sa = okA ? bilinear(k, frameA, qa).rgb * lit_for(k, slope, c, qa) : y.rgb, sb = okB ? bilinear(k, frameB, qb).rgb * lit_for(k, slope, c, qb) : y.rgb;\n"
+    "    const float mine = own_at(now, c, lim), here = log(max(dot(x, LUM3), dot(y.rgb, LUM3)) + 3.0f), la = log(dot(sa, LUM3) + 3.0f), lb = log(dot(sb, LUM3) + 3.0f);\n"
+    "    const float good_a = okA ? open_part(lie_at(was, qa, lim)) * same_shade(mine, own_at(was, qa, lim), la, here, okB ? lb : 99.0f) : 0.0f, good_b = okB ? open_part(lie_at(now, qb, lim)) * same_shade(mine, own_at(now, qb, lim), lb, here, okA ? la : 99.0f) : 0.0f;\n"
+    "    const float wa = (1.0f - k.t) * good_a * clamp(min(ea.x, ea.y) / 48.0f, 0.02f, 1.0f), wb = k.t * good_b * clamp(min(eb.x, eb.y) / 48.0f, 0.02f, 1.0f), held = 1.0f - smoothstep(0.05f, 0.4f, max(good_a, good_b));\n"
+    "    float3 v = y.rgb;\n"
+    "    if (held < 1.0f)\n"
+    "        v = mix(clamp((sa * wa + sb * wb) / (wa + wb), min(min(x, y.rgb), min(sa, sb)) - 2.0f, max(max(x, y.rgb), max(sa, sb)) + 2.0f), v, held);\n"
+    "#else\n"
+    "    const float wa = okA ? (1.0f - k.t) * clamp(min(ea.x, ea.y) / 48.0f, 0.0f, 1.0f) * (1.0f - own_at(was, qa, lim)) * open_part(lie_at(was, qa, lim)) : 0.0f, wb = okB ? k.t * clamp(min(eb.x, eb.y) / 48.0f, 0.0f, 1.0f) * (1.0f - own_at(now, qb, lim)) * open_part(lie_at(now, qb, lim)) : 0.0f;\n"
     "    // (Both reasons count together, and a sample that counts for little counts for nothing: where the shadow ends just before the\n"
     "    // samples leave the picture there is no room to go over and back, and a level line came of it.)\n"
     "    const float held = 1.0f - (1.0f - smoothstep(0.2f, 0.9f, own_at(now, c, lim))) * smoothstep(0.01f, SPOT_FULL, wa + wb);\n"
@@ -6952,6 +7038,7 @@ static const char *MVFG_SOURCE =
     "        // (No brighter and no darker than the two frames have this place, or this ground.)\n"
     "        v = mix(clamp(sum / (wa + wb), min(min(x, y.rgb), min(sa, sb)) - 2.0f, max(max(x, y.rgb), max(sa, sb)) + 2.0f), v, held);\n"
     "    }\n"
+    "#endif\n"
     "    outImg.write(out_of(k, clamp(v, 0.0f, 255.0f), y.a), uint2(p));\n"
     "    return 1u;\n"
     "}\n"
@@ -7291,7 +7378,7 @@ static BOOL fg_pipelines(void)
             MTLCompileOptions *opts = [MTLCompileOptions new];
             opts.preprocessorMacros = @{@"STABLE_FG": @(fg_stable()), @"FILL_FG": @(fg_fill()), @"CUT_PCT": @(FG_CUT_PCT),
                                         @"CUT_LOG_FG": @(cut_log), @"RIM_FG": @(fg_rim()), @"EDGE_FG": @(fg_edges()),
-                                        @"CAMERA_FG": @(fg_camera()), @"CABIN_FG": @(fg_cabin()), @"PLANE_FG": @(fg_plane()), @"LIGHT_FG": @(fg_light()),
+                                        @"CAMERA_FG": @(fg_camera()), @"CABIN_FG": @(fg_cabin()), @"TRAFFIC_FG": @(fg_traffic()), @"PLANE_FG": @(fg_plane()), @"LIGHT_FG": @(fg_light()),
                                         @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road),
                                         @"UNCOVER_FG": @(fg_uncover()),
                                         @"TRACK_FG": @(fg_track()), @"COALESCE_FG": @(fg_coalesce()),
@@ -7305,7 +7392,8 @@ static BOOL fg_pipelines(void)
             if (fg_coalesce()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_COALESCE=1: combine overlapping motion keys on supported groups\n");
             if (fg_track()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_TRACK=1: keep matching moving detail out of the screen text mask\n");
             if (fg_detail()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_DETAIL=1: generated frames keep the fine detail of the title's\n");
-            if (fg_shade()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_SHADE=1: road under trees keeps its spots of light and shade\n");
+            if (fg_traffic()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_TRAFFIC=%d: what comes closer or goes away by itself is generated where it was at that time\n", fg_traffic());
+            if (fg_shade()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_SHADE=%d: road under trees keeps its spots of light and shade\n", fg_shade());
             if (fg_lamp()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_LAMP=1: light that stands still on the screen stays where it is at night\n");
             if (fg_edges()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_EDGES=1: uncovered parts settle on the farther surface, still parts blend in\n");
             if (fg_rim()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_RIM=1: a shadow fixed to the camera holds its place at the bottom edge\n");

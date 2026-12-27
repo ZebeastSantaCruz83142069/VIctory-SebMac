@@ -74,10 +74,11 @@ FRAMEGEN_UNCOVER | 1;0 | Reduce streaks behind fast-moving poles when both frame
 FRAMEGEN_TRACK | 1;0 | Preserve moving detail such as lines on a rear window when both frames agree on its position. | Needs _ROAD. Set to 0 for the earlier behavior.
 FRAMEGEN_COALESCE | 1;0 | Combine matching pixel updates when moving objects project onto the same area. | Needs _ROAD. Use 0 for separate updates.
 FRAMEGEN_DETAIL | 1;0 | Generated frames keep the fine detail of the real ones. | It needs _ROAD.
-FRAMEGEN_SHADE | 1;0 | Road under trees keeps its spots of light and shade in generated frames, without torn patches behind your car. | It needs _ROAD.
+FRAMEGEN_SHADE | 2;1;0 | Road under trees and between street lamps keeps its light and shade in generated frames, without torn patches around your car. | It needs _ROAD. Set to 1 for the earlier behavior.
 FRAMEGEN_LAMP | 1;0 | At night the road in generated frames stays lit where your car's light falls on it, without a dark strip behind the car. | It needs _ROAD.
 FRAMEGEN_CAMERA | 1;0 | Works out how the camera itself moved, so that what stands still stays sharp in generated frames. |
 FRAMEGEN_CABIN | 1;0 | Works out the camera's movement from the road and what stands beside it, not from your own car or its dashboard. | Needs _CAMERA. Set to 0 for the earlier behavior.
+FRAMEGEN_TRAFFIC | 2;1;0 | Other cars that come closer or drive away appear where they really were in generated frames. | Needs _CAMERA. With 1 a car ahead can still shift in bends. Set to 0 for the earlier behavior.
 FRAMEGEN_PLANE | 1;0 | Generated frames are made without the HUD, so that text does not smear. |
 FRAMEGEN_STABLE | 1;0 | Parts of the picture that do not move are taken over as they are. |
 FRAMEGEN_FILL | 1;0 | Fills the gaps that near, fast things leave with the background around them. |

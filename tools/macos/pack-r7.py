@@ -52,14 +52,14 @@ FEATURES = ("mod-menu-v1", "max-visuals-v1")
 def check_features(root):
     """Guard against version labels or profile exports attached to old binaries."""
     profile = (root / "tools/macos/zver-r7.sh").read_text().splitlines()
-    for switch in ("VICTORY_MOD_MENU", "VICTORY_FRAMEGEN_HAND", "VICTORY_FRAMEGEN_ORDER",
-                   "VICTORY_FRAMEGEN_CABIN"):
-        if [line for line in profile if line.startswith(f"export {switch}=")] != [f"export {switch}=1"]:
+    for switch, value in (("VICTORY_MOD_MENU", "1"), ("VICTORY_FRAMEGEN_HAND", "1"), ("VICTORY_FRAMEGEN_ORDER", "1"),
+                          ("VICTORY_FRAMEGEN_CABIN", "1"), ("VICTORY_FRAMEGEN_TRAFFIC", "2"), ("VICTORY_FRAMEGEN_SHADE", "2")):
+        if [line.split("#")[0].strip() for line in profile if line.startswith(f"export {switch}=")] != [f"export {switch}={value}"]:
             raise ValueError(f"Missing or conflicting profile default for {switch}")
     for path, tokens in (
         (BINARY, (b"VICTORY_MOD_MENU",)),
         (BINARIES[2], (b"Victory-SebMac Mod Menu", b"VICTORY_FRAMEGEN_HAND", b"VICTORY_FRAMEGEN_ORDER",
-                       b"VICTORY_FRAMEGEN_CABIN",
+                       b"VICTORY_FRAMEGEN_CABIN", b"VICTORY_FRAMEGEN_TRAFFIC",
                        b"VICTORY_METAL_UPSCALE_QHD", b"VICTORY_METAL_CONTACT_RAYS")),
     ):
         with (root / path).open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:

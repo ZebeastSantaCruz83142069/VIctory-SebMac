@@ -148,6 +148,8 @@ export VICTORY_METAL_NARROW_OR=1
 export VICTORY_FRAMEGEN_CAMERA=1
 # The step of the camera is found from what goes past it, not from its own car or, from the driver's seat, the cabin.
 export VICTORY_FRAMEGEN_CABIN=1
+# Other cars are generated where they were at that time, not in the middle of their way over the screen.
+export VICTORY_FRAMEGEN_TRAFFIC=2
 export VICTORY_FRAMEGEN_PLANE=1
 export VICTORY_FRAMEGEN_LIGHT=1
 # The road the camera's own car hides is remembered: the pictures in between keep it whole behind the car.
@@ -160,7 +162,7 @@ export VICTORY_FRAMEGEN_TRACK=1
 export VICTORY_FRAMEGEN_COALESCE=1
 # The picture itself (visual pass, 24 December 2026); each of them is off with =0.
 export VICTORY_FRAMEGEN_DETAIL=1  # generated frames: the fine detail of the real ones
-export VICTORY_FRAMEGEN_SHADE=1  # generated frames: road under trees keeps its spots of light and shade
+export VICTORY_FRAMEGEN_SHADE=2  # generated frames: road under trees and between street lamps keeps its light and shade
 export VICTORY_FRAMEGEN_LAMP=1  # generated frames: light that stands still on the screen stays where it is at night
 export VICTORY_METALFX_WIRES=1  # wires and thin masts reach MetalFX as lines, not as strings of beads
 export VICTORY_METALFX_DITHER=1  # the dots at the edges of shadows are evened out before MetalFX
