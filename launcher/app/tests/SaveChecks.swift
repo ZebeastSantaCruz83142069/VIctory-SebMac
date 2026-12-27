@@ -297,7 +297,7 @@ private func switchChecks(_ t: Checks) throws {
     ]
     for (name, value) in profile {
         t.expect(all.contains { $0.name == name && $0.state == .used && $0.installed == value && !$0.isKept },
-                 "\(name) matches the packaged v0.1.6 profile")
+                 "\(name) matches the packaged v0.1.7 profile")
     }
     t.expect(!all.contains { $0.what.hasPrefix("0.6;") || $0.what.hasPrefix("0.6 (") }, "version numbers stay intact in switch descriptions")
     for setting in Catalogue.all {

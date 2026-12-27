@@ -352,7 +352,7 @@ prepare_shaders() {
     # identifies the archive but predates the per-segment inventory.
     track_segments=0 archive_tag_required=0
     if [ -f "$rt/PROVENANCE.txt" ]; then
-        if LC_ALL=C grep -Fqx -e 'Runtime release V1.05' -e 'Runtime release v0.1.6' -e 'Runtime release v1.0.6' "$rt/PROVENANCE.txt"; then
+        if LC_ALL=C grep -Fqx -e 'Runtime release V1.05' -e 'Runtime release v0.1.6' -e 'Runtime release v1.0.6' -e 'Runtime release v0.1.7' "$rt/PROVENANCE.txt"; then
             track_segments=1 archive_tag_required=1
         elif LC_ALL=C grep -Fqx 'Runtime release v0.1.4' "$rt/PROVENANCE.txt"; then
             archive_tag_required=1
