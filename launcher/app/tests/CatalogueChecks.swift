@@ -167,15 +167,20 @@ private func layerTakes(_ size: String, _ output: String) -> Bool {
         t.expect(Compose.run(preset).notes.isEmpty, "\(preset.name) needs no note")
     }
     // Those for the player's Mac: one for the chip and one for the memory go together, in either order.
-    t.equal(Presets.chips.map(\.name), ["Pro chip", "Max chip", "M1 Pro", "M2 Pro", "M1 Max", "M2 Max", "M3 Max", "M4 Max", "M5 Max"], "generic and exact chip choices")
+    t.equal(Presets.chips.map(\.name), ["Pro chip", "Max chip", "M1 Pro", "M2 Pro", "M1 Max", "M2 Max",
+                                      "M3 Max", "M4 Max", "M5 Max", "M1", "M2"], "generic and exact chip choices")
     t.equal(Presets.memories.map(\.name), ["16 GB memory", "32 GB memory", "64 GB memory"], "a preset for each size of memory")
-    t.equal(Set(Presets.every.map(\.id)).count, Presets.all.count + 27, "each pair has an id of its own")
+    t.equal(Presets.all.count, 20, "six looks, eleven chips and three memory tiers")
+    t.equal(Set(Presets.every.map(\.id)).count, Presets.all.count + 33, "each pair has an id of its own")
     t.equal(Presets.pairs.map { String($0.id.uuidString.suffix(3)) }, [
         "101", "102", "103", "111", "112", "113", "121", "122", "123",
         "131", "132", "133", "141", "142", "143", "151", "152", "153",
         "161", "162", "163", "171", "172", "173", "181", "182", "183",
+        "191", "192", "193", "201", "202", "203",
     ], "all existing and new chip and memory pairs have fixed identities")
-    t.equal(Presets.chips.map { String($0.id.uuidString.suffix(3)) }, ["007", "008", "012", "013", "014", "015", "016", "017", "018"], "chip IDs")
+    t.equal(Presets.chips.map { String($0.id.uuidString.suffix(3)) }, [
+        "007", "008", "012", "013", "014", "015", "016", "017", "018", "019", "020",
+    ], "chip IDs")
     t.equal(Presets.memories.map { String($0.id.uuidString.suffix(3)) }, ["009", "010", "011"], "memory IDs")
     let m1pro = Presets.chips[2], m2pro = Presets.chips[3], m1max = Presets.chips[4], m2max = Presets.chips[5]
     for (chip, render, grid) in [(m1pro, "1024x576", "32x18"), (m2pro, "1152x648", "36x21")] {
@@ -189,7 +194,11 @@ private func layerTakes(_ size: String, _ output: String) -> Bool {
         t.expect(low.split(separator: "\n").map(String.init).contains("VICTORY_\(flag)"), "M2 Pro with 16 GB emits \(flag)")
     }
     t.expect(!low.contains("CONTACT_RAYS") && !low.contains("UPSCALE_QHD"), "M2 Pro 16 GB keeps both experimental effects off")
-    for max in Presets.chips.suffix(3) {
+    for name in ["M3 Max", "M4 Max", "M5 Max"] {
+        guard let max = Presets.chips.first(where: { $0.name == name }) else {
+            t.expect(false, "\(name) must remain available")
+            continue
+        }
         let changes = options(max.values)
         t.expect(changes.contains("VICTORY_METAL_UPSCALE_QHD=1") && changes.contains("VICTORY_METAL_CONTACT_RAYS=1"),
                  "\(max.name) requests post-upscale and ray-traced shading")
@@ -209,6 +218,26 @@ private func layerTakes(_ size: String, _ output: String) -> Bool {
     t.equal(m1max.values, ["graphics.smokeshadow": "0"], "M1 Max keeps the standard reflection resolution")
     t.equal(m2max.values, ["graphics.angle": "8"], "M2 Max changes filtering only")
     t.equal(Compose.gameFile(Compose.run(m2max)), "anisotropicFiltering=8\n", "M2 Max requests 8× filtering")
+    for (name, render, grid, corners) in [("M1", "960x540", "30x17", true), ("M2", "1024x576", "32x18", false)] {
+        guard let chip = Presets.chips.first(where: { $0.name == name }) else {
+            t.expect(false, "missing base \(name)")
+            continue
+        }
+        var expected: Values = ["display.render": render, "graphics.smokeshadow": "0", "graphics.mirror": "256x128"]
+        if corners { expected["graphics.corners"] = "1" }
+        t.equal(chip.values, expected, "\(name) changes only render size and the listed effects")
+        t.equal(Presets.all.filter { $0.values == expected }.count, 1, "\(name) is distinct from every other choice")
+        t.expect(chip.extra.isEmpty && layerTakes(render, Catalogue.standardOutput), "\(name) fits Standard without custom switches")
+        t.expect(chip.about.contains("Untested") && chip.about.contains("softer") && chip.about.contains("16 GB") && chip.about.contains("run out"),
+                 "\(name) explains the picture and memory tradeoffs")
+        let xml = "shadowParticleShadows=false\n" + (corners ? "ssroSampleCount=1\n" : "") + "waterReflectionResX=256\nwaterReflectionResY=128\n"
+        for result in [Compose.run(chip), Compose.run(chip, for: nil)] {
+            t.equal(Compose.optionsFile(result), "VICTORY_RENDER_SIZE=\(render)\nVICTORY_METAL_CONSERVATIVE_GRID=\(grid)\n",
+                    "\(name) keeps the standard output and needs no optional runtime features")
+            t.equal(Compose.gameFile(result), xml, "\(name) exact graphics settings")
+            t.expect(result.notes.isEmpty, "\(name) needs no fallback")
+        }
+    }
     let (chipKeys, memoryKeys) = (Set(Presets.chips.flatMap(\.values.keys)), Set(Presets.memories.flatMap(\.values.keys)))
     t.expect(chipKeys.isDisjoint(with: memoryKeys), "a chip's preset and a memory's never set the same thing")
     t.expect(memoryKeys.allSatisfy { $0.hasPrefix("performance.") }, "a preset for the memory leaves the picture alone")
@@ -259,7 +288,10 @@ private func layerTakes(_ size: String, _ output: String) -> Bool {
         (24, "Apple M4 Pro", ["Pro chip", "16 GB memory"]), (32, "Apple M2 Pro", ["M2 Pro", "32 GB memory"]), (32, "Apple M1 Max", ["M1 Max", "32 GB memory"]),
         (16, "Apple M2 Pro", ["M2 Pro", "16 GB memory"]), (36, "Apple M3 Max", ["M3 Max", "32 GB memory"]),
         (48, "Apple M4 Max", ["M4 Max", "32 GB memory"]), (128, "Apple M5 Max", ["M5 Max", "64 GB memory"]), (64, "Apple M1 Max", ["M1 Max", "64 GB memory"]),
-        (8, "Apple M2", []), (16, "Apple M1", ["16 GB memory"]), (24, "Apple M2", ["16 GB memory"]),
+        (0, "Apple M1", []), (15, "Apple M1", []), (8, "Apple M2", []), (15, "Apple M2", []),
+        (16, "Apple M1", ["M1", "16 GB memory"]), (16, "Apple M2", ["M2", "16 GB memory"]),
+        (24, "Apple M2", ["M2", "16 GB memory"]), (16, "  APPLE  m1\n", ["M1", "16 GB memory"]),
+        (16, "Apple M10", ["16 GB memory"]), (16, "Apple M2 extra", ["16 GB memory"]), (16, "M2", ["16 GB memory"]),
         (64, "Apple M2 Max", ["M2 Max", "64 GB memory"]), (32, "  APPLE  m2  MaX\n", ["M2 Max", "32 GB memory"]),
         (16, "Apple M1 pro extended", ["16 GB memory"]), (8, "M1 Pro", []), (8, "Apple M2 Maximus", []),
         (63, "  apple  M12 MAX\n", ["Max chip", "32 GB memory"]), (64, "Apple M3 Maximus", ["64 GB memory"]),

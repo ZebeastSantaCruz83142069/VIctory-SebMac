@@ -320,13 +320,15 @@ private func profileChecks(_ t: Checks, put: @escaping (String, URL) throws -> V
     }
     t.throwing("a pair of presets cannot be changed") { try ProfileStore.save({ var pair = Presets.pairs[0]; pair.builtIn = false; return pair }()) }
     t.equal(ProfileStore.freeName("Night drive", among: ProfileStore.all()), "Night drive 2", "a free name")
-    for name in ["M1 Pro", "m2 pró", "M1 MAX", "M2 Max", "M3 Max", "M4 Max", "M5 Max"] {
+    for name in ["M1 Pro", "m2 pró", "M1 MAX", "M2 Max", "M3 Max", "M4 Max", "M5 Max", "M1", "M2"] {
         var previous = Profile(name: name)
         let file = ProfileStore.folder / "\(previous.id.uuidString).json"
         try JSONEncoder().encode(previous).write(to: file)
         previous.values[setting.id] = other
         try ProfileStore.save(previous)
         t.equal(ProfileStore.all().first { $0.id == previous.id }, previous, "edit the older custom \(name) in place")
+        try ProfileStore.select(previous)
+        t.equal(ProfileStore.current(), previous, "a custom \(name) stays custom after reopening")
         t.throwing("cannot create a second \(name)") { try ProfileStore.save(Profile(name: name)) }
         try ProfileStore.delete(previous)
         var renamed = mine
@@ -338,10 +340,13 @@ private func profileChecks(_ t: Checks, put: @escaping (String, URL) throws -> V
         ProfileStore.saveCurrent(preset)
         t.equal(ProfileStore.current(), preset, "\(preset.name) reopens with its identity and settings")
     }
-    // Decode the shipped identities without going through the new pair-ID builder.
+    // Decode fixed identities independently of the pair builder, including the last old and first new chips.
     for (number, label) in [(7, "Pro chip"), (8, "Max chip"), (9, "16 GB memory"), (10, "32 GB memory"), (11, "64 GB memory"),
                             (101, "Pro · 16 GB"), (102, "Pro · 32 GB"), (103, "Pro · 64 GB"),
-                            (111, "Max · 16 GB"), (112, "Max · 32 GB"), (113, "Max · 64 GB")] {
+                            (111, "Max · 16 GB"), (112, "Max · 32 GB"), (113, "Max · 64 GB"),
+                            (12, "M1 Pro"), (13, "M2 Pro"), (131, "M2 Pro · 16 GB"), (18, "M5 Max"), (183, "M5 Max · 64 GB"),
+                            (19, "M1"), (20, "M2"), (191, "M1 · 16 GB"), (192, "M1 · 32 GB"), (193, "M1 · 64 GB"),
+                            (201, "M2 · 16 GB"), (202, "M2 · 32 GB"), (203, "M2 · 64 GB")] {
         let uuid = UUID(uuidString: String(format: "5EB3AC00-0000-4000-8000-%012d", number))!
         var old = Profile(name: "Earlier name")
         old.id = uuid
@@ -352,7 +357,7 @@ private func profileChecks(_ t: Checks, put: @escaping (String, URL) throws -> V
         let bytes = try Data(contentsOf: Paths.support / "current.json")
         let restored = ProfileStore.current()
         t.equal(restored?.id, uuid, "preserves saved identity \(number)")
-        t.equal(restored?.name, label, "restores generic \(label) without applying the detected chip")
+        t.equal(restored?.name, label, "restores \(label) without applying the detected chip")
         t.equal(restored?.values, old.values, "keeps the edited values for \(label)")
         t.equal(restored?.extra, old.extra, "keeps overrides for \(label)")
         let after = try Data(contentsOf: Paths.support / "current.json")

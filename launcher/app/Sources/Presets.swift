@@ -54,11 +54,13 @@ enum Presets {
         let profile: Profile
         let pairBase: Int
         let model: String?
+        let isBase: Bool
 
-        init(_ id: Int, _ pairBase: Int, _ name: String, _ about: String, _ values: Values, model: String? = nil) {
+        init(_ id: Int, _ pairBase: Int, _ name: String, _ about: String, _ values: Values, model: String? = nil, isBase: Bool = false) {
             self.profile = Presets.preset(id, name, about, values)
             self.pairBase = pairBase
             self.model = model
+            self.isBase = isBase
         }
     }
 
@@ -103,6 +105,16 @@ enum Presets {
             18, 180, "M5 Max",
             "Experimental 1440p upscaling, visible-surface contact rays, 16× filtering and sharper water reflections. Untested on M5 Max.",
             ["display.qhd": "1", "graphics.contactRays": "1", "graphics.angle": "16", "graphics.mirror": "1024x512"], model: "apple m5 max"),
+        Chip(
+            19, 190, "M1",
+            "Untested on the base M1. A softer 960 × 540 picture with coarser corner shading, smaller water reflections and no smoke or dust shadows. A 16 GB Mac may run out of memory.",
+            ["display.render": "960x540", "graphics.smokeshadow": "0", "graphics.corners": "1", "graphics.mirror": "256x128"],
+            model: "apple m1", isBase: true),
+        Chip(
+            20, 200, "M2",
+            "Untested on the base M2. A softer 1024 × 576 picture with smaller water reflections and no smoke or dust shadows. A 16 GB Mac may run out of memory.",
+            ["display.render": "1024x576", "graphics.smokeshadow": "0", "graphics.mirror": "256x128"],
+            model: "apple m2", isBase: true),
     ]
     static let chips = hardware.map(\.profile)
 
@@ -180,6 +192,8 @@ enum Presets {
         var ids: Set<UUID> = []
         let model = chip.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
         if let exact = hardware.first(where: { $0.model == model }) {
+            // Both base choices remain available manually below the smallest memory tier.
+            if exact.isBase && memory < 16 { return [] }
             ids.insert(exact.profile.id)
         } else if model.wholeMatch(of: #/apple m[1-9][0-9]* pro/#) != nil {
             ids.insert(chips[0].id)

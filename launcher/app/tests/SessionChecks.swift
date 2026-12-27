@@ -268,7 +268,11 @@ private struct InventedLog {
              "the menu requires feature provenance even on a locally built v0.1.7")
     try files.removeItem(at: preview)
     let rebuilt = try make(Builds.installedName + "-My copy", "Runtime release v0.1.7\nRuntime feature mod-menu-v1\n", day: 4)
-    for model in Presets.chips.suffix(3) {
+    for name in ["M3 Max", "M4 Max", "M5 Max"] {
+        guard let model = Presets.chips.first(where: { $0.name == name }) else {
+            t.expect(false, "\(name) must remain available")
+            continue
+        }
         let available = Compose.run(model, for: Builds.read(release))
         let options = Compose.optionsFile(available)
         t.expect(options.contains("VICTORY_METAL_UPSCALE_QHD=1") && options.contains("VICTORY_METAL_CONTACT_RAYS=1"),

@@ -340,7 +340,7 @@ final class Hand {
         t.equal(ProfileStore.current(), Presets.using(model, after: less), "\(model.name) preserves 32 GB")
     }
     t.expect(await hand.press("Use Pro chip", "AXButton"), "replace just the chip")
-    t.equal(app.profile, Presets.pairs[1], "replacing Max keeps 32 GB")
+    t.equal(app.profile, Presets.pairs[1], "replacing the chip keeps 32 GB")
     t.expect(await hand.press("Stop using Pro chip", "AXButton"), "remove the active chip")
     t.equal(ProfileStore.current(), less, "only the memory selection persists")
     t.expect(await hand.press("Use Max chip", "AXButton"), "combine in reverse order")
@@ -351,6 +351,14 @@ final class Hand {
     await hand.press("Use Pro chip", "AXButton")
     await hand.press("Use 16 GB memory", "AXButton")
     t.equal(app.profile, Presets.pairs[0], "experimental memory stays manually selectable")
+    for (name, index, pair) in [("M1", 9, 27), ("M2", 10, 30)] {
+        t.expect(await hand.press("Use \(name)", "AXButton"), "choose base \(name) explicitly")
+        t.equal(Presets.chips.firstIndex { $0.name == name }, index, "\(name) follows the existing chip cards")
+        t.equal(Presets.pairs.firstIndex { $0.id == app.profile.id }, pair, "\(name) keeps the 16 GB tier")
+        t.equal(ProfileStore.current()?.name, "\(name) · 16 GB", "the selected base pair persists")
+        t.expect(hand.find("Stop using \(name)", "AXButton") != nil && hand.find("Stop using 16 GB memory", "AXButton") != nil,
+                 "both active choices have accessible controls")
+    }
     t.expect(await hand.press("Use Standard", "AXButton"), "back to Standard")
     t.equal(app.profile, Presets.all[0], "Standard takes the place of both")
 }
