@@ -4,7 +4,7 @@
 
 ## Open it
 
-1. In VIctory Launcher 1.1.10, open **Builds**. Click **Refresh**, select the build ending in **v0.1.7-F7-Cockpit.noindex** and check the **Selected** badge. A standard v0.1.7 runtime opens the earlier single-list menu. To roll back, quit the game and select the build you used before.
+1. For this guide, use **Builds → Refresh** in VIctory Launcher 1.1.10 and select the separate local **v0.1.8-PreRelease.noindex** runtime. Confirm its **Selected** badge. The launcher lists only builds already present on your Mac. Quit the game normally before changing builds. To roll back, select your previous build and relaunch. The local **v0.1.7-F7-Cockpit.noindex** supports first person through the View page, while **F6**, camera status and controller navigation in the panel require the new preview. The standard v0.1.7 prerelease opens the earlier single-list menu.
 2. Under **Controls → In-game overlay**, leave **Victory-SebMac Mod Menu** on. The switch is on by default. If you added a custom `VICTORY_MOD_MENU` line in **All switches**, that line takes precedence. Remove it to use the toggle.
 3. Press **Play**. Once the game is in front and has drawn a picture, tap **F7**. **⌘ Shift M** is an alternative when Wine forwards the Command key. Opening the panel takes the keyboard. Once it is open, a controller works it too.
 
@@ -54,7 +54,7 @@ Other combinations show **Custom**. Selecting a preset replaces all seven Drive 
 
 1. Park the vehicle and press **F6**, or **Fn + F6** if the top row controls media. **First person on** appears at the top of the screen for a moment. No control is taken away while you drive.
 2. Press **F6** again for the normal camera.
-3. In the panel it is the first row on **3 View**: **F7 → 3 → Return → Esc**. Delete (⌫) on that row turns it off. **R** resets all controls, effects and timing too. To remove the feature entirely, quit and select **v0.1.7-F7-Race.noindex** in Builds.
+3. To enable it from the panel, press **F7 → 3**, highlight **First person** on the View page and, if it is off, press **Return → Esc**. Delete (⌫) on that row turns it off. **R** resets all controls, effects and timing too. To remove the feature entirely, quit and select **v0.1.7-F7-Race.noindex** in Builds.
 
 The camera starts off at every launch. The cockpit build asks the game’s own camera selector for the view from the character’s eyes. The same switch applies on foot. Steering, acceleration and right-stick look keep their current mappings. No phone, zoom or special driving input is needed. The title controls transitions and can choose a different view for scripted scenes. Changing cameras can briefly darken the picture. Turn the setting off before a mission or cutscene if the view behaves unexpectedly.
 
