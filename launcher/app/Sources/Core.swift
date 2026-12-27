@@ -257,6 +257,11 @@ final class AppModel {
 
     /// Resolve the full target before asking about discarded edits. Only a confirmed
     /// selection changes the current profile or its file.
+    func activateProfile(_ target: Profile) throws {
+        try ProfileStore.select(target)
+        profile = target
+    }
+
     func selection(_ choice: Profile) -> Profile {
         let current = profileOrigin ?? profile
         if Presets.isPart(choice), uses(choice) { return Presets.dropping(choice, from: current) }

@@ -11,6 +11,7 @@ struct PlayPage: View {
     @State private var free: Int64?
     /// A profile the player chose while the present one has changes that are saved nowhere.
     @State private var wanted: Profile?
+    @State private var switchFailure: String?
 
     static let words: CGFloat = 560
     private static let maxWidth: CGFloat = 1060
@@ -66,6 +67,9 @@ struct PlayPage: View {
         .task(id: app.runner.state) {
             free = (try? Paths.home.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity.map(Int64.init)
         }
+        .alert("Couldn’t switch profiles", isPresented: Binding(get: { switchFailure != nil }, set: { if !$0 { switchFailure = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(switchFailure ?? "") }
         .confirmationDialog("Switch to “\(wanted?.name ?? "")”?", isPresented: Binding(get: { wanted != nil }, set: { if !$0 { wanted = nil } }), presenting: wanted) { profile in
             Button("Switch") { use(profile) }
             Button("Cancel", role: .cancel) {}
@@ -226,9 +230,9 @@ struct PlayPage: View {
     }
 
     private func use(_ profile: Profile) {
-        app.profile = profile
-        ProfileStore.saveCurrent(profile)
         wanted = nil
+        do { try app.activateProfile(profile) }
+        catch { switchFailure = error.localizedDescription }
     }
 
     /// The present values are saved in no profile.

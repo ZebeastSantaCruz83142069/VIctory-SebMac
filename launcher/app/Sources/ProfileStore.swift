@@ -87,7 +87,13 @@ enum ProfileStore {
         preset.extra = saved.extra
         return preset
     }
-    static func saveCurrent(_ profile: Profile) { try? write(profile, currentFile) }
+    static func saveCurrent(_ profile: Profile) { try? select(profile) }
+
+    /// A switch replaces the whole active snapshot. Commit it before changing the selection.
+    static func select(_ profile: Profile) throws {
+        do { try write(profile, currentFile) }
+        catch { throw SaveError("Couldn’t save your selection. The previous profile is still active. Check free space and folder permissions.") }
+    }
 
     static func preferences() -> Preferences { read(preferencesFile, usual: Preferences(), needs: []) ?? Preferences() }
     static func save(_ preferences: Preferences) { try? write(preferences, preferencesFile) }
@@ -177,8 +183,12 @@ enum ProfileStore {
             }
             if isWhole, let value = value(form) { return value }
         }
-        let aside = file.deletingPathExtension().appendingPathExtension("damaged")
-        try? files.removeItem(at: aside)
+        // Keep the first recovery file if a later version of the same profile is unreadable.
+        let stem = file.deletingPathExtension()
+        var aside = stem.appendingPathExtension("damaged")
+        if files.fileExists(atPath: aside.path) || (try? files.destinationOfSymbolicLink(atPath: aside.path)) != nil {
+            aside = stem.appendingPathExtension(UUID().uuidString).appendingPathExtension("damaged")
+        }
         try? files.moveItem(at: file, to: aside)
         return nil
     }

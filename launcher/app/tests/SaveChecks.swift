@@ -439,6 +439,29 @@ private func profileChecks(_ t: Checks, put: @escaping (String, URL) throws -> V
     t.expect(files.fileExists(atPath: damaged.deletingPathExtension().appendingPathExtension("damaged").path), "and set aside")
     t.expect(ProfileStore.current() == nil, "a damaged present profile is none")
     t.equal(ProfileStore.preferences(), Preferences(), "damaged preferences are the usual ones")
+    let firstRecovery = Paths.support / "current.damaged"
+    t.equal(try String(contentsOf: firstRecovery, encoding: .utf8), "not json", "initial recovery snapshot")
+    try put("second damaged snapshot", Paths.support / "current.json")
+    t.expect(ProfileStore.current() == nil, "a second unreadable selection is set aside")
+    t.equal(try String(contentsOf: firstRecovery, encoding: .utf8), "not json", "keep the first recovery bytes")
+    let recovered = try files.contentsOfDirectory(at: Paths.support, includingPropertiesForKeys: nil)
+        .filter { $0.lastPathComponent.hasPrefix("current.") && $0.pathExtension == "damaged" }
+    t.equal(recovered.count, 2, "independent recovery copies")
+    t.expect(try recovered.contains { try String(contentsOf: $0, encoding: .utf8) == "second damaged snapshot" }, "keep later recovery bytes")
+
+    // A nonempty directory prevents an atomic current.json write, even when tests run as root.
+    let obstructed = Paths.support / "current.json"
+    try files.createDirectory(at: obstructed, withIntermediateDirectories: false)
+    try put("untouched", obstructed / "marker")
+    let picker = AppModel()
+    let original = picker.profile, target = Presets.pairs[0]
+    t.throwing("a failed switch reports the problem") { try picker.activateProfile(target) }
+    t.equal(picker.profile, original, "a failed write cannot change the active profile")
+    t.equal(try String(contentsOf: obstructed / "marker", encoding: .utf8), "untouched", "the unexpected directory is intact")
+    try files.removeItem(at: obstructed)
+    try picker.activateProfile(target)
+    t.equal(ProfileStore.current(), target, "retry persists the exact pair")
+    t.equal(picker.profile, target, "the visible and reopened profiles agree")
     // Files of another version: what is missing or unknown gets its usual value, the rest stays.
     try put("{\"keepBackups\": 7, \"lastPage\": \"no such page\", \"later\": [1]}", Paths.support / "preferences.json")
     preferences = Preferences()

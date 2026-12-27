@@ -235,8 +235,7 @@ struct ProfilesPage: View {
     }
 
     private func use(_ profile: Profile) {
-        app.profile = profile
-        ProfileStore.saveCurrent(profile)
+        attempt { try app.activateProfile(profile) }
     }
 
     private func finishNaming() {
@@ -247,7 +246,7 @@ struct ProfilesPage: View {
                 let made = Profile(name: name, about: app.profile.builtIn ? "" : app.profile.about, values: app.profile.values, extra: app.profile.extra)
                 try ProfileStore.save(made)
                 reload()
-                use(app.profiles.first { $0.id == made.id } ?? made)
+                try app.activateProfile(app.profiles.first { $0.id == made.id } ?? made)
             case .rename(var profile):
                 let used = app.profile.id == profile.id
                 profile.name = name
