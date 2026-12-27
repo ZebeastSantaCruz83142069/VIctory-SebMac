@@ -109,7 +109,7 @@ final class Runner {
             unlink((Paths.lock / "owner").path)
             rmdir(Paths.lock.path)
         }
-        let files = try Runner.write(profile, to: Runner.folder)
+        let files = try Runner.write(profile, build: build, to: Runner.folder)
         notes += files.notes
         // Only for the list of sessions: without it the game can still be played.
         try? StartRecord(date: Date(), profile: profile.name, build: build.name, options: files.lines).add()
@@ -124,9 +124,9 @@ final class Runner {
     }
 
     /// The options and the game's settings for one start, as files for start.sh.
-    nonisolated private static func write(_ profile: Profile, to folder: URL) throws -> (options: URL, game: URL, lines: [String], notes: [String]) {
+    nonisolated private static func write(_ profile: Profile, build: Build, to folder: URL) throws -> (options: URL, game: URL, lines: [String], notes: [String]) {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let result = Compose.run(profile)
+        let result = Compose.run(profile, for: build)
         let options = Compose.optionsFile(result), game = Compose.gameFile(result)
         try Data(options.utf8).write(to: folder / "options.txt", options: .atomic)
         try Data(game.utf8).write(to: folder / "game-settings.txt", options: .atomic)
@@ -463,7 +463,7 @@ final class Runner {
         return await Task.detached {
             defer { try? FileManager.default.removeItem(at: folder) }
             do {
-                let files = try Runner.write(profile, to: folder)
+                let files = try Runner.write(profile, build: build, to: folder)
                 let output = folder / "output.txt"
                 let pid = try Runner.spawn(
                     ["/bin/sh", script.path, "--dry-run", build.url.path, files.options.path, files.game.path], environment: environment, output: output)

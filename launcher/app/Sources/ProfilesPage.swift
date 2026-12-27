@@ -33,7 +33,7 @@ struct ProfilesPage: View {
             if !own.isEmpty { section("Your profiles", own) }
             section("Presets", Presets.looks)
             section("Chip presets", Presets.chips,
-                    "\(LookWords.mac). Testing used an M1 Max. Other chips are untested. Suggestions never apply automatically. You can pair one chip with one memory preset. A regular or custom profile replaces both.",
+                    "\(LookWords.mac). Suggestions match the model name and never apply automatically. Only an M1 Max is available for testing. You can pair one chip with one memory preset. A regular or custom profile replaces both.",
                     columns: 2)
             section("Memory presets", Presets.memories,
                     LookWords.memoryHelp(ThisMac.memory) + " Memory presets adjust caching and buffers. To trade distant detail for lower memory use, try “Texture detail by distance” in Graphics.")
@@ -88,14 +88,14 @@ struct ProfilesPage: View {
     }
 
     private func symbol(_ profile: Profile) -> String {
-        switch profile.builtIn ? profile.name : "" {
+        if Presets.chips.contains(where: { $0.id == profile.id }) { return "cpu" }
+        return switch profile.builtIn ? profile.name : "" {
         case "Standard": "checkmark.seal"
         case "More frames": "gauge.with.needle"
         case "Most frames": "bolt"
         case "Best picture": "mountain.2"
         case "Clean picture": "sparkles"
         case "PlayStation controller": "gamecontroller"
-        case let name where name.hasSuffix(" chip"): "cpu"
         case let name where name.hasSuffix(" memory"): "memorychip"
         default: Page.profiles.symbol
         }

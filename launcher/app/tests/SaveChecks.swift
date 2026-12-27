@@ -203,10 +203,43 @@ private func profileChecks(_ t: Checks, put: @escaping (String, URL) throws -> V
     }
     t.throwing("a pair of presets cannot be changed") { try ProfileStore.save({ var pair = Presets.pairs[0]; pair.builtIn = false; return pair }()) }
     t.equal(ProfileStore.freeName("Night drive", among: ProfileStore.all()), "Night drive 2", "a free name")
+    for name in ["M1 Pro", "m2 pró", "M1 MAX", "M2 Max", "M3 Max", "M4 Max", "M5 Max"] {
+        var previous = Profile(name: name)
+        let file = ProfileStore.folder / "\(previous.id.uuidString).json"
+        try JSONEncoder().encode(previous).write(to: file)
+        previous.values[setting.id] = other
+        try ProfileStore.save(previous)
+        t.equal(ProfileStore.all().first { $0.id == previous.id }, previous, "edit the older custom \(name) in place")
+        t.throwing("cannot create a second \(name)") { try ProfileStore.save(Profile(name: name)) }
+        try ProfileStore.delete(previous)
+        var renamed = mine
+        renamed.name = name
+        t.throwing("cannot rename a different profile to \(name)") { try ProfileStore.save(renamed) }
+    }
 
     for preset in Presets.chips + Presets.memories + Presets.pairs {
         ProfileStore.saveCurrent(preset)
         t.equal(ProfileStore.current(), preset, "\(preset.name) reopens with its identity and settings")
+    }
+    // Decode the shipped identities without going through the new pair-ID builder.
+    for (number, label) in [(7, "Pro chip"), (8, "Max chip"), (9, "16 GB memory"), (10, "32 GB memory"), (11, "64 GB memory"),
+                            (101, "Pro · 16 GB"), (102, "Pro · 32 GB"), (103, "Pro · 64 GB"),
+                            (111, "Max · 16 GB"), (112, "Max · 32 GB"), (113, "Max · 64 GB")] {
+        let uuid = UUID(uuidString: String(format: "5EB3AC00-0000-4000-8000-%012d", number))!
+        var old = Profile(name: "Earlier name")
+        old.id = uuid
+        old.builtIn = true
+        old.values = ["graphics.lod": "0.92"]
+        old.extra = ["VICTORY_KEPT_MIPS_MB=2048"]
+        ProfileStore.saveCurrent(old)
+        let bytes = try Data(contentsOf: Paths.support / "current.json")
+        let restored = ProfileStore.current()
+        t.equal(restored?.id, uuid, "preserves saved identity \(number)")
+        t.equal(restored?.name, label, "restores generic \(label) without applying the detected chip")
+        t.equal(restored?.values, old.values, "keeps the edited values for \(label)")
+        t.equal(restored?.extra, old.extra, "keeps overrides for \(label)")
+        let after = try Data(contentsOf: Paths.support / "current.json")
+        t.equal(after, bytes, "reading \(label) writes nothing")
     }
     var legacy = Presets.pairs[0]
     legacy.id = UUID()
@@ -262,6 +295,11 @@ private func profileChecks(_ t: Checks, put: @escaping (String, URL) throws -> V
         try put(text, file)
         return try ProfileStore.read(import: file, among: [])
     }
+    let menuOff = try read(#"{"name":"No overlay","values":{"controls.modMenu":"0","controls.rumble":"1"}}"#)
+    t.equal(menuOff.profile.values, ["controls.modMenu": "0", "controls.rumble": "1"], "an imported toggle preserves other controller choices")
+    t.expect(menuOff.notes.isEmpty, "the off switch is a valid profile setting")
+    let menuOn = try read(#"{"name":"Default overlay","values":{"controls.modMenu":"1"}}"#)
+    t.expect(menuOn.profile.values.isEmpty && menuOn.notes.isEmpty, "explicit on imports as the R7 default")
     for (text, what) in [("", "an empty file"), ("hello", "a text"), ("[1,2]", "a list"), ("{\"name\":\"x\"}", "a file without values"), ("{\"name\":5,\"values\":{}}", "a name that is no text")] {
         t.expect(reason { _ = try read(text) }?.contains("not a profile") == true, "\(what) is refused")
     }
@@ -320,6 +358,7 @@ private func switchChecks(_ t: Checks) throws {
     }
     // Check the dry-run values, including switches explicitly disabled by R7.
     let profile = [
+        "VICTORY_MOD_MENU": "1", "VICTORY_FRAMEGEN_HAND": "1",
         "VICTORY_HIDE_CURSOR": "1", "VICTORY_SKIP_INTRO": "1", "VICTORY_DSTORAGE_CHECK": "1", "VICTORY_VM_REGION_SHORT": "1",
         "VICTORY_METAL_PULL_IN_TITLE": "1", "VICTORY_METAL_PULL_ONCE": "1", "VICTORY_METAL_R8_ATOMICS": "1",
         "VICTORY_ARGS_PLAN": "1", "VICTORY_SLOT_NULLS": "1", "VICTORY_TYPED_VIEW_SWEEP": "1200",

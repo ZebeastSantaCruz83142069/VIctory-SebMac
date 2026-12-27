@@ -47,42 +47,87 @@ enum Presets {
 
     // MARK: For the player's Mac
 
-    /// For the graphics chip: how much it has to draw. Nothing here is about memory.
-    static let chips: [Profile] = [
-        preset(
-            7, "Pro chip",
+    /// The first six look IDs, generic Pro/Max (7–8), memory (9–11) and
+    /// every pair are stored in current.json. Keep the pair numbers independent
+    /// of the order of cards and never replace an old selection with a hint.
+    private struct Chip {
+        let profile: Profile
+        let pairBase: Int
+        let model: String?
+
+        init(_ id: Int, _ pairBase: Int, _ name: String, _ about: String, _ values: Values, model: String? = nil) {
+            self.profile = Presets.preset(id, name, about, values)
+            self.pairBase = pairBase
+            self.model = model
+        }
+    }
+
+    private static let hardware: [Chip] = [
+        Chip(
+            7, 100, "Pro chip",
             "Renders at 1024 × 576 with less distant detail and simpler reflections. The picture is softer. Untested on Pro chips.",
             [
                 "display.render": "1024x576", "graphics.lod": "0.80", "graphics.small": "2.00", "graphics.vehicles": "0.00", "graphics.grass": "0.4",
                 "graphics.smokeshadow": "0", "graphics.mirror": "256x128", "graphics.corners": "1", "graphics.marks": "2", "effects.flares": "3",
             ]),
-        preset(
-            8, "Max chip",
+        Chip(
+            8, 110, "Max chip",
             "Keeps 1280 × 720 and standard draw distance. Turns off smoke shadows and lowers water reflection resolution.",
             ["graphics.smokeshadow": "0", "graphics.mirror": "256x128"]),
+        Chip(
+            12, 120, "M1 Pro",
+            "1024 × 576 with simpler grass, shadows and reflections. Keeps standard vehicle detail. Untested on M1 Pro.",
+            ["display.render": "1024x576", "graphics.grass": "0.6", "graphics.corners": "1", "graphics.smokeshadow": "0",
+             "graphics.mirror": "256x128"], model: "apple m1 pro"),
+        Chip(
+            13, 130, "M2 Pro",
+            "1152 × 648 with smoke shadows off and smaller reflections. Keeps standard draw distance. Untested on M2 Pro.",
+            ["display.render": "1152x648", "graphics.smokeshadow": "0", "graphics.mirror": "256x128"], model: "apple m2 pro"),
+        Chip(
+            14, 140, "M1 Max",
+            "1280 × 720 with standard reflections, vehicle detail and draw distance. Turns off smoke and dust shadows.",
+            ["graphics.smokeshadow": "0"], model: "apple m1 max"),
+        Chip(
+            15, 150, "M2 Max",
+            "1280 × 720 with 8× filtering for roads at shallow angles. May cost GPU time. Untested on M2 Max.",
+            ["graphics.angle": "8"], model: "apple m2 max"),
+        Chip(
+            16, 160, "M3 Max",
+            "Experimental 1440p upscaling and ray-traced contact shading on visible surfaces. Uses 8× filtering. Untested on M3 Max.",
+            ["display.qhd": "1", "graphics.contactRays": "1", "graphics.angle": "8"], model: "apple m3 max"),
+        Chip(
+            17, 170, "M4 Max",
+            "Experimental 1440p upscaling with visible-surface contact rays and 16× filtering. Untested on M4 Max.",
+            ["display.qhd": "1", "graphics.contactRays": "1", "graphics.angle": "16"], model: "apple m4 max"),
+        Chip(
+            18, 180, "M5 Max",
+            "Experimental 1440p upscaling, visible-surface contact rays, 16× filtering and sharper water reflections. Untested on M5 Max.",
+            ["display.qhd": "1", "graphics.contactRays": "1", "graphics.angle": "16", "graphics.mirror": "1024x512"], model: "apple m5 max"),
     ]
+    static let chips = hardware.map(\.profile)
 
-    /// For the Mac's memory: how much the game may keep for later. None of these changes the picture.
-    static let memories: [Profile] = [
-        preset(
+    /// Cache and buffer settings are independent of the chip and picture.
+    private static let tiers: [(suffix: Int, profile: Profile)] = [
+        (1, preset(
             9, "16 GB memory",
             "Experimental. Even with compact buffers and smaller caches, the game alone can use about 15 GB. A 16 GB Mac may run out of memory.",
-            ["performance.textures": "512", "performance.files": "0", "performance.shaders": "1", "performance.compact": "1"]),
-        preset(
+            ["performance.textures": "512", "performance.files": "0", "performance.shaders": "1", "performance.compact": "1"])),
+        (2, preset(
             10, "32 GB memory",
             "Uses a 2 GB texture cache and a 256 MB file cache. Smaller caches can mean more reloading.",
-            ["performance.textures": "2048", "performance.files": "256"]),
-        preset(
+            ["performance.textures": "2048", "performance.files": "256"])),
+        (3, preset(
             11, "64 GB memory",
             "Allows up to 8 GB for cached textures and 2 GB for files. Revisiting areas may need fewer disk reads.",
-            ["performance.textures": "8192", "performance.files": "2048"]),
+            ["performance.textures": "8192", "performance.files": "2048"])),
     ]
+    static let memories = tiers.map(\.profile)
 
-    /// One for the chip and one for the memory, used together.
-    static let pairs: [Profile] = chips.enumerated().flatMap { c, chip in
-        memories.enumerated().map { m, memory in
-            preset(
-                101 + c * 10 + m, "\(short(chip)) · \(short(memory))", "\(chip.name) and \(memory.name).",
+    static let pairs: [Profile] = hardware.flatMap { entry in
+        tiers.map { tier in
+            let chip = entry.profile, memory = tier.profile
+            return preset(
+                entry.pairBase + tier.suffix, "\(short(chip)) · \(short(memory))", "\(chip.name) and \(memory.name).",
                 chip.values.merging(memory.values) { chip, _ in chip })
         }
     }
@@ -134,8 +179,13 @@ enum Presets {
     static func suggested(memory: Int, chip: String) -> Set<UUID> {
         var ids: Set<UUID> = []
         let model = chip.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        if model.wholeMatch(of: #/apple m[1-9][0-9]* pro/#) != nil { ids.insert(chips[0].id) }
-        if model.wholeMatch(of: #/apple m[1-9][0-9]* (max|ultra)/#) != nil { ids.insert(chips[1].id) }
+        if let exact = hardware.first(where: { $0.model == model }) {
+            ids.insert(exact.profile.id)
+        } else if model.wholeMatch(of: #/apple m[1-9][0-9]* pro/#) != nil {
+            ids.insert(chips[0].id)
+        } else if model.wholeMatch(of: #/apple m[1-9][0-9]* (max|ultra)/#) != nil {
+            ids.insert(chips[1].id)
+        }
         if memory >= 64 { ids.insert(memories[2].id) }
         else if memory >= 32 { ids.insert(memories[1].id) }
         else if memory >= 16 { ids.insert(memories[0].id) }

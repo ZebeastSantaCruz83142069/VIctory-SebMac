@@ -46,6 +46,8 @@ METALFX_DITHER | 1;0 | The dots at the edges of shadows are evened out before Me
 METALFX_CLEAN_INPUT | 1;0 | Broken pixels (negative or endless brightness) are cleaned before MetalFX takes the picture, so that they do not spread. | Shares the wire or dither pass when available. Otherwise it adds one pass per frame.
 METAL_SHARPEN_LIMIT | 1;0 | Keeps the sharpening from drawing bright or dark rims at hard edges. |
 METAL_SHARPEN_TILE | 1;0 | The sharpening reads each pixel once for a whole tile. The same picture, faster. |
+METAL_UPSCALE_QHD | 0;1 | Upscales the 1080p scene to 1440p or higher using a bounded cubic filter before drawing the HUD. | Experimental on displays large enough to show it. The game keeps its 1080p buffers.
+METAL_CONTACT_RAYS | 0;1 | Uses Metal rays against visible surfaces for local contact shading. | Experimental on M3 or later with the R7 depth cache. Off-screen objects are absent.
 METAL_PRESENT_SHARP | 1;0 | How the finished picture is fitted to the display: smooth and slightly sharpened (1, also when not set) or pixel by pixel (0). |
 METAL_PRESENT_ASPECT | fit | Keeps the picture in 16:9 with black bars. Without it the picture is stretched to the whole display. |
 METAL_FULLSCREEN | 1;0 | The game goes to full screen with its first picture. |
@@ -64,6 +66,7 @@ FRAMEGEN_PAIR | 1;0 | Real and generated frame are handed to the display as a pa
 FRAMEGEN_QUEUE | 1;0 | Frames go to the display by a queue of their own, so that none is left out. | It cannot be compared by GPU time, only by real frames a second.
 FRAMEGEN_FREE | 1;0 | Finished frames are handed to the display without waiting for the thread that sends the game's work to the GPU. | It needs _QUEUE.
 FRAMEGEN_FIRST | 1;0 | The thread that hands frames to the display goes before all others, so that none comes late. |
+MOD_MENU | 1;0 | Press F7 in the game to change the view and controls for this session. | Requires the v0.1.7 R7 runtime. On a media keyboard use Fn+F7.
 FRAMEGEN_HAND | 1;0 | Limit the wait for a generated frame when the display takes too long to report it. | Uses 14–35 ms with _PAIR=1, _QUEUE=1 and _PACE=seen.
 FRAMEGEN_LIGHT | 1;0 | Keeps your car's own shadow whole in generated frames. | It needs _CAMERA and _PLANE. Faint outlines remain.
 FRAMEGEN_DETAIL | 1;0 | Generated frames keep the fine detail of the real ones. | It needs _ROAD.

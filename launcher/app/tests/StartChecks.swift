@@ -539,6 +539,19 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     t.expect(dry.ok && dry.text.contains("VICTORY_PLAYER_OPTIONS=0") && dry.text.contains("series-s"), "dry run: \(dry.text)")
     t.equal(r.state, .idle, "a dry run leaves the state alone")
     t.expect(!files.fileExists(atPath: Paths.lock.path), "and takes no lock")
+    // The fixture has no overlay default. Check the explicit option reaching the
+    // script, independently of the packer's default checked in SaveChecks.
+    let noMenu = Profile(name: "No overlay", values: [ModMenu.id: "0", "controls.rumble": "1"])
+    var withMenu = build
+    withMenu.currentRelease = true
+    withMenu.supportsModMenu = true
+    let currentPlan = await r.dryRun(noMenu, build: withMenu, preferences: preferences)
+    let olderPlan = await r.dryRun(noMenu, build: build, preferences: preferences)
+    let currentLines = Set(currentPlan.text.components(separatedBy: .newlines))
+    let olderLines = Set(olderPlan.text.components(separatedBy: .newlines))
+    t.expect(currentPlan.ok && currentLines.contains("VICTORY_MOD_MENU=0"), "v0.1.7 receives the player's off switch")
+    t.expect(olderPlan.ok && !olderLines.contains { $0.hasPrefix("VICTORY_MOD_MENU=") }, "older runtimes receive no overlay option")
+    t.expect(currentLines.contains("VICTORY_PAD_RUMBLE=1") && olderLines.contains("VICTORY_PAD_RUMBLE=1"), "both runtimes keep ordinary controller switches")
     preferences.tablesFile = (t.folder / "user tables.bin").path
     let missing = await r.dryRun(profile, build: build, preferences: preferences)
     t.expect(!missing.ok && missing.text.contains("selected BCPack file"), "a missing explicit selection is reported")

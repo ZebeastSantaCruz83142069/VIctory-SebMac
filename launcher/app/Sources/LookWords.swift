@@ -24,6 +24,17 @@ final class LookState {
 }
 
 enum LookWords {
+    static let modMenuOptions = "In-game changes last only for this session. Adjust camera speed, inverted look, sprint, jump repeat, stick swap, steering, throttle limit, color filters, lens, zoom, crosshair, guides and FPS."
+
+    static func modMenuTip(_ state: ModMenu) -> String {
+        switch state {
+        case .enabled: "In-game Mod Menu · Press F7 or Fn+F7 with the game frontmost"
+        case .disabled: "In-game Mod Menu · Off for the next launch"
+        case .custom: "In-game Mod Menu · Custom value in All switches"
+        case .unavailable: "In-game Mod Menu · Requires R7 v0.1.7"
+        }
+    }
+
     static let missingBuild = "Follow the setup guide to build the R7 runtime in ~/Skydive/\(Builds.installedName)-\(Builds.releases[0]), then refresh Builds."
 
     static let mac = hardware(chip: ThisMac.chip, memory: ThisMac.memory)
@@ -162,7 +173,7 @@ enum LookWords {
         case .graphics: "Balance draw distance, textures and shadows against frame rate."
         case .effects: "Adjust camera effects, motion blur and lens flares."
         case .light: "Tune brightness, exposure and indirect light."
-        case .controls: "Set up your mouse, keyboard or controller."
+        case .controls: "Set up the in-game Mod Menu, mouse, keyboard and controller."
         case .sound: "Adjust game audio, environmental sounds and audio updates."
         case .performance: "Manage frame limits, memory use and processing priority."
         case .stability: "Troubleshoot crashes, freezes and missing scenery."
@@ -179,6 +190,7 @@ enum LookSearch {
         "display.sync": "vsync v-sync", "display.fullscreen": "fullscreen",
         "display.fps": "frame rate overlay", "frames.mode": "generated frames framegen frame gen 2x 2× interpolation mvfg",
         "frames.rhythm": "rhythm latency stutter pacing", "controls.deadzone": "deadzone",
+        ModMenu.id: "mods modmenu hotkey shortcut \(ModMenu.name) \(LookWords.modMenuOptions)",
         "graphics.lod": "detail distance LOD", "effects.focus": "blurred background DOF",
         "effects.vignette": "dark corners", "performance.limit": "highest frame rate cap fps limit",
         "sound.mute": "play without sound",

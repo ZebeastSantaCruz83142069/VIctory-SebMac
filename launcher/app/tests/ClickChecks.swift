@@ -315,7 +315,7 @@ final class Hand {
     app.profiles = Presets.all
     app.profile = Presets.all[2]
     app.page = .profiles
-    let hand = Hand()
+    let hand = Hand(height: 5250)
     defer {
         hand.window.orderOut(nil)
         (app.page, app.profiles, app.profile) = (page, profiles, profile)
@@ -335,6 +335,10 @@ final class Hand {
     t.expect(await hand.press("Use \(less.name)", "AXButton"), "another size of memory")
     t.equal(app.profile.name, "Max · 32 GB", "the chip's preset stays")
     t.expect(hand.find("Use \(memory.name)", "AXButton") != nil, "the size before it can be used again")
+    for model in Presets.chips.dropFirst(2) {
+        t.expect(await hand.press("Use \(model.name)", "AXButton"), "select \(model.name)")
+        t.equal(ProfileStore.current(), Presets.using(model, after: less), "\(model.name) preserves 32 GB")
+    }
     t.expect(await hand.press("Use Pro chip", "AXButton"), "replace just the chip")
     t.equal(app.profile, Presets.pairs[1], "replacing Max keeps 32 GB")
     t.expect(await hand.press("Stop using Pro chip", "AXButton"), "remove the active chip")
@@ -368,8 +372,27 @@ final class Hand {
     t.expect(!LookState.shared.searching, "the search leaves Return available on launch")
     t.expect(hand.find("Search settings", "AXTextField") != nil, "search stays accessible in a compact window")
     t.expect(hand.find("Review changes", "AXButton") == nil, "a clean profile needs no review action")
+    let menuTitle = "Victory-SebMac Mod Menu"
+    t.expect(hand.find("Mod Menu settings", "AXButton")?.value.contains("Requires R7 v0.1.7") == true, "an unidentified build shows the requirement")
+    t.expect(await hand.press("Mod Menu settings", "AXButton"), "the tip opens Controls")
+    t.expect(app.page == .controls && LookState.shared.target == ModMenu.id, "the tip targets the overlay setting")
+    t.expect(hand.find(menuTitle, "AXCheckBox") == nil, "older builds have no active overlay toggle")
+    app.builds = [Build(url: t.folder, currentRelease: true, supportsModMenu: true)]
+    await hand.settle(200)
+    t.expect(await hand.press(menuTitle, "AXCheckBox"), "disable the R7 overlay")
+    t.equal(ProfileStore.current()?.values, [ModMenu.id: "0"], "only the launch toggle is saved")
+    app.page = .play
+    await hand.settle(200)
+    t.expect(hand.find("Mod Menu settings", "AXButton")?.value.contains("Off") == true, "the disabled tip follows the profile")
+    t.expect(await hand.press("Mod Menu settings", "AXButton"), "return to the overlay toggle")
+    t.expect(await hand.press(menuTitle, "AXCheckBox"), "restore the default overlay")
+    t.equal(app.profile, Presets.looks[0], "turning the overlay back on restores Standard")
+    app.page = .play
+    await hand.settle(200)
+    t.expect(hand.find("Mod Menu settings", "AXButton")?.value.contains("Fn+F7") == true, "Play exposes the in-game shortcut")
     app.builds = []
     await hand.settle(250)
+    t.expect(hand.find("Mod Menu settings", "AXButton") == nil, "setup does not promise a live menu without a runtime")
     let guide = "https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.7/docs/sebmac-setup.md"
     t.expect(hand.openedURLs.isEmpty, "an empty installation opens no site by itself")
     t.expect(await hand.press("Setup guide", "AXButton"), "the empty Play page offers setup")

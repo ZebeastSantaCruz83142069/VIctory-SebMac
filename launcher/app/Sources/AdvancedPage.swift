@@ -47,8 +47,16 @@ struct AdvancedPage: View {
                 // Lazy: there are hundreds of rows.
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(found) { item in
-                        SwitchRow(item: item, present: present[item.name] ?? .build, isOpen: open == item.name) {
-                            open = open == item.name ? nil : item.name
+                        if item.name == ModMenu.name && !app.modMenuAvailable {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(item.name).font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                Text(ModMenu.requirement).font(.system(size: 12)).foregroundStyle(Theme.dim)
+                            }
+                            .padding(16)
+                        } else {
+                            SwitchRow(item: item, present: present[item.name] ?? .build, isOpen: open == item.name) {
+                                open = open == item.name ? nil : item.name
+                            }
                         }
                         if item.id != found.last?.id { RowLine(inset: 16) }
                     }
@@ -76,7 +84,7 @@ struct AdvancedPage: View {
     /// What the next start gives each switch that differs from the build.
     private var present: [String: SwitchRow.Present] {
         var found: [String: SwitchRow.Present] = [:]
-        for change in Compose.run(app.profile).changes {
+        for change in app.nextLaunch.changes {
             switch change {
             case .env(let name, let value): found[name] = .set(value)
             case .unset(let name): found[name] = .away
@@ -277,7 +285,7 @@ struct StartSheet: View {
     @State private var copied = false
 
     private var short: String {
-        let result = Compose.run(app.profile)
+        let result = app.nextLaunch
         let options = Compose.optionsFile(result), game = Compose.gameFile(result)
         var text = options.isEmpty ? "# No switch differs from the tested build.\n" : "# Switches\n" + options
         if !game.isEmpty { text += "\n# The game's own graphics settings\n" + game }

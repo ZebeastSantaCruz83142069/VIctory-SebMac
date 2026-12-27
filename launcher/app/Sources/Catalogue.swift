@@ -14,6 +14,34 @@
 
 import Foundation
 
+/// Only the v0.1.7 R7 runtime supplies the overlay and enables it by default.
+/// Use the feature recorded in the manifest-covered provenance. Early local builds may share the tag.
+enum ModMenu: Equatable {
+    case enabled, disabled, custom, unavailable
+
+    static let id = "controls.modMenu"
+    static let name = "VICTORY_MOD_MENU"
+    static let requirement = "Choose an R7 v0.1.7 build that includes the Mod Menu. Earlier builds don’t include it."
+
+    static func available(in build: Build?) -> Bool { build?.supportsModMenu == true }
+
+    static func matches(_ change: Change) -> Bool {
+        switch change {
+        case .env(let key, _), .unset(let key): key == name
+        case .xml: false
+        }
+    }
+
+    /// A custom line may have a value outside the two choices offered by Controls.
+    static func state(for change: Change) -> ModMenu {
+        switch change {
+        case .env(_, "1"): .enabled
+        case .env(_, "0"), .unset: .disabled
+        default: .custom
+        }
+    }
+}
+
 enum Catalogue {
     static let all: [Setting] = (display + frames + graphics + effects + light + controls + sound + performance + stability + start).map {
         var setting = $0
@@ -178,6 +206,11 @@ enum Catalogue {
                 with[renderID] = value
                 return picture(with)
             }),
+        Setting(
+            id: "display.qhd", page: .display, group: "Resolution and scaling", title: "1440p and higher upscaling",
+            help: "On a large enough display, upscale the 1080p scene directly to 2560 × 1440 or higher before adding the HUD. The game still uses 1080p buffers. Experimental and may cost FPS.",
+            kind: .toggle, standard: "0", needs: ("display.output", ["1920x1080"]), alsoNeeds: ("display.smooth", ["1"]),
+            emit: { _, _ in [.env("VICTORY_METAL_UPSCALE_QHD", "1")] }),
         Setting(
             id: "display.upscaler", page: .display, group: "Resolution and scaling", title: "Upscaler",
             help: "Choose how the game scales the rendered scene to the output size.",
@@ -395,6 +428,11 @@ enum Catalogue {
             help: "Off: smoke and dust throw no shadow, which is less work.",
             kind: .toggle, standard: "1", note: own, emit: xmlFlag("shadowParticleShadows")),
         Setting(
+            id: "graphics.contactRays", page: .graphics, group: "Shadows", title: "Ray-traced contact shading",
+            help: "Experimental on M3 and newer. Traces short rays through visible surfaces for local shading. Cannot reflect objects outside the view. May reduce FPS.",
+            kind: .toggle, standard: "0", needs: ("graphics.console", ["series-s"]),
+            emit: { _, _ in [.env("VICTORY_METAL_CONTACT_RAYS", "1")] }),
+        Setting(
             id: "graphics.corners", page: .graphics, group: "Shadows", title: "Darker corners and creases",
             help: "How finely the shade in corners is worked out.",
             kind: .choice([Option(value: "1", label: "Coarser"), Option(value: "2", label: "As on the console"), Option(value: "4", label: "Finer")]),
@@ -550,6 +588,12 @@ enum Catalogue {
 
     private static let controls: [Setting] = [
         Setting(
+            id: ModMenu.id, page: .controls, group: "In-game overlay", title: "Victory-SebMac Mod Menu",
+            help: "With the game frontmost, press F7 or Fn+F7 to open the overlay. Command+Shift+M also works if Wine forwards it. The game does not pause.",
+            kind: .toggle, standard: "1",
+            note: "Use the arrow keys to move and change values. Enter advances, R resets, and Esc or F7 closes the menu.",
+            emit: env(ModMenu.name)),
+        Setting(
             id: "controls.rumble", page: .controls, group: "Controller", title: "Rumble",
             help: "The controller vibrates. It is off because a vibration that gets stuck can stop the controller from answering: switch it off again if that happens.",
             kind: .toggle, standard: "0", note: "For Xbox controllers. PlayStation controllers have their own switch below.", emit: env("VICTORY_PAD_RUMBLE")),
@@ -703,10 +747,10 @@ enum Catalogue {
             kind: .toggle, standard: "0",
             emit: { _, _ in [.env("VICTORY_METAL_MESH_PULL_AHEAD", "0"), .env("VICTORY_METAL_KEEP_HEAPS", "0,0,0")] }),
         Setting(
-            id: "performance.graphics", page: .performance, group: "Memory", title: "Graphics memory limit",
-            help: "Above this threshold, the game releases unused graphics memory sooner. Total memory use can still exceed this value.",
+            id: "performance.graphics", page: .performance, group: "Memory", title: "Graphics memory budget",
+            help: "Automatic uses the Mac’s memory size. Above the budget, Metal releases empty heaps sooner. Active graphics data and total memory use can still exceed it.",
             kind: .choice([
-                Option(value: "0", label: "No limit"), Option(value: "12", label: "12 GB"), Option(value: "16", label: "16 GB"), Option(value: "24", label: "24 GB"),
+                Option(value: "0", label: "Automatic"), Option(value: "12", label: "12 GB"), Option(value: "16", label: "16 GB"), Option(value: "24", label: "24 GB"),
             ]),
             standard: "0", emit: env("VICTORY_METAL_BUDGET_GB")),
         Setting(

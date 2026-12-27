@@ -202,6 +202,9 @@ final class AppModel {
         build?.currentRelease == false && builds.contains { $0.currentRelease }
     }
 
+    var nextLaunch: Compose.Result { Compose.run(profile, for: build) }
+    var modMenuAvailable: Bool { ModMenu.available(in: build) }
+
     func value(_ setting: Setting) -> String { profile.values[setting.id] ?? setting.standard }
     func isChanged(_ setting: Setting) -> Bool { value(setting) != setting.standard }
 
@@ -215,9 +218,9 @@ final class AppModel {
         ProfileStore.saveCurrent(profile)
     }
 
-    /// Whether another setting keeps this one from acting.
+    /// Whether the selected runtime or another setting keeps this one from acting.
     func isIdle(_ setting: Setting) -> Bool {
-        !Catalogue.acts(setting, profile.values)
+        (setting.id == ModMenu.id && !modMenuAvailable) || !Catalogue.acts(setting, profile.values)
     }
 
     /// Whether the game of this session still runs: its log is there from the first second on.

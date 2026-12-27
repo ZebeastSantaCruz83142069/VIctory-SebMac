@@ -63,6 +63,22 @@ private func contrast(_ a: Color, _ b: Color) -> Double {
                          ("DOF", "effects.focus"), ("1080p", Catalogue.outputID), ("deadzone", "controls.deadzone")] {
         t.equal(LookSearch.find(query, Catalogue.all).first?.id, id, "find \(query)")
     }
+    for query in ["mod menu", "Fn+F7", "Command+Shift+M", "in-game overlay", "stick swap", "throttle limit", "VICTORY_MOD_MENU"] {
+        t.equal(LookSearch.find(query, Catalogue.all).first?.id, "controls.modMenu", "find the in-game overlay by \(query)")
+    }
+    if let menu = Catalogue.byID[ModMenu.id] {
+        for words in ["frontmost", "F7 or Fn+F7", "if Wine forwards it", "does not pause"] {
+            t.expect(menu.help.contains(words), "overlay help explains \(words)")
+        }
+        for words in ["arrow keys", "Enter advances", "R resets", "Esc or F7"] {
+            t.expect(menu.note.contains(words), "overlay navigation includes \(words)")
+        }
+        t.expect(LookWords.modMenuOptions.contains("only for this session"), "live adjustments are temporary")
+        t.expect(LookWords.modMenuTip(.enabled).contains("F7"), "Play advertises the enabled overlay")
+        for state in [ModMenu.disabled, .custom, .unavailable] {
+            t.expect(!LookWords.modMenuTip(state).contains("F7"), "Play avoids promising a shortcut for \(state)")
+        }
+    }
     if let mode = Catalogue.byID["frames.mode"] {
         t.equal(LookWords.label(mode, "mvfg", [:]), "2×", "state the configured 2x multiplier")
         t.equal(LookWords.label(mode, "0", [:]), "Off", "generation can still be disabled")

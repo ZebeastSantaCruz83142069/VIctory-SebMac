@@ -17,13 +17,46 @@ case "$rt" in /*) ;; *) stop 'SEBMAC_RUNTIME must be an absolute macOS path.' ;;
 [ -d "$rt" ] && [ ! -L "$rt" ] || stop "Missing R7 runtime at $rt"
 cd "$rt"
 [ -f RELEASE.sha256 ] && [ -r RELEASE.sha256 ] || stop 'R7 release verification failed. Missing RELEASE.sha256.'
-/usr/bin/shasum -a 256 --status -c RELEASE.sha256 || stop 'R7 release verification failed.'
-# The manifest checks file contents, but cannot check executable bits or
-# missing symlinks. In particular, we need wineserver to wait before unlock.
-for tool in target/wine-cx/bin/wine target/wine-cx/bin/wineserver \
-    tools/macos/forjavi-play.sh tools/macos/play-main-mac.sh tools/macos/victory.sh; do
-    [ -f "$tool" ] && [ -x "$tool" ] || stop "Missing or non-executable R7 dependency: $tool"
+executables='tools/macos/forjavi-play.sh tools/macos/play-main-mac.sh tools/macos/victory.sh
+target/wine-cx/bin/wine target/wine-cx/bin/wineserver target/dxc-d3dmetal'
+required="$executables tools/macos/zver-r7.sh target/x86_64-pc-windows-gnullvm/release/victory.exe
+target/metal-forja/x86_64-unix/victory_metal.so target/metal-forja/x86_64-windows/victory_metal.dll
+target/wine-cx/lib/wine/x86_64-unix/ntdll.so target/wine-cx/lib/wine/x86_64-unix/winemac.so
+target/wine-cx/lib/wine/x86_64-windows/winemac.drv target/wine-cx/lib/external/D3DMetal.framework/Versions/A/D3DMetal
+target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+[ ! -L RELEASE.sha256 ] && [ ! -L PROVENANCE.txt ] || stop 'R7 release verification failed. Redirected metadata.'
+if [ -e PROVENANCE.txt ]; then
+    [ -f PROVENANCE.txt ] && LC_ALL=C awk '
+        /^Runtime release / && ++releases > 1 { exit 1 }
+        /^Runtime feature mod-menu-v1$/ && ++menus > 1 { exit 1 }
+        /^Runtime feature max-visuals-v1$/ && ++visuals > 1 { exit 1 }
+    ' PROVENANCE.txt || stop 'R7 release verification failed. Ambiguous build metadata.'
+    required="$required PROVENANCE.txt"
+    if LC_ALL=C grep -Fqx 'Runtime release v0.1.7' PROVENANCE.txt; then
+        required="$required target/wine-cx/lib/wine/x86_64-unix/winebus.so"
+    fi
+fi
+REQUIRED_INPUTS="$required" LC_ALL=C awk '
+    BEGIN { n=split(ENVIRON["REQUIRED_INPUTS"], paths, /[[:space:]]+/) }
+    {
+        path=substr($0, 67)
+        if (length < 67 || substr($0, 65, 2) !~ /^ [ *]$/ || substr($0, 1, 64) !~ /^[0-9a-f]+$/ ||
+            path ~ /(^|\/)\.\.?(\/|$)|^\// || path ~ /\/\/|\/$/ || seen[path]++) exit 1
+    }
+    END { for (i=1; i<=n; i++) if (!seen[paths[i]]) exit 1 }
+' RELEASE.sha256 || stop "R7 release verification failed. Incomplete file list."
+for item in $required; do
+    part=$item
+    while [ "$part" != "${part%/*}" ]; do
+        part=${part%/*}
+        [ ! -L "$part" ] || stop "R7 release verification failed. Redirected folder in $item."
+    done
+    [ -f "$item" ] && [ -s "$item" ] && [ ! -L "$item" ] || stop "R7 release verification failed. Missing $item."
 done
+for item in $executables; do
+    [ -x "$item" ] || stop "Missing or non-executable R7 dependency: $item"
+done
+/usr/bin/shasum -a 256 --status -c RELEASE.sha256 || stop 'R7 release verification failed.'
 case "$0" in
     -s|/bin/sh|sh) wrapper=./tools/macos/forjavi-play.sh ;;
     *) wrapper="$here/forjavi-r7.sh" ;;

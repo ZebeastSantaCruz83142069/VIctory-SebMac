@@ -42,7 +42,13 @@ enum ProfileStore {
         var profile = profile
         profile.name = tidy(profile.name)
         guard !profile.name.isEmpty else { throw SaveError("A profile needs a name.") }
-        guard !all().contains(where: { $0.id != profile.id && same($0.name, profile.name) }) else {
+        // A new preset may share a name that was available in an older release.
+        // The existing file belongs to the player. Keep it editable by identity.
+        let profiles = all()
+        let keepsName = profiles.contains { !$0.builtIn && $0.id == profile.id && $0.name == profile.name }
+        guard !profiles.contains(where: {
+            $0.id != profile.id && !(keepsName && $0.builtIn) && same($0.name, profile.name)
+        }) else {
             throw SaveError("There is already a profile called “\(profile.name)”.")
         }
         try write(profile, folder / "\(profile.id.uuidString).json")

@@ -11,6 +11,40 @@ enum Compose {
         var notes: [String] = []
         /// Settings with at least one switch changed by a final custom line.
         var overridden: Set<String> = []
+
+        /// The in-game overlay for the next launch, including custom switch overrides.
+        var modMenu = ModMenu.enabled
+        var hasModMenuOverride = false
+    }
+
+    /// Apply runtime capabilities after resolving custom lines, without changing the
+    /// saved profile. A profile on its own still describes the packaged R7 defaults.
+    static func run(_ profile: Profile, for build: Build?) -> Result {
+        var result = run(profile)
+        if build?.supportsMaxVisuals != true {
+            let before = result.changes.count
+            result.changes.removeAll { change in
+                switch change {
+                case .env(let key, _), .unset(let key):
+                    return key == "VICTORY_METAL_UPSCALE_QHD" || key == "VICTORY_METAL_CONTACT_RAYS"
+                case .xml: return false
+                }
+            }
+            if before != result.changes.count {
+                result.overridden.subtract(["display.qhd", "graphics.contactRays"])
+                result.notes.append("This build skips 1440p presentation and contact rays. Select a compatible R7 v0.1.7 build to use them.")
+            }
+        }
+        if !ModMenu.available(in: build) {
+            result.modMenu = .unavailable
+            result.hasModMenuOverride = false
+            if result.changes.contains(where: ModMenu.matches) {
+                result.changes.removeAll(where: ModMenu.matches)
+                result.overridden.remove(ModMenu.id)
+                result.notes.append(ModMenu.requirement)
+            }
+        }
+        return result
     }
 
     static func run(_ profile: Profile) -> Result {
@@ -52,11 +86,13 @@ enum Compose {
             if line.isEmpty || line.hasPrefix("#") { continue }
             if let change = OwnLine.parse(line) {
                 list.add(change)
+                if ModMenu.matches(change) { result.hasModMenuOverride = true }
             } else {
                 result.notes.append("Your line “\(line.prefix(60))” was left out. \(OwnLine.problem(line) ?? "")")
             }
         }
         result.changes = list.all
+        if let change = result.changes.last(where: ModMenu.matches) { result.modMenu = ModMenu.state(for: change) }
         if !sources.isEmpty {
             for replaced in Set(beforeOverrides).subtracting(result.changes) {
                 result.overridden.formUnion(sources[replaced] ?? [])

@@ -60,16 +60,33 @@ target/metal-forja/x86_64-unix/victory_metal.so target/metal-forja/x86_64-window
 target/wine-cx/lib/wine/x86_64-unix/ntdll.so target/wine-cx/lib/wine/x86_64-unix/winemac.so
 target/wine-cx/lib/wine/x86_64-windows/winemac.drv target/wine-cx/lib/external/D3DMetal.framework/Versions/A/D3DMetal
 target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+[ ! -L RELEASE.sha256 ] && [ ! -L PROVENANCE.txt ] || stop 'R7 release verification failed. Redirected metadata.'
+if [ -e PROVENANCE.txt ]; then
+    [ -f PROVENANCE.txt ] && LC_ALL=C awk '
+        /^Runtime release / && ++releases > 1 { exit 1 }
+        /^Runtime feature mod-menu-v1$/ && ++menus > 1 { exit 1 }
+        /^Runtime feature max-visuals-v1$/ && ++visuals > 1 { exit 1 }
+    ' PROVENANCE.txt || stop 'R7 release verification failed. Ambiguous build metadata.'
+    required="$required PROVENANCE.txt"
+    if LC_ALL=C grep -Fqx 'Runtime release v0.1.7' PROVENANCE.txt; then
+        required="$required target/wine-cx/lib/wine/x86_64-unix/winebus.so"
+    fi
+fi
 REQUIRED_INPUTS="$required" LC_ALL=C awk '
     BEGIN { n=split(ENVIRON["REQUIRED_INPUTS"], paths, /[[:space:]]+/) }
     {
         path=substr($0, 67)
         if (length < 67 || substr($0, 65, 2) !~ /^ [ *]$/ || substr($0, 1, 64) !~ /^[0-9a-f]+$/ ||
-            path ~ /(^|\/)\.\.(\/|$)|^\// || seen[path]++) exit 1
+            path ~ /(^|\/)\.\.?(\/|$)|^\// || path ~ /\/\/|\/$/ || seen[path]++) exit 1
     }
     END { for (i=1; i<=n; i++) if (!seen[paths[i]]) exit 1 }
 ' RELEASE.sha256 || stop "The build is incomplete or its file list is damaged. Stage a fresh copy of $name and verify its files."
 for item in $required; do
+    part=$item
+    while [ "$part" != "${part%/*}" ]; do
+        part=${part%/*}
+        [ ! -L "$part" ] || stop "R7 release verification failed. Redirected folder in $item."
+    done
     [ -f "$item" ] && [ -s "$item" ] && [ ! -L "$item" ] || stop "The build is incomplete. Check $item in $name."
 done
 for item in $executables; do
@@ -217,8 +234,8 @@ check_data() {
 #
 # Switches that no translation depends on, so that a change of them is no reason for another pass. Only names that the
 # translator does not read may stand here (tests/start-script.sh looks); one that is missing costs a short pass, no more.
-apart='FRAMEGEN|FRAMEGEN_[A-Z_]*|WINDOW_[A-Z_]*|RENDER_SIZE|LOD_SCALE|SMALL_CULL|VEHICLE_LOD_BIAS|SPEED_DETAIL_PATCH'
-apart="$apart|METAL_(UPSCALER|UPSCALER_SHARPEN|FULLSCREEN|PRESENT_ASPECT|PRESENT_SHARP|RETINA|DISPLAY_SYNC|FPS_OVERLAY|BUDGET_GB|KEEP_HEAPS|MESH_PULL_AHEAD|HIGH_PRIORITY)"
+apart='MOD_MENU|FRAMEGEN|FRAMEGEN_[A-Z_]*|WINDOW_[A-Z_]*|RENDER_SIZE|LOD_SCALE|SMALL_CULL|VEHICLE_LOD_BIAS|SPEED_DETAIL_PATCH'
+apart="$apart|METAL_(UPSCALER|UPSCALER_SHARPEN|UPSCALE_QHD|CONTACT_RAYS|FULLSCREEN|PRESENT_ASPECT|PRESENT_SHARP|RETINA|DISPLAY_SYNC|FPS_OVERLAY|BUDGET_GB|KEEP_HEAPS|MESH_PULL_AHEAD|HIGH_PRIORITY)"
 apart="$apart|PAD_[A-Z_]*|STICK_DEADZONE|ONE_PAD|MOUSE|MOUSE_SENS|INPUT_[A-Z_]*|DUALSENSE|DS_[A-Z_]*|PROMPTS|SILENT_AUDIO|AUDIO_PACING|SPATIAL_QUEUE|XMA_FAST|XMA_FIRST|AUDIO_STEADY|AUDIO_REPORT|DSP_[A-Z_]*"
 apart="$apart|TIME_STEP_MAX|PIPELINE_WAIT_MS|KEPT_MIPS_MB|SPILL_SHADERS|BCPACK_TABLES|DSTORAGE_INFLATE_CACHE|THREAD_PRIORITY|BUILDING_HOLDER_FIRST|FRAME_WAIT_DIRECT|STARTUP_FLOOR|STARTUP_REPORT|QOS|CRASH_TRAIL|CPU_LOAD|NO_HANG_WATCHDOG|KEYS"
 apart="$apart|AMBIENT|AMBIENT_[A-Z_]*|LOD_MASK_ALL|DISPATCH_WAIT|STEP_OVER|CONSOLE"

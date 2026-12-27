@@ -138,6 +138,25 @@ struct PlayPage: View {
             }
             .padding(.top, 28)
             if state.isFailed { picker.padding(.top, 12) }
+            // The selected profile describes the next launch, never an already running game.
+            if state == .idle, !missing, let menu = Catalogue.byID[ModMenu.id] {
+                let tip = LookWords.modMenuTip(app.nextLaunch.modMenu)
+                Button { LookState.shared.show(menu, in: app) } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "keyboard")
+                        Text(tip).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                        chevron
+                    }
+                    .font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.dim)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(InlineButton())
+                .accessibilityLabel("Mod Menu settings")
+                .accessibilityValue(tip)
+                .accessibilityHint("Shows the in-game shortcuts and availability in Controls")
+                .help("View Mod Menu settings in Controls")
+                .padding(.top, 10)
+            }
         }
     }
 
@@ -218,7 +237,7 @@ struct PlayPage: View {
     // MARK: The panels
 
     @ViewBuilder private var differences: some View {
-        let launch = Compose.run(app.profile)
+        let launch = app.nextLaunch
         let notes = launch.notes
         let changed = app.changed
         if !changed.isEmpty || !app.profile.extra.isEmpty || !notes.isEmpty {
@@ -230,8 +249,12 @@ struct PlayPage: View {
                         if overridden { app.page = .advanced } else { LookState.shared.show(setting, in: app) }
                     } label: {
                         let chosen = LookWords.label(setting, LookWords.used(setting, values), values)
-                        if overridden {
+                        if setting.id == ModMenu.id && launch.modMenu == .unavailable {
+                            row(setting.title, "Saved for R7 v0.1.7", "Unavailable")
+                        } else if overridden {
                             row(setting.title, "\(setting.page.title) · profile value \(chosen)", "Override in All switches")
+                        } else if setting.id == ModMenu.id {
+                            row(setting.title, "Controls · On by default in R7 v0.1.7", chosen)
                         } else {
                             row(setting.title, "\(setting.page.title) · tested with \(LookWords.label(setting, setting.standard, values))", chosen)
                         }
@@ -254,7 +277,7 @@ struct PlayPage: View {
 
     /// What the last start could not do; what the profile itself says stands below already.
     @ViewBuilder private var lastStart: some View {
-        let known = Compose.run(app.profile).notes
+        let known = app.nextLaunch.notes
         let notes = app.runner.notes.filter { !known.contains($0) }
         if !notes.isEmpty {
             Card("About the last start") {

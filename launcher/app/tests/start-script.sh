@@ -68,7 +68,7 @@ code=$(cat "$WINEPREFIX/stop" 2>/dev/null || echo 0); rm -f "$WINEPREFIX/stop"; 
 X
     for tool in target/wine-cx/bin/wine target/wine-cx/bin/wineserver tools/macos/play-main-mac.sh tools/macos/victory.sh target/dxc-d3dmetal \
         target/metal-forja/x86_64-unix/victory_metal.so target/metal-forja/x86_64-windows/victory_metal.dll \
-        target/wine-cx/lib/wine/x86_64-unix/ntdll.so target/wine-cx/lib/wine/x86_64-unix/winemac.so \
+        target/wine-cx/lib/wine/x86_64-unix/winebus.so target/wine-cx/lib/wine/x86_64-unix/ntdll.so target/wine-cx/lib/wine/x86_64-unix/winemac.so \
         target/wine-cx/lib/wine/x86_64-windows/winemac.drv target/wine-cx/lib/external/D3DMetal.framework/Versions/A/D3DMetal \
         target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib; do
         mkdir -p "$1/${tool%/*}"
@@ -157,7 +157,19 @@ X
     cp "$b/RELEASE.sha256" "$top/complete"
     grep -v 'zver-r7.sh' "$top/complete" > "$b/RELEASE.sha256"
     t=$(run "$h" -- "$b" "$o" "$g"); has 'an incomplete manifest' "$t" 'PROBLEM The build is incomplete'
+    echo 'Runtime release v0.1.7' > "$b/PROVENANCE.txt"
+    grep -v '/winebus.so$' "$top/complete" > "$b/RELEASE.sha256"
+    (cd "$b" && shasum -a 256 PROVENANCE.txt >> RELEASE.sha256)
+    t=$(run "$h" -- --dry-run "$b" "$o" "$g"); has 'a v0.1.7 missing its controller driver entry' "$t" 'PROBLEM The build is incomplete'
+    echo 'Runtime release v0.1.6' >> "$b/PROVENANCE.txt"
+    t=$(run "$h" -- --dry-run "$b" "$o" "$g"); has 'conflicting versions' "$t" 'Ambiguous build metadata'
+    rm "$b/PROVENANCE.txt"
     mv "$top/complete" "$b/RELEASE.sha256"
+    mv "$b/target/wine-cx/bin" "$b/target/wine-cx/real-bin"
+    ln -s real-bin "$b/target/wine-cx/bin"
+    t=$(run "$h" -- --dry-run "$b" "$o" "$g"); has 'redirected Wine folder' "$t" 'Redirected folder'
+    rm "$b/target/wine-cx/bin"
+    mv "$b/target/wine-cx/real-bin" "$b/target/wine-cx/bin"
     chmod 644 "$b/target/wine-cx/bin/wineserver"
     t=$(run "$h" -- "$b" "$o" "$g"); has 'a non-executable server' "$t" 'PROBLEM The build cannot run'
     chmod 755 "$b/target/wine-cx/bin/wineserver"; nothing_left 'a broken runtime'
@@ -352,7 +364,7 @@ X
     play; same 'the second start' "$states" "$without"; same 'prepared once' "$(passes)" 1; same 'the list of the runtime stays' "$(head -1 "$list")" 0123456789abcdef0123456789abcdef
 
     # Another pass only for what a translation depends on. What was prepared before stays known.
-    printf 'VICTORY_POSTFX_AIM_VIGNETTE=0\nVICTORY_LOD_SCALE=0.75\nVICTORY_FRAMEGEN=0\nVICTORY_METAL_FULLSCREEN=0\nVICTORY_PAD_RUMBLE=0\nVICTORY_RENDER_SIZE=960x540\n' > "$o"; play; same 'settings that change no shader' "$states" "$without"
+    printf 'VICTORY_POSTFX_AIM_VIGNETTE=0\nVICTORY_LOD_SCALE=0.75\nVICTORY_FRAMEGEN=0\nVICTORY_METAL_FULLSCREEN=0\nVICTORY_MOD_MENU=0\nVICTORY_PAD_RUMBLE=0\nVICTORY_RENDER_SIZE=960x540\n' > "$o"; play; same 'settings that change no shader' "$states" "$without"
     printf '0123456789abcdef0123456789abcdef\r\nincomplete' > "$list"
     echo 'VICTORY_POSTFX_DOF=0' > "$o"; play; same 'a setting that changes shaders' "$states" "$with"; play; same 'the same setting again' "$states" "$without"
     same 'local pipelines kept at the front' "$(head -1 "$list")" 0123456789abcdef0123456789abcdef

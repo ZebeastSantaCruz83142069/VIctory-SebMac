@@ -1,38 +1,38 @@
-# VIctory Launcher 1.1.9 (build 13)
+# VIctory Launcher 1.1.10 (build 14)
 
-**VIctory-SebMac v0.1.6** · [Release notes](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.6) · [Build the launcher](#build-the-launcher)
+**VIctory-SebMac v0.1.7** · [Release notes](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.7) · [Build the launcher](#build-the-launcher)
 
-The [VIctory-SebMac v0.1.6 ZIP](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.6/VIctory-SebMac-v0.1.6-macOS-arm64.zip) contains the SwiftUI launcher for Apple silicon on macOS 26 or later, original artwork, instructions, checksums and matching source. You can open the app and explore profiles without game files.
+The [VIctory-SebMac v0.1.7 ZIP](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.7/VIctory-SebMac-v0.1.7-macOS-arm64.zip) contains the SwiftUI launcher for Apple silicon on macOS 26 or later, original artwork, instructions, checksums and matching source. You can open the app and explore profiles without game files.
 
 **Play requires a local R7 Visual runtime.** Build it on your Mac with Rosetta 2 and Apple tooling. You also need your own compatible game files, an authorized local `bcpack-tables.bin` for packed textures and an idle Wine prefix for the first start. Check [which local inputs you need](../../docs/sebmac-setup.md#2-check-local-inputs) before starting a build.
 
 ## First launch
 
-1. Download **VIctory-SebMac-v0.1.6-macOS-arm64.zip** and its [SHA-256 file](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.6/VIctory-SebMac-v0.1.6-macOS-arm64.zip.sha256) from the [v0.1.6 release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.6). In the download folder, run `shasum -a 256 -c VIctory-SebMac-v0.1.6-macOS-arm64.zip.sha256`. Extract the ZIP once the check reports `OK`.
-2. **If you already have a launcher, quit it and rename the new app to VIctory Launcher 1.1.9.app before moving it.** Move the new app into `~/Applications`. Keep both copies. Choosing **Replace** can delete your only [compatible texture tables](#upgrade-an-existing-installation). This build is ad hoc signed and has no Apple notarization. If macOS blocks it, you can [build the app locally](#build-the-launcher) from the reviewed source.
-3. Complete **steps 1 and 2** of [Build R7 for v0.1.6](../../docs/sebmac-setup.md) for the Git checkout, local inputs and one-time seed. The **Setup guide** button on an empty Play or Builds page opens the same instructions. Staging requires a successful `sh tools/macos/build-stamped.sh` in that checkout. Run the following command once, skipping it if you already completed step 3 of the setup guide.
+1. Download **VIctory-SebMac-v0.1.7-macOS-arm64.zip** and its [SHA-256 file](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.7/VIctory-SebMac-v0.1.7-macOS-arm64.zip.sha256) from the [v0.1.7 release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.7). In the download folder, run `shasum -a 256 -c VIctory-SebMac-v0.1.7-macOS-arm64.zip.sha256`. Extract the ZIP once the check reports `OK`.
+2. **If you already have a launcher, quit it and rename the new app to VIctory Launcher 1.1.10.app before moving it.** Move the new app into `~/Applications`. Keep both copies. Choosing **Replace** can delete your only [compatible texture tables](#upgrade-an-existing-installation). This build is ad hoc signed and has no Apple notarization. If macOS blocks it, you can [build the app locally](#build-the-launcher) from the reviewed source.
+3. Complete **steps 1 and 2** of [Build R7 for v0.1.7](../../docs/sebmac-setup.md) for the Git checkout, local inputs and one-time seed. The **Setup guide** button on an empty Play or Builds page opens the same instructions. Staging requires a successful `sh tools/macos/build-stamped.sh` in that checkout. Run the following command once, skipping it if you already completed step 3 of the setup guide.
 
 ```sh
-python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v0.1.6"
+python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v0.1.7"
 ```
 
-4. Open the new app in Finder. Check **About VIctory Launcher** for version **1.1.9** (build 13). Open **Builds → Refresh**, select **v0.1.6** with its short manifest ID and choose **Verify files**. The folder name keeps `1.0.0-R7` for compatibility. Running the packer without a destination stages a different runtime for the developer apps.
+4. Open the new app in Finder. Check **About VIctory Launcher** for version **1.1.10** (build 14). Open **Builds → Refresh**, select **v0.1.7** with its short manifest ID and choose **Verify files**. The folder name keeps `1.0.0-R7` for compatibility. Running the packer without a destination stages a different runtime for the developer apps.
 5. In **Launch options**, choose the folder containing `game_scarlett_master.exe` if it differs from the selected build’s default. New R7 builds use `~/Games/VIctory/game-view`. Under **Packed textures**, choose your local file or leave automatic lookup enabled if a [compatible file is already present](../../docs/sebmac-setup.md#packed-textures).
 6. Close other Wine sessions and press **Play**. Leave at least 8 GiB free for caches and allow time for [shader preparation](#shaders-before-the-first-start).
 
 ## Upgrade an existing installation
 
-**v0.1.6 follows V1.05. Earlier releases include v0.1.4 and v1.0.2, in that order from newest to oldest.** The launcher keeps a saved choice, then prefers the Installed folder, then the most recently packaged build. It does not compare version numbers. If the Play page shows an older selection, choose **Builds → Refresh**, select **v0.1.6** and use **Verify files**.
+**v0.1.7 follows v0.1.6. Earlier releases include V1.05, v0.1.4 and v1.0.2, in that order from newest to oldest.** The launcher keeps a saved choice, then prefers the Installed folder, then the most recently packaged build. It does not compare version numbers. If the Play page shows an older selection, choose **Builds → Refresh**, select **v0.1.7** and use **Verify files**.
 
 - **Back up important saves first.** Builds in this app share `~/Library/Application Support/VIctory-SebMac/1.0.0-R7/wineprefix-play`. Keep your existing play prefix, preferences, saves and caches. A working installation does not need a fresh seed.
 - **Keep your compatible texture tables.** The app, source and packer omit `bcpack-tables.bin`. Automatic lookup checks the older app at `~/Applications/VIctory Launcher.app`, local R7 installations and `~/Library/Application Support/VIctory-SebMac/bcpack-tables.bin`. If your only file is in a renamed app or one under `/Applications`, keep that app and [select the file in place](../../docs/sebmac-setup.md#packed-textures). A manual choice stays active until you select **Use automatic lookup**.
-- **Choose the runtime explicitly.** The launcher remembers the previous build by folder name. If that folder is missing, it falls back to the original **Installed** folder or the newest available build. For the v0.1.6 runtime changes, stage it in a fresh folder, select it in **Builds** and check the **Selected** badge. The original measured build is labeled **v1.00 · Visual**. To roll back, select and verify your previous build in the same list.
+- **Choose the runtime explicitly.** The launcher remembers the previous build by folder name. If that folder is missing, it falls back to the original **Installed** folder or the newest available build. For the v0.1.7 runtime changes, stage it in a fresh folder, select it in **Builds** and check the **Selected** badge. The original measured build is labeled **v1.00 · Visual**. To roll back, select and verify your previous build in the same list.
 - **Keep your profile edits.** Switching builds leaves your current profile in place. To keep edits when switching profiles, choose **Profiles → Save as new…** first.
 - **Keep staged runtimes private.** They contain local Wine and Apple dependencies. Verification detects accidental file changes relative to the runtime’s own manifest. Use only trusted builds.
 
 ## Shaders before the first start
 
-**Preparing shaders** translates the game’s shaders. **Building shaders for this Mac** asks Metal to compile matching pipelines in advance. The second step needs a v0.1.4, V1.05 or v0.1.6 runtime. Older releases that reject `--listed` fall back to shader translation alone. Pipelines that cannot be prepared ahead of time may still cause pauses during loading or play.
+**Preparing shaders** translates the game’s shaders. **Building shaders for this Mac** asks Metal to compile matching pipelines in advance. The second step needs a v0.1.4, V1.05, v0.1.6 or v0.1.7 runtime. Older releases that reject `--listed` fall back to shader translation alone. Pipelines that cannot be prepared ahead of time may still cause pauses during loading or play.
 
 - **Skip** continues to the game. **Cancel** stops this launch. Completed cache entries remain available. The next start retries unfinished preparation.
 - After an upgrade, expect a preparation pass even with existing caches. Changes to the runtime, Metal bridge, Apple converter, macOS, game files, pipeline list or relevant settings may trigger another pass. Starting with V1.05, a missing or changed Metal segment from an earlier preparation triggers a retry. New segments saved during play do not invalidate the cache.
@@ -55,13 +55,49 @@ Run the test commands one at a time with Wine idle. The start script looks for o
 
 The Swift checks use an off-screen window and a temporary home. Optional test groups are `catalogue`, `start`, `page`, `session`, `save`, `update` and `click`. No test goes online. The shell checks need a fresh output folder. They use a synthetic runtime and translator to exercise first and repeat starts, changed inputs, local table lookup, save isolation, missing caches, incomplete pipeline builds, Skip and Cancel.
 
-## Getting around in 1.1.9
+## Presets for your Mac
+
+In **Profiles**, click **Use** under **Chip presets** or **Memory presets**. You can combine one of each in either order. For example, choosing Max chip and 32 GB memory selects **Max · 32 GB**. Choose **Stop using** to remove one part. A picture preset or a custom profile replaces both. Choose **Save as new…** to keep a custom combination.
+
+**Suggested** looks for an exact chip name before considering generic Pro or Max. A saved Pro or Max stays selected even when a more specific choice exists. Suggestions never change your settings automatically. The launcher uses the highest memory tier that fits the installed capacity. It leaves the chip suggestion blank for an unknown or base chip and the memory suggestion blank below 16 GB.
+
+| Preset | Suggested for | Effect |
+| --- | --- | --- |
+| Pro chip | Other Apple M-series Pro | 1024 × 576 render, reduced distant detail, grass and effects, simpler shadows and reflections. The image is softer. |
+| Max chip | Other Apple M-series Max or Ultra | 1280 × 720 render and standard draw distance. Disables smoke shadows and lowers water reflections to 256 × 128. |
+| M1 Pro | Apple M1 Pro | 1024 × 576, grass distance 0.6, coarser corner shading, smoke shadows off and 256 × 128 water reflections. |
+| M2 Pro | Apple M2 Pro | 1152 × 648, smoke shadows off and 256 × 128 water reflections. Keeps standard grass and corner shading. |
+| M1 Max | Apple M1 Max | 1280 × 720 with smoke shadows off and standard 512 × 256 reflections. |
+| M2 Max | Apple M2 Max | 1280 × 720 with 8× anisotropic filtering for roads. Extra filtering may cost GPU time. |
+| M3 Max | Apple M3 Max | Experimental 1440p presentation and contact rays, with 8× anisotropic filtering. |
+| M4 Max | Apple M4 Max | The same optional passes with 16× filtering. |
+| M5 Max | Apple M5 Max | The same passes and 16× filtering, with 1024 × 512 water reflections. |
+| 16 GB memory | 16–31 GB | 512 MiB retained textures, no unpacked-file cache, disk-backed shaders and compact graphics buffers. |
+| 32 GB memory | 32–63 GB | 2 GiB retained textures and 256 MiB of unpacked files. |
+| 64 GB memory | 64 GB or more | Up to 8 GiB of retained textures and 2 GiB of unpacked files. |
+
+For **M2 Pro · 16 GB**, choose **M2 Pro** and then **16 GB memory**. Check both selections. A chip choice alone keeps the Standard cache budgets. **Automatic** under Graphics memory budget uses a 7.2 GB threshold for releasing empty graphics heaps on a detected 16 GB Mac. Cache sizes are limits for specific caches. They do not cap total process memory. Smaller caches can increase reloading. **16 GB is experimental** and may require memory compression or swap. [Earlier machines](../../docs/TESTED-ON.md) reported poor performance under memory pressure. These profiles are starting points. The seven named Pro and Max settings preserve the standard vehicle, texture and draw distances. The Pro choices render fewer pixels, which can soften fine details. All seven keep the game’s 1920 × 1080 output and UI buffers.
+
+**M3 Max, M4 Max and M5 Max** request two experimental features. Start with Standard for comparison. Change one setting at a time and use the same route.
+
+- **1440p presentation** applies a spatial filter after MetalFX and before drawing the separate interface. It requires a 1920 × 1080 scene and a fitted picture area at least 2560 × 1440. The filter scales directly to that area. A smaller window uses the usual presentation path. No display mode is changed.
+- **Ray-traced contact shading** uses short Metal rays against a mesh built from the visible depth image. Only nearby surfaces can add contact shade. Hidden objects and off-screen geometry cannot contribute. It requires a compatible GPU and current depth data. R7 bypasses it on M1 and M2. It does not enable full-scene ray tracing.
+
+Older runtimes skip these two switches. Compatible filtering and water settings still apply. Either effect may reduce frame rate. On moving edges, check for shimmer or incorrect shading as surfaces appear. Return to Standard to compare. The frame-delivery and menu features are independent of these choices.
+
+Hardware evidence here is limited to a 64 GB M1 Max. Base M1 and M2, M1 Pro, M2 Pro, M2 through M5 Max, Ultra and lower memory configurations have no hardware validation for this release. An 8 GB machine falls below every memory tier. On a base chip, **More frames** is a separate, softer picture option. It replaces a hardware pair. For a custom combination, set the memory tier first, change **Render resolution** in Display and save a new profile. See [preset measurements](../../docs/benchmarks-v0.1.7.md#memory-of-the-presets).
+
+## Victory-SebMac Mod Menu
+
+Choose R7 v0.1.7 in **Builds** and leave **Controls → In-game overlay → Victory-SebMac Mod Menu** on. Press **F7** with the game in front, or **Fn + F7** on a media keyboard. The arrows select and adjust values, **R** resets them and **Esc** closes the panel. The game keeps running. Changes last for the current session. See [controls, effects and unavailable features](../../docs/mod-menu.md).
+
+## Getting around in 1.1.10
 
 - On **Play**, choose the active profile next to the Play button. **Quick settings** opens the exact control for output resolution, render resolution or frame generation. **Last session** opens the corresponding entry in the history, even during another run.
 - The **2×** setting requests one generated frame per pair. **Real FPS** measures frames rendered by the game. **Displayed FPS** includes generated frames delivered to the display. **Sessions** uses medians of qualifying log samples and shows the slowest continuous 30 seconds when enough samples exist. The graph leaves gaps for missing data. These summaries can miss short stalls.
-- Use **Profiles** to preview the changes in each of the six presets before applying one. Sidebar counts show differences from Standard. Follow a disabled control’s link to see what to change first.
-- **Builds → Check for updates** asks GitHub for a release later than the one this launcher came with, from v0.1.6 on. It makes a public release request only when you press the button. It sends no profile, game files, paths, logs or saves. Drafts and prereleases are ignored. **Download** and **Release notes** open in your browser. Nothing is installed or replaced.
-- With the v0.1.6 runtime, **Controls → Hide the mouse pointer** and **Launch options → Skip the studio intro** are on by default. **Effects → Reduce blur along cutscene bars** restores the previous workaround if the bars look soft. It can introduce glare in interiors.
+- Use **Profiles** to preview the changes in each preset before applying one. [Chip and memory presets](#presets-for-your-mac) can be paired. Sidebar counts show differences from Standard. Follow a disabled control’s link to see what to change first.
+- **Builds → Check for updates** asks GitHub for a release later than the one this launcher came with, starting with v0.1.6. It makes a public release request only when you press the button. It sends no profile, game files, paths, logs or saves. Drafts and prereleases are ignored. **Download** and **Release notes** open in your browser. Nothing is installed or replaced.
+- With v0.1.6 and later, **Controls → Hide the mouse pointer** and **Launch options → Skip the studio intro** are on by default. **Effects → Reduce blur along cutscene bars** restores the previous workaround if the bars look soft. It can introduce glare in interiors.
 - Press `⌘F` to search. Use the up and down arrows to select a match, Return to open it and Escape to clear the search. If no setting matches, Return looks for the term in **All switches**. Press `⌘1` to return to Play.
 - **GitHub** opens the public project, **Setup guide** opens the tagged instructions and **Buy me a coffee** opens [the creator’s page](https://buymeacoffee.com/sebastianletamendi). Each opens in your browser only when clicked. The launcher never processes payments.
 - The window supports 1040 × 700 points and up. The launcher respects the macOS Reduce Motion setting.
