@@ -100,8 +100,17 @@ check_requests() {
 }
 require_absent() {
     # Only pgrep status 1 proves no match. Treat inspection errors as busy.
-    if /usr/bin/pgrep "$@" >/dev/null; then
-        stop 'Wine or a game session is running. Try again after it has closed.'
+    if found=$(/usr/bin/pgrep "$@"); then
+        # Match Saves.isGameRunning. Ignore a path argument only for a known
+        # system inspector. A failed lookup still blocks the start.
+        [ -n "$found" ] || stop 'The session check returned no PID.'
+        for who in $found; do
+            case "$who" in *[!0-9]*) stop 'Invalid session PID.' ;; esac
+            if [ "$1" = -if ] && tool=$(/bin/ps -p "$who" -o comm= 2>/dev/null); then
+                case "$tool" in /usr/bin/pgrep|/usr/bin/stat) continue ;; esac
+            fi
+            stop 'Wine or a game session is running. Try again after it has closed.'
+        done
     else
         [ "$?" = 1 ] || stop 'It could not be checked whether Wine and the game are closed.'
     fi
@@ -110,8 +119,8 @@ require_idle() {
     require_owner
     check_requests
     if [ "$interrupted" != 0 ]; then state 'cancelled'; exit 130; fi
-    require_absent -x 'wine|wine64|wineserver|wineserver64|wine-preloader|wine64-preloader'
-    require_absent -f 'victory[.]exe run|game_scarlett_master[.]exe|/wine-cx/bin/wine(server)?( |$)'
+    require_absent -ix 'wine|wine64|wineserver|wineserver64|wine-preloader|wine64-preloader|victory[.]exe|game_scarlett_master[.]exe'
+    require_absent -if '(^|[[:space:]/\\"])victory[.]exe"?[[:space:]]+run([[:space:]]|$)|(^|[[:space:]/\\"])game_scarlett_master[.]exe"?([[:space:]]|$)|/wine-cx/bin/wine(server)?(64)?"?([[:space:]]|$)'
     require_owner
 }
 # A direct or preview invocation has no Swift recovery step. Never repair

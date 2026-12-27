@@ -4,8 +4,58 @@
 import Darwin
 import Foundation
 
+// Static comm and full argv strings only. Exercise the actual POSIX EREs without running pgrep.
+@MainActor private func processLineChecks(_ t: Checks) {
+    func matches(_ pattern: String, _ text: String) -> Bool {
+        var re = regex_t()
+        guard regcomp(&re, pattern, REG_EXTENDED | REG_ICASE | REG_NOSUB) == 0 else {
+            t.expect(false, "invalid session pattern")
+            return true
+        }
+        defer { regfree(&re) }
+        let result = regexec(&re, text, 0, nil, 0)
+        if result != 0 && result != REG_NOMATCH { t.expect(false, "session pattern evaluation failed") }
+        return result != REG_NOMATCH
+    }
+
+    let cases: [(String, String, String, Bool)] = [
+        ("quoted game", "loader", #""Z:\Game Files\GAME_SCARLETT_MASTER.EXE" --test"#, true),
+        ("quoted layer", "loader", #""Z:\Release One\Victory.exe" run --execute"#, true),
+        ("unquoted layer", "loader", "/Release One/victory.exe run --execute", true),
+        ("Wine in bundle", "loader", #""/Applications/Old Build.app/Contents/Resources/wine-cx/bin/wine" tool.exe"#, true),
+        ("unquoted bundle", "loader", "/Applications/Old Build.app/Contents/Resources/wine-cx/bin/wine tool.exe", true),
+        ("old server", "wineserver64", "/opt/wine/bin/wineserver64 -p", true),
+        ("old preloader", "wine64-preloader", "/opt/wine/bin/wine64-preloader tool.exe", true),
+        ("old wrapper", "sh", #"/bin/sh ./tools/macos/forjavi-play.sh recomendado "Z:\Game Files\game_scarlett_master.exe" series-x"#, true),
+        ("old play helper", "sh", #"/bin/sh ./tools/macos/play-main-mac.sh Z:\Games\game_scarlett_master.exe"#, true),
+        ("settings helper", "VIctoryLauncher", "/Applications/VIctory Launcher.app/Contents/MacOS/VIctoryLauncher --game-settings input.xml output.xml", false),
+        ("own bundle", "sh", "/bin/sh /Applications/VIctory Launcher.app/Contents/Resources/start.sh --launcher-v1 --dry-run", false),
+        ("search command", "pgrep", "/usr/bin/pgrep -if victory.exe run", false),
+        ("search by path", "pgrep", "/usr/bin/pgrep -f /build/target/wine-cx/bin/wineserver", false),
+        ("path argument", "stat", "/usr/bin/stat /build/target/wine-cx/bin/wine", false),
+        ("substring", "other", "/bin/notvictory.exe runner", false),
+        ("similar helper", "winecheck", "/opt/wine/bin/winecheck game_scarlett_master.exe.bak", false)
+    ]
+    for (label, name, line, busy) in cases {
+        let found = matches("^(\(Saves.sessionNamePattern))$", name)
+            || (matches(Saves.sessionLinePattern, line) && !Saves.isInspector("/usr/bin/" + name))
+        t.equal(found, busy, "session detection \(label)")
+    }
+    t.expect(!Saves.isInspector("/tmp/stat") && !Saves.isInspector("pgrep") && !Saves.isInspector(""),
+             "a similar executable or ambiguous process cannot clear the session gate")
+    let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    let script = try? String(contentsOf: here / "Resources/start.sh", encoding: .utf8)
+    t.expect(script?.contains("require_absent -ix '\(Saves.sessionNamePattern)'") == true, "shell checks the same executable names")
+    t.expect(script?.contains("require_absent -if '\(Saves.sessionLinePattern)'") == true, "shell checks the same arguments")
+    t.expect(!Saves.probeBlocks(.exit, 1), "only a normal no-match allows admission")
+    t.expect(Saves.probeBlocks(.uncaughtSignal, 1), "signal one is not a no-match")
+    t.expect(Saves.probeBlocks(.exit, 2), "a probe error blocks admission")
+    t.expect(Saves.probeBlocks(.exit, 0), "a matched process blocks admission")
+}
+
 @MainActor
 func saveChecks(_ t: Checks) async throws {
+    processLineChecks(t)
     let files = FileManager.default
     let game = "0009000000000001/00000000-0000-0000-0000-00007952987a"
     let running = Saves.isGameRunning

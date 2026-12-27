@@ -384,20 +384,44 @@ enum Saves {
         try body(check)
     }
 
-    /// Wine or the game, started by whomever. When the look itself fails, that counts as running.
+    static let sessionNamePattern = "wine|wine64|wineserver|wineserver64|wine-preloader|wine64-preloader|victory[.]exe|game_scarlett_master[.]exe"
+    static let sessionLinePattern = #"(^|[[:space:]/\\"])victory[.]exe"?[[:space:]]+run([[:space:]]|$)|(^|[[:space:]/\\"])game_scarlett_master[.]exe"?([[:space:]]|$)|/wine-cx/bin/wine(server)?(64)?"?([[:space:]]|$)"#
+
+    static func probeBlocks(_ reason: Process.TerminationReason, _ status: Int32) -> Bool {
+        reason != .exit || status != 1
+    }
+
+    // A path in an inspection command is not a running game. Check the executable
+    // independently of argv and leave all ambiguous or failed probes blocked.
+    static func isInspector(_ executable: String) -> Bool {
+        executable == "/usr/bin/pgrep" || executable == "/usr/bin/stat"
+    }
+
     nonisolated(unsafe) static var isGameRunning: () -> Bool = {
-        func matches(_ arguments: [String]) -> Bool {
-            let look = Process()
-            look.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        func probe(_ tool: String, _ arguments: [String]) -> (Process, String)? {
+            let look = Process(), pipe = Pipe()
+            look.executableURL = URL(fileURLWithPath: tool)
             look.arguments = arguments
-            look.standardOutput = FileHandle.nullDevice
+            look.standardOutput = pipe
             look.standardError = FileHandle.nullDevice
-            guard (try? look.run()) != nil else { return true }
+            guard (try? look.run()) != nil else { return nil }
+            let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
             look.waitUntilExit()
-            return look.terminationStatus != 1
+            guard let text = String(data: bytes, encoding: .utf8) else { return nil }
+            return (look, text.trimmingCharacters(in: .newlines))
         }
-        return matches(["-x", "wine|wine64|wineserver|wineserver64|wine-preloader|wine64-preloader"])
-            || matches(["-f", "victory[.]exe run|game_scarlett_master[.]exe|/wine-cx/bin/wine(server)?( |$)"])
+        guard let (names, _) = probe("/usr/bin/pgrep", ["-ix", Saves.sessionNamePattern]),
+              !Saves.probeBlocks(names.terminationReason, names.terminationStatus),
+              let (lines, pids) = probe("/usr/bin/pgrep", ["-if", Saves.sessionLinePattern]) else { return true }
+        if !Saves.probeBlocks(lines.terminationReason, lines.terminationStatus) { return false }
+        guard lines.terminationReason == .exit, lines.terminationStatus == 0, !pids.isEmpty else { return true }
+        for entry in pids.split(separator: "\n") {
+            guard let pid = Int32(entry), pid > 0,
+                  let (ps, name) = probe("/bin/ps", ["-p", String(pid), "-o", "comm="]),
+                  ps.terminationReason == .exit, ps.terminationStatus == 0,
+                  Saves.isInspector(name) else { return true }
+        }
+        return false
     }
 
     // MARK: Files
