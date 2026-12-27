@@ -6,29 +6,32 @@
 
 1. In VIctory Launcher 1.1.10, open **Builds**. Click **Refresh**, select the build ending in **v0.1.7-F7-Cockpit.noindex** and check the **Selected** badge. A standard v0.1.7 runtime opens the earlier single-list menu. To roll back, quit the game and select the build you used before.
 2. Under **Controls → In-game overlay**, leave **Victory-SebMac Mod Menu** on. The switch is on by default. If you added a custom `VICTORY_MOD_MENU` line in **All switches**, that line takes precedence. Remove it to use the toggle.
-3. Press **Play**. Once the game is in front and has drawn a picture, tap **F7**. **⌘ Shift M** is an alternative when Wine forwards the Command key. Menu navigation requires a keyboard, even with a controller connected.
+3. Press **Play**. Once the game is in front and has drawn a picture, tap **F7**. **⌘ Shift M** is an alternative when Wine forwards the Command key. Opening the panel takes the keyboard. Once it is open, a controller works it too.
 
-| Key | Action |
-| --- | --- |
-| 1 / 2 / 3 / 4 / 5 | Go straight to Race, Drive, View, Tools or Image. |
-| Tab / Shift + Tab | Next or previous page. |
-| ↑ or ↓ | Move between rows. Selection wraps at either end. |
-| ← or → | Cycle through values. Changes take effect immediately. |
-| Return | Advance one value or perform the highlighted action. |
-| Delete (⌫ or Backspace) | Restore just the selected value. On Driving setup, restore the Drive page. |
-| R | Restore every control and effect to the launch profile and clear timing. |
-| Esc or F7 | Close the panel and keep the current choices. |
+| Key | Xbox | PlayStation | Action |
+| --- | --- | --- | --- |
+| 1 / 2 / 3 / 4 / 5 | | | Go straight to Race, Drive, View, Tools or Image. |
+| Tab / Shift + Tab | RB / LB | R1 / L1 | Next or previous page. |
+| ↑ or ↓ | D-pad | D-pad | Move between rows. Selection wraps at either end. Hold to keep moving. |
+| ← or → | D-pad | D-pad | Cycle through values. Changes take effect immediately. Holding changes one step only. |
+| Return | A | ✕ | Advance one value or perform the highlighted action. |
+| Delete (⌫ or Backspace) | X | □ | Restore just the selected value. On Driving setup, restore the Drive page. |
+| R | | | Restore every control and effect to the launch profile and clear timing. |
+| Esc or F7 | B | ○ | Close the panel and keep the current choices. |
+| F6 | | | Switch first person on or off, with the panel open or closed. |
+
+The line at the bottom of the panel shows the signs of whatever you used last, keyboard or controller. A dot on a page marks changed settings there. A controller has no button for resetting everything. Use **Reset all mods** on the Image page.
 
 Opening the panel temporarily stops gameplay input. Release held buttons, keys and sticks before resuming. Switching to another app closes the panel and pauses the lap timer. Your choices, first person included, are still on when you come back. Changes last for this process only. Quitting clears them. The menu does not write saves or edit the launcher's profile.
 
 ## Quick start at the track
 
 1. Park before opening F7. On **1 Race**, choose **Laps + inputs**. Choose **Circuit** for a gamepad or **Keyboard** for A/D and W. These presets change the seven Drive controls only. **Stock** undoes the setup.
-2. Press **Esc**. Release held controls. In driving mode the display shows **STEER**, **THROTTLE** and **BRAKE**. The steering reading shows direction and percentage of full stick travel. Press **V** to toggle the manual driving mode if needed. A pad's vibration can also change the automatic mode.
+2. Press **Esc**. Release held controls. In driving mode the display shows **BRAKE**, **STEER** and **GAS**, in the order they have on a controller. The steering reading shows direction and percentage of full stick travel. Press **V** to toggle the manual driving mode if needed. A pad's vibration can also change the automatic mode.
 3. At a fixed landmark, tap **7** or **F8** to start the clock. Use the same key each time you cross the line. **8** or **F9** pauses or resumes it. These four keys are only reserved when a display with laps is enabled. Mac media keys may need **Fn**.
 4. After two completed laps, **Δ PRIOR BEST** shows how the last lap compared with the best time before it. Faster is negative. A new record is marked for four seconds. Lap times below one second are ignored. Use **Clear lap times** for a fresh session.
 
-The timer uses elapsed host time, including slow motion, game menus and loading. It has no automatic finish line or track data. It pauses when F7 opens or the game loses focus. After returning, press **8** to resume. **7** also resumes a paused lap. Hiding the timer preserves the paused result until you clear it or quit. The readout shows the first logical pad’s steering and pedal inputs as sent to the game. It cannot read the car’s actual speed or tire angle. Choose **Laps only** or **Inputs only** for a smaller display. Place it in the top right, bottom right or bottom center.
+The timer uses elapsed host time, including slow motion, game menus and loading. It has no automatic finish line or track data. It pauses when F7 opens or the game loses focus. After returning, press **8** to resume. **7** also resumes a paused lap. The Race page shows the current lap, last lap, best and gap while the panel is open. Hiding the timer preserves the paused result until you clear it or quit. The readout shows the first logical pad’s steering and pedal inputs as sent to the game. It cannot read the car’s actual speed or tire angle. Choose **Laps only** or **Inputs only** for a smaller display. Place it in the top right, bottom right or bottom center.
 
 ## 2 Drive
 
@@ -49,11 +52,13 @@ Other combinations show **Custom**. Selecting a preset replaces all seven Drive 
 
 ### First person
 
-1. Park the vehicle. Press **F7**, then **3** on the number row to highlight **First person**.
-2. Press **Return** or **→** once to turn it **On**, then **Esc** to resume driving. Release the menu keys before you move.
-3. To return to the normal camera, press **F7 → 3 → Delete (⌫) → Esc**. **R** in the menu resets all controls, effects and timing too. To remove the feature entirely, quit and select **v0.1.7-F7-Race.noindex** in Builds.
+1. Park the vehicle and press **F6**, or **Fn + F6** if the top row controls media. **First person on** appears at the top of the screen for a moment. No control is taken away while you drive.
+2. Press **F6** again for the normal camera.
+3. In the panel it is the first row on **3 View**: **F7 → 3 → Return → Esc**. Delete (⌫) on that row turns it off. **R** resets all controls, effects and timing too. To remove the feature entirely, quit and select **v0.1.7-F7-Race.noindex** in Builds.
 
 The camera starts off at every launch. The cockpit build asks the game’s own camera selector for the view from the character’s eyes. The same switch applies on foot. Steering, acceleration and right-stick look keep their current mappings. No phone, zoom or special driving input is needed. The title controls transitions and can choose a different view for scripted scenes. Changing cameras can briefly darken the picture. Turn the setting off before a mission or cutscene if the view behaves unexpectedly.
+
+**Waiting** in the panel means the choice was made more than a second ago and the game’s camera code has not picked it up yet, as in a load or a scripted scene. **On** means it has. The game can still show another view of its own after that.
 
 This local option requires native Metal and the exact supported Series 1.0.2.1 build. The loader checks compatibility at launch. **Unavailable** means the check failed or the camera module was disabled. Normal driving and the other View controls are still available. The camera changes only this session.
 
