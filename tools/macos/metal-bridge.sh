@@ -1947,6 +1947,9 @@ static BOOL qhd_fit(NSUInteger w, NSUInteger h, MTLViewport view)
     return w == 1920 && h == 1080 && view.width >= 2560 && view.height >= 1440;
 }
 
+// The Pixel art lens deliberately uses point sampling, even on a large screen.
+static BOOL qhd_for_look(u64 state) { return ((state >> 4) & 15) != 5; }
+
 struct mod_look { uint32_t settings, blend, sharp, qhd; float output[2]; };
 static NSString *const MOD_SOURCE =
     @"#include <metal_stdlib>\n"
@@ -2090,22 +2093,23 @@ static BOOL mod_effects(id<MTLRenderCommandEncoder> e, id<MTLTexture> picture, i
                         MTLViewport view, u64 state, BOOL qhd)
 {
     uint32_t flags = state & 0xfffffu;
-    if (!flags && !qhd) return NO;
+    if (!e || !picture || (!flags && !qhd)) return NO;
+    qhd = qhd && qhd_for_look(flags);
     id<MTLRenderPipelineState> pipe = mod_pipeline();
     if (!pipe) return NO;
     const char *sharp = getenv("VICTORY_METAL_PRESENT_SHARP");
-    if (qhd) {
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{
-            fprintf(stderr, "victory_metal: VICTORY_METAL_UPSCALE_QHD=1: bounded cubic 1920x1080 to %.0fx%.0f before the overlay\n", view.width, view.height);
-        });
-    }
     struct mod_look arg = { flags, blend != nil, !sharp || strcmp(sharp, "0") != 0, qhd, { (float)view.width, (float)view.height } };
     [e setRenderPipelineState:pipe];
     [e setFragmentTexture:picture atIndex:0];
     [e setFragmentTexture:blend ?: picture atIndex:1];
     [e setFragmentBytes:&arg length:sizeof(arg) atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (qhd) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            fprintf(stderr, "victory_metal: VICTORY_METAL_UPSCALE_QHD=1: bounded cubic 1920x1080 to %.0fx%.0f before the overlay (encoded)\n", view.width, view.height);
+        });
+    }
     return YES;
 }
 

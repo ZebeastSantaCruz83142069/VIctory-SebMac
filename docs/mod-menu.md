@@ -29,7 +29,7 @@ Opening the panel temporarily stops gameplay input. Release held buttons, keys a
 | Framing | Full image, rule of thirds, cinema bars at 2.39:1 or side bars at 4:3. |
 | FPS counter | Follow the profile, always show or always hide the counter. |
 
-Filters apply to the scene on both rendered and generated frames. A separate HUD remains upright and readable. Any lettering baked into the scene changes with it. Effects are optional and can cost GPU time. Try **Neon edges** with **Vortex**, or **Sunset** with **Cinema** and a hidden counter.
+Filters apply to the scene on both rendered and generated frames. **Pixel art** bypasses the 1440p presentation filter until you switch lenses. A separate HUD remains upright and readable. Any lettering baked into the scene changes with it. Effects are optional and can cost GPU time. Try **Neon edges** with **Vortex**, or **Sunset** with **Cinema** and a hidden counter.
 
 ## Controls
 

@@ -421,6 +421,8 @@ int main(int argc, char **argv) {
         REQUIRE(mod_pipeline());
         MTLViewport v = {0,0,QW,QH,0,1};
         REQUIRE(qhd_fit(SW,SH,v));
+        REQUIRE(qhd_for_look(0) && qhd_for_look(4u << 4));
+        REQUIRE(!qhd_for_look(5u << 4) && !qhd_for_look((5u << 4) | 8u | (2u << 12)));
         REQUIRE(!qhd_fit(SW-1,SH,v) && !qhd_fit(SW,SH-1,v));
         v.width -= 1;
         REQUIRE(!qhd_fit(SW,SH,v));
