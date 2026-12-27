@@ -149,10 +149,10 @@ func chipComposeCapabilityChecks(_ t: Checks) {
     check("raw QHD with blocked control", full, rough, [q + "=1"], [smooth + "=0", q + "=1"], scaling: true)
     check("raw sharp off", full, qhd, [smooth + "=0"], [q + "=1", smooth + "=0"], scaling: true)
     check("removing output restores the script's 720p fallback", full, qhd, ["-VICTORY_OUTPUT"],
-          [q + "=1", "-VICTORY_OUTPUT"], scaling: true)
+          [q + "=1", "-VICTORY_OUTPUT", "VICTORY_METAL_CONSERVATIVE_GRID=27x15"], scaling: true)
     check("empty console uses Series S", full, rays, [console + "="], [r + "=1", console + "="])
     check("raw output too small", full, qhd, ["VICTORY_OUTPUT=1664x936"],
-          [q + "=1", "VICTORY_OUTPUT=1664x936"], scaling: true)
+          [q + "=1", "VICTORY_OUTPUT=1664x936", "VICTORY_METAL_CONSERVATIVE_GRID=35x20"], scaling: true)
     // The loader trims each number and accepts either separator. Keep the actual raw line.
     for size in ["1920X1080", " 01920 X 01080", "1920 x 1080"] {
         let output = "VICTORY_OUTPUT=" + size
@@ -160,7 +160,7 @@ func chipComposeCapabilityChecks(_ t: Checks) {
     }
     for line in ["-VICTORY_OUTPUT", "VICTORY_OUTPUT=1920xx1080", "VICTORY_OUTPUT=19 20X1080"] {
         check("final invalid or smaller output \(line)", full, qhd, ["VICTORY_OUTPUT=1920X1080", line],
-              [q + "=1", line], scaling: true)
+              [q + "=1", line, "VICTORY_METAL_CONSERVATIVE_GRID=" + (line == "-VICTORY_OUTPUT" ? "27x15" : "1")], scaling: true)
     }
     check("uppercase output still needs smoothing", full, qhd, ["VICTORY_OUTPUT=1920X1080", smooth + "=0"],
           [q + "=1", "VICTORY_OUTPUT=1920X1080", smooth + "=0"], scaling: true)

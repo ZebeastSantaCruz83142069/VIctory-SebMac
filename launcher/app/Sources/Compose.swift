@@ -60,11 +60,63 @@ enum Compose {
         return result
     }
 
-    // Match resolution.rs parse_output without rewriting the player's switch.
+    private static func dimensions(_ spec: String) -> (Int, Int)? {
+        let sides = spec.split(maxSplits: 1, omittingEmptySubsequences: false) { $0 == "x" || $0 == "X" }
+        guard sides.count == 2,
+              let w = UInt32(sides[0].trimmingCharacters(in: .whitespaces)),
+              let h = UInt32(sides[1].trimmingCharacters(in: .whitespaces)) else { return nil }
+        return (Int(w), Int(h))
+    }
+
     private static func is1080p(_ output: String) -> Bool {
-        let sides = output.split(maxSplits: 1, omittingEmptySubsequences: false) { $0 == "x" || $0 == "X" }
-        return sides.count == 2 && UInt32(sides[0].trimmingCharacters(in: .whitespaces)) == 1920 &&
-            UInt32(sides[1].trimmingCharacters(in: .whitespaces)) == 1080
+        guard let size = dimensions(output) else { return false }
+        return size == (1920, 1080)
+    }
+
+    // Resolve only the derived lighting grid. Keep all of the player's typed options.
+    // Mirror the loader's f32 truncation, next_up retry and priority of size over scale.
+    private static func matchGrid(_ list: inout Changes, notes: inout [String]) {
+        let grid = "VICTORY_METAL_CONSERVATIVE_GRID"
+        let rawOutput = list.value("VICTORY_OUTPUT", default: Catalogue.standardOutput) ?? "1280x720"
+        guard let out = dimensions(rawOutput),
+              Catalogue.outputs.contains("\(out.0)x\(out.1)") || out == (2560, 1440) || out == (3840, 2160) else {
+            // An invalid mode leaves the saved output in control. Use the bridge's smallest grid.
+            list.add(.env(grid, "1"))
+            notes.append("The loader cannot use this output. Choose a supported size in Display before playing.")
+            return
+        }
+        let size = list.value("VICTORY_RENDER_SIZE")
+        let scale = list.value("VICTORY_RENDER_SCALE")
+        func picture(_ ratio: Float) -> (Int, Int) {
+            (Int(Float(out.0) * ratio), Int(Float(out.1) * ratio))
+        }
+        func fits(_ ratio: Float) -> Bool {
+            guard ratio.isFinite, (0.5...2).contains(ratio) else { return false }
+            let result = picture(ratio)
+            return result.0 <= 3840 && result.1 <= 2160
+        }
+        var ratio: Float?
+        if let size {
+            if let wanted = dimensions(size) {
+                let first = Float(wanted.0) / Float(out.0)
+                ratio = [first, first.nextUp].first { fits($0) && picture($0) == wanted }
+            }
+        } else if let scale, let parsedScale = Float(scale), fits(parsedScale) {
+            ratio = parsedScale
+        }
+        let (w, h) = picture(ratio ?? (2 / 3))
+        if ratio == nil && (size != nil || scale != nil) {
+            notes.append("The loader cannot use this picture setting. The lighting grid follows its fallback of \(w) × \(h).")
+        }
+        if w > 1280 || h > 720 || out.0 > 1920 || out.1 > 1080 {
+            notes.append("This size can exceed the game's picture buffers and prevent loading. Choose a size in Display.")
+        }
+        let value = Change.env(grid, Catalogue.grid("\(w)x\(h)"))
+        if size == nil && scale == nil && out == (1920, 1080) {
+            list.remove(grid) // R7 already supplies 40x23.
+        } else if !list.all.contains(value) {
+            list.add(value)
+        }
     }
 
     private static func cachesDepth(_ options: String) -> Bool {
@@ -141,16 +193,30 @@ enum Compose {
             }
         }
         let beforeOverrides = list.all
+        var customRender = false
+        var customGrid = false
         for line in profile.extra {
             let line = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty || line.hasPrefix("#") { continue }
             if let change = OwnLine.parse(line) {
                 list.add(change)
                 if ModMenu.matches(change) { result.hasModMenuOverride = true }
+                switch change {
+                case .env("VICTORY_RENDER_SIZE", _), .unset("VICTORY_RENDER_SIZE"),
+                     .env("VICTORY_RENDER_SCALE", _), .unset("VICTORY_RENDER_SCALE"),
+                     .env("VICTORY_OUTPUT", _), .unset("VICTORY_OUTPUT"):
+                    customRender = true
+                case .env("VICTORY_METAL_CONSERVATIVE_GRID", _), .unset("VICTORY_METAL_CONSERVATIVE_GRID"):
+                    customGrid = true
+                default: break
+                }
             } else {
                 result.notes.append("Your line “\(line.prefix(60))” was left out. \(OwnLine.problem(line) ?? "")")
             }
         }
+        // A typed render size replaces the preset's lamp and fog grid too.
+        // A grid explicitly supplied in All switches wins in either order.
+        if customRender && !customGrid { matchGrid(&list, notes: &result.notes) }
         result.changes = list.all
         if let change = result.changes.last(where: ModMenu.matches) { result.modMenu = ModMenu.state(for: change) }
         if !sources.isEmpty {
@@ -185,8 +251,18 @@ enum Compose {
     private struct Changes {
         private(set) var all: [Change] = []
 
+        func value(_ name: String, default fallback: String? = nil) -> String? {
+            guard let change = all.first(where: { Self.name($0) == name }) else { return fallback }
+            if case .env(_, let value) = change { return value }
+            return nil
+        }
+
+        mutating func remove(_ name: String) {
+            all.removeAll { Self.name($0) == name }
+        }
+
         mutating func add(_ change: Change) {
-            all.removeAll { Self.name($0) == Self.name(change) }
+            remove(Self.name(change))
             all.append(change)
         }
 

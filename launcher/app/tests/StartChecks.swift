@@ -320,6 +320,10 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
         export VICTORY_METAL_UPSCALER=metalfx
         export VICTORY_KEPT_MIPS_MB=4096
         export VICTORY_DSTORAGE_INFLATE_CACHE=512
+        export VICTORY_METAL_MESH_PULL_AHEAD=1
+        export VICTORY_METAL_TEX_MIP_DROP=0
+        export VICTORY_OUTPUT=1920x1080
+        export VICTORY_METAL_CONSERVATIVE_GRID=40x23
         export VICTORY_GAME_DIR="$HOME/game"
         \(tableLine)
         \(shaders ? "export VICTORY_CACHE_DIR=\"Z:$HOME/Library/Caches/shaders\"" : "")
@@ -463,6 +467,29 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     t.expect(plan.ok && wanted.isSubset(of: actual), "the chip, compact buffers and explicit cache override reach the new build")
     t.expect(!actual.contains { $0.hasPrefix("VICTORY_SPILL_SHADERS=") }, "an explicit unset wins over the memory preset")
     t.equal(try Data(contentsOf: current), savedPair, "checking the new build leaves the edited pair untouched")
+
+    // Confirm a switch from the edited Pro · 16 GB above. Keep the tier and drop its old overrides.
+    guard let chip = Presets.chips.first(where: { $0.name == "M2 Pro" }) else { return t.expect(false, "M2 Pro is available") }
+    try upgraded.activateProfile(upgraded.selection(chip))
+    let snapshot = try Data(contentsOf: current)
+    let mac = AppModel()
+    mac.load()
+    guard let build = mac.build, build.name == newName else { return t.expect(false, "the runtime selection survives the chip switch") }
+    t.equal(mac.profile.id.uuidString, "5EB3AC00-0000-4000-8000-000000000131", "M2 Pro · 16 GB reopens")
+    t.expect(mac.uses(chip) && mac.uses(Presets.memories[0]) && mac.profile.extra.isEmpty, "both parts active without old lines")
+    t.equal(Compose.gameFile(mac.nextLaunch), "shadowParticleShadows=false\nwaterReflectionResX=256\nwaterReflectionResY=128\n",
+            "M2 Pro requests only smoke and water changes")
+    let preview = await runner.dryRun(mac.profile, build: build, preferences: mac.preferences)
+    t.expect(preview.ok, "M2 Pro · 16 GB preflight succeeds")
+    let env = Set(preview.text.components(separatedBy: .newlines))
+    t.expect(!env.contains { $0.hasPrefix("VICTORY_METAL_BUDGET_GB=") }, "the launcher leaves the budget to play-main-mac.sh")
+    for line in ["VICTORY_RENDER_SIZE=1152x648", "VICTORY_METAL_CONSERVATIVE_GRID=36x21",
+                 "VICTORY_KEPT_MIPS_MB=512", "VICTORY_DSTORAGE_INFLATE_CACHE=0", "VICTORY_SPILL_SHADERS=1",
+                 "VICTORY_METAL_MESH_PULL_AHEAD=0", "VICTORY_METAL_KEEP_HEAPS=0,0,0", "VICTORY_METAL_TEX_MIP_DROP=0"] {
+        t.expect(env.contains(line), "M2 Pro · 16 GB reaches the stand-in with \(line)")
+    }
+    t.equal(try Data(contentsOf: current), snapshot, "preflight preserves the M2 Pro selection")
+
     t.expect(!files.fileExists(atPath: (new.url / table).path), "the launcher does not copy the old table into the new runtime")
     t.expect(!files.fileExists(atPath: Paths.lock.path), "preflight releases the Wine lock")
 }
@@ -500,9 +527,9 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     // All four starts of the comparison, each after closing and opening the launcher.
     for (size, cache, values, expected) in [
         ("1152x648", "8192", [render.id: "1152x648", textures.id: "8192"], ["1152x648", "36x21", "8192"]),
-        ("1280x720", "4096", [:], ["-", "-", "4096"]),
+        ("1280x720", "4096", [:], ["-", "40x23", "4096"]),
         ("1152x648", "4096", [render.id: "1152x648"], ["1152x648", "36x21", "4096"]),
-        ("1280x720", "8192", [textures.id: "8192"], ["-", "-", "8192"]),
+        ("1280x720", "8192", [textures.id: "8192"], ["-", "40x23", "8192"]),
     ] as [(String, String, Values, [String])] {
         let app = reopened()
         app.set(render, size)
@@ -525,7 +552,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
         ProfileStore.saveCurrent(profile)
         t.equal(reopened().profile, profile, "“\(profile.name)” is in use after reopening")
     }
-    t.equal(await game(reopened()), ["-", "-", "4096"], "Standard brings none of the edits back")
+    t.equal(await game(reopened()), ["-", "40x23", "4096"], "Standard brings none of the edits back")
     guard let kept = reopened().profiles.first(where: { $0.id == mine.id }) else { return t.expect(false, "the named profile is kept") }
     ProfileStore.saveCurrent(kept)
     t.equal(await game(reopened()), ["1152x648", "36x21", "8192"], "the named profile has them")

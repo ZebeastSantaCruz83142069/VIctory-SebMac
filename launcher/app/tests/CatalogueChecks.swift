@@ -104,6 +104,48 @@ private func layerTakes(_ size: String, _ output: String) -> Bool {
     }
     func options(_ values: Values, _ extra: [String] = []) -> String { Compose.optionsFile(Compose.run(Profile(name: "", values: values, extra: extra))) }
     t.equal(options([Catalogue.renderID: "1024x576"]), "VICTORY_RENDER_SIZE=1024x576\nVICTORY_METAL_CONSERVATIVE_GRID=32x18\n", "a smaller picture")
+    let priorRender: Values = [Catalogue.renderID: "1152x648"]
+    let renderLine = "VICTORY_RENDER_SIZE=1024x576"
+    let lampName = "VICTORY_METAL_CONSERVATIVE_GRID"
+    let lampLine = lampName + "=32x18"
+    t.equal(options(priorRender, [renderLine]), "\(renderLine)\n\(lampLine)\n", "custom size replaces a preset grid")
+    t.equal(options([:], [renderLine]), "\(renderLine)\n\(lampLine)\n", "custom size replaces the R7 grid")
+    t.equal(options(priorRender, [renderLine, "-VICTORY_RENDER_SIZE"]), "-VICTORY_RENDER_SIZE\n", "clearing the size clears an inherited grid")
+    for output in Catalogue.outputs {
+        for size in Catalogue.renderSizes {
+            let customSize = "VICTORY_RENDER_SIZE=" + size
+            let settings: Values = [Catalogue.renderID: "1152x648", Catalogue.outputID: output]
+            let changes = options(settings, [renderLine, customSize]).split(separator: "\n").map(String.init)
+            let part = Catalogue.sides(size), whole = Catalogue.sides(output)
+            let fallback = Catalogue.grid("\(whole.width * 2 / 3)x\(whole.height * 2 / 3)")
+            let expected = part.width * 2 >= whole.width ? Catalogue.grid(size) : fallback
+            t.equal(changes.filter { $0.hasPrefix(lampName + "=") }, [lampName + "=" + expected], "grid follows \(size) at \(output)")
+            t.equal(changes.filter { $0.hasPrefix("VICTORY_RENDER_SIZE=") }, [customSize], "one final size \(size)")
+        }
+    }
+    let half = "VICTORY_RENDER_SCALE=0.5"
+    let clear = "-VICTORY_RENDER_SIZE"
+    let gridCases: [([String], String)] = [
+        ([clear, half], "30x17"), ([half, clear], "30x17"), ([half, renderLine], "32x18"),
+        ([half], "36x21"), ([clear, half, "-VICTORY_RENDER_SCALE"], "40x23"),
+        (["VICTORY_RENDER_SIZE=640x360", half], "40x23"),
+        (["VICTORY_RENDER_SIZE=1152X648"], "36x21"),
+        (["VICTORY_RENDER_SIZE=4294967295x0"], "40x23"),
+        (["VICTORY_RENDER_SIZE=960x541"], "40x23"),
+        ([clear, "VICTORY_RENDER_SCALE=nan"], "40x23"),
+        ([clear, "VICTORY_RENDER_SCALE=1e90"], "40x23"),
+        ([clear, "-VICTORY_OUTPUT"], "27x15"), ([clear, "VICTORY_OUTPUT=1664x936"], "35x20")
+    ]
+    for (lines, expected) in gridCases {
+        let gridLines = options(priorRender, lines).split(separator: "\n").filter { $0.hasPrefix(lampName + "=") }
+        let effective = gridLines.first.map(String.init) ?? lampName + "=40x23"
+        t.expect(gridLines.count <= 1 && effective == lampName + "=" + expected, "lighting grid for \(lines)")
+    }
+    for explicit in [lampName + "=40x23", "-" + lampName] {
+        for lines in [[explicit, renderLine], [renderLine, explicit]] {
+            t.equal(options(priorRender, lines), lines.joined(separator: "\n") + "\n", "preserve explicit grid in either order")
+        }
+    }
     t.equal(
         options([Catalogue.outputID: "1664x936"]),
         "VICTORY_OUTPUT=1664x936\nVICTORY_UI_SIZE=1664x936\nVICTORY_RENDER_SIZE=1280x720\nVICTORY_METAL_CONSERVATIVE_GRID=40x23\n",
