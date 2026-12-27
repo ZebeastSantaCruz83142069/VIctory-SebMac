@@ -2,6 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Synthetic MVFG rear-of-car regression. No title, Wine, assets or image output.
 # sh fg-rear.sh [--bridge /path/to/metal-bridge.sh] [--ablate] [--scale 1.5|5/3|1.875|2]
+# Check bright and dark trim at rest and under changing illumination.
+# sh tools/macos/tests/fg-rear.sh --chrome --scale 1.5
+# Repeat per scale. Pairs of numbers are TRACK_FG off/on. Peak and jump
+# are contrast errors in 8-bit levels. Excursions use 1/4 of true contrast,
+# jumps 1/4 of mean adjacent truth. Any new crossing fails.
+# A parked change or large parked error fails. The hold control substitutes
+# unwarped A at the midpoint screen positions. No moving response from
+# tracking, or a blind hold control, is inconclusive (exit 2). No images.
 # Paired turn control only (trusted, ABI-compatible bridges in an isolated copy):
 # sh tools/macos/tests/fg-rear.sh --turn-v016 "$V016" --bridge "$CANDIDATE" --scale 1.5
 # Repeat per scale. Positive delta means higher RGB MAE than v016. Bias is signed G-M.
@@ -25,12 +33,14 @@ ablate=0
 probe=0
 selftest=0
 v016=
-usage() { echo 'sh fg-rear.sh [--bridge FILE] [--scale 1.5|5/3|1.875|2] [--turn-v016 FILE] [--ablate] [--probe dev|holdout] [--score-selftest]'; }
+chrome=0
+usage() { echo 'sh fg-rear.sh [--bridge FILE] [--scale 1.5|5/3|1.875|2] [--chrome] [--turn-v016 FILE] [--ablate] [--probe dev|holdout] [--score-selftest]'; }
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --bridge) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; bridge=$2; shift ;;
         --scale) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; scale=$2; shift ;;
         --turn-v016) [ -n "${2-}" ] || { usage >&2; exit 2; }; v016=$2; shift ;;
+        --chrome) chrome=1 ;;
         --ablate) ablate=1 ;;
         --score-selftest) selftest=1 ;;
         --probe)
@@ -62,7 +72,11 @@ LC_ALL=C /usr/bin/awk '
 }
 extract_fg "$bridge" > "$tmp/mvfg.inc" || { echo 'Unrecognized MVFG source or host layout' >&2; exit 2; }
 digest=$(/usr/bin/shasum -a 256 < "$tmp/mvfg.inc") || exit 2
-if [ -n "$v016" ]; then
+if [ "$chrome" = 1 ]; then
+    [ "$probe$ablate$selftest" = 000 ] && [ -z "$v016" ] || { usage >&2; exit 2; }
+    printf '\n#define REAR_CHROME 1\n' >> "$tmp/mvfg.inc"
+    label=rear_chrome_v1
+elif [ -n "$v016" ]; then
     [ "$probe$ablate$selftest" = 000 ] && [ -f "$v016" ] || { usage >&2; exit 2; }
     extract_fg "$v016" > "$tmp/v016.inc" || { echo 'Unrecognized v016 source' >&2; exit 2; }
     header_fg() { /usr/bin/grep -E '^struct fg_k |^#define FG_CUT_PCT ' "$1"; }
@@ -110,12 +124,20 @@ static const float NEARP=0.1f, FARP=10000.0f;
 
 struct shot { id<MTLTexture> picture, depth, move; };
 struct maker { id<MTLDevice> dev; id<MTLCommandQueue> queue; id<MTLLibrary> lib; id<MTLBuffer> keys, held[2]; int now; BOOL road; __strong id<MTLComputePipelineState> pipe[22]; };
+#ifdef REAR_CHROME
+static int chromeTrack;
+#endif
 static BOOL ready(struct maker *m, id<MTLDevice> dev, id<MTLCommandQueue> queue, BOOL road) {
     static NSString *names[22] = { @"mvfg_prep", @"mvfg_keys", @"mvfg_scatter", @"mvfg_tiled", @"mvfg_resolve_sdr", @"mvfg_resolve", @"mvfg_cut", @"mvfg_steps", @"mvfg_keys_a", @"mvfg_scatter_a",
         @"mvfg_light_sdr", @"mvfg_light", @"mvfg_slope", @"mvfg_slope_fill", @"mvfg_ground", @"mvfg_lit", @"mvfg_tones", @"mvfg_calm", @"mvfg_memory", @"mvfg_road", @"mvfg_long", @"mvfg_edges" };
     NSError *err = nil; MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.preprocessorMacros = @{@"STABLE_FG": @1, @"FILL_FG": @1, @"CUT_PCT": @(FG_CUT_PCT), @"CUT_LOG_FG": @0, @"RIM_FG": @1, @"EDGE_FG": @1, @"CAMERA_FG": @1, @"PLANE_FG": @1, @"LIGHT_FG": @1,
                                 @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road), @"DETAIL_FG": @(road), @"SHADE_FG": @(road), @"LAMP_FG": @(road)};
+#ifdef REAR_CHROME
+    NSMutableDictionary *defines=[opts.preprocessorMacros mutableCopy];
+    defines[@"TRACK_FG"]=@(chromeTrack);
+    opts.preprocessorMacros=defines;
+#endif
     m->dev = dev; m->queue = queue; m->road = road; m->now = 0; m->lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE] options:opts error:&err];
     if (!m->lib) { NSLog(@"%@", err); return NO; }
     if (!road && [m->lib newFunctionWithName:@"mvfg_road"]) { NSLog(@"the source turns its own switches on: VICTORY_FRAMEGEN_ROAD=0 would not be the generator without them"); return NO; }
@@ -315,6 +337,18 @@ static void surface(Pose p, float x, float y, float c[3], float *z) {
     }
     // Lighting slides across the glass. Motion vectors follow the glass.
     if (probe && glint(p,u,v)) { r=218; g=236; b=251; }
+#ifdef REAR_CHROME
+    // Repeating polished ribs and recessed grooves. The second strip
+    // reflects a changing light as the vehicle swings across the view.
+    const int strip=v>=-87;
+    const float h=v+129-42*strip;
+    if (fabsf(u)<110 && h>=0 && h<36) {
+        const float d=u<0?fmodf(u+112,11)-5:fmodf(h,12)-6;
+        const float gain=strip?112+60*cosf(.051f*(p.x-OW/2)+.033f*(u<0?u:v)):144;
+        const float shine=fabsf(d)<1?gain:0;
+        r=g=b=u<0?40+shine:213-shine;
+    }
+#endif
     c[0]=r/255; c[1]=g/255; c[2]=b/255;
 }
 // Render A, M and B independently. No generator input or score is made by
@@ -844,6 +878,88 @@ static BOOL drive(Run *runs,int count,int test) {
     }
     return ok;
 }
+#ifdef REAR_CHROME
+static Pose chromePose(int move,int n) {
+    static const int dx[]={-40,-22,0,24,40,50,42,26,4,-22,-40,-50};
+    static const int dy[]={-8,0,8,12,6,-2,-8,-2,6,10,2,-4};
+    const int j=(n+12)%12;
+    return (Pose){move*STEP*n,OW/2+move*dx[j],690+move*dy[j]};
+}
+// Twice the signed ridge contrast relative to two shoulders, in body space.
+static int chromeC(const uint8_t *img,Pose p,int x,int y,int horiz) {
+    const int i=4*((p.y+y)*OW+p.x+x)+1, d=horiz?4*OW:4;
+    if (img[i+2]!=255 || img[i-d+2]!=255 || img[i-4*d+2]!=255 || img[i+3*d+2]!=255) {
+        fprintf(stderr,"Invalid chrome alpha\n"); exit(2);
+    }
+    return (horiz?-1:1)*(img[i-d]+img[i]-img[i-4*d]-img[i+3*d]);
+}
+static int chromeCase(struct maker gpu[2],int move) {
+    struct Stat {
+        int n,links,changed,lit,exc[2],pop[2],newExc,newPop,peak[2],jump[2],worst,pair;
+        int prev[2][180],truth[180],hold[180],holdPop;
+    } s[4]={0};
+    const int warm=move?2:1, pairs=move?13:3; // One closed steering cycle including the seam.
+    for (int k=0;k<2;++k) for (int j=0;j<2;++j) memset(gpu[k].held[j].contents,0,HELD*4);
+    id<MTLDevice> dev=gpu[0].dev;
+    Pose a=chromePose(move,0);
+    uint8_t *A=paint(a,NO);
+    struct shot first=input(dev,a,chromePose(move,-1),A);
+    for (int n=0;n<warm+pairs;++n) @autoreleasepool {
+        const Pose b=chromePose(move,n+1), m=middle(a,b);
+        uint8_t *B=paint(b,NO), *M=n>=warm?paint(m,YES):NULL, *G[2];
+        struct shot second=input(dev,b,a,B);
+        for (int k=0;k<2;++k) {
+            G[k]=make(gpu+k,first,second,n?513:1537);
+            if (!G[k]) return 2;
+        }
+        if (M) for (int r=0;r<4;++r) for (int j=0;j<(r%2?60:180);++j) {
+            const int h=r%2, x=h?10+4*(j%20):-96+11*(j/20);
+            const int y=-129+42*(r/2)+(h?6+12*(j/20):8+j%20);
+            const int ref=chromeC(M,m,x,y,h), ca=chromeC(A,a,x,y,h), cb=chromeC(B,b,x,y,h);
+            if (ref<=0 || ca<=0 || cb<=0 || ((!move || r<2) && (ca!=ref || cb!=ref))) return 2;
+            struct Stat *p=s+r;
+            ++p->n; p->lit+=ca!=cb; p->links+=n>warm;
+            // Compare signed G-M in car coordinates. Expected light changes cancel.
+            const int span=n>warm?ref+p->truth[j]:2*ref;
+            const int held=chromeC(A,m,x,y,h)-ref;
+            if (n>warm && 8*abs(held-p->hold[j])>=span) ++p->holdPop;
+            p->hold[j]=held; p->truth[j]=ref;
+            int err[2], jump[2];
+            for (int k=0;k<2;++k) {
+                err[k]=chromeC(G[k],m,x,y,h)-ref;
+                jump[k]=n>warm?abs(err[k]-p->prev[k][j]):0;
+                p->prev[k][j]=err[k];
+                if (abs(err[k])>p->peak[k]) p->peak[k]=abs(err[k]);
+                if (jump[k]>p->jump[k]) p->jump[k]=jump[k];
+                p->exc[k]+=4*abs(err[k])>=ref;
+                p->pop[k]+=8*jump[k]>=span;
+            }
+            p->changed+=err[0]!=err[1];
+            p->newExc+=4*abs(err[1])>=ref && 4*abs(err[0])<ref;
+            p->newPop+=8*jump[1]>=span && 8*jump[0]<span;
+            if (jump[1]-jump[0]>p->worst) { p->worst=jump[1]-jump[0]; p->pair=n; }
+        }
+        free(G[0]); free(G[1]); free(M); free(A); A=B; a=b; first=second;
+    }
+    free(A);
+    int changed=0,bad=0,blind=0;
+    for (int r=0;r<4;++r) {
+        const struct Stat *p=s+r;
+        const int count=r%2?60:180;
+        if (p->n!=pairs*count || p->links!=(pairs-1)*count || (move && r>=2 && !p->lit)) return 2;
+        changed+=p->changed; bad+=p->newExc+p->newPop;
+        if (move && !p->holdPop) ++blind;
+        if (!move && (p->changed || p->exc[0] || p->pop[0])) ++bad;
+        printf("chrome move=%d strip=%s axis=%s n=%d links=%d changed=%d lit=%d peak=%.1f/%.1f jump=%.1f/%.1f exc=%d/%d pop=%d/%d new_exc=%d new_pop=%d hold_pop=%d worst_added=%.1f pair=%d\n",
+            move,r<2?"fixed":"specular",r%2?"H":"V",p->n,p->links,p->changed,p->lit,
+            .5*p->peak[0],.5*p->peak[1],.5*p->jump[0],.5*p->jump[1],p->exc[0],p->exc[1],
+            p->pop[0],p->pop[1],p->newExc,p->newPop,p->holdPop,.5*p->worst,p->worst?p->pair:-1);
+    }
+    if (bad) return 1;
+    if (move && (!changed || blind)) { fprintf(stderr,"Inconclusive chrome response changed=%d blind=%d\n",changed,blind); return 2; }
+    return 0;
+}
+#endif
 #ifdef TURN_V016_PAIR
 // Independent pinhole scene. X,Y are coordinates on the zero-yaw image
 // plane. Slats and letters stay in world space. Only the near panel moves.
@@ -990,6 +1106,18 @@ int main(int argc,char **argv) { @autoreleasepool {
     id<MTLDevice> dev=MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue=[dev newCommandQueue];
     if (!dev || !queue) { fprintf(stderr,"Metal device/queue unavailable\n"); return 2; }
+#ifdef REAR_CHROME
+    struct maker both[2]={0};
+    for (int k=0;k<2;++k) {
+        chromeTrack=k;
+        if (!ready(&both[k],dev,queue,YES)) return 2;
+    }
+    const int parked=chromeCase(both,0);
+    const int moving=chromeCase(both,1);
+    const int status=(parked==1 || moving==1)?1:(parked || moving)?2:0;
+    printf("rear_chrome_v1 result=%s\n",status==2?"INCONCLUSIVE":status?"FAIL":"PASS");
+    return status;
+#endif
 #ifdef TURN_V016_PAIR
     return turnPairs(dev,queue);
 #endif
