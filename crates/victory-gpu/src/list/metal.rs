@@ -2265,6 +2265,7 @@ impl Recording {
             pair.0.geometry.is_some() == p.geometry.is_some() && (!self.rect_draw || pair.0.rect_vertex.is_some())
         });
         let p = lod.map_or(p, |pair| &pair.0);
+        self.glow_read(p);
         // VICTORY_METAL_CONSERVATIVE_GRID: a draw that is no triangle list goes
         // without the grid's geometry program, as `geometry_draw` has it.
         let plain = (p.grid_plain != 0 && !matches!(self.geometry_draw(), Ok(Some(_)))).then_some(p.grid_plain);
@@ -2630,6 +2631,32 @@ impl Recording {
         }
         // SAFETY: `BYTES` committed bytes of title memory.
         crate::blur_log::note(&unsafe { (at as *const [u8; BYTES]).read_unaligned() });
+    }
+
+    /// `VICTORY_GLOW_LOG=1` (log only, [`crate::glow_log`]): the depth picture
+    /// a draw of the title's lamp glows reads.
+    fn glow_read(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::descriptor::View;
+        let Some((shader, _)) = p.stages.first() else { return };
+        if !crate::glow_log::follows(&shader.hash) {
+            return;
+        }
+        let (slot, at) = crate::glow_log::DEPTH;
+        let picture = || {
+            let Some(&Root::Table(table)) = self.roots[0].get(slot) else { return None };
+            let pin = crate::descriptor::view(table + at)?;
+            let t = match &*pin {
+                &View::Shader(resource, _) => crate::metal::texture::texture(resource as This)?,
+                _ => return None,
+            };
+            Some(crate::glow_log::Picture {
+                address: std::sync::Arc::as_ptr(&t) as usize,
+                size: (t.width, t.height),
+                format: t.format,
+                written: t.written.load(Ordering::Relaxed),
+            })
+        };
+        crate::glow_log::note(picture());
     }
 
     /// Copies the dword of title memory at `va` to `to` on the GPU.

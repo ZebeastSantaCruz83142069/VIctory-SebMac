@@ -383,6 +383,10 @@ impl MetalPipeline {
                 if crate::mac_switches::skip_dispatch(&cs.hash) {
                     m.skip_dispatches(p.handle);
                 }
+                let stops = crate::mac_switches::tour_stops(&cs.hash);
+                if stops != 0 {
+                    m.leave_out(p.handle, stops);
+                }
                 second_half(m, cs, p, &layout, *actual);
             }
             return match made {
@@ -527,6 +531,14 @@ impl MetalPipeline {
             None => (pipeline, geometry.map(|_| pipeline.threads), 0),
         };
         note_graphics(shaders, pipeline.handle, if geometry.is_some() { "geometry" } else if is_mesh { "mesh" } else { "vertex" }, merged);
+        let stops = shaders.iter().fold(0, |all, s| all | crate::mac_switches::tour_stops(&s.hash));
+        if stops != 0 {
+            for p in [pipeline.handle, grid_plain, rect_vertex.unwrap_or(0)] {
+                if p != 0 {
+                    m.leave_out(p, stops);
+                }
+            }
+        }
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
@@ -1104,7 +1116,8 @@ fn note_compute(hash: &str, handle: Handle, container: &[u8], threads: [u64; 3])
 /// emulation), `merged` a merged run's variant. Log only.
 fn note_graphics(shaders: &[Arc<Shader>], handle: Handle, kind: &str, merged: bool) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_METAL_GPU_TIMES").is_some()) {
+    // (And for the brightness meter, which names the stages of a frame by pipeline.)
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_METAL_GPU_TIMES").is_some() || std::env::var("VICTORY_METAL_BLINK_METER").is_ok_and(|v| v == "2")) {
         return;
     }
     let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();

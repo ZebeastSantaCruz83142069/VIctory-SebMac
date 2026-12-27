@@ -78,6 +78,8 @@ mod draw;
 pub mod dxgi;
 // mac: `VICTORY_BLUR_LOG=1`, log only; its tests run everywhere.
 mod blur_log;
+// mac: `VICTORY_GLOW_LOG=1`, log only; its tests run everywhere.
+mod glow_log;
 // mac: `VICTORY_CULL_LOG=1`, log only; its tests run everywhere.
 mod cull_log;
 // mac: `VICTORY_MASK_COUNT=1`, log only.

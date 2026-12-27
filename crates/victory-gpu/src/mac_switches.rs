@@ -1114,6 +1114,39 @@ pub(crate) fn skip_dispatch(hash: &str) -> bool {
     list.iter().any(|h| h == hash)
 }
 
+/// `VICTORY_METAL_AB=tour` with `VICTORY_METAL_TOUR=<stop>,<stop>,...` (a
+/// diagnostic; the bridge's `tour_stops`): the stops at which the program with
+/// the title's hash `hash` is left out, one bit each (bit 1: the first stop
+/// named; bit 0 is the bridge's stop with everything as it is). A stop names
+/// programs by 16-digit hashes with `+` between them; other words are the
+/// bridge's own.
+#[cfg(any(windows, test))]
+pub(crate) fn tour_stops(hash: &str) -> u64 {
+    static LIST: OnceLock<Vec<(String, u64)>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let named = |name| std::env::var(name).unwrap_or_default();
+        if named("VICTORY_METAL_AB") != "tour" {
+            return Vec::new();
+        }
+        let list = tour_list(&named("VICTORY_METAL_TOUR"));
+        tracing::info!(programs = list.len(), "VICTORY_METAL_TOUR: these programs are left out in turn");
+        list
+    });
+    list.iter().filter(|(h, _)| h == hash).fold(0, |all, (_, stop)| all | stop)
+}
+
+/// The programs `value` names, with the bit of their stop.
+#[cfg(any(windows, test))]
+fn tour_list(value: &str) -> Vec<(String, u64)> {
+    let mut list = Vec::new();
+    for (i, stop) in value.split(',').take(7).enumerate() {
+        for hash in stop.split('+').filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())) {
+            list.push((hash.to_ascii_lowercase(), 2 << i));
+        }
+    }
+    list
+}
+
 /// mac: `VICTORY_METAL_NOBOUNDS_ALL=1` (off by default; B1 of the 17 December
 /// bundle, after macbox-gdk #279, GPL-3.0): every compute program of the
 /// title's is built without the converter's bounds checks, but those
@@ -3253,6 +3286,28 @@ pub(crate) mod tests {
         three.update(b"atomic lock helpers");
         three.update(b"atomic lock keys");
         assert_eq!(of(&build, 7), *three.finalize().as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tour_tests {
+    use super::tour_list;
+
+    #[test]
+    fn stops_name_programs_by_hash_and_leave_words_to_the_bridge() {
+        let list = tour_list("9453de2c1f865e27+D52C2286C6B43156,ambient,5cf00dc39042edaf+short,,9453de2c1f865e27");
+        assert_eq!(
+            list,
+            [
+                ("9453de2c1f865e27".to_owned(), 2),
+                ("d52c2286c6b43156".to_owned(), 2),
+                ("5cf00dc39042edaf".to_owned(), 8),
+                ("9453de2c1f865e27".to_owned(), 32),
+            ]
+        );
+        assert!(tour_list("").is_empty());
+        // Seven stops at most: the bridge has eight places, the first with everything as it is.
+        assert_eq!(tour_list(&["9453de2c1f865e27"; 9].join(",")).last().unwrap().1, 1 << 7);
     }
 }
 

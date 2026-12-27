@@ -731,6 +731,68 @@ static _Atomic u64 pa_presents, pa_said_ns;
 static _Atomic int cp_last;
 static _Atomic int ab_b; // VICTORY_METAL_AB: this window is B (the switch on)
 enum { AB_FRAMES = 64 }; // presents a half lasts at a time (`ab_by_frames`)
+// VICTORY_METAL_AB=tour with VICTORY_METAL_TOUR=<stop>,<stop>,... (a diagnostic, seven stops at most): in turn, for AB_FRAMES presents each,
+// everything as it is (stop 0), then one stop after the other changed: the title's programs it names by 16-digit hashes with + between them,
+// whose dispatches and draws are then not encoded (the barriers around them stay), or a word: `ambient` (our own soft light is not made),
+// `reactive` (VICTORY_METALFX_REACTIVE marks nothing), `barriers` (a barrier before every dispatch of the title's). One drive so tells which of
+// them makes a light blink (VICTORY_METAL_BLINK_METER counts by stop), and what each costs the GPU ("tour" line, every 5 s).
+enum { TOUR_STOPS = 8, TOUR_PIPES = 512, TOUR_SETTLE = 8 };
+static _Atomic int tour_at, tour_since, tour_pipe_n; // the stop it is at, for how many presents, and the pipelines named
+static char tour_names[TOUR_STOPS][20];
+static struct { _Atomic u64 handle; unsigned stops; } tour_pipes[TOUR_PIPES];
+static _Atomic u64 tour_gpu_ns[TOUR_STOPS], tour_presents[TOUR_STOPS], tour_left[TOUR_STOPS], tour_said;
+static os_unfair_lock tour_lock = OS_UNFAIR_LOCK_INIT;
+static int tour_stops(void) // with stop 0; 0: no tour
+{
+    static int n; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("VICTORY_METAL_AB"), *s = getenv("VICTORY_METAL_TOUR");
+        if (!v || strcmp(v, "tour") != 0 || !s || !*s) return;
+        int k = 1;
+        snprintf(tour_names[0], sizeof tour_names[0], "all");
+        for (; *s && k < TOUR_STOPS; k++) {
+            const size_t l = strcspn(s, ",");
+            snprintf(tour_names[k], sizeof tour_names[k], "%.*s", (int)(l < 16 ? l : 16), s);
+            s += l; if (*s) s++;
+        }
+        n = k;
+        fprintf(stderr, "victory_metal: VICTORY_METAL_TOUR: %d stops of %d presents each, the first with everything as it is\n", n, AB_FRAMES);
+    });
+    return n;
+}
+static int tour_word(int at, const char *word) { return at > 0 && strcmp(tour_names[at], word) == 0; }
+static void tour_add(u64 handle, unsigned stops)
+{
+    os_unfair_lock_lock(&tour_lock);
+    const int n = atomic_load(&tour_pipe_n); int i = 0;
+    while (i < n && atomic_load(&tour_pipes[i].handle)) i++;
+    if (i < TOUR_PIPES) { tour_pipes[i].stops = stops; atomic_store(&tour_pipes[i].handle, handle); if (i == n) atomic_store(&tour_pipe_n, n + 1); }
+    os_unfair_lock_unlock(&tour_lock);
+}
+static void tour_drop(u64 handle)
+{
+    for (int i = 0, n = atomic_load(&tour_pipe_n); i < n; i++) if (atomic_load(&tour_pipes[i].handle) == handle) atomic_store(&tour_pipes[i].handle, 0);
+}
+static int tour_has(u64 handle, int at)
+{
+    for (int i = 0, n = atomic_load(&tour_pipe_n); i < n; i++) if (atomic_load(&tour_pipes[i].handle) == handle) return tour_pipes[i].stops >> at & 1;
+    return 0;
+}
+// A command buffer of stop `at` took `ns` on the GPU; the line when it is due.
+static u64 now_ns(void);
+static void tour_note(int at, u64 ns)
+{
+    atomic_fetch_add(&tour_gpu_ns[at], ns);
+    const u64 now = now_ns(); u64 said = atomic_load(&tour_said);
+    if (!said) { atomic_store(&tour_said, now); return; }
+    if (now - said < 30000000000ull || !atomic_compare_exchange_strong(&tour_said, &said, now)) return;
+    char l[900]; int n = snprintf(l, sizeof l, "victory_metal: tour (30 s, %d pipelines named): GPU ms a present (presents, left out a present)", atomic_load(&tour_pipe_n));
+    for (int i = 0, m = tour_stops(); i < m; i++) {
+        const u64 g = atomic_exchange(&tour_gpu_ns[i], 0), f = atomic_exchange(&tour_presents[i], 0), o = atomic_exchange(&tour_left[i], 0);
+        n += snprintf(l + n, sizeof l - (size_t)n, "; %d %s %.2f (%llu, %.1f)", i, tour_names[i], f ? (double)g * 1e-6 / (double)f : 0, f, f ? (double)o / (double)f : 0);
+    }
+    fprintf(stderr, "%s\n", l);
+}
 static int ab_by_frames(void);
 static void present_half(void);
 static _Atomic u64 present_no; // presents asked for so far, with a window or without (VICTORY_METAL_LIGHT_EVERY)
@@ -7510,7 +7572,11 @@ static void fg_capture_note(const uint32_t *c, id<MTLTexture> depth, id<MTLTextu
 // leave a trail. The picture is taken as 160 x 90 cells, at four steps: as the title hands it to the upscaler, as the upscaler returns it,
 // as it is shown with the title's last passes, and the one made between two. Followed along the title's motion over three frames, a cell
 // that lies off the middle of the frame before and the one after, which agree with each other, has blinked. Every 5 s a line of numbers; the cells of
-// the last frames are held for the comparison, and no picture is kept. With VICTORY_METAL_AB by frames, a line for each half.
+// the last frames are held for the comparison, and no picture is kept. With VICTORY_METAL_AB by frames, a line for each half, or for each stop of
+// VICTORY_METAL_TOUR. =2: also the camera's own car's lamps frame by frame ("blink series": stop:red as the title has it, as upscaled, as shown, as
+// made between this frame and the one before; then the whole picture's light the same four times), and where in the title's frame it begins: before each
+// render pass onto a picture of light in the title's size, what that holds so far is measured the same way ("blink stages", every 30 s: the pass's first
+// pipeline, which of those it is, frames, red and its jump in %, light and its jump in %; by stop).
 enum { BM_W = 160, BM_H = 90, BM_CELLS = BM_W * BM_H, BM_FRAMES = 8, BM_TITLE = 0, BM_SCALED, BM_REAL, BM_MADE, BM_WAY, BM_PARTS, BM_KINDS = 9, BM_AGES = 6 };
 static const char *BLINK_SOURCE =
     "#include <metal_stdlib>\n"
@@ -7534,14 +7600,15 @@ static const char *BLINK_SOURCE =
 static int blink_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *v = getenv("VICTORY_METAL_BLINK_METER"); on = v && strcmp(v, "1") == 0; }
+    if (on < 0) { const char *v = getenv("VICTORY_METAL_BLINK_METER"); on = v && strcmp(v, "1") == 0 ? 1 : v && strcmp(v, "2") == 0 ? 2 : 0; }
     return on;
 }
 typedef float bm_cell[4];
 struct bm_frame { u64 number; __strong id<MTLBuffer> cells; int has, side; uint32_t w, h; uint8_t age[BM_CELLS]; };
 static struct bm_frame bm_frames[BM_FRAMES];
-static struct bm_sum { long frames; double light; struct { long n, over; double off; } kind[BM_KINDS][4]; struct { long n; double way, off, turn, made; } age[BM_AGES]; } bm_sums[2];
-static dispatch_queue_t bm_queue; static id<MTLComputePipelineState> bm_pipe[2]; static u64 bm_said;
+static struct bm_sum { long frames; double light; struct { long n, over; double off; } kind[BM_KINDS][4]; struct { long n, beside_n; double way, off, turn, made, beside; } age[BM_AGES]; } bm_sums[TOUR_STOPS + 1]; // (the last: not counted)
+static struct bm_row { u64 number; int side, has; float v[8]; } bm_rows[256];
+static dispatch_queue_t bm_queue; static id<MTLComputePipelineState> bm_pipe[2]; static u64 bm_said, bm_told;
 static int blink_ready(void)
 {
     static int ready; static dispatch_once_t once;
@@ -7579,16 +7646,89 @@ static void bm_count(struct bm_sum *s, int kind, int part, float before, float n
     if (apart > 0.5f * off && apart > 0.1f) return; // (it changes: no blinking)
     s->kind[kind][part].n++; s->kind[kind][part].off += off; s->kind[kind][part].over += off > 0.2f;
 }
-static void bm_say(void)
+// The red of the camera's own car's lamps in a step (what red has over half as much again of the other two), and the picture's light.
+static void bm_lamps(const struct bm_frame *f, int part, float *red, float *all)
+{
+    const bm_cell *c = (const bm_cell *)f->cells.contents + part * BM_CELLS; double r = 0; long n = 0;
+    for (int y = BM_H * 2 / 5; y < BM_H * 19 / 20; y++) for (int x = BM_W * 3 / 10; x < BM_W * 7 / 10; x++, n++) { const float *v = c[y * BM_W + x]; r += fmaxf(v[0] - 1.5f * MAX(v[1], v[2]), 0); }
+    *red = (float)(r / n); *all = bm_mean(f, part);
+}
+enum { BM_STAGES = 40, BM_KEYS = 128 };
+static struct bm_stage_frame { u64 number; int n; __strong id<MTLBuffer> cells; struct { u64 pipe; uint32_t format; } of[BM_STAGES]; } bm_stage_frames[BM_FRAMES];
+static struct bm_key { u64 pipe, at[2]; int nth; uint32_t format; float red[2], all[2]; struct { long n; double red, all, red_off, all_off; } by[TOUR_STOPS + 1]; } bm_keys[BM_KEYS];
+static int bm_key_n; static uint32_t bm_size[2]; // (of the title's picture, from its last upscaling)
+static int bm_stage_wanted(id<MTLTexture> t)
+{
+    return t && bm_size[0] && t.width == bm_size[0] && t.height == bm_size[1] && t.sampleCount == 1 &&
+        (t.pixelFormat == MTLPixelFormatRGBA16Float || t.pixelFormat == MTLPixelFormatRG11B10Float || t.pixelFormat == MTLPixelFormatRGB9E5Float);
+}
+// What `t` holds before the pass whose first pipeline is `pipe`, in the frame that is upscaled next.
+static void bm_stage_pass(id<MTLComputeCommandEncoder> c, id<MTLTexture> t, u64 pipe)
+{
+    const u64 number = bm_number + 1; struct bm_stage_frame *f = &bm_stage_frames[number % BM_FRAMES];
+    if (!f->cells) f->cells = [device newBufferWithLength:(NSUInteger)BM_STAGES * BM_CELLS * sizeof(bm_cell) options:MTLResourceStorageModeShared];
+    if (f->number != number) { f->number = number; f->n = 0; }
+    if (f->n >= BM_STAGES || !f->cells) return;
+    f->of[f->n].pipe = pipe; f->of[f->n].format = (uint32_t)t.pixelFormat;
+    const struct { uint32_t w, h, at, coded; float sx, sy; uint32_t inverted, pad; } k = { bm_size[0], bm_size[1], (uint32_t)f->n * BM_CELLS, 0, 1, 1, 0, 0 };
+    [c setComputePipelineState:bm_pipe[0]]; [c setBuffer:f->cells offset:0 atIndex:0]; [c setBytes:&k length:sizeof k atIndex:1]; [c setTexture:t atIndex:0];
+    [c dispatchThreads:MTLSizeMake(BM_W, BM_H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    f->n++;
+}
+static float bm_jump(float a, float b, float c, float e) { a = logf(a + e); b = logf(b + e); c = logf(c + e); return fabsf(b - 0.5f * (a + c)); }
+static void bm_stage(u64 number, int side, u64 pipe, int nth, uint32_t format, float red, float all)
+{
+    struct bm_key *k = bm_keys; while (k < bm_keys + bm_key_n && !(k->pipe == pipe && k->nth == nth && k->format == format)) k++;
+    if (k == bm_keys + bm_key_n) { if (bm_key_n == BM_KEYS) return; bm_key_n++; *k = (struct bm_key){ .pipe = pipe, .nth = nth, .format = format }; }
+    const int s = side < 0 ? TOUR_STOPS : side;
+    if (k->at[1] + 1 == number && k->at[0] + 2 == number) {
+        const float e = 0.05f * all + 1e-9f; k->by[s].n++; k->by[s].red += red; k->by[s].all += all; k->by[s].red_off += bm_jump(k->red[0], k->red[1], red, e); k->by[s].all_off += bm_jump(k->all[0], k->all[1], all, e);
+    }
+    k->at[0] = k->at[1]; k->red[0] = k->red[1]; k->all[0] = k->all[1]; k->at[1] = number; k->red[1] = red; k->all[1] = all;
+}
+// The stages of frame `n`, whose command buffers are all done.
+static void bm_stages(const struct bm_frame *n, float red, float all)
+{
+    const struct bm_stage_frame *f = &bm_stage_frames[n->number % BM_FRAMES];
+    if (f->number == n->number) for (int i = 0; i < f->n; i++) {
+        const bm_cell *c = (const bm_cell *)f->cells.contents + i * BM_CELLS; double r = 0, l = 0; long m = 0; int nth = 0;
+        for (int j = 0; j < i; j++) nth += f->of[j].pipe == f->of[i].pipe;
+        for (int q = 0; q < BM_CELLS; q++) l += bm_light(c[q]);
+        for (int y = BM_H * 2 / 5; y < BM_H * 19 / 20; y++) for (int x = BM_W * 3 / 10; x < BM_W * 7 / 10; x++, m++) { const float *v = c[y * BM_W + x]; r += fmaxf(v[0] - 1.5f * MAX(v[1], v[2]), 0); }
+        bm_stage(n->number, n->side, f->of[i].pipe, nth, f->of[i].format, (float)(r / m), (float)(l / BM_CELLS));
+    }
+    bm_stage(n->number, n->side, 1, 0, 0, red, all); // (what the upscaler is handed)
+    static u64 said; const u64 now = now_ns(); if (!said) said = now; if (now - said < 30000000000ull) return; said = now;
+    const int stops = MAX(tour_stops(), 1);
+    for (int i = 0; i < bm_key_n; i++) {
+        struct bm_key *k = &bm_keys[i]; char l[1200]; int at = snprintf(l, sizeof l, "victory_metal: blink stages: before %llx (%d, format %u)", k->pipe, k->nth, k->format), any = 0;
+        for (int h = 0; h < stops; h++) { const long c = k->by[h].n; if (!c) continue; any = 1;
+            at += snprintf(l + at, sizeof l - (size_t)at, "; %d %ld red %.3g/%.1f light %.3g/%.1f", h, c, k->by[h].red / c, 100 * k->by[h].red_off / c, k->by[h].all / c, 100 * k->by[h].all_off / c); }
+        if (any) fprintf(stderr, "%s\n", l);
+        memset(k->by, 0, sizeof k->by);
+    }
+}
+static void bm_say(u64 number)
 {
     const u64 now = now_ns(); if (!bm_said) bm_said = now; if (now - bm_said < 5000000000ull) return; bm_said = now;
-    for (int h = 0; h < 2; h++) {
+    const float *sky = ambient_cells ? (const float *)ambient_cells.contents + 4 * (2 * 2304 + 1) : NULL; const int stops = MAX(tour_stops(), 2);
+    if (blink_on() == 2) {
+        static char l[24000]; int n = snprintf(l, sizeof l, "victory_metal: blink series to %llu:", number - 3);
+        for (u64 i = MAX(bm_told + 1, number > 240 ? number - 240 : 1); i + 3 <= number && n < (int)sizeof l - 120; i++) {
+            const struct bm_row *r = &bm_rows[i % 256]; bm_told = i; if (r->number != i || !(r->has & 1)) continue;
+            n += snprintf(l + n, sizeof l - (size_t)n, " %d", r->side); for (int k = 0; k < 8; k++) n += snprintf(l + n, sizeof l - (size_t)n, "%c%.3g", k ? ',' : ':', r->v[k]);
+        }
+        fprintf(stderr, "%s\n", l);
+    }
+    for (int h = 0; h < stops; h++) {
         struct bm_sum *s = &bm_sums[h]; if (!s->frames) continue;
-        char l[3000]; int n = snprintf(l, sizeof l, "victory_metal: blink meter %s (5 s, %ld frames, light %.5f)", h ? "B" : "A", s->frames, s->light / s->frames);
+        char l[3000], who[32]; if (tour_stops()) snprintf(who, sizeof who, "%d:%s", h, tour_names[h]); else snprintf(who, sizeof who, "%s", h ? "B" : "A");
+        int n = snprintf(l, sizeof l, "victory_metal: blink meter %s (5 s, %ld frames, light %.5f)", who, s->frames, s->light / s->frames);
+        if (sky) n += snprintf(l + n, sizeof l - (size_t)n, "; sky %.4f/%.4f/%.4f/%.3f", sky[0], sky[1], sky[2], sky[3]);
         static const char *const kinds[BM_KINDS] = { "own.red", "own.bright", "own.rest", "still.red", "still.bright", "still.rest", "moving.red", "moving.bright", "moving.rest" };
         for (int k = 0; k < BM_KINDS; k++) { n += snprintf(l + n, sizeof l - n, "; %s", kinds[k]);
             for (int p = 0; p < 4; p++) n += snprintf(l + n, sizeof l - n, " %ld/%.2f/%.2f", s->kind[k][p].n, s->kind[k][p].n ? 100 * s->kind[k][p].off / s->kind[k][p].n : 0, s->kind[k][p].n ? 100.0 * s->kind[k][p].over / s->kind[k][p].n : 0); }
-        for (int a = 0; a < BM_AGES; a++) { const long c = MAX(s->age[a].n, 1); n += snprintf(l + n, sizeof l - n, "; age%d %ld/%+.2f/%.2f/%+.2f/%+.2f", a, s->age[a].n, 100 * s->age[a].way / c, 100 * s->age[a].off / c, 100 * s->age[a].turn / c, 100 * s->age[a].made / c); }
+        for (int a = 0; a < BM_AGES; a++) { const long c = MAX(s->age[a].n, 1); n += snprintf(l + n, sizeof l - n, "; age%d %ld/%+.2f/%.2f/%+.2f/%+.2f/%+.2f", a, s->age[a].n, 100 * s->age[a].way / c, 100 * s->age[a].off / c, 100 * s->age[a].turn / c, 100 * s->age[a].made / c, s->age[a].beside_n ? 100 * s->age[a].beside / s->age[a].beside_n : 0); }
         fprintf(stderr, "%s\n", l); memset(s, 0, sizeof *s);
     }
 }
@@ -7597,12 +7737,17 @@ static void bm_done(u64 number, int parts)
 {
     struct bm_frame *n = &bm_frames[number % BM_FRAMES], *m = &bm_frames[(number - 1) % BM_FRAMES], *o = &bm_frames[(number - 2) % BM_FRAMES];
     if (n->number != number) return;
-    n->has |= parts; const int first = parts & 1; struct bm_sum *s = &bm_sums[n->side];
+    n->has |= parts; const int first = parts & 1; struct bm_sum *s = &bm_sums[n->side < 0 ? TOUR_STOPS : n->side]; // (just after a stop of the tour began: not counted)
+    if (blink_on() == 2) {
+        struct bm_row *r = &bm_rows[number % 256]; if (r->number != number) *r = (struct bm_row){ .number = number, .side = n->side };
+        r->has |= parts; if (first) { bm_lamps(n, BM_TITLE, &r->v[0], &r->v[4]); bm_lamps(n, BM_SCALED, &r->v[1], &r->v[5]); bm_stages(n, r->v[0], r->v[4]); }
+        else { bm_lamps(n, BM_REAL, &r->v[2], &r->v[6]); if (parts & 8) bm_lamps(n, BM_MADE, &r->v[3], &r->v[7]); }
+    }
     const bm_cell *way = (const bm_cell *)n->cells.contents + BM_WAY * BM_CELLS; const float sx = (float)BM_W / n->w, sy = (float)BM_H / n->h;
     const BOOL two = number > 1 && m->number == number - 1 && m->side == n->side && (m->has & parts & 5), three = two && number > 2 && o->number == number - 2 && o->side == n->side && (o->has & parts & 5);
     const bm_cell *title = (const bm_cell *)n->cells.contents; const float mean0 = bm_mean(n, BM_TITLE);
     if (first) {
-        const float mean1 = bm_mean(n, BM_SCALED); s->frames++; s->light += mean0;
+        const float mean1 = bm_mean(n, BM_SCALED); s->frames++; s->light += mean0; static float turned[BM_CELLS]; // (one queue, one at a time)
         for (int i = 0; i < BM_CELLS; i++) {
             const int x = i % BM_W, y = i / BM_W; const float px = x + way[i][0] * sx, py = y + way[i][1] * sy; float w[4], c[4]; int age = BM_AGES - 1;
             if (two && way[i][0] < 1e8f && bm_at(m, BM_WAY, px, py, w)) {
@@ -7610,11 +7755,17 @@ static void bm_done(u64 number, int parts)
                 float near = 0; for (int v = 0; v < 2; v++) for (int u = 0; u < 2; u++) near = MAX(near, ((const bm_cell *)m->cells.contents + BM_WAY * BM_CELLS)[MIN(MAX((int)py, 0) + v, BM_H - 1) * BM_W + MIN(MAX((int)px, 0) + u, BM_W - 1)][3]);
                 age = near > 1.25f * way[i][3] ? 0 : MIN(m->age[j] + 1, BM_AGES - 1);
             }
-            n->age[i] = (uint8_t)age;
+            n->age[i] = (uint8_t)age; turned[i] = NAN;
             if (!two || y < BM_H / 3) continue; // (the sky says nothing of a trail)
             const float r = logf((bm_light(((const bm_cell *)n->cells.contents + BM_SCALED * BM_CELLS)[i]) + 0.05f * mean1) / (bm_light(title[i]) + 0.05f * mean0) * mean0 / mean1);
             s->age[age].n++; s->age[age].way += r; s->age[age].off += fabsf(r);
-            if (bm_at(m, BM_TITLE, px, py, c)) s->age[age].turn += logf((bm_light(title[i]) + 0.05f * mean0) / (bm_light(c) + 0.05f * mean0));
+            if (bm_at(m, BM_TITLE, px, py, c)) { turned[i] = logf((bm_light(title[i]) + 0.05f * mean0) / (bm_light(c) + 0.05f * mean0)); s->age[age].turn += turned[i]; }
+        }
+        // The same against what was not hidden in the same row, as far away: a trail of the title's own is what is left.
+        for (int y = BM_H / 3; two && y < BM_H; y++) {
+            double sum = 0; long rest = 0;
+            for (int i = y * BM_W; i < (y + 1) * BM_W; i++) if (n->age[i] == BM_AGES - 1 && !isnan(turned[i])) { sum += turned[i]; rest++; }
+            for (int i = y * BM_W; rest >= 16 && i < (y + 1) * BM_W; i++) if (n->age[i] < BM_AGES - 1 && !isnan(turned[i])) { s->age[n->age[i]].beside += turned[i] - sum / rest; s->age[n->age[i]].beside_n++; }
         }
     }
     if (three) for (int part = first ? BM_TITLE : BM_REAL; part <= (first ? BM_SCALED : BM_REAL); part++) {
@@ -7633,10 +7784,10 @@ static void bm_done(u64 number, int parts)
             const float dx = way[i][0] * sx, dy = way[i][1] * sy, *b = ((const bm_cell *)n->cells.contents + BM_REAL * BM_CELLS)[i];
             if (!bm_at(m, BM_REAL, x + dx, y + dy, a) || !bm_at(n, BM_MADE, x + 0.5f * dx, y + 0.5f * dy, g)) continue;
             bm_count(s, bm_kind(title[i], mean0, way[i][0], way[i][1], x, y), BM_MADE, bm_light(a), bm_light(g), bm_light(b), mean);
-            if (y >= BM_H / 3) s->age[n->age[i]].made += logf((bm_light(g) + 0.05f * mean) / (bm_light(b) + 0.05f * mean));
+            if (y >= BM_H / 3) s->age[n->age[i]].made += logf((bm_light(g) + 0.05f * mean) / (bm_light(b) + 0.05f * mean)) - 0.5f * logf((bm_light(a) + 0.05f * mean) / (bm_light(b) + 0.05f * mean));
         }
     }
-    bm_say();
+    bm_say(number);
 }
 static void bm_light_pass(id<MTLComputeCommandEncoder> c, id<MTLTexture> t, id<MTLTexture> motion, struct bm_frame *f, int part, uint32_t w, uint32_t h, const float *scale, int inverted)
 {
@@ -9581,6 +9732,7 @@ static void conc_drop(u64 handle)
         atomic_compare_exchange_strong(&cull_pipe, &old, 0);
     }
     skip_drop(handle);
+    if (atomic_load(&tour_pipe_n)) tour_drop(handle);
     if (!conc_n && !split_n) return;
     os_unfair_lock_lock(&conc_lock);
     for (int i = 0; i < conc_n; i++) if (conc_handles[i] == handle) { conc_handles[i] = conc_handles[--conc_n]; break; }
@@ -9712,6 +9864,11 @@ static NTSTATUS make_pipeline(void *p)
     // VICTORY_METAL_NOBOUNDS lists, `threads_y` the title's hash of this one).
     if (a->kind == 0x200 || a->kind == 0x300) {
         nb_chain_add(a->handle, a->kind == 0x300);
+        a->ok = 1;
+        return 0;
+    }
+    if (a->kind == 0x600 && a->threads_x) { // VICTORY_METAL_TOUR: the stops at which it is left out
+        tour_add(a->handle, (unsigned)a->threads_x);
         a->ok = 1;
         return 0;
     }
@@ -11516,6 +11673,64 @@ static void upscale_tidy(id<MTLComputeCommandEncoder> enc, id<MTLTexture> color,
     [enc setComputePipelineState:up_tidy_pipe[copies ? 3 : 4]];
     [enc dispatchThreadgroupsWithIndirectBuffer:up_tidy_args indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
+// VICTORY_METALFX_REACTIVE=1 (off by default): how little of its history MetalFX takes, pixel by pixel (its reactive mask, macOS 14.4). What moved
+// far since the frame before is looked up in a picture that was itself put together from pictures that moved: its detail wears off, and what a car,
+// its shadow or its lamps left on the road is mixed in for some frames, which is the trail behind a car at speed. From FROM pixels of the title's
+// picture a frame on less of the history is taken, from TO on 1 - MOST of it. What stands still on the screen (the camera's own car, a cabin), and a
+// pixel's width round it, keeps all of it. FROM,TO,MOST instead of 1: other limits, for trying. VICTORY_METAL_AB=reactive: in every other 64 frames only.
+static id<MTLTexture> up_react;
+static float up_react_set[3] = { 2, 8, 0.8f };
+static const char *UPSCALE_REACT_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct ReactSet { uint w, h; float2 scale; float from, to, most; uint inverted; };\n"
+    "kernel void upscale_react(texture2d<float, access::read> motion [[texture(0)]], depth2d<float, access::sample> depth [[texture(1)]],\n"
+    "                          texture2d<half, access::write> out [[texture(2)]], constant ReactSet &k [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (p.x >= k.w || p.y >= k.h) return;\n"
+    "    // The nearest of the pixels round this one says whose edge it is, as in the upscaler itself.\n"
+    "    constexpr sampler near(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
+    "    const float2 size = float2(depth.get_width(), depth.get_height());\n"
+    "    const float4 a = depth.gather(near, float2(p) / size), b = depth.gather(near, (float2(p) + 1.0f) / size);\n" // the four pixels up and left, the four down and right
+    "    const float2 c = float2(depth.sample(near, (float2(p) + float2(1.5f, -0.5f)) / size), depth.sample(near, (float2(p) + float2(-0.5f, 1.5f)) / size));\n"
+    "    const float z[8] = { a.x, a.w, a.z, b.w, b.x, b.y, c.x, c.y }; const int2 o[8] = { int2(-1, 0), int2(-1, -1), int2(0, -1), int2(0, 0), int2(0, 1), int2(1, 1), int2(1, -1), int2(-1, 1) };\n"
+    "    float best = b.z; int2 from = int2(1, 0);\n"
+    "    for (int i = 0; i < 8; ++i) if (k.inverted != 0u ? z[i] > best : z[i] < best) { best = z[i]; from = o[i]; }\n"
+    "    const float2 m = motion.read(uint2(clamp(int2(p) + from, int2(0), int2(k.w, k.h) - 1))).xy;\n"
+    "    // (65504: the title knows no way for this pixel. MetalFX looks outside its history then, and takes this frame's alone.)\n"
+    "    const bool known = all((as_type<uint2>(m) & 0x7fffffffu) < as_type<uint>(5000.0f));\n"
+    "    out.write(half4(half(known ? k.most * smoothstep(k.from, k.to, length(m * k.scale)) : 0.0f)), p);\n"
+    "}\n";
+static int upscale_react_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METALFX_REACTIVE");
+        float a = 0, b = 0, m = 0;
+        int want = v && *v && strcmp(v, "0") != 0;
+        if (want && strcmp(v, "1") != 0) {
+            want = sscanf(v, "%f,%f,%f", &a, &b, &m) == 3 && a >= 0 && b > a && m >= 0 && m <= 1;
+            if (want) { up_react_set[0] = a; up_react_set[1] = b; up_react_set[2] = m; }
+        }
+        if (want && ![MTLFXTemporalScalerDescriptor instancesRespondToSelector:@selector(setReactiveMaskTextureEnabled:)]) want = 0;
+        on = want;
+    }
+    return on;
+}
+static id<MTLComputePipelineState> upscale_react_pipeline(void)
+{
+    static id<MTLComputePipelineState> made;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:UPSCALE_REACT_SOURCE] options:nil error:&e];
+        id<MTLFunction> f = [l newFunctionWithName:@"upscale_react"];
+        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (made) fprintf(stderr, "victory_metal: the upscaler takes less of its history where things move by %.1f pixels a frame or more, %.0f%% less from %.1f on (VICTORY_METALFX_REACTIVE)\n",
+                          up_react_set[0], 100 * up_react_set[2], up_react_set[1]);
+        else fprintf(stderr, "victory_metal: VICTORY_METALFX_REACTIVE did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+    });
+    return made;
+}
 // VICTORY_METAL_CLEAR_BARRIER=1 (off by default): each clear of a writable view is followed by a barrier for buffers
 // and textures at once. Dispatches overlap with VICTORY_METAL_SERIAL_COMPUTE=0, and a typed buffer view reads through
 // the texture cache, which the barrier for buffers before the clear alone did not cover. From WinMac 3056cd6
@@ -11751,6 +11966,7 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
     // the global queue while this block is still making the scaler.
     id<MTLCommandQueue> warm_queue = queue;
     const int clean = color.pixelFormat == MTLPixelFormatRGBA16Float && upscale_clean_on();
+    const int react = upscale_react_on();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         uint64_t t0 = mach_absolute_time();
         if (clean) (void)upscale_clean_pipeline();
@@ -11769,6 +11985,10 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
             d.outputWidth = want.v[2];
             d.outputHeight = want.v[3];
             d.autoExposureEnabled = want.v[8] != 0;
+            if (react && upscale_react_pipeline()) {
+                d.reactiveMaskTextureEnabled = YES;
+                d.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
+            }
             // This work already runs off the submit thread. Finish building
             // the optimized scaler here before using it for real frames.
             if ([d respondsToSelector:@selector(setRequiresSynchronousInitialization:)])
@@ -11815,6 +12035,11 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
                 wd.pixelFormat = (MTLPixelFormat)want.v[6];
                 id<MTLTexture> wm = [device newTextureWithDescriptor:wd];
                 if (wc && wz && wm) {
+                    if (react && upscale_react_pipeline()) {
+                        wd.usage = s.reactiveTextureUsage | MTLTextureUsageShaderRead;
+                        wd.pixelFormat = MTLPixelFormatR8Unorm;
+                        s.reactiveMaskTexture = [device newTextureWithDescriptor:wd];
+                    }
                     s.colorTexture = wc;
                     s.depthTexture = wz;
                     s.motionTexture = wm;
@@ -11835,6 +12060,7 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
                     s.depthTexture = nil;
                     s.motionTexture = nil;
                     s.outputTexture = nil;
+                    if (react) s.reactiveMaskTexture = nil;
                 }
             } @catch (NSException *x) {
                 fprintf(stderr, "victory_metal: the upscaler's first run on textures of our own was refused: %s\n", x.reason.UTF8String ?: "?");
@@ -12025,7 +12251,7 @@ static int pull_batch_level(void)
     return level;
 }
 // VICTORY_METAL_AB=<cull|pad|tile16|merge|bounds|rcp|loops;
-// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, skip, gpu_times, display_free, display_first, display, hand, order, sort, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
+// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, skip, gpu_times, display_free, display_first, display, hand, order, sort, fragwait, reactive, tour, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void);
@@ -12038,7 +12264,7 @@ static int ab_by_frames(void)
     static int on = -1;
     if (on < 0) {
         static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "skip", "gpu_times",
-                                          "display_free", "display_first", "display", "hand", "order", "sort", "fragwait"};
+                                          "display_free", "display_first", "display", "hand", "order", "sort", "fragwait", "reactive", "tour"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -13150,6 +13376,13 @@ static void present_half(void)
         const int b = atomic_load(&ab_b);
         atomic_fetch_add(&cp_presents[b], 1);
         cp_frame(b);
+        if (tour_stops()) { // (B: every stop but the first)
+            const int at = atomic_load(&tour_at);
+            atomic_fetch_add(&tour_presents[at], 1);
+            atomic_fetch_add(&tour_since, 1);
+            if (++presents % AB_FRAMES == 0) { atomic_store(&tour_at, (at + 1) % tour_stops()); atomic_store(&tour_since, 0); atomic_store(&ab_b, atomic_load(&tour_at) != 0); }
+            return;
+        }
         if (++presents % AB_FRAMES == 0) atomic_store(&ab_b, !b);
     } else if (atomic_load(&cp_last)) {
         atomic_fetch_add(&cp_presents[atomic_load(&cp_last) - 1], 1);
@@ -13850,7 +14083,10 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         #define AB_ON(name_) (!ab_name() || strcmp(ab_name(), (name_)) != 0 || ab_now)
         // VICTORY_METAL_SKIP_DISPATCH: whether this command buffer leaves its programs' dispatches out.
         const int skip_now = atomic_load(&skip_n) && AB_ON("skip");
-        #define SKIPPED(pipe_) (skip_now && skip_has(pipe_))
+        const int tour_now = tour_stops() ? atomic_load(&tour_at) : 0, tour_fresh = tour_now >= 0 && tour_stops() && atomic_load(&tour_since) < TOUR_SETTLE;
+        int tour_off = 0; // the pipeline set last draws nothing at this stop
+        #define TOUR_LEFT(pipe_) (tour_now && tour_has(pipe_, tour_now) && (atomic_fetch_add(&tour_left[tour_now], 1), 1))
+        #define SKIPPED(pipe_) ((skip_now && skip_has(pipe_)) || TOUR_LEFT(pipe_))
         const int nb_b = AB_ON("bounds"), nb_second = ab_now ? 1 << NB_RCP | 1 << NB_LOOPS | 1 << NB_NOFENCE | 1 << NB_SLOTS | 1 << NB_ALL : 0;
         const int nb_on = atomic_load(&nb_n) ? (nb_b ? 1 << NB_BOUNDS : 0) | nb_second : 0;
         const int nb_named = ab_name() && (strcmp(ab_name(), "bounds") == 0 || strcmp(ab_name(), "rcp") == 0 || strcmp(ab_name(), "loops") == 0
@@ -14492,6 +14728,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 off = clamped_at ? clamped_at[k] : 0;
                 if (!off || off == ~0ull) break;
                 render_dirty = 1;
+                if (tour_off) { atomic_fetch_add(&tour_left[tour_now], 1); rect_expanded_next = 0; break; }
                 if (o[0] == 4 || o[0] == 5) {
                     uint32_t vertices = (uint32_t)o[8], prims = (uint32_t)o[9];
                     if (!vertices || !prims) break;
@@ -14567,9 +14804,9 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 }
                 want_conc = 0;
                 // VICTORY_METAL_EXTRA_BARRIERS: one of ours where the title has none.
-                if (extra_barriers() && compute_dirty && AB_ON("barriers")) {
+                if ((tour_word(tour_now, "barriers") || extra_barriers()) && compute_dirty && AB_ON("barriers")) {
                     static u64 seen;
-                    if (++seen % extra_barriers() == 0) {
+                    if (++seen % (extra_barriers() ?: 1) == 0) {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         atomic_fetch_add(&extra_sent, 1);
                     }
@@ -14776,6 +15013,21 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 if (!mp_join) {
                 END_BLIT
                 END_RENDER
+                }
+                if (blink_on() == 2 && !mp_join && o[0] && bm_stage_wanted(TOBJ(o[0])) && blink_ready()) { // VICTORY_METAL_BLINK_METER=2: what it holds so far
+                    u64 bpipe = 0;
+                    for (u64 i = at + len; i < a->words;) {
+                        const u64 h = w[i], l = (h >> 16) & 0xffff, hk = h & 0xffff;
+                        if (!l || hk == K_END_PASS || hk == K_PASS) break;
+                        if (hk == K_RENDER_PIPELINE) { bpipe = w[i + 1]; break; }
+                        i += l;
+                    }
+                    want_conc = 0; compute_cause = ENC_CLEAR_UAV;
+                    COMPUTE
+                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    bm_stage_pass(compute, TOBJ(o[0]), bpipe);
+                    RESET_COMPUTE_CACHE();
+                    END_COMPUTE
                 }
                 // VICTORY_MERGE_DRAWS: the pass's runs of indirect mesh draws to merge, their tables and jobs.
                 u64 merge_jobs_off = 0, merge_jobs = 0;
@@ -15560,6 +15812,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 if (gt_cur && gt_cur->kind == 1 && !gt_cur->pipe) gt_cur->pipe = o[0];
                 if (gt_cur && gt_cur->kind == 1 && gt_cur->lastp != o[0]) { gt_cur->pchg++; gt_cur->lastp = o[0]; }
                 if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; ED_POST(render, "draws", o[0]); }
+                tour_off = tour_now && tour_has(o[0], tour_now);
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
                 break;
             case K_RASTER:
@@ -15678,11 +15931,13 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
             case K_DRAW:
                 if (len != 6 || !render) { ok = 0; break; }
                 render_dirty = 1;
+                if (tour_off) { atomic_fetch_add(&tour_left[tour_now], 1); break; }
                 [render drawPrimitives:(MTLPrimitiveType)o[0] vertexStart:o[1] vertexCount:o[2] instanceCount:o[3] baseInstance:o[4]];
                 break;
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
                 render_dirty = 1;
+                if (tour_off) { atomic_fetch_add(&tour_left[tour_now], 1); break; }
                 [render drawIndexedPrimitives:(MTLPrimitiveType)o[0] indexCount:o[1]
                                     indexType:o[2] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
                                   indexBuffer:OBJ(o[3]) indexBufferOffset:o[4]
@@ -15874,6 +16129,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
             }
             case K_AMBIENT: {
                 if (len != 10) { ok = 0; break; }
+                if (tour_word(tour_now, "ambient")) break;
                 contact_start();
                 __unsafe_unretained id<MTLComputePipelineState> ap = ambient_pipeline(o[0]);
                 if (!ap || !ambient_cells || !ambient_points || !o[4] || !o[5] || !o[6]) break;
@@ -16010,6 +16266,34 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 const u64 history_context = (u64)uc[11] | ((u64)(uc[8] & 2) << 32);
                 const int history_cut = upscale_discontinuity(&up_previous, now_ns(), atomic_load(&present_no),
                                                               history_context, (__bridge void *)us, (uc[8] & 8) != 0);
+                if (us && upscale_react_on() && upscale_react_pipeline()) {
+                    const MTLTextureUsage uneed = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | us.reactiveTextureUsage;
+                    if (!up_react || up_react.width != ucolor.width || up_react.height != ucolor.height || (up_react.usage & uneed) != uneed) {
+                        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:ucolor.width height:ucolor.height mipmapped:NO];
+                        td.usage = uneed;
+                        td.storageMode = MTLStorageModePrivate;
+                        id<MTLTexture> t = [device newTextureWithDescriptor:td];
+                        retire(up_react);
+                        up_react = t;
+                    }
+                    if (up_react) {
+                        const struct { uint32_t w, h; float sx, sy, from, to, most; uint32_t inverted; } ur = {
+                            uc[0], uc[1], uf[6].f, uf[7].f, up_react_set[0], up_react_set[1], AB_ON("reactive") && !tour_word(tour_now, "reactive") ? up_react_set[2] : 0, (uc[8] & 2) != 0 };
+                        want_conc = 0;
+                        compute_cause = ENC_CLEAR_UAV;
+                        COMPUTE
+                        if (compute_dirty && !utidy) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        RESET_COMPUTE_CACHE();
+                        [compute setComputePipelineState:upscale_react_pipeline()];
+                        [compute setBytes:&ur length:sizeof ur atIndex:0];
+                        [compute setTexture:umotion atIndex:0];
+                        [compute setTexture:udepth atIndex:1];
+                        [compute setTexture:up_react atIndex:2];
+                        [compute dispatchThreadgroups:MTLSizeMake((uc[0] + 7) / 8, (uc[1] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                        compute_dirty = 3;
+                    }
+                    us.reactiveMaskTexture = up_react;
+                }
                 if (us) {
                     // MetalFX encodes into the command buffer with encoders of its own: ours end first, and it waits
                     // for and updates the fence they share.
@@ -16049,8 +16333,8 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 compute_dirty &= ~2; // (a buffer written before in this encoder still waits for its barrier)
                 up_number++;
                 if (blink_on() && us && blink_ready()) { // VICTORY_METAL_BLINK_METER
-                    const u64 bid = ++bm_number; struct bm_frame *bf = &bm_frames[bid % BM_FRAMES]; const int bside = ab_by_frames() && ab_now;
-                    const uint32_t bw = uc[0], bh = uc[1];
+                    const u64 bid = ++bm_number; struct bm_frame *bf = &bm_frames[bid % BM_FRAMES]; const int bside = tour_stops() ? (tour_fresh ? -1 : tour_now) : ab_by_frames() && ab_now;
+                    const uint32_t bw = uc[0], bh = uc[1]; bm_size[0] = bw; bm_size[1] = bh;
                     dispatch_sync(bm_queue, ^{ bf->number = bid; bf->has = 0; bf->side = bside; bf->w = bw; bf->h = bh; });
                     bm_light_pass(compute, utitle, nil, bf, BM_TITLE, uc[0], uc[1], NULL, 0);
                     bm_light_pass(compute, uscratch, nil, bf, BM_SCALED, uc[2], uc[3], NULL, 0);
@@ -16335,6 +16619,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 os_unfair_lock_unlock(&gt_lock);
             }
             if (nb_half || nb_listed || atomic_load(&nb_first)) nb_say(nb_half);
+            if (tour_stops() && done.status == MTLCommandBufferStatusCompleted) tour_note(tour_now, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
             if (ab_clearpass() || ab_by_frames()) {
                 char text[1700];
                 os_unfair_lock_lock(&gt_lock);

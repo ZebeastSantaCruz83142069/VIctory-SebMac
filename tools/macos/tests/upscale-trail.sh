@@ -6,7 +6,8 @@
 # the title gives them, and compared with the same moment drawn at 1920 x 1080, four samples a pixel.
 # Usage: sh tools/macos/tests/upscale-trail.sh [--bridge FILE] [--drive 0..6] [--view seat|chase] [--set NAME=VALUE]... [--out FOLDER] [--measure]
 # --set: a switch for the second run ("with"); without one it is VICTORY_METALFX_REACTIVE=1. The first run ("without") has it off.
-# TRAIL_JITTER=-1,-1 tells the upscaler the opposite shift; TRAIL_ALONE=1 gives it no history; TRAIL_BLINK=0.7 dims the lamps in every other frame; TRAIL_LIGHT=0.02 a darker scene.
+# TRAIL_JITTER=-1,-1 tells the upscaler the opposite shift; TRAIL_ALONE=1 gives it no history; TRAIL_BLINK=0.7 dims the lamps in every other frame; TRAIL_LIGHT=0.02 a darker scene; TRAIL_NOISE=0.2 grain that
+# changes from frame to frame, by that share of the light, as the title's half-drawn shades leave it.
 # Requires macOS with Metal and MetalFX; no game. --out: pictures of the last frame as PPM. Drawings, nothing of a game.
 set -eu
 umask 077
@@ -61,10 +62,11 @@ static void linear(const struct moment *m, const struct eye *e, float x, float y
 }
 // One sample a pixel, the picture moved by `j` (pixels, right and down). color: 4 half floats, move: 2.
 void trail_input(int d, int n, int seat, const float j[2], float light, __fp16 *color, float *depth, __fp16 *move) {
-    const struct moment b = moment_of(d, n, seat), a = moment_of(d, n-1, seat); const struct eye eb = eye_of(&b), ea = eye_of(&a); const float jx = j[0], jy = j[1]; const char *dim = getenv("TRAIL_BLINK"); lamps_ = dim && n&1 ? atof(dim) : 1;
+    const struct moment b = moment_of(d, n, seat), a = moment_of(d, n-1, seat); const struct eye eb = eye_of(&b), ea = eye_of(&a); const float jx = j[0], jy = j[1]; const char *dim = getenv("TRAIL_BLINK"); lamps_ = dim && n&1 ? atof(dim) : 1; const char *grain = getenv("TRAIL_NOISE"); const float noise = grain ? atof(grain) : 0;
     dispatch_apply(DH, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t py) { for (int px = 0; px < DW; ++px) {
         const float x = (px + 0.5f - jx - 0.5f*DW)/(0.5f*DW), y = ((float)py + 0.5f - jy - 0.5f*DH)/(0.5f*DW); struct hit h; float c[3], to[2]; const size_t i = py*DW + px;
         linear(&b, &eb, x, y, &h, c); const BOOL known = came_from(&b, &a, &eb, &ea, &h, x, y, to);
+        if (noise > 0 && h.id != CABIN && h.id != WHEEL) { uint32_t g = (uint32_t)(px*73856093u ^ (uint32_t)py*19349663u ^ (uint32_t)n*83492791u); g ^= g >> 13; g *= 0x5bd1e995u; g ^= g >> 15; const float up = 1 + noise*((g & 65535)/32767.5f - 1); for (int k = 0; k < 3; ++k) c[k] *= up; }
         for (int k = 0; k < 3; ++k) color[4*i+k] = (__fp16)(c[k]*light);
         color[4*i+3] = 1; depth[i] = h.id == SKY ? 0 : NEARP*(FARP - h.z)/(h.z*(FARP - NEARP));
         move[2*i] = (__fp16)(known ? (to[0]-x)*0.5f*DW : 65504); move[2*i+1] = (__fp16)(known ? (to[1]-y)*0.5f*DW : 65504);
@@ -216,7 +218,7 @@ for d in $drives; do
     run without VICTORY_METALFX_REACTIVE=0
     # shellcheck disable=SC2086 # (names without spaces, checked above)
     run with $sets
-    grep -h 'did not build\|refused the\|blink meter' "$tmp/with.err" >&2 || true
+    grep -h 'did not build\|refused the\|: blink ' "$tmp/with.err" >&2 || true
     awk -F '\t' -v judge="$judge" -v view="$view" '
         $1 == "T" { title = $2; next }
         NR == FNR { if ($1 == "L") { split($0, l0, "\t"); next } n[$1] = $0; next }
