@@ -83,6 +83,7 @@ struct PlayPage: View {
     private var stage: some View {
         let state = app.runner.state
         let missing = app.build == nil && state == .idle
+        let needsChoice = missing && !app.builds.isEmpty
         let warning = state.isFailed || missing
         return VStack(alignment: .leading, spacing: 0) {
             Text("VIctory-SebMac")
@@ -101,7 +102,7 @@ struct PlayPage: View {
                 } else {
                     Circle().fill(Theme.good).frame(width: 7, height: 7).accessibilityHidden(true)
                 }
-                Text(missing ? "No build found" : LookWords.headline(state))
+                Text(needsChoice ? "Choose a build" : missing ? "No build found" : LookWords.headline(state))
                     .foregroundStyle(warning ? Theme.warn : Theme.dim)
                 if state == .idle && !missing && app.profile.changes > 0 {
                     Text("·").foregroundStyle(Theme.faint)
@@ -123,7 +124,9 @@ struct PlayPage: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: Self.words, alignment: .leading)
             if state != .idle || missing {
-                Text(LookWords.detail(state, LookWords.missingBuild))
+                Text(needsChoice
+                     ? "Select a local build in Builds and choose Verify files before playing."
+                     : LookWords.detail(state, LookWords.missingBuild))
                     .font(.system(size: 15)).foregroundStyle(Theme.text)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)

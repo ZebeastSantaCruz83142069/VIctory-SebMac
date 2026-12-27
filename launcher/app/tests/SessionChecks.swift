@@ -208,6 +208,25 @@ private struct InventedLog {
     selection.preferences.build = ""
     t.equal(selection.build?.name, release.lastPathComponent, "without Installed or a choice, v0.1.7 is newer than v1.0.2")
 
+    // Review copies are discoverable, but a missing choice must never opt into them.
+    if let candidate = Builds.read(try make(Builds.installedName + "-v0.1.7-Review",
+                                              "Runtime release v0.1.7\n", day: 9)) {
+        let available = selection.builds
+        selection.builds.insert(candidate, at: 0)
+        t.equal(selection.build?.name, release.lastPathComponent, "a newer review copy cannot displace a numbered release")
+        selection.preferences.build = candidate.name
+        t.equal(selection.build?.name, candidate.name, "an explicit review choice still works")
+        selection.builds = [candidate, builds[1]]
+        selection.preferences.build = "missing"
+        t.expect(selection.build == nil, "request an explicit choice when only review and rollback folders remain")
+        selection.preferences.build = builds[1].name
+        t.equal(selection.build?.name, builds[1].name, "still permits explicit rollback")
+        selection.builds = available
+        try files.removeItem(at: candidate.url)
+    } else {
+        t.expect(false, "read review copy for selection test")
+    }
+
     // The release before this one keeps its name, its selection and what it can do.
     let before = try make(Builds.installedName + "-v0.1.4", "Runtime release v0.1.4\n", day: 3)
     selection.builds = Builds.find()

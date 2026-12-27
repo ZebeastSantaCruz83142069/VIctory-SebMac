@@ -193,7 +193,8 @@ final class AppModel {
     let updates = Updates()
 
     var build: Build? {
-        builds.first { $0.name == preferences.build } ?? builds.first { $0.installed } ?? builds.first
+        builds.first { $0.name == preferences.build } ?? builds.first { $0.installed }
+            ?? builds.first { !$0.requiresSelection }
     }
 
     // Tags do not sort by age: v0.1.4 follows v1.0.2. Keep an explicit choice or Installed

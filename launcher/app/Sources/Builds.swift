@@ -15,6 +15,8 @@ struct Build: Identifiable, Hashable {
     /// When it was packed.
     var date = Date.distantPast
     var installed = false
+    /// A custom folder remains available for a deliberate choice or rollback.
+    var requiresSelection = false
     /// Set from the packer's provenance, never by sorting version strings.
     var currentRelease = false
     var supportsModMenu = false
@@ -115,6 +117,9 @@ enum Builds {
         let prefix = installedName + "-"
         let suffix = build.name.hasPrefix(prefix) ? String(build.name.dropFirst(prefix.count)) : ""
         let identifier = String(build.manifest.prefix(6))
+        // Keep named test and rollback folders out of automatic fallback. A numbered
+        // suffix grants no capabilities. Those still come from the package itself.
+        build.requiresSelection = !build.installed && suffix.wholeMatch(of: #/[vV][0-9]+\.[0-9]+(?:\.[0-9]+)?/#) == nil
         // Keep known labels tied to the manifest. A folder name alone says nothing about its contents.
         if let notes = known[build.manifest] {
             (build.title, build.about) = notes
