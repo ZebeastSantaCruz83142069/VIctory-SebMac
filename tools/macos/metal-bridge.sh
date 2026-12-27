@@ -2813,6 +2813,34 @@ static int fg_write_slot(int latest, int previous, const _Atomic int *reading)
     return -1;
 }
 // FG_SLOT_END
+// FG_WAIT_BEGIN
+// The frames told of that the display thread has not begun, oldest first. Under fg_mu.
+// That thread took the newest one, and hurried a title's frame once two newer ones had been told of. But a title that waits
+// for the GPU tells of a frame up to two frame times and more before its pictures are there. Nothing is late then, yet the
+// title's frame followed its generated one within a step or two of the display and stood for the rest of the pair: 13 % of
+// the pairs in one hour of play, 74 % in the worst minutes of another. To leave out the hurry alone would skip a frame now
+// and then instead. VICTORY_FRAMEGEN_ORDER=1: two may wait (`limit`) and are shown in their order. A third means that the
+// display is what is behind, and the oldest is given up. A `limit` of 1 is the newest alone, as before; so are frames
+// without a generated one (menus, cuts), which would only be shown later for it.
+struct fg_frame { u64 seq; int slot, previous, generated, order; double dt, middle, put; };
+enum { FG_WAITING = 2 };
+static struct fg_frame fg_waiting[FG_WAITING];
+static int fg_waiting_n;
+static struct fg_frame fg_wait_take(void) // the caller has seen that one waits
+{
+    const struct fg_frame first = fg_waiting[0];
+    fg_waiting_n--;
+    for (int i = 0; i < fg_waiting_n; i++) fg_waiting[i] = fg_waiting[i + 1];
+    return first;
+}
+// The slot has a reader from here on, so that it is not written while the frame waits. The display thread takes that over.
+static void fg_wait_put(struct fg_frame frame, int limit, _Atomic int *reading)
+{
+    while (fg_waiting_n >= limit) atomic_fetch_sub(&reading[fg_wait_take().slot], 1);
+    atomic_fetch_add(&reading[frame.slot], 1);
+    fg_waiting[fg_waiting_n++] = frame;
+}
+// FG_WAIT_END
 static int fg_own_queue(void)
 {
     static int on = -1;
@@ -2877,7 +2905,6 @@ static u64 fg_signal(id<MTLCommandBuffer> commands)
     return at;
 }
 static u64 fg_seq;
-static double fg_put_at; // when the newest frame was told of (under fg_mu)
 static pthread_mutex_t fg_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t fg_cv = PTHREAD_COND_INITIALIZER;
 static u64 fg_last;
@@ -2986,7 +3013,7 @@ static int fg_rhythm(u64 frame)
 // pictures have been coming, on average, and is asked for less. One title's frame waits at a time.
 // FG_TURN_BEGIN
 static os_unfair_lock fg_turn_lock = OS_UNFAIR_LOCK_INIT;
-static struct { id<CAMetalDrawable> drawable; double half; u64 pair, frame; } fg_turn; // its drawing is already scheduled
+static struct { id<CAMetalDrawable> drawable; double half; u64 pair, frame; int order; } fg_turn; // its drawing is already scheduled
 static _Atomic int fg_turn_going; // it is being handed over
 static u64 fg_seen_pair, fg_pair;           // the newest pair whose generated picture was on the screen; the pair being shown
 static double fg_seen_at, fg_lead;          // when (0: the display dropped it)
@@ -3010,6 +3037,7 @@ static double fg_made_when, fg_made_hold;  // when the generated picture of `fg_
 static double fg_lags[FG_LAGS];            // how long after its time each of the last ones was heard of
 static u64 fg_made_pair, fg_lag_n;
 static double fg_clock(void);
+static int fg_finished(u64 frame); // the GPU has: that frame of the title's, and the one generated to it
 // The one that waits goes to the display if all it waits for is there, or (`now`) as it is.
 static void fg_turn_go(int now)
 {
@@ -3027,7 +3055,10 @@ static void fg_turn_go(int now)
     if (!d || !(seen || now || late)) { os_unfair_lock_unlock(&fg_turn_lock); return; }
     if (!seen) atomic_fetch_add(&fg_n_hurried, 1);
     // Two newer frames are here already: with a third the display thread would skip one. This one goes at once.
-    if (at > 0.0 && atomic_load(&fg_newest) >= fg_turn.frame + 2) { at = 0.0; atomic_fetch_add(&fg_n_early, 1); }
+    // With VICTORY_FRAMEGEN_ORDER=1 they wait their turn. This one is hurried only if the pictures of the next are finished:
+    // then the display is behind (it stood still for a moment) and catches up.
+    const int behind = fg_turn.order ? fg_finished(fg_turn.frame + 1) : atomic_load(&fg_newest) >= fg_turn.frame + 2;
+    if (at > 0.0 && behind) { at = 0.0; atomic_fetch_add(&fg_n_early, 1); }
     fg_turn.drawable = nil;
     if (at > 0.0) fg_timed_pair = fg_turn.pair;
     fg_gone_pair = fg_turn.pair;
@@ -3133,6 +3164,21 @@ static double fg_made_late(u64 pair)
 }
 // FG_TURN_END
 static double fg_clock(void) { return (double)now_ns() * 1e-9; }
+static _Atomic u64 fg_ready_at[8]; // what fg_event says once the pictures of frame n (at n % 8) are there
+static int fg_finished(u64 frame) { return atomic_load(&fg_newest) >= frame && fg_event.signaledValue >= atomic_load(&fg_ready_at[frame % 8]); }
+// VICTORY_FRAMEGEN_ORDER=1 (with _PAIR=1, _QUEUE=1 and _PACE=seen): see FG_WAIT. VICTORY_METAL_AB=order: in alternating
+// blocks of AB_FRAMES presents. Asked once a frame, by the thread that tells of it.
+static int fg_order(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_FRAMEGEN_ORDER"), *pair = getenv("VICTORY_FRAMEGEN_PAIR"), *pace = getenv("VICTORY_FRAMEGEN_PACE");
+        on = v && !strcmp(v, "1") && pair && !strcmp(pair, "1") && pace && !strcmp(pace, "seen") && fg_own_queue();
+        if (on) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_ORDER=1: up to %d frames wait their turn for the display; a title's frame is hurried only if the GPU has finished the next one\n", FG_WAITING);
+    }
+    return on && ab_for("order");
+}
+static int fg_order_now; // for the frame at work (the display thread's alone)
 static void fg_watch(u64 pair, double wait) // looks for the generated picture of `pair` in `wait` seconds
 {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * 1e9)), fg_hand_queue, ^{
@@ -3231,7 +3277,6 @@ struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2],
 static id<MTLTexture> fg_depth[FG_SLOTS], fg_motion[FG_SLOTS], fg_gen[FG_SLOTS], fg_pdepth, fg_pmotion, fg_dil, fg_lvl;
 static id<MTLBuffer> fg_pbuf, fg_keys;
 static struct fg_inputs fg_in[FG_SLOTS], fg_pin;
-static int fg_latest_gen;
 static u64 fg_context = ~0ull;
 static _Atomic u64 fg_n_real, fg_n_gen, fg_n_reset, fg_n_noin, fg_n_fast, fg_n_wait, fg_n_skipped, fg_gpu_ns, fg_gpu_n;
 
@@ -7331,12 +7376,12 @@ static void fg_report(void)
     if (!real || real % 300) return;
     if (fg_fill() && fg_cut_log() && fg_mode() == 2) fprintf(stderr, "victory_metal: framegen: cuts found: %llu (the newer frame shown in place of a generated one)\n", atomic_load(&fg_n_cut));
     fprintf(stderr, "victory_metal: framegen: %s, %llu frames of the title's, %llu generated to; none at %llu resets or first frames, %llu without "
-            "inputs, %llu shorter than 40 ms, %llu with the generator not there (being made, refused or off); %llu frames of the title's shown late "
+            "inputs, %llu too short for one, %llu with the generator not there (being made, refused or off); %llu frames of the title's shown late "
             "(the next came first); generation %.2f ms of GPU each\n",
             fg_mode() == 3 ? "metalfx" : "mvfg", real, atomic_load(&fg_n_gen), atomic_load(&fg_n_reset), atomic_load(&fg_n_noin), atomic_load(&fg_n_fast),
             atomic_load(&fg_n_wait), atomic_load(&fg_n_skipped),
             n ? (double)atomic_load(&fg_gpu_ns) * 1e-6 / (double)n : 0.0);
-    if (atomic_load(&fg_n_lost) || atomic_load(&fg_n_hurried) || atomic_load(&fg_n_early)) fprintf(stderr, "victory_metal: framegen: %llu frames of the title's were never shown (the display thread was behind), %llu went to the display before the generated one was seen, %llu at once (two newer were waiting)\n", atomic_load(&fg_n_lost), atomic_load(&fg_n_hurried), atomic_load(&fg_n_early));
+    if (atomic_load(&fg_n_lost) || atomic_load(&fg_n_hurried) || atomic_load(&fg_n_early)) fprintf(stderr, "victory_metal: framegen: %llu frames of the title's were never shown (the display thread was behind), %llu went to the display before the generated one was seen, %llu at once (newer ones were waiting)\n", atomic_load(&fg_n_lost), atomic_load(&fg_n_hurried), atomic_load(&fg_n_early));
     if (atomic_load(&fg_n_unseen)) {
         os_unfair_lock_lock(&fg_turn_lock);
         const double wait = fg_seen_wait();
@@ -7354,9 +7399,8 @@ static void fg_report(void)
 }
 // One picture to the window: the mix of slots `p` and `l` (p >= 0), the frame generated to slot `l` (p == -2) or slot
 // `l`, the UI and the pill over it.
-// A frame's timing is published under fg_mu with the slots. The
-// display thread must not read the producer's mutable fg_dt independently.
-static double fg_published_dt, fg_published_middle;
+// A frame's timing is published under fg_mu with its slot (struct fg_frame).
+// The display thread must not read the producer's mutable fg_dt independently.
 static double fg_work_put, fg_work_woke; // the frame at work: told of, and begun (the display thread's alone)
 // `half` > 0: the title's frame of a pair with VICTORY_FRAMEGEN_PACE=seen, to be shown so long after the generated one.
 static BOOL fg_unavailable(int slot)
@@ -7459,7 +7503,7 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
         if (half > 0.0) {
             [commands waitUntilScheduled]; // a drawable may be handed over from then on
             os_unfair_lock_lock(&fg_turn_lock);
-            fg_turn.drawable = drawable; fg_turn.half = half; fg_turn.pair = fg_pair; fg_turn.frame = fg_at_work;
+            fg_turn.drawable = drawable; fg_turn.half = half; fg_turn.pair = fg_pair; fg_turn.frame = fg_at_work; fg_turn.order = fg_order_now;
             os_unfair_lock_unlock(&fg_turn_lock);
             fg_turn_go(0);
         }
@@ -7478,17 +7522,18 @@ static void *fg_thread(void *unused)
     for (;;) {
         fg_rank();
         pthread_mutex_lock(&fg_mu);
-        while (fg_seq == seen) pthread_cond_wait(&fg_cv, &fg_mu);
-        fg_work_put = fg_put_at; fg_work_woke = (double)now_ns() * 1e-9;
+        while (!fg_waiting_n) pthread_cond_wait(&fg_cv, &fg_mu);
+        const struct fg_frame now = fg_wait_take();
+        fg_work_put = now.put; fg_work_woke = (double)now_ns() * 1e-9;
         if (held >= 0) atomic_fetch_sub(&fg_reading[held], 1);
         if (held_prev >= 0) atomic_fetch_sub(&fg_reading[held_prev], 1);
-        if (seen && fg_seq > seen + 1) atomic_fetch_add(&fg_n_lost, fg_seq - seen - 1);
-        seen = fg_seq; int l = fg_latest, p = fg_prevslot, g = fg_latest_gen; double dt = fg_published_dt, middle = fg_published_middle;
-        atomic_fetch_add(&fg_reading[held = l], 1);
+        if (seen && now.seq > seen + 1) atomic_fetch_add(&fg_n_lost, now.seq - seen - 1);
+        seen = now.seq; int l = now.slot, p = now.previous, g = now.generated; double dt = now.dt, middle = now.middle;
+        held = l; // its reader came with it (fg_wait_put)
         held_prev = !fg_mvfg() && dt > 0.04 ? p : -1;
         if (held_prev >= 0) atomic_fetch_add(&fg_reading[held_prev], 1);
         pthread_mutex_unlock(&fg_mu);
-        fg_at_work = seen;
+        fg_at_work = seen; fg_order_now = now.order;
         fg_show_own = fg_own_for(seen);
         fg_hand_now = fg_hand();
         double hold = dt * 0.5 * pace;
@@ -7817,10 +7862,14 @@ static void fg_submit(struct present_args *a)
         for (int i = 0; i < nshots; i++) { shots[i].tex = nil; shots[i].buf = nil; }
         fprintf(stderr, "victory_metal: shot frame %llu: %d images of the frame generator in %s\n", a->frame, nshots, shot_dir());
     }
+    const int order = gen && fg_order();
     pthread_mutex_lock(&fg_mu);
-    fg_published_dt = fg_dt; fg_published_middle = fg_middle();
-    fg_prevslot = fresh ? -1 : l; fg_latest = w; fg_latest_gen = gen; fg_seq++; atomic_store(&fg_newest, fg_seq);
-    fg_put_at = (double)now_ns() * 1e-9;
+    fg_prevslot = fresh ? -1 : l; fg_latest = w; fg_seq++;
+    atomic_store(&fg_ready_at[fg_seq % 8], atomic_load(gen ? &fg_made_at[w] : &fg_title_at[w]));
+    atomic_store(&fg_newest, fg_seq);
+    const struct fg_frame told = { .seq = fg_seq, .slot = w, .previous = fg_prevslot, .generated = gen, .order = order,
+                                   .dt = fg_dt, .middle = fg_middle(), .put = (double)now_ns() * 1e-9 };
+    fg_wait_put(told, order ? FG_WAITING : 1, fg_reading);
     pthread_cond_signal(&fg_cv);
     pthread_mutex_unlock(&fg_mu);
     CGSize sz = layer.drawableSize;
@@ -11427,7 +11476,7 @@ static int pull_batch_level(void)
     return level;
 }
 // VICTORY_METAL_AB=<cull|pad|tile16|merge|bounds|rcp|loops;
-// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, skip, gpu_times, display_free, display_first, display, hand, sort, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
+// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, skip, gpu_times, display_free, display_first, display, hand, order, sort, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void);
@@ -11440,7 +11489,7 @@ static int ab_by_frames(void)
     static int on = -1;
     if (on < 0) {
         static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "skip", "gpu_times",
-                                          "display_free", "display_first", "display", "hand", "sort"};
+                                          "display_free", "display_first", "display", "hand", "order", "sort"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;

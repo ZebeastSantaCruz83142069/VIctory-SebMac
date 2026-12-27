@@ -166,6 +166,8 @@ export VICTORY_FRAMEGEN_QUEUE=1
 export VICTORY_FRAMEGEN_PACE=seen
 # Allow 14–35 ms for the display callback after the generated frame is ready and due.
 export VICTORY_FRAMEGEN_HAND=1
+# A real frame keeps its place in the middle, and none is left out, while the game is two or three frames ahead of the GPU.
+export VICTORY_FRAMEGEN_ORDER=1
 # M3 Max through M5 Max opt into VICTORY_METAL_UPSCALE_QHD and
 # VICTORY_METAL_CONTACT_RAYS from their profiles. Standard leaves both off.
 # F7 opens the session menu. All visual and control effects start off.
