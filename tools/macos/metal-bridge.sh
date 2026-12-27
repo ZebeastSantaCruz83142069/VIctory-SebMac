@@ -3529,10 +3529,11 @@ static int fg_too_fast(double dt)
 // for comparing (nogap, noedge, noshade, nocore, noboth, nofringe; mvflip: the vectors point the other way), and
 // nogen takes the copies and generates nothing.
 struct fg_k { uint32_t rsz[2], rsz_a[2], osz[2]; float vscale[2], vscale_a[2], t; uint32_t level, flags; float nearp, farp; uint32_t pad; };
-struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2], planes[2], jitter[2], fov; };
+struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2], planes[2], jitter[2], fov; u64 meter; };
 static id<MTLTexture> fg_depth[FG_SLOTS], fg_motion[FG_SLOTS], fg_gen[FG_SLOTS], fg_pdepth, fg_pmotion, fg_dil, fg_lvl;
 static id<MTLBuffer> fg_pbuf, fg_keys;
 static struct fg_inputs fg_in[FG_SLOTS], fg_pin;
+static u64 bm_number; // VICTORY_METAL_BLINK_METER: the number of the last upscaling
 static u64 fg_context = ~0ull;
 static _Atomic u64 fg_n_real, fg_n_gen, fg_n_reset, fg_n_noin, fg_n_fast, fg_n_wait, fg_n_skipped, fg_gpu_ns, fg_gpu_n;
 
@@ -7492,7 +7493,7 @@ static void fg_capture_note(const uint32_t *c, id<MTLTexture> depth, id<MTLTextu
     for (int i = 0; i < 20; i++) f[i].u = c[i];
     struct fg_inputs in = { .valid = 1, .reset = (c[8] & 8) != 0 || fg_context != c[11],
                             .rsz = { c[0], c[1] }, .inverted = (c[8] & 2) != 0, .vscale = { f[6].f, f[7].f }, .planes = { f[16].f, f[17].f },
-                            .jitter = { f[4].f, f[5].f }, .fov = f[18].f };
+                            .jitter = { f[4].f, f[5].f }, .fov = f[18].f, .meter = bm_number };
     fg_context = c[11];
     static u64 last[6]; static int said;
     u64 now[6] = { c[0], c[1], depth.pixelFormat, motion.pixelFormat, ((u64)c[6] << 32) | c[7], c[8] & 2 };
@@ -7504,6 +7505,144 @@ static void fg_capture_note(const uint32_t *c, id<MTLTexture> depth, id<MTLTextu
                 (double)f[6].f, (double)f[7].f, (double)f[16].f, (double)f[17].f, (double)f[18].f, (double)f[19].f);
     }
     fg_pin = in;
+}
+// VICTORY_METAL_BLINK_METER=1 (a diagnostic, off by default): at which step on its way to the screen the picture begins to blink or to
+// leave a trail. The picture is taken as 160 x 90 cells, at four steps: as the title hands it to the upscaler, as the upscaler returns it,
+// as it is shown with the title's last passes, and the one made between two. Followed along the title's motion over three frames, a cell
+// that lies off the middle of the frame before and the one after, which agree with each other, has blinked. Every 5 s a line of numbers; the cells of
+// the last frames are held for the comparison, and no picture is kept. With VICTORY_METAL_AB by frames, a line for each half.
+enum { BM_W = 160, BM_H = 90, BM_CELLS = BM_W * BM_H, BM_FRAMES = 8, BM_TITLE = 0, BM_SCALED, BM_REAL, BM_MADE, BM_WAY, BM_PARTS, BM_KINDS = 9, BM_AGES = 6 };
+static const char *BLINK_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct K { uint2 size; uint at, coded; float2 scale; uint inverted, pad; };\n"
+    "constant uint2 CELLS(160, 90);\n"
+    "kernel void blink_light(texture2d<float> t [[texture(0)]], device float4 *out [[buffer(0)]], constant K &k [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    const uint2 a = p * k.size / CELLS, b = max((p + 1) * k.size / CELLS, a + 1); float3 sum = 0; float most = 0;\n"
+    "    for (uint y = a.y; y < b.y; ++y) for (uint x = a.x; x < b.x; ++x) {\n"
+    "        float3 c = max(t.read(uint2(x, y)).rgb, 0.0f); c = select(float3(0), c, isfinite(c)); if (k.coded) c = pow(c, 2.2f);\n"
+    "        sum += c; most = max(most, dot(c, float3(0.2126f, 0.7152f, 0.0722f)));\n"
+    "    }\n"
+    "    out[k.at + p.y * CELLS.x + p.x] = float4(sum / float((b.x - a.x) * (b.y - a.y)), most);\n"
+    "}\n"
+    "kernel void blink_way(texture2d<float> depth [[texture(0)]], texture2d<float> motion [[texture(1)]], device float4 *out [[buffer(0)]], constant K &k [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    const uint2 a = p * k.size / CELLS, b = max((p + 1) * k.size / CELLS, a + 1); float near = -1, sum = 0; uint2 at = a;\n"
+    "    for (uint y = a.y; y < b.y; ++y) for (uint x = a.x; x < b.x; ++x) { float d = depth.read(uint2(x, y)).r; if (!k.inverted) d = 1 - d; sum += d; if (d > near) { near = d; at = uint2(x, y); } }\n"
+    "    const float2 m = motion.read(at).xy * k.scale;\n"
+    "    out[k.at + p.y * CELLS.x + p.x] = float4(all(abs(m) < 4096.0f) ? m : float2(1e9f), sum / float((b.x - a.x) * (b.y - a.y)), near);\n"
+    "}\n";
+static int blink_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VICTORY_METAL_BLINK_METER"); on = v && strcmp(v, "1") == 0; }
+    return on;
+}
+typedef float bm_cell[4];
+struct bm_frame { u64 number; __strong id<MTLBuffer> cells; int has, side; uint32_t w, h; uint8_t age[BM_CELLS]; };
+static struct bm_frame bm_frames[BM_FRAMES];
+static struct bm_sum { long frames; double light; struct { long n, over; double off; } kind[BM_KINDS][4]; struct { long n; double way, off, turn, made; } age[BM_AGES]; } bm_sums[2];
+static dispatch_queue_t bm_queue; static id<MTLComputePipelineState> bm_pipe[2]; static u64 bm_said;
+static int blink_ready(void)
+{
+    static int ready; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil; id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:BLINK_SOURCE] options:nil error:&e];
+        id<MTLFunction> f = [l newFunctionWithName:@"blink_light"], g = [l newFunctionWithName:@"blink_way"];
+        if (f && g) { bm_pipe[0] = [device newComputePipelineStateWithFunction:f error:&e]; bm_pipe[1] = [device newComputePipelineStateWithFunction:g error:&e]; }
+        for (int i = 0; i < BM_FRAMES; i++) bm_frames[i].cells = [device newBufferWithLength:BM_PARTS * BM_CELLS * sizeof(bm_cell) options:MTLResourceStorageModeShared];
+        bm_queue = dispatch_queue_create("victory.blink", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+        ready = bm_pipe[0] && bm_pipe[1] && bm_frames[BM_FRAMES - 1].cells && bm_queue;
+        fprintf(stderr, "victory_metal: VICTORY_METAL_BLINK_METER=1: %s\n", ready ? "the picture's steadiness is measured at four steps (numbers only)" : (e.localizedDescription.UTF8String ?: "?"));
+    });
+    return ready;
+}
+static inline float bm_light(const float *c) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; }
+// A step's cell at (x, y), between its four neighbours; NO off the picture.
+static BOOL bm_at(const struct bm_frame *f, int part, float x, float y, float o[4])
+{
+    const bm_cell *c = (const bm_cell *)f->cells.contents + part * BM_CELLS; if (!(x > -0.5f && y > -0.5f && x < BM_W - 0.5f && y < BM_H - 0.5f)) return NO;
+    x = fminf(fmaxf(x, 0), BM_W - 1.001f); y = fminf(fmaxf(y, 0), BM_H - 1.001f); const int i = (int)x, j = (int)y; const float u = x - i, v = y - j;
+    for (int k = 0; k < 4; k++) o[k] = (c[j * BM_W + i][k] * (1 - u) + c[j * BM_W + i + 1][k] * u) * (1 - v) + (c[(j + 1) * BM_W + i][k] * (1 - u) + c[(j + 1) * BM_W + i + 1][k] * u) * v;
+    return YES;
+}
+static float bm_mean(const struct bm_frame *f, int part) { const bm_cell *c = (const bm_cell *)f->cells.contents + part * BM_CELLS; double s = 0; for (int i = 0; i < BM_CELLS; i++) s += bm_light(c[i]); return (float)(s / BM_CELLS) + 1e-9f; }
+// What a cell is, by the title's own picture: 0 a red lamp, 1 another bright thing, 2 the rest; +0 still in the middle of the lower half (the
+// camera's own car), +3 still elsewhere, +6 moving.
+static int bm_kind(const float *c, float mean, float mx, float my, int x, int y)
+{
+    const float l = bm_light(c), other = MAX(c[1], c[2]); const int k = c[0] > 2.5f * other && c[0] > 2 * mean ? 0 : l > 5 * mean ? 1 : 2;
+    return k + (mx * mx + my * my > 0.5f ? 6 : x > BM_W * 3 / 10 && x < BM_W * 7 / 10 && y > BM_H * 2 / 5 && y < BM_H * 19 / 20 ? 0 : 3);
+}
+static void bm_count(struct bm_sum *s, int kind, int part, float before, float now, float after, float mean)
+{
+    const float e = 0.05f * mean, a = logf(before + e), b = logf(now + e), c = logf(after + e), off = fabsf(b - 0.5f * (a + c)), apart = fabsf(c - a);
+    if (apart > 0.5f * off && apart > 0.1f) return; // (it changes: no blinking)
+    s->kind[kind][part].n++; s->kind[kind][part].off += off; s->kind[kind][part].over += off > 0.2f;
+}
+static void bm_say(void)
+{
+    const u64 now = now_ns(); if (!bm_said) bm_said = now; if (now - bm_said < 5000000000ull) return; bm_said = now;
+    for (int h = 0; h < 2; h++) {
+        struct bm_sum *s = &bm_sums[h]; if (!s->frames) continue;
+        char l[3000]; int n = snprintf(l, sizeof l, "victory_metal: blink meter %s (5 s, %ld frames, light %.5f)", h ? "B" : "A", s->frames, s->light / s->frames);
+        static const char *const kinds[BM_KINDS] = { "own.red", "own.bright", "own.rest", "still.red", "still.bright", "still.rest", "moving.red", "moving.bright", "moving.rest" };
+        for (int k = 0; k < BM_KINDS; k++) { n += snprintf(l + n, sizeof l - n, "; %s", kinds[k]);
+            for (int p = 0; p < 4; p++) n += snprintf(l + n, sizeof l - n, " %ld/%.2f/%.2f", s->kind[k][p].n, s->kind[k][p].n ? 100 * s->kind[k][p].off / s->kind[k][p].n : 0, s->kind[k][p].n ? 100.0 * s->kind[k][p].over / s->kind[k][p].n : 0); }
+        for (int a = 0; a < BM_AGES; a++) { const long c = MAX(s->age[a].n, 1); n += snprintf(l + n, sizeof l - n, "; age%d %ld/%+.2f/%.2f/%+.2f/%+.2f", a, s->age[a].n, 100 * s->age[a].way / c, 100 * s->age[a].off / c, 100 * s->age[a].turn / c, 100 * s->age[a].made / c); }
+        fprintf(stderr, "%s\n", l); memset(s, 0, sizeof *s);
+    }
+}
+// Frame `number` has another two of its steps: the title's and the upscaler's (first), or the shown one and the one made before it.
+static void bm_done(u64 number, int parts)
+{
+    struct bm_frame *n = &bm_frames[number % BM_FRAMES], *m = &bm_frames[(number - 1) % BM_FRAMES], *o = &bm_frames[(number - 2) % BM_FRAMES];
+    if (n->number != number) return;
+    n->has |= parts; const int first = parts & 1; struct bm_sum *s = &bm_sums[n->side];
+    const bm_cell *way = (const bm_cell *)n->cells.contents + BM_WAY * BM_CELLS; const float sx = (float)BM_W / n->w, sy = (float)BM_H / n->h;
+    const BOOL two = number > 1 && m->number == number - 1 && m->side == n->side && (m->has & parts & 5), three = two && number > 2 && o->number == number - 2 && o->side == n->side && (o->has & parts & 5);
+    const bm_cell *title = (const bm_cell *)n->cells.contents; const float mean0 = bm_mean(n, BM_TITLE);
+    if (first) {
+        const float mean1 = bm_mean(n, BM_SCALED); s->frames++; s->light += mean0;
+        for (int i = 0; i < BM_CELLS; i++) {
+            const int x = i % BM_W, y = i / BM_W; const float px = x + way[i][0] * sx, py = y + way[i][1] * sy; float w[4], c[4]; int age = BM_AGES - 1;
+            if (two && way[i][0] < 1e8f && bm_at(m, BM_WAY, px, py, w)) {
+                const int j = MIN(MAX((int)(py + 0.5f), 0), BM_H - 1) * BM_W + MIN(MAX((int)(px + 0.5f), 0), BM_W - 1);
+                float near = 0; for (int v = 0; v < 2; v++) for (int u = 0; u < 2; u++) near = MAX(near, ((const bm_cell *)m->cells.contents + BM_WAY * BM_CELLS)[MIN(MAX((int)py, 0) + v, BM_H - 1) * BM_W + MIN(MAX((int)px, 0) + u, BM_W - 1)][3]);
+                age = near > 1.25f * way[i][3] ? 0 : MIN(m->age[j] + 1, BM_AGES - 1);
+            }
+            n->age[i] = (uint8_t)age;
+            if (!two || y < BM_H / 3) continue; // (the sky says nothing of a trail)
+            const float r = logf((bm_light(((const bm_cell *)n->cells.contents + BM_SCALED * BM_CELLS)[i]) + 0.05f * mean1) / (bm_light(title[i]) + 0.05f * mean0) * mean0 / mean1);
+            s->age[age].n++; s->age[age].way += r; s->age[age].off += fabsf(r);
+            if (bm_at(m, BM_TITLE, px, py, c)) s->age[age].turn += logf((bm_light(title[i]) + 0.05f * mean0) / (bm_light(c) + 0.05f * mean0));
+        }
+    }
+    if (three) for (int part = first ? BM_TITLE : BM_REAL; part <= (first ? BM_SCALED : BM_REAL); part++) {
+        const float mean = bm_mean(m, part);
+        for (int i = 0; i < BM_CELLS; i++) {
+            const int x = i % BM_W, y = i / BM_W; float a[4], b[4], v[4], t[4]; if (way[i][0] > 1e8f) continue;
+            const float px = x + way[i][0] * sx, py = y + way[i][1] * sy; if (!bm_at(m, part, px, py, b) || !bm_at(m, BM_TITLE, px, py, t) || !bm_at(m, BM_WAY, px, py, v) || fabsf(v[0]) > 4096) continue;
+            if (!bm_at(o, part, px + v[0] * sx, py + v[1] * sy, a)) continue;
+            bm_count(s, bm_kind(t, mean0, way[i][0], way[i][1], x, y), part, bm_light(a), bm_light(b), bm_light(((const bm_cell *)n->cells.contents + part * BM_CELLS)[i]), mean);
+        }
+    }
+    if (two && !first && (n->has & 8)) { // the one between the two
+        const float mean = bm_mean(n, BM_REAL);
+        for (int i = 0; i < BM_CELLS; i++) {
+            const int x = i % BM_W, y = i / BM_W; float a[4], g[4]; if (way[i][0] > 1e8f) continue;
+            const float dx = way[i][0] * sx, dy = way[i][1] * sy, *b = ((const bm_cell *)n->cells.contents + BM_REAL * BM_CELLS)[i];
+            if (!bm_at(m, BM_REAL, x + dx, y + dy, a) || !bm_at(n, BM_MADE, x + 0.5f * dx, y + 0.5f * dy, g)) continue;
+            bm_count(s, bm_kind(title[i], mean0, way[i][0], way[i][1], x, y), BM_MADE, bm_light(a), bm_light(g), bm_light(b), mean);
+            if (y >= BM_H / 3) s->age[n->age[i]].made += logf((bm_light(g) + 0.05f * mean) / (bm_light(b) + 0.05f * mean));
+        }
+    }
+    bm_say();
+}
+static void bm_light_pass(id<MTLComputeCommandEncoder> c, id<MTLTexture> t, id<MTLTexture> motion, struct bm_frame *f, int part, uint32_t w, uint32_t h, const float *scale, int inverted)
+{
+    const struct { uint32_t w, h, at, coded; float sx, sy; uint32_t inverted, pad; } k = { w, h, (uint32_t)part * BM_CELLS, part >= BM_REAL && t.pixelFormat != MTLPixelFormatRGBA16Float, scale ? scale[0] : 1, scale ? scale[1] : 1, (uint32_t)inverted, 0 };
+    [c setComputePipelineState:bm_pipe[part == BM_WAY]]; [c setBuffer:f->cells offset:0 atIndex:0]; [c setBytes:&k length:sizeof k atIndex:1]; [c setTexture:t atIndex:0]; if (motion) [c setTexture:motion atIndex:1];
+    [c dispatchThreads:MTLSizeMake(BM_W, BM_H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 }
 // The generation's command buffer is its own, so its GPU time is the generation's alone.
 static void fg_timed(id<MTLCommandBuffer> commands)
@@ -7652,6 +7791,16 @@ static BOOL fg_generate(int a, int b)
         [c memoryBarrierWithScope:all];
         [c setComputePipelineState:fg_pipe[flags == usual ? 10 : 11]];
         [c dispatchThreadgroups:MTLSizeMake((k.osz[0] + 7) / 8, (k.osz[1] - k.osz[1] / 2 + 7) / 8, 1) threadsPerThreadgroup:g8];
+    }
+    if (blink_on() && ib->meter && blink_ready()) {
+        const u64 number = ib->meter; struct bm_frame *f = &bm_frames[number % BM_FRAMES];
+        if (f->number == number) {
+            [c memoryBarrierWithScope:all];
+            bm_light_pass(c, pb, nil, f, BM_REAL, (uint32_t)pb.width, (uint32_t)pb.height, NULL, 0);
+            bm_light_pass(c, fg_gen[b], nil, f, BM_MADE, (uint32_t)pb.width, (uint32_t)pb.height, NULL, 0);
+            const int parts = 4 | (ia->meter + 1 == number && !ia->reset ? 8 : 0);
+            [commands addCompletedHandler:^(id<MTLCommandBuffer> done) { if (done.status == MTLCommandBufferStatusCompleted) dispatch_async(bm_queue, ^{ bm_done(number, parts); }); }];
+        }
     }
     [c updateFence:fence];
     if (rr_frag_level() >= 3) [c updateFence:gfence];
@@ -11889,7 +12038,7 @@ static int ab_by_frames(void)
     static int on = -1;
     if (on < 0) {
         static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "skip", "gpu_times",
-                                          "display_free", "display_first", "display", "hand", "order", "sort"};
+                                          "display_free", "display_first", "display", "hand", "order", "sort", "fragwait"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -13750,7 +13899,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         // encoder opened right after a render pass (it waits and updates `gfence` only), `after_gonly` whether the
         // last encoder ended was one (the pass after it waits for `gfence` before its geometry, `fence` before its
         // fragment stage); `g3` whether compute and blit encoders update `gfence` too.
-        const int rr_frag_wait = rr_frag_level(), g3 = rr_frag_wait >= 3;
+        const int g3 = rr_frag_level() >= 3, rr_frag_wait = AB_ON("fragwait") ? rr_frag_level() : 0;
         int prep_gonly = 0, after_gonly = 0;
         int compute_opened = ENC_TITLE; // why the open compute encoder was opened (ENC_*)
         int pull_pass = 0; // VICTORY_METAL_MESH_PULL: the open render pass has pulled draws (END_RENDER updates `pfence`)
@@ -13836,7 +13985,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
             if (ed) compute.label = [NSString stringWithFormat:@"compute %u (%s%s)", ed_n++, ED_CAUSE[compute_cause < ENC_CAUSES ? compute_cause : 0], want_conc ? ", concurrent" : ""]; \
-            if (g3 && (compute_cause == ENC_PASS_PREP || compute_cause == ENC_MESH_PULL) && last_enc == 3) { prep_gonly = 1; [compute waitForFence:gfence]; } \
+            if (rr_frag_wait >= 3 && (compute_cause == ENC_PASS_PREP || compute_cause == ENC_MESH_PULL) && last_enc == 3) { prep_gonly = 1; [compute waitForFence:gfence]; } \
             else [compute waitForFence:fence]; } \
         compute_cause = ENC_TITLE;
 #define BLIT if (!blit) { END_COMPUTE END_RENDER atomic_fetch_add(&enc_blit, 1); sw_chain = 0; pull_run_broken = 1; \
@@ -15899,6 +16048,16 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                 compute_dirty &= ~2; // (a buffer written before in this encoder still waits for its barrier)
                 up_number++;
+                if (blink_on() && us && blink_ready()) { // VICTORY_METAL_BLINK_METER
+                    const u64 bid = ++bm_number; struct bm_frame *bf = &bm_frames[bid % BM_FRAMES]; const int bside = ab_by_frames() && ab_now;
+                    const uint32_t bw = uc[0], bh = uc[1];
+                    dispatch_sync(bm_queue, ^{ bf->number = bid; bf->has = 0; bf->side = bside; bf->w = bw; bf->h = bh; });
+                    bm_light_pass(compute, utitle, nil, bf, BM_TITLE, uc[0], uc[1], NULL, 0);
+                    bm_light_pass(compute, uscratch, nil, bf, BM_SCALED, uc[2], uc[3], NULL, 0);
+                    bm_light_pass(compute, udepth, umotion, bf, BM_WAY, uc[0], uc[1], &uf[6].f, (uc[8] & 2) != 0);
+                    RESET_COMPUTE_CACHE();
+                    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) { if (done.status == MTLCommandBufferStatusCompleted) dispatch_async(bm_queue, ^{ bm_done(bid, 3); }); }];
+                }
                 const char *ud_dir = up_dump_next();
                 if (ud_dir) { // VICTORY_UPSCALE_DUMP
                     struct up_dump_head uh = { .magic = 0x31445055u, .version = 1, .number = (uint32_t)up_number, .constants = (uint32_t)(o[6] < 80 ? o[6] : 80) };

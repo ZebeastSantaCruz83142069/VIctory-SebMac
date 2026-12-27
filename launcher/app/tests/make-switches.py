@@ -68,7 +68,7 @@ FRAMEGEN_FREE | 1;0 | Finished frames are handed to the display without waiting 
 FRAMEGEN_FIRST | 1;0 | The thread that hands frames to the display goes before all others, so that none comes late. |
 MOD_MENU | 1;0 | Press F7 in the game to change the view and controls for this session. | Requires the v0.1.7 R7 runtime. On a media keyboard use Fn+F7.
 FRAMEGEN_HAND | 1;0 | Limit the wait for a generated frame when the display takes too long to report it. | Uses 14–35 ms with _PAIR=1, _QUEUE=1 and _PACE=seen.
-FRAMEGEN_ORDER | 1;0 | Real frames keep their place between generated ones while the game is ahead of the GPU. | Needs _PAIR=1, _QUEUE=1 and _PACE=seen. Set to 0 for the earlier behavior.
+FRAMEGEN_ORDER | 0;1 | With 1, two real frames may wait their turn while the game is ahead of the GPU. They reach the screen a little later. | Needs _PAIR=1, _QUEUE=1 and _PACE=seen.
 FRAMEGEN_LIGHT | 1;0 | Keeps your car's own shadow whole in generated frames. | It needs _CAMERA and _PLANE. Faint outlines remain.
 FRAMEGEN_UNCOVER | 1;0 | Reduce streaks behind fast-moving poles when both frames show the same background. | Needs _ROAD. Set to 0 for the earlier behavior.
 FRAMEGEN_TRACK | 1;0 | Preserve moving detail such as lines on a rear window when both frames agree on its position. | Needs _ROAD. Set to 0 for the earlier behavior.

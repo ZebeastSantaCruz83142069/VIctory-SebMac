@@ -52,7 +52,7 @@ FEATURES = ("mod-menu-v1", "max-visuals-v1")
 def check_features(root):
     """Guard against version labels or profile exports attached to old binaries."""
     profile = (root / "tools/macos/zver-r7.sh").read_text().splitlines()
-    for switch, value in (("VICTORY_MOD_MENU", "1"), ("VICTORY_FRAMEGEN_HAND", "1"), ("VICTORY_FRAMEGEN_ORDER", "1"),
+    for switch, value in (("VICTORY_MOD_MENU", "1"), ("VICTORY_FRAMEGEN_HAND", "1"), ("VICTORY_FRAMEGEN_ORDER", "0"),
                           ("VICTORY_FRAMEGEN_CABIN", "1"), ("VICTORY_FRAMEGEN_TRAFFIC", "2"), ("VICTORY_FRAMEGEN_SHADE", "2")):
         if [line.split("#")[0].strip() for line in profile if line.startswith(f"export {switch}=")] != [f"export {switch}={value}"]:
             raise ValueError(f"Missing or conflicting profile default for {switch}")

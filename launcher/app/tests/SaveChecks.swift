@@ -503,7 +503,7 @@ private func switchChecks(_ t: Checks) throws {
     }
     // Check the dry-run values, including switches explicitly disabled by R7.
     let profile = [
-        "VICTORY_MOD_MENU": "1", "VICTORY_FRAMEGEN_HAND": "1", "VICTORY_FRAMEGEN_ORDER": "1",
+        "VICTORY_MOD_MENU": "1", "VICTORY_FRAMEGEN_HAND": "1", "VICTORY_FRAMEGEN_ORDER": "0",
         "VICTORY_FRAMEGEN_CABIN": "1", "VICTORY_FRAMEGEN_TRAFFIC": "2", "VICTORY_FRAMEGEN_SHADE": "2",
         "VICTORY_HIDE_CURSOR": "1", "VICTORY_SKIP_INTRO": "1", "VICTORY_DSTORAGE_CHECK": "1", "VICTORY_VM_REGION_SHORT": "1",
         "VICTORY_METAL_PULL_IN_TITLE": "1", "VICTORY_METAL_PULL_ONCE": "1", "VICTORY_METAL_R8_ATOMICS": "1",

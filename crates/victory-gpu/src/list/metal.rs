@@ -2614,6 +2614,24 @@ impl Recording {
         }
     }
 
+    /// `VICTORY_BLUR_LOG=1` (log only, [`crate::blur_log`]): the constants a
+    /// dispatch of the motion blur's first program has.
+    fn blur_read(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::blur_log::{AT, BYTES, SLOT};
+        let Some((shader, _)) = p.stages.first() else { return };
+        if !crate::blur_log::follows(&shader.hash) {
+            return;
+        }
+        let Some(&Root::Table(table)) = self.roots[1].get(SLOT) else { return };
+        let Some(pin) = crate::descriptor::view(table + AT) else { return };
+        let &crate::descriptor::View::Constant(at, size) = &*pin else { return };
+        if (size as usize) < BYTES || !crate::texture::committed(at as *const u8, BYTES) {
+            return;
+        }
+        // SAFETY: `BYTES` committed bytes of title memory.
+        crate::blur_log::note(&unsafe { (at as *const [u8; BYTES]).read_unaligned() });
+    }
+
     /// Copies the dword of title memory at `va` to `to` on the GPU.
     fn copy_word_out(&mut self, va: u64, to: (crate::metal::Handle, u64)) {
         let Some(from) = self.translate_cached(va, 4).filter(|p| p.left >= 4) else { return };
@@ -3251,6 +3269,7 @@ impl Recording {
         r.ambient(p);
         r.alpha_light(p);
         r.cull_counts(p);
+        r.blur_read(p);
     }
 }
 
@@ -3695,6 +3714,7 @@ impl Recording {
             self.ambient(p);
             self.alpha_light(p);
             self.cull_counts(p);
+            self.blur_read(p);
             return true;
         }
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
