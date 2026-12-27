@@ -35,5 +35,6 @@ python3 -B tools/macos/tests/startup-compare.py
 if [[ $(uname -s) == Darwin ]]; then
     zsh tools/macos/tests/controller-build.sh
     sh tools/macos/tests/fg-turn.sh
+    sh tools/macos/tests/fg-rear.sh --score-selftest
     sh tools/macos/tests/bridge-syntax.sh
 fi

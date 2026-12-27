@@ -3011,6 +3011,12 @@ static int fg_uncover(void)
     const char *s = getenv("VICTORY_FRAMEGEN_UNCOVER");
     return s && strcmp(s, "1") == 0 && fg_road();
 }
+// VICTORY_FRAMEGEN_TRACK=1 enables the correction only with the R7 road passes.
+static int fg_track(void)
+{
+    const char *s = getenv("VICTORY_FRAMEGEN_TRACK");
+    return s && strcmp(s, "1") == 0 && fg_road();
+}
 // VICTORY_FRAMEGEN_DETAIL=1 (off by default; with VICTORY_FRAMEGEN_ROAD=1): a generated frame gets back the fine detail that sampling two
 // pictures between their pixels takes from it, within the colours around each pixel. Every other picture shown was softer than its neighbours.
 static int fg_detail(void)
@@ -3077,6 +3083,9 @@ static const char *MVFG_SOURCE =
     "#endif\n"
     "#ifndef UNCOVER_FG\n"
     "#define UNCOVER_FG ROAD_FG\n"
+    "#endif\n"
+    "#ifndef TRACK_FG\n"
+    "#define TRACK_FG ROAD_FG\n"
     "#endif\n"
     "#ifndef DETAIL_FG\n"
     "#define DETAIL_FG 0\n"
@@ -4824,6 +4833,38 @@ static const char *MVFG_SOURCE =
     "        }\n"
     "#endif\n"
     "    }\n"
+    "#if CAMERA_FG && HALO_FG && TRACK_FG\n"
+    "    // A fine moving line can match the text test. Follow only a narrow ridge or\n"
+    "    // groove with two supporting taps. A broad reflection has its own motion.\n"
+    "    if (k.flags == (F_DEPTH_INVERTED | F_PLANE) && !filled && !hole && !offB && !stood &&\n"
+    "        visA && visB && pair_depth && validA && all(k.rsz == k.rszA) && dot(off, off) <= 4.0f &&\n"
+    "        (text_here || (du < 2.5f && rest && dot(off, off) > 0.01f)) &&\n"
+    "        length(mB(r) - v.xy) < 0.5f && dot(m, m) > 16.0f) {\n"
+    "        const float2 uA = c + t * m, uB = c - (1.0f - t) * m;\n"
+    "        const float2 dx = float2(3.0f, 0.0f), dy = dx.yx;\n"
+    "        if (all(min(uA, uB) >= 3.0f) && all(max(uA, uB) < lim - 3.0f) &&\n"
+    "            abs(rzA(int2(uA / scA)) - v.z) < 0.01f * v.z &&\n"
+    "            abs(rzB(int2(uB / sc)) - v.z) < 0.01f * v.z &&\n"
+    "            length(mB(int2(uB / sc)) - v.xy) < 0.5f) {\n"
+    "            const float3 lineB = bilinear(k, frameB, uB).rgb, lineA = bilinear(k, frameA, uA).rgb;\n"
+    "            if (all(abs(lineA - lineB) < 8.0f) && any(abs(lineB - b0.rgb) > 12.0f)) {\n"
+    "                bool thinLine = false;\n"
+    "                #pragma clang loop unroll(disable)\n"
+    "                for (int n = 0; n < 2 && !thinLine; ++n) {\n"
+    "                    const float2 d = n == 0 ? dy : dx;\n"
+    "                    thinLine = all(abs(fetch(k, frameB, int2(uB+d)).rgb - b0.rgb) < 10.0f) &&\n"
+    "                               all(abs(fetch(k, frameB, int2(uB-d)).rgb - b0.rgb) < 10.0f) &&\n"
+    "                               all(abs(fetch(k, frameA, int2(uA+d)).rgb - a0.rgb) < 10.0f) &&\n"
+    "                               all(abs(fetch(k, frameA, int2(uA-d)).rgb - a0.rgb) < 10.0f);\n"
+    "                }\n"
+    "                if (thinLine) {\n"
+    "                    text_here = false;\n"
+    "                    o.rgb = mix(lineA, lineB, t);\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "#endif\n"
     "    if (unlit_part)\n"
     "        o.rgb = backdropB;\n"
     "    else if (text_here)\n"
@@ -6544,12 +6585,14 @@ static BOOL fg_pipelines(void)
                                         @"CAMERA_FG": @(fg_camera()), @"PLANE_FG": @(fg_plane()), @"LIGHT_FG": @(fg_light()),
                                         @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road),
                                         @"UNCOVER_FG": @(fg_uncover()),
+                                        @"TRACK_FG": @(fg_track()),
                                         @"DETAIL_FG": @(fg_detail()), @"SHADE_FG": @(fg_shade()), @"LAMP_FG": @(fg_lamp())};
             if (fg_camera()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_CAMERA=1: what stands still in the world follows the camera's own step\n");
             if (fg_plane()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_PLANE=1: with the HUD on its own plane no text is looked for in the frames\n");
             if (fg_light()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_LIGHT=1: the road under the camera's own car keeps the light of its place\n");
             if (road) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_ROAD=1: the road under the camera's own car is the one seen ahead of it before\n");
             if (fg_uncover()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_UNCOVER=1: check the projection around newly visible surfaces\n");
+            if (fg_track()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_TRACK=1: keep matching moving detail out of the screen text mask\n");
             if (fg_detail()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_DETAIL=1: generated frames keep the fine detail of the title's\n");
             if (fg_shade()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_SHADE=1: road under trees keeps its spots of light and shade\n");
             if (fg_lamp()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_LAMP=1: light that stands still on the screen stays where it is at night\n");

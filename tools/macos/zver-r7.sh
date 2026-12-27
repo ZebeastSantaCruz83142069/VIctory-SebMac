@@ -152,6 +152,8 @@ export VICTORY_FRAMEGEN_LIGHT=1
 export VICTORY_FRAMEGEN_ROAD=1
 # Check both sides of a gap before replacing a post streak with the revealed surface.
 export VICTORY_FRAMEGEN_UNCOVER=1
+# Keep confirmed moving details out of the stationary text mask.
+export VICTORY_FRAMEGEN_TRACK=1
 # The picture itself (visual pass, 24 December 2026); each of them is off with =0.
 export VICTORY_FRAMEGEN_DETAIL=1  # generated frames: the fine detail of the real ones
 export VICTORY_FRAMEGEN_SHADE=1  # generated frames: road under trees keeps its spots of light and shade

@@ -38,6 +38,7 @@ jobs:
       - run: zsh -n setup.sh
       - run: zsh tools/macos/tests/controller-build.sh
       - run: sh tools/macos/tests/fg-turn.sh
+      - run: sh tools/macos/tests/fg-rear.sh --score-selftest
       - run: python3 -B tools/macos/tests/resource-retirement.py
       - run: bash launcher/build.sh
       - run: python3 -B tools/macos/tests/r7-package.py target/launchers.noindex

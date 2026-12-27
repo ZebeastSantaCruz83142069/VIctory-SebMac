@@ -1,8 +1,16 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Synthetic MVFG rear-of-car regression. No title, Wine, assets or image output.
-# sh fg-rear.sh [--bridge /path/to/metal-bridge.sh] [--ablate] [--scale 1.5|2]
+# sh fg-rear.sh [--bridge /path/to/metal-bridge.sh] [--ablate] [--scale 1.5|5/3|1.875|2]
+# Paired turn control only (trusted, ABI-compatible bridges in an isolated copy):
+# sh tools/macos/tests/fg-rear.sh --turn-v016 "$V016" --bridge "$CANDIDATE" --scale 1.5
+# Repeat per scale. Positive delta means higher RGB MAE than v016. Bias is signed G-M.
+# Candidate must beat A, B and screen mix on slats and the near edge, and preserve text polarity.
+# Check all 8 pairs and 46 rows. Positive bias is too bright. Paired differences
+# are diagnostics. Both bridges use the same full drive preset and independent cold history.
 # Requires macOS, Metal and the local Apple compiler. Use trusted bridge sources.
+# --probe dev|holdout runs only the selected rear_probe_v1 stress path.
+# Run rear_v1 separately. The new relative quality checks are provisional.
 # Full is the 22-pipeline drive configuration. --ablate also reports the grouped
 # road-off configuration on identical inputs, serially. Only full gates quality.
 # A bridge comparison should keep scale, case, region and configuration fixed.
@@ -14,23 +22,32 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 bridge="$here/../metal-bridge.sh"
 scale=1.5
 ablate=0
-usage() { echo 'sh fg-rear.sh [--bridge FILE] [--scale 1.5|2] [--ablate]'; }
+probe=0
+selftest=0
+v016=
+usage() { echo 'sh fg-rear.sh [--bridge FILE] [--scale 1.5|5/3|1.875|2] [--turn-v016 FILE] [--ablate] [--probe dev|holdout] [--score-selftest]'; }
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --bridge) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; bridge=$2; shift ;;
         --scale) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; scale=$2; shift ;;
+        --turn-v016) [ -n "${2-}" ] || { usage >&2; exit 2; }; v016=$2; shift ;;
         --ablate) ablate=1 ;;
+        --score-selftest) selftest=1 ;;
+        --probe)
+            case "${2-}" in dev) probe=1 ;; holdout) probe=2 ;; *) usage >&2; exit 2 ;; esac
+            shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
     shift
 done
-case "$scale" in 1.5) width=1280 ;; 2) width=960 ;; *) usage >&2; exit 2 ;; esac
+case "$scale" in 1.5) width=1280 ;; 5/3) width=1152 ;; 1.875) width=1024 ;; 2) width=960 ;; *) usage >&2; exit 2 ;; esac
 [ -f "$bridge" ] && [ -r "$bridge" ] || { echo 'Supply a readable bridge with --bridge' >&2; exit 2; }
 tmp=$(/usr/bin/mktemp -d) || exit 2
-trap 'rm -f "$tmp/mvfg.inc" "$tmp/rear.m" "$tmp/rear"; rmdir "$tmp" || :' EXIT
+trap 'rm -f "$tmp/v016.inc" "$tmp/mvfg.inc" "$tmp/rear.m" "$tmp/rear"; rmdir "$tmp" || :' EXIT
 trap 'exit 2' HUP INT TERM
 # Extract the literal and matching ABI, never source the bridge or call its build.
+extract_fg() {
 LC_ALL=C /usr/bin/awk '
     /^struct fg_k \{ .* \};$/ { abi++; print }
     /^#define FG_CUT_PCT [0-9]+$/ { pct++; print }
@@ -41,9 +58,25 @@ LC_ALL=C /usr/bin/awk '
         if ($0 ~ /";$/) { inside=0; stop++ }
     }
     END { if (abi!=1 || pct!=1 || start!=1 || stop!=1) exit 2 }
-' < "$bridge" > "$tmp/mvfg.inc" || { echo 'Unrecognized MVFG source or host layout' >&2; exit 2; }
+' < "$1"
+}
+extract_fg "$bridge" > "$tmp/mvfg.inc" || { echo 'Unrecognized MVFG source or host layout' >&2; exit 2; }
 digest=$(/usr/bin/shasum -a 256 < "$tmp/mvfg.inc") || exit 2
-printf 'rear_v1 shader_abi_sha256=%s scale=%s ablate=%s\n' "${digest%% *}" "$scale" "$ablate"
+if [ -n "$v016" ]; then
+    [ "$probe$ablate$selftest" = 000 ] && [ -f "$v016" ] || { usage >&2; exit 2; }
+    extract_fg "$v016" > "$tmp/v016.inc" || { echo 'Unrecognized v016 source' >&2; exit 2; }
+    header_fg() { /usr/bin/grep -E '^struct fg_k |^#define FG_CUT_PCT ' "$1"; }
+    [ "$(header_fg "$tmp/v016.inc")" = "$(header_fg "$tmp/mvfg.inc")" ] || { echo 'Incompatible v016 ABI or cut policy' >&2; exit 2; }
+    base=$(/usr/bin/shasum -a 256 < "$tmp/v016.inc") || exit 2
+    printf 'rear_turn_v1 v016_sha256=%s\n' "${base%% *}"
+    printf '\n#define TURN_V016_PAIR 1\n' >> "$tmp/mvfg.inc"
+    /usr/bin/sed '/^struct fg_k /d; /^#define FG_CUT_PCT /d; s/^static const char \*MVFG_SOURCE =$/static const char *TURN_V016 =/' "$tmp/v016.inc" >> "$tmp/mvfg.inc"
+    label=rear_turn_v1
+elif [ "$selftest" = 1 ]; then
+    label=rear_scorer_v1
+    if [ "$probe" = 0 ]; then probe=1; fi
+elif [ "$probe" = 0 ]; then label=rear_v1; else label=rear_probe_v1; fi
+printf '%s shader_abi_sha256=%s scale=%s ablate=%s\n' "$label" "${digest%% *}" "$scale" "$ablate"
 cat > "$tmp/rear.m" <<'OBJC'
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -191,7 +224,16 @@ static void background(float at, float shift, float x, float y, float c[3], floa
 enum { PARKED, TRACK, SWERVE, CASES };
 static const char *sceneID[] = { "C00_static", "C01_fast", "C02_lateral" };
 typedef struct { float at; int x, y; } Pose;
+// Selected once before dispatch. Zero keeps the original three scenes.
+static int probe;
+static float rearAdvance(void) { return probe==2 ? 3.10f : 2.85f; }
 static Pose pose(int test, int n) {
+    if (probe) {
+        static const int train[]={-60,-32,0,32,60,32,0,-32}, blind[]={68,34,-4,-32,-68,-36,2,32};
+        static const int lift[]={-8,0,8,0}, bounce[]={10,0,-6,0};
+        return (Pose){(probe==2?11.7f:0.f)+rearAdvance()*n,
+            OW/2+(probe==2?blind:train)[(n+8)%8], 690+(probe==2?bounce:lift)[(n+4)%4]};
+    }
     // Even displacements keep the analytic half-step on the pixel lattice.
     static const int dx[] = {-72,-48,-24,0,24,48,72,48,24,0,-24,-48};
     static const int dy[] = {-6,0,6,0};
@@ -216,10 +258,34 @@ static int material(float u, float v) {
     if (v >= 42 && v < 84 && x < 65) return PLATE;
     return PANEL;
 }
+// A partially occluded oblique wheel disc. Rotation is an authored stress
+// signal, with a chosen angle per metre. Body clips the upper part of the rim.
+static int wheel(float u,float v) {
+    if (v<134 || v>222 || fabsf(fabsf(u)-180)>31 || margin(u,v)>0) return 0;
+    const float x=(fabsf(u)-180)/31, y=(v-178)/44;
+    return x*x+y*y<=1 ? (u<0?-1:1) : 0;
+}
+static void spin(int side,float u,float v,float distance,float *x,float *y) {
+    const float a=side*distance*0.25f, c=cosf(a), s=sinf(a);
+    const float i=(u-side*180)/31, j=(v-178)/44;
+    *x=side*180+31*(i*c-j*s); *y=178+44*(i*s+j*c);
+}
+static BOOL glint(Pose p,float u,float v) {
+    return v>=-114 && v< -58 && fabsf(u-92*sinf(.31f*p.at)-.55f*(v+86))<6;
+}
 static void surface(Pose p, float x, float y, float c[3], float *z) {
     const float u = x-p.x, v = y-p.y;
     const int mat = material(u,v);
     if (mat == AIR) {
+        const int side=probe?wheel(u,v):0;
+        if (side) {
+            float i,j; spin(side,u,v,-p.at,&i,&j);
+            i=(i-side*180)/31; j=(j-178)/44;
+            const float r2=i*i+j*j;
+            const BOOL spoke=(fabsf(i)<.065f || (i>0 && fabsf(j)<.10f));
+            const float tone=r2>.68f?11:(r2>.50f?178:(spoke?222:43));
+            c[0]=c[1]=c[2]=tone/255; *z=5.65f; return;
+        }
         const float halfW = 0.5f*OW;
         background(p.at,(p.x-halfW)*LENS*5.6f/halfW,(x-halfW)/halfW,(y-OH*0.5f)/halfW,c,z);
         return;
@@ -247,6 +313,8 @@ static void surface(Pose p, float x, float y, float c[3], float *z) {
         const BOOL ink=fabsf(u)<54 && v>49 && v<77 && fmodf(u+54,15)<6;
         r=ink?19:234; g=ink?22:232; b=ink?28:206;
     }
+    // Lighting slides across the glass. Motion vectors follow the glass.
+    if (probe && glint(p,u,v)) { r=218; g=236; b=251; }
     c[0]=r/255; c[1]=g/255; c[2]=b/255;
 }
 // Render A, M and B independently. No generator input or score is made by
@@ -294,6 +362,10 @@ static struct shot input(id<MTLDevice> dev, Pose p, Pose prev, const uint8_t *rg
             z=fminf(z,0.9f*FARP);
             depth[i]=NEARP*(FARP-z)/(z*(FARP-NEARP));
             if (material(x-p.x,y-p.y)!=AIR) { px+=prev.x-p.x; py+=prev.y-p.y; }
+            else if (probe && wheel(x-p.x,y-p.y)) {
+                spin(x<p.x?-1:1,x-p.x,y-p.y,prev.at-p.at,&px,&py);
+                px+=prev.x; py+=prev.y;
+            }
             else if (p.at!=prev.at) project(x,y,z,p.at-prev.at,&px,&py);
             mv[i][0]=(px-x)*DW/OW; mv[i][1]=(py-y)*DH/OH;
         }
@@ -490,6 +562,233 @@ static BOOL report(const char *config,int test,Stats *s,Edge *edge,BOOL quality)
     }
     return ok;
 }
+// Separate per-pair denominators. Neither selection nor temporal support uses G.
+enum { P_PL, P_PR, P_GL, P_GI, P_BI, P_BO, P_BA, P_WL, P_WR, P_WA, P_LA, P_GA, P_RIM, P_NP };
+static const char *probeID[P_NP]={"P01_plate","P02_prior_plate","P03_glass","P04_glint",
+    "P05_inner","P06_outer","P07_prior_bumper","P08_left","P09_right","P10_prior_wheel","P11_lamps",
+    "P12_prior_glint","P13_tire_out"};
+typedef struct {
+    int n,ea,eb,ha,hb,eligible,ghost,unique,hit,links,spikes,jumps;
+    double am,bm,mix,gm,dt;
+} ProbeRow;
+static BOOL probeScore(const char *cfg, BOOL full, Previous *prev, int pair, BOOL first,
+                       Pose a,Pose m,Pose b,const uint8_t *A,const uint8_t *M,
+                       const uint8_t *B,const uint8_t *G,ProbeRow *inspect) {
+    ProbeRow rows[P_NP]={0};
+    Previous *before=prev+(pair&1)*RW*RH, *now=prev+((pair+1)&1)*RW*RH;
+    memset(now,0,sizeof(*now)*RW*RH);
+    for (int j=-TOP;j<BOTTOM;++j) for (int i=-RX;i<RX;++i) {
+        const float u=i+.5f,v=j+.5f, ax=u+m.x-a.x,ay=v+m.y-a.y,bx=u+m.x-b.x,by=v+m.y-b.y;
+        const int mat=material(u,v), prior=material(ax,ay), side=wheel(u,v);
+        const float d=margin(u,v);
+        unsigned mask=0;
+        if (mat==PLATE) mask|=BIT(P_PL);
+        if (prior==PLATE && mat!=PLATE && material(bx,by)!=PLATE) mask|=BIT(P_PR);
+        if (mat==GLASS) mask|=BIT(P_GL);
+        const BOOL ga=glint(a,ax,ay), gmLight=glint(m,u,v), gb=glint(b,bx,by);
+        if (ga || gmLight || gb) mask|=BIT(P_GI);
+        if (ga && !gmLight && !gb) mask|=BIT(P_GA);
+        if (mat==AIR && !side && v>=168) {
+            const float wx=(fabsf(u)-180)/31, wy=(v-178)/44;
+            if (wx*wx+wy*wy<=1.21f) mask|=BIT(P_RIM);
+        }
+        if (v>=110 && fabsf(d)<=6 && !side) mask|=d>0?BIT(P_BI):BIT(P_BO);
+        if (mat==AIR && !side && d< -1 && material(bx,by)==AIR && !wheel(bx,by)) {
+            if (prior==BUMPER) mask|=BIT(P_BA);
+            if (wheel(ax,ay)) mask|=BIT(P_WA);
+        }
+        if (side) mask|=side<0?BIT(P_WL):BIT(P_WR);
+        if (mat==LAMP) mask|=BIT(P_LA);
+        if (!mask) continue;
+        // Use body-local residuals, rotating with each wheel. Its old texel may be
+        // occluded by the body, in which case its region bit will be absent.
+        float pu=u,pv=v;
+        if (side) spin(side,u,v,a.at-b.at,&pu,&pv);
+        const int col=(int)floorf(pu)+RX,row=(int)floorf(pv)+TOP;
+        if (col<0 || col>=RW || row<0 || row>=RH) exit(2);
+        const Previous *old=&before[row*RW+col];
+        Previous *cur=&now[(j+TOP)*RW+i+RX];
+        cur->mask=mask;
+        const int at=4*((m.y+j)*OW+m.x+i);
+        const uint8_t *pa=A+at,*pm=M+at,*pb=B+at,*pg=G+at;
+        const int am=error3(pa,pm),bm=error3(pb,pm),gm=error3(pg,pm);
+        const BOOL ea=am>=96,eb=bm>=96,ha=ea && 2*error3(pg,pa)<am,hb=eb && 2*error3(pg,pb)<bm;
+        int twice=0,change=0;
+        for (int c=0;c<3;++c) {
+            twice+=abs(pa[c]+pb[c]-2*pm[c]);
+            cur->error[c]=pg[c]-pm[c];
+            change+=abs(cur->error[c]-old->error[c]);
+        }
+        for (int k=0;k<P_NP;++k) if (mask&BIT(k)) {
+            ProbeRow *r=&rows[k];
+            ++r->n; r->spikes+=(gm>=192); r->am+=am; r->bm+=bm; r->gm+=gm; r->mix+=.5*twice;
+            r->ea+=ea; r->eb+=eb; r->ha+=ha; r->hb+=hb;
+            r->eligible+=(ea||eb); r->ghost+=(ha||hb);
+            if (ea && eb && twice>=192) { ++r->unique; r->hit+=gm<=48; }
+            if (old->mask&BIT(k)) { ++r->links; r->jumps+=(change>=96); r->dt+=change; }
+        }
+    }
+    if (inspect) memcpy(inspect,rows,sizeof rows);
+    BOOL ok=YES;
+    for (int k=0;k<P_NP;++k) {
+        const ProbeRow r=rows[k];
+        const BOOL motion=k==P_PL || k==P_LA || k==P_BI || k==P_WL || k==P_WR;
+        const BOOL tracked=motion || k==P_GL;
+        const double base=fmin(r.mix,fmin(r.am,r.bm)), den=3.*r.n;
+        // A nearly stationary glint can leave only three 12-pixel rows.
+        const BOOL supported=r.n>=(k==P_GA?24:64) && (!tracked || first || r.links>=64) &&
+            (!motion || (r.eligible>=64 && base>0));
+        // Gross substitution guard only. Calibrate temporal and appearance
+        // tolerances on development data before unsealing the other path.
+        const BOOL better=!full || !motion || r.gm<base;
+        if (!inspect) printf("probe cfg=%s case=%s pair=%d id=%s n=%d A_M=%.3f B_M=%.3f mix_M=%.3f G_M=%.3f"
+               " prior=%d/%d future=%d/%d ghost_any=%d/%d midpoint_hit=%d/%d spikes=%d temporal=%.3f links=%d jumps=%d status=%s\n",
+               cfg,sceneID[SWERVE],pair,probeID[k],r.n,den?r.am/den:-1,den?r.bm/den:-1,
+               den?r.mix/den:-1,den?r.gm/den:-1,r.ha,r.ea,r.hb,r.eb,r.ghost,r.eligible,
+               r.hit,r.unique,r.spikes,r.links?r.dt/(3.*r.links):-1,r.links,r.jumps,
+               !supported?"EMPTY":!better?"FAIL":full&&motion?"ok":"INFO");
+        if (!supported || !better) ok=NO;
+    }
+    return ok;
+}
+
+// R02 horizontal defroster lines. At a fixed screen column, sample the
+// same ridge at its A, midpoint and B heights. Green has no blue ramp.
+// Count errors >= 1/4 of the measured step, halfway to a half-strength copy.
+typedef struct { int n, prior, lost, future, twins; } GlassRows;
+static void glassRow(GlassRows *r,int lo,int hi,int x,int y,int z) {
+    const int d=hi-lo;
+    ++r->n;
+    r->prior+=4*abs(x-lo)>=d;
+    r->lost+=4*abs(y-hi)>=d;
+    r->future+=4*abs(z-lo)>=d;
+    r->twins+=4*abs(2*x-hi-lo)<=d && 4*abs(2*z-hi-lo)<=d;
+}
+static BOOL glassGood(GlassRows r) {
+    // Fail each pair independently at one stripe's worth of errors in five.
+    return r.n>0 && 5*r.prior<r.n && 5*r.lost<r.n && 5*r.future<r.n;
+}
+static BOOL glassDetail(const char *cfg,BOOL full,int n,unsigned *turns,Pose a,Pose m,Pose b,
+                        const uint8_t *A,const uint8_t *M,const uint8_t *B,const uint8_t *G) {
+    GlassRows r={0}, half={0}, flat={0}, holdA={0}, holdB={0};
+    enum { GLASS_RX=104, GLASS_LINES=5, GLASS_SAMPLES=2*GLASS_RX*GLASS_LINES*2 };
+    const int da=4*((a.y-m.y)*OW+a.x-m.x), db=4*((b.y-m.y)*OW+b.x-m.x);
+    if (da!=-db || abs(a.y-m.y)<2 || abs(a.y-m.y)>5 || abs(a.x-m.x)>20) {
+        fprintf(stderr,"Glass sample geometry changed pair=%d\n",n); return NO;
+    }
+    int lit=0;
+    // Five interior lines, including their antialiased second row. Stay
+    // inside the window at all three poses and clear of the high brake lamp.
+    for (int line=1;line<=GLASS_LINES;++line) for (int j=0;j<2;++j) for (int u=-GLASS_RX;u<GLASS_RX;++u) {
+        const int v=-142+17*line;
+        const int p=4*((m.y+v+j)*OW+m.x+u)+1, i=p+4*(a.y-m.y)*OW, k=2*p-i;
+        // A single glint subsample exceeds the unlit green maximum (26+34).
+        // Exclude both screen and motion-aligned taps. P04/P12 score lighting.
+        BOOL light=NO;
+        for (int t=-1;t<=1;++t) {
+            const int q=p+t*(i-p);
+            light |= A[q]>60 || M[q]>60 || B[q]>60 || A[q+da]>60 || B[q+db]>60;
+        }
+        if (probe && light) { ++lit; continue; }
+        const int lo=M[i], hi=M[p];
+        if (hi<=lo || M[k]!=lo || A[i]!=hi || B[k]!=hi || A[k]!=lo || B[i]!=lo ||
+            A[p]!=lo || B[p]!=lo) { fprintf(stderr,"Invalid glass control pair=%d\n",n); return NO; }
+        glassRow(&r,lo,hi,G[i],G[p],G[k]);
+        if (!cfg) {
+            glassRow(&half,lo,hi,(A[i]+B[i]+1)/2,hi,(A[k]+B[k]+1)/2);
+            glassRow(&flat,lo,hi,lo,lo,lo);
+            glassRow(&holdA,lo,hi,A[i],A[p],A[k]);
+            glassRow(&holdB,lo,hi,B[i],B[p],B[k]);
+        }
+    }
+    const BOOL support=r.n+lit==GLASS_SAMPLES && 2*r.n>=GLASS_SAMPLES && (!probe || lit>0);
+    if (!cfg) return support && glassGood(r) && !r.prior && !r.lost && !r.future &&
+        half.twins==r.n && half.prior==r.n && half.future==r.n && !half.lost && !glassGood(half) &&
+        flat.lost==r.n && !flat.prior && !flat.future && !glassGood(flat) &&
+        holdA.prior==r.n && !holdA.future && !glassGood(holdA) &&
+        holdB.future==r.n && !holdB.prior && !glassGood(holdB);
+    const int dx=b.x-a.x, turn=dx*(a.x-pose(SWERVE,n-1).x)<0;
+    if (turn) *turns |= dx>0?1u:2u;
+    printf("glass cfg=%s case=%s pair=%d id=R02_lines dx=%d dy=%d reverse=%d n=%d light_skip=%d prior=%d mid_error=%d future=%d paired_half=%d status=%s\n",
+        cfg,sceneID[SWERVE],n,dx,b.y-a.y,turn,r.n,lit,
+        r.prior,r.lost,r.future,r.twins,!support?"EMPTY":!full?"INFO":glassGood(r)?"ok":"FAIL");
+    return support && (!full || glassGood(r));
+}
+
+// sh fg-rear.sh --score-selftest [--probe holdout]. CPU only, before device
+// creation. Independent histories exercise the normal accumulator and gates.
+static int scorerChecks(void) {
+    enum { STREAMS=5, SPAN=2*RW*RH };
+    Previous *history=calloc(STREAMS*SPAN,sizeof *history);
+    if (!history) return 2;
+    int failures=0, unique=0, jumps=0, plateEA=0;
+    double plateAM=0;
+    int16_t last[42][130][3]={0};
+    Pose a=pose(SWERVE,16);
+    uint8_t *A=paint(a,NO);
+    for (int n=16;n<=18;++n) {
+        const Pose b=pose(SWERVE,n+1), m=middle(a,b);
+        uint8_t *M=paint(m,YES), *B=paint(b,NO);
+        if (!glassDetail(NULL,YES,n,NULL,a,m,b,A,M,B,M)) {
+            fprintf(stderr,"scorer glass pair=%d\n",n); ++failures;
+        }
+        const uint8_t *g[STREAMS]={M,A,B,n==17?A:M,n==17?B:A};
+        ProbeRow rows[STREAMS][P_NP];
+        for (int i=0;i<STREAMS;++i) {
+            const BOOL pass=probeScore(NULL,YES,history+i*SPAN,n,n==16,a,m,b,A,M,B,g[i],rows[i]);
+            if ((pass!=NO)!=(g[i]==M)) {
+                fprintf(stderr,"scorer gate pair=%d stream=%d\n",n,i); ++failures;
+            }
+        }
+        for (int k=0;k<P_NP;++k) {
+            const ProbeRow t=rows[0][k];
+            unique+=t.unique;
+            for (int i=0;i<STREAMS;++i) {
+                const ProbeRow r=rows[i][k];
+                BOOL ok=r.n>0 && r.n==t.n && r.links==t.links && r.ea==t.ea && r.eb==t.eb &&
+                    r.eligible==t.eligible && r.unique==t.unique && r.am==t.am && r.bm==t.bm && r.mix==t.mix &&
+                    r.ghost<=r.eligible && r.ghost<=r.ha+r.hb && r.ghost>=r.ha && r.ghost>=r.hb &&
+                    r.ha<=r.ea && r.hb<=r.eb && r.jumps<=r.links;
+                if (n==16) ok &= !r.links && !r.dt && !r.jumps;
+                if (!i) ok &= !r.dt && !r.jumps;
+                if (g[i]==M) ok &= !r.gm && !r.ghost && !r.spikes && r.hit==r.unique;
+                else if (g[i]==A) ok &= r.gm==r.am && r.ha==r.ea && !r.hit;
+                else ok &= r.gm==r.bm && r.hb==r.eb && !r.hit;
+                if (!ok) { fprintf(stderr,"scorer pair=%d stream=%d id=%s\n",n,i,probeID[k]); ++failures; }
+            }
+        }
+        // The rigid plate has identical local support. Entering and leaving
+        // A in M,A,M must each cost exactly the middle pair's A-minus-M error.
+        const ProbeRow p=rows[3][P_PL], swap=rows[4][P_PL];
+        if (n==17) { plateAM=p.am; plateEA=p.ea; if (!p.spikes) ++failures; }
+        if (n>16 && (p.links!=p.n || p.dt!=plateAM || p.jumps!=plateEA || !p.jumps)) {
+            fprintf(stderr,"scorer plate transition pair=%d\n",n); ++failures;
+        }
+        // Independent signed residuals for A,B,A on the authored plate rectangle.
+        int sum=0, count=0;
+        for (int y=0;y<42;++y) for (int x=0;x<130;++x) {
+            const int at=4*((m.y+42+y)*OW+m.x-65+x);
+            int delta=0;
+            for (int c=0;c<3;++c) {
+                const int err=g[4][at+c]-M[at+c];
+                delta+=abs(err-last[y][x][c]);
+                last[y][x][c]=err;
+            }
+            if (n>16) { sum+=delta; count+=delta>=96; }
+        }
+        if (swap.n!=42*130 || swap.dt!=sum || swap.jumps!=count) {
+            fprintf(stderr,"scorer ABA plate pair=%d\n",n); ++failures;
+        }
+        jumps+=swap.jumps;
+        free(A); free(M); A=B; a=b;
+    }
+    free(A); free(history);
+    if (!unique || !jumps || !plateEA) ++failures;
+    printf("scorer case=%s streams=M,A,B,MAM,ABA midpoint_checks=%d mam_jumps_per_switch=%d aba_jumps=%d failures=%d %s\n",
+           sceneID[SWERVE],unique,plateEA,jumps,failures,failures?"FAIL":"PASS");
+    return failures?1:0;
+}
+
 typedef struct { struct maker gpu; Stats stats[REGIONS]; Edge edge[2]; Previous *prev; } Run;
 static BOOL drive(Run *runs,int count,int test) {
     // 16 forward pairs span 41.6 m, beyond the road memory's 34 m startup.
@@ -497,7 +796,7 @@ static BOOL drive(Run *runs,int count,int test) {
     for (int i=0;i<count;++i) {
         Run *r=runs+i;
         memset(r->stats,0,sizeof r->stats); memset(r->edge,0,sizeof r->edge);
-        r->prev=calloc(RW*RH,sizeof *r->prev); assert(r->prev);
+        r->prev=calloc((probe?2:1)*RW*RH,sizeof *r->prev); assert(r->prev);
         r->gpu.now=0;
         for (int j=0;j<2;++j) memset(r->gpu.held[j].contents,0,HELD*4);
     }
@@ -506,6 +805,7 @@ static BOOL drive(Run *runs,int count,int test) {
     uint8_t *A=paint(a,NO);
     struct shot first=input(dev,a,pose(test,-1),A);
     BOOL ok=YES;
+    unsigned turns=0;
     for (int n=0;n<warm+pairs;++n) @autoreleasepool {
         const Pose b=pose(test,n+1), m=middle(a,b);
         uint8_t *B=paint(b,NO), *M=n>=warm?paint(m,YES):NULL;
@@ -525,34 +825,185 @@ static BOOL drive(Run *runs,int count,int test) {
                 for (int j=3;j<OW*OH*4;j+=4) if (G[j]!=255) {
                     fprintf(stderr,"Invalid alpha in %s %s pair %d\n",name,sceneID[test],n); ok=NO; break;
                 }
-                score(r->stats,r->prev,n,a,m,b,A,M,B,G);
-                contours(r->edge,m,A,M,B,G);
+                if (test==SWERVE) ok &= glassDetail(name,i==0,n,&turns,a,m,b,A,M,B,G);
+                if (probe) ok &= probeScore(name,i==0,r->prev,n,n==warm,a,m,b,A,M,B,G,NULL);
+                else {
+                    score(r->stats,r->prev,n,a,m,b,A,M,B,G);
+                    contours(r->edge,m,A,M,B,G);
+                }
             }
             free(G);
         }
         free(M); free(A); A=B; a=b; first=second;
     }
     free(A);
+    if (test==SWERVE && turns!=3u) { fprintf(stderr,"Missing glass direction reversal\n"); ok=NO; }
     for (int i=0;i<count;++i) {
-        ok &= report(i?"road_off":"full",test,runs[i].stats,runs[i].edge,i==0);
+        if (!probe) ok &= report(i?"road_off":"full",test,runs[i].stats,runs[i].edge,i==0);
         free(runs[i].prev); runs[i].prev=NULL;
     }
     return ok;
 }
+#ifdef TURN_V016_PAIR
+// Independent pinhole scene. X,Y are coordinates on the zero-yaw image
+// plane. Slats and letters stay in world space. Only the near panel moves.
+enum { FOCAL=1100 };
+typedef struct { float c,s,center,gain; int hud; } Turn;
+static Turn viewAt(int dir,int mode,int t) {
+    const float a=dir*t*0.045f; // t=-1,0,+1 are A, truth, B
+    return (Turn){cosf(a),sinf(a),-dir*t*96,0.8f+(mode==1?t:mode==2?-t:0)*.2f,mode==3};
+}
+// Original 3x5 EXIT lettering. -1 outside the sign, 0 backing, 1 ink.
+static int lettering(float x,float y) {
+    static const unsigned rows[]={0xeaee,0x8a44,0xe444,0x8a44,0xeae4};
+    if (x<0 || y<0 || x>=160 || y>=50) return -1;
+    return (rows[(int)y/10]>>(15-(int)x/10))&1;
+}
+static int turnRay(Turn v,float x,float y,float *X,float *Y,float *z) {
+    const float d=v.c-v.s*x/FOCAL;
+    *X=(v.c*x+v.s*FOCAL)/d; *Y=y/d;
+    const int layer=fabsf(*X-v.center)<48 && fabsf(*Y)<210 ? 4 :
+        lettering(*X+470,*Y+230)>=0 ? 9 :
+        fabsf(*Y)<310 && (int)floorf(*X+4096)%29<11 ? 12 : 22;
+    *z=layer/d;
+    return layer;
+}
+static struct shot turnFrame(id<MTLDevice> dev,Turn v,Turn prev,uint8_t *pic) {
+    dispatch_apply(OH,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^(size_t j) {
+        for (int i=0;i<OW;++i) {
+            float value=0;
+            for (int s=0;s<4;++s) {
+                const float x=i-OW/2+.25f+.5f*(s&1), y=(int)j-OH/2+.25f+.5f*(s>>1);
+                float X,Y,z;
+                const int layer=turnRay(v,x,y,&X,&Y,&z);
+                const int hud=v.hud?lettering(x-240,y+155):-1;
+                const int gray=layer==4?18:layer==9?(lettering(X+470,Y+230)?244:28):
+                               layer==12?216:fabsf(Y)>310?132:82;
+                value+=hud>=0?(hud?244:28):v.gain*gray;
+            }
+            uint8_t *q=pic+4*(j*OW+i);
+            q[0]=q[1]=q[2]=(uint8_t)(.25f*value+.5f); q[3]=255;
+        }
+    });
+    if (!dev) return (struct shot){0};
+    float *depth=malloc(DW*DH*sizeof *depth), (*mv)[2]=malloc(DW*DH*sizeof *mv);
+    assert(depth && mv);
+    for (int j=0;j<DH;++j) for (int i=0;i<DW;++i) {
+        const float x=(i+.5f)*OW/DW-OW/2, y=(j+.5f)*OH/DH-OH/2;
+        float X,Y,z;
+        if (turnRay(v,x,y,&X,&Y,&z)==4) X+=prev.center-v.center;
+        const float d=prev.c+prev.s*X/FOCAL;
+        const int k=j*DW+i;
+        depth[k]=NEARP*(FARP-z)/(z*(FARP-NEARP));
+        mv[k][0]=((prev.c*X-prev.s*FOCAL)/d-x)*DW/OW;
+        mv[k][1]=(Y/d-y)*DH/OH;
+    }
+    struct shot out={texture(dev,OW,OH,MTLPixelFormatRGBA8Unorm,pic,4),
+        texture(dev,DW,DH,MTLPixelFormatR32Float,depth,4),texture(dev,DW,DH,MTLPixelFormatRG32Float,mv,8)};
+    free(depth); free(mv); return out;
+}
+// The camera only turns, so a fixed point is hidden iff its zero-yaw
+// bearing intersects the near panel at that time. No generated masks.
+static int turnRegion(float x,float y,Turn a,Turn b) {
+    if (a.hud) { int h=lettering(x-240,y+155); return h<0?-1:7+h; }
+    const int w=lettering(x+470,y+230);
+    if (w>=0) return 1+w;
+    if (fabsf(y)>360) return 6;
+    if (fabsf(y)>280) return -1;
+    if (fabsf(y)<195) {
+        if (fabsf(fabsf(x)-48)<6) return 5;
+        if (fabsf(x)<54) return -1;
+        if (fabsf(x-a.center)<46) return 3;
+        if (fabsf(x-b.center)<46) return 4;
+    }
+    return fabsf(x)>160?0:-1;
+}
+static int turnPairs(id<MTLDevice> dev,id<MTLCommandQueue> queue) {
+    static const char *idn[]={"T01_fence","T02_sign_bg","T03_sign_ink","T04_hidden_A","T05_hidden_B",
+                              "T06_near_edge","T07_light","T08_screen_bg","T09_screen_ink"};
+    struct maker ref={0}, cur={0};
+    if (!ready(&cur,dev,queue,YES)) return 2;
+    const char *candidate=MVFG_SOURCE;
+    MVFG_SOURCE=TURN_V016;
+    if (!ready(&ref,dev,queue,YES)) return 2;
+    MVFG_SOURCE=candidate;
+    static const char *modes[]={"steady","brighten","dim","baked"};
+    int bad=0, worse=0, rows=0;
+    for (int dir=-1;dir<=1;dir+=2) for (int mode=0;mode<4;++mode) @autoreleasepool {
+        const Turn a=viewAt(dir,mode,-1), b=viewAt(dir,mode,1);
+        const int bytes=OW*OH*4;
+        uint8_t *A=malloc(bytes), *M=malloc(bytes), *B=malloc(bytes);
+        assert(A && M && B);
+        struct shot first=turnFrame(dev,a,viewAt(dir,mode,-3),A), second=turnFrame(dev,b,a,B);
+        turnFrame(nil,viewAt(dir,mode,0),a,M);
+        for (int j=0;j<2;++j) {
+            memset(ref.held[j].contents,0,HELD*4); memset(cur.held[j].contents,0,HELD*4);
+        }
+        const unsigned flags=a.hud?1:513;
+        uint8_t *R=make(&ref,first,second,flags), *G=make(&cur,first,second,flags);
+        if (!R || !G) { fprintf(stderr,"Incomplete turn pair\n"); return 2; }
+        struct Row { int n; double a,b,mix,ref,cur,sr,sg,truth; } r[9]={0};
+        for (int y=-400;y<400;++y) for (int x=-650;x<650;++x) {
+            const int k=turnRegion(x+.5f,y+.5f,a,b);
+            if (k<0) continue;
+            const int i=4*((OH/2+y)*OW+OW/2+x);
+            if (G[i+3]!=255 || R[i+3]!=255) return 2;
+            struct Row *s=r+k; ++s->n;
+            s->a+=error3(A+i,M+i); s->b+=error3(B+i,M+i);
+            s->ref+=error3(R+i,M+i); s->cur+=error3(G+i,M+i);
+            for (int j=i;j<i+3;++j) {
+                s->mix+=.5*abs(A[j]+B[j]-2*M[j]);
+                s->truth+=M[j]; s->sr+=R[j]-M[j]; s->sg+=G[j]-M[j];
+            }
+        }
+        int ok=1;
+        for (int k=a.hud?7:0;k<(a.hud?9:7);++k) {
+            const struct Row s=r[k]; const double d=3.*s.n;
+            if (!s.n || (a.hud && (s.a || s.b))) { fprintf(stderr,"Invalid control %s\n",idn[k]); return 2; }
+            if ((k==0 || k==5) && !(s.cur<fmin(s.mix,fmin(s.a,s.b)))) {
+                fprintf(stderr,"Weak geometry dir=%d mode=%s id=%s\n",dir,modes[mode],idn[k]); ok=0;
+            }
+            ++rows; worse+=s.cur>s.ref;
+            printf("turn dir=%d mode=%s id=%s n=%d A_M=%.4f B_M=%.4f mix_M=%.4f v016=%.5f candidate=%.5f delta=%+.5f bias016=%+.4f bias=%+.4f\n",
+                dir,modes[mode],idn[k],s.n,s.a/d,s.b/d,s.mix/d,s.ref/d,s.cur/d,
+                (s.cur-s.ref)/d,s.sr/d,s.sg/d);
+        }
+        const struct Row bg=r[a.hud?7:1], ink=r[a.hud?8:2];
+        const double truth=ink.truth/(3.*ink.n)-bg.truth/(3.*bg.n);
+        const double before=truth+ink.sr/(3.*ink.n)-bg.sr/(3.*bg.n);
+        const double contrast=truth+ink.sg/(3.*ink.n)-bg.sg/(3.*bg.n);
+        if (!(truth>0)) return 2;
+        if (!(contrast>0)) ok=0;
+        printf("turn_text dir=%d mode=%s contrast_M=%.3f v016=%.3f candidate=%.3f controls=%s\n",
+            dir,modes[mode],truth,before,contrast,ok?"ok":"FAIL");
+        bad+=!ok; free(A); free(M); free(B); free(R); free(G);
+    }
+    if (rows!=46) return 2;
+    printf("rear_turn_v1 pairs=8 higher_mae=%d/%d controls=%s\n",worse,rows,bad?"FAIL":"PASS");
+    return bad?1:0;
+}
+#endif
 int main(int argc,char **argv) { @autoreleasepool {
+    probe=argc>=3?atoi(argv[2]):0;
+    if (probe) sceneID[SWERVE]=probe==2?"C04_holdout":"C03_dev";
+    if (argc==4 && !strcmp(argv[3],"1")) return scorerChecks();
     id<MTLDevice> dev=MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue=[dev newCommandQueue];
     if (!dev || !queue) { fprintf(stderr,"Metal device/queue unavailable\n"); return 2; }
-    const int count=argc==2 && !strcmp(argv[1],"1")?2:1;
+#ifdef TURN_V016_PAIR
+    return turnPairs(dev,queue);
+#endif
+    const int count=argc>=2 && !strcmp(argv[1],"1")?2:1;
     Run runs[2]={0};
     for (int i=0;i<count;++i) if (!ready(&runs[i].gpu,dev,queue,i==0)) return 2;
-    printf("fixture rear_v1 render=%dx%d output=%dx%d step_m=%.2f moving_pairs=12 static_pairs=3 units=SDR8 NA=-1\n",DW,DH,OW,OH,STEP);
+    if (probe) printf("fixture rear_probe_v1 case=%s render=%dx%d output=%dx%d step_m=%.2f moving_pairs=12 units=SDR8 NA=-1\n",sceneID[SWERVE],DW,DH,OW,OH,rearAdvance());
+    else printf("fixture rear_v1 render=%dx%d output=%dx%d step_m=%.2f moving_pairs=12 static_pairs=3 units=SDR8 NA=-1\n",DW,DH,OW,OH,STEP);
     BOOL ok=YES;
-    for (int test=0;test<CASES;++test) @autoreleasepool { ok &= drive(runs,count,test); }
-    printf("rear_v1 result=%s\n",ok?"PASS":"FAIL");
+    for (int test=probe?SWERVE:0;test<CASES;++test) @autoreleasepool { ok &= drive(runs,count,test); }
+    printf("%s result=%s\n",probe?"rear_probe_v1":"rear_v1",ok?"PASS":"FAIL");
     return ok?0:1;
 } }
 OBJC
 /usr/bin/xcrun clang -O2 -fobjc-arc -fblocks -DREAR_W="$width" -framework Foundation -framework Metal \
     "$tmp/rear.m" -o "$tmp/rear" || exit 2
-"$tmp/rear" "$ablate"
+"$tmp/rear" "$ablate" "$probe" "$selftest"
