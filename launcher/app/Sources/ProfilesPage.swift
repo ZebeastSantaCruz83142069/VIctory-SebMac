@@ -5,6 +5,18 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension LookWords {
+    /// Show the build limitation in both the picker and collapsed preset cards.
+    @MainActor
+    static func profileAbout(_ profile: Profile, in app: AppModel) -> String {
+        guard profile.builtIn, profile.values.contains(where: { entry in
+            guard entry.value == "1", let setting = Catalogue.byID[entry.key] else { return false }
+            return Catalogue.visualRequest(for: setting) != nil && app.unavailable(setting)
+        }) else { return profile.about }
+        return "This build skips 1440p upscaling and contact shading. " + profile.about
+    }
+}
+
 struct ProfilesPage: View {
     @Environment(AppModel.self) private var app
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -127,8 +139,9 @@ struct ProfilesPage: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(profile.name).font(.system(size: 16, weight: .semibold)).lineLimit(2)
                     .help(profile.name)
-                if !profile.about.isEmpty {
-                    Text(profile.about).font(.system(size: 13)).foregroundStyle(Theme.dim)
+                let about = LookWords.profileAbout(profile, in: app)
+                if !about.isEmpty {
+                    Text(about).font(.system(size: 13)).foregroundStyle(Theme.dim)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -203,10 +216,19 @@ struct ProfilesPage: View {
 
     // MARK: What a profile holds
 
+    /// Each card describes its own saved choices, independently of the active profile.
+    @MainActor
+    static func savedValue(_ setting: Setting, values: Values, in app: AppModel) -> String? {
+        guard let value = values[setting.id], value != setting.standard else { return nil }
+        let label = LookWords.label(setting, value, values)
+        guard Catalogue.visualRequest(for: setting) != nil else { return label }
+        return app.unavailable(setting) ? "\(label) · unavailable here" : "\(label) · saved"
+    }
+
     private func changes(_ profile: Profile) -> [(title: String, value: String)] {
         var found = Catalogue.all.compactMap { setting -> (title: String, value: String)? in
-            guard let value = profile.values[setting.id], value != setting.standard else { return nil }
-            return (setting.title, LookWords.label(setting, value, profile.values))
+            guard let value = Self.savedValue(setting, values: profile.values, in: app) else { return nil }
+            return (setting.title, value)
         }
         if !profile.extra.isEmpty { found.append(("Lines of your own", "\(profile.extra.count)")) }
         return found

@@ -225,7 +225,8 @@ struct PlayPage: View {
             if isEdited { wanted = target } else { use(target) }
         })) {
             Text(profile.name)
-            if !profile.about.isEmpty { Text(profile.about) }
+            let about = LookWords.profileAbout(profile, in: app)
+            if !about.isEmpty { Text(about) }
         }
     }
 
@@ -240,20 +241,51 @@ struct PlayPage: View {
 
     // MARK: The panels
 
+    /// Include a visual requested only in All switches. Compose has already filtered this build.
+    @MainActor
+    static func reviewSettings(in app: AppModel, launch: Compose.Result) -> [Setting] {
+        Catalogue.all.filter { setting in
+            if app.isChanged(setting) { return true }
+            guard let request = Catalogue.visualRequest(for: setting) else { return false }
+            return launch.changes.contains(request)
+        }
+    }
+
+    /// A switch in the launch options is a request. The renderer decides per frame.
+    @MainActor
+    static func visualRow(_ setting: Setting, in app: AppModel, launch: Compose.Result)
+        -> (detail: String, value: String, advanced: Bool)? {
+        guard let request = Catalogue.visualRequest(for: setting) else { return nil }
+        if app.unavailable(setting) { return ("Saved in profile", "Unavailable", false) }
+
+        let requested = launch.changes.contains(request)
+        let parent = LookWords.blocking(setting, app.profile.values)
+        // A blocked or absent control emitted nothing for a custom line to replace.
+        if launch.overridden.contains(setting.id) || (requested && (parent != nil || !app.isChanged(setting))) {
+            return ("All switches", requested ? "Requested" : "Not requested", true)
+        }
+        if requested { return (setting.page.title, "Requested", false) }
+        if let parent { return ("Blocked in profile by \(parent.title)", "Inactive", false) }
+        return (setting.page.title, "Inactive", false)
+    }
+
     @ViewBuilder private var differences: some View {
         let launch = app.nextLaunch
         let notes = launch.notes
-        let changed = app.changed
+        let changed = Self.reviewSettings(in: app, launch: launch)
         if !changed.isEmpty || !app.profile.extra.isEmpty || !notes.isEmpty {
             Card("Changes from tested settings") {
                 ForEach(changed) { setting in
                     let values = app.profile.values
-                    let overridden = launch.overridden.contains(setting.id)
+                    let visual = Self.visualRow(setting, in: app, launch: launch)
+                    let overridden = visual?.advanced ?? launch.overridden.contains(setting.id)
                     Button {
                         if overridden { app.page = .advanced } else { LookState.shared.show(setting, in: app) }
                     } label: {
                         let chosen = LookWords.label(setting, LookWords.used(setting, values), values)
-                        if app.unavailable(setting) {
+                        if let visual {
+                            row(setting.title, visual.detail, visual.value)
+                        } else if app.unavailable(setting) {
                             row(setting.title, "Saved for R7 v0.1.7", "Unavailable")
                         } else if overridden {
                             row(setting.title, "\(setting.page.title) · profile value \(chosen)", "Override in All switches")

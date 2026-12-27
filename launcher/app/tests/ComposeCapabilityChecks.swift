@@ -282,8 +282,20 @@ func chipComposeCapabilityChecks(_ t: Checks) {
         }
         t.expect(AdvancedPage.lineProblem("VICTORY_KEYS=" + q + "=1", in: model.build) == nil, "\(label) opaque value")
         t.expect(AdvancedPage.lineProblem("VICTORY_GAME_DIR=x", in: model.build) != nil, "\(label) reserved switch")
-        t.equal(model.nextLaunch.modMenu, canUseMenu ? .enabled : .unavailable, "\(label) next menu")
-        let lines = Compose.optionsFile(model.nextLaunch).split(separator: "\n").map(String.init).sorted()
+        let launch = model.nextLaunch
+        for setting in [up, contact] {
+            let row = PlayPage.visualRow(setting, in: model, launch: launch)
+            let card = ProfilesPage.savedValue(setting, values: saved.values, in: model)
+            t.equal(row?.value, canUseVisuals ? "Requested" : "Unavailable", "\(label) Play \(setting.id)")
+            t.equal(card, canUseVisuals ? "On · saved" : "On · unavailable here", "\(label) Profiles \(setting.id)")
+        }
+        for (name, _) in maxXML {
+            guard let chip = Presets.chips.first(where: { $0.name == name }) else { continue }
+            let about = LookWords.profileAbout(chip, in: model)
+            t.equal(about == chip.about, canUseVisuals, "\(label) \(name) preset description")
+        }
+        t.equal(launch.modMenu, canUseMenu ? .enabled : .unavailable, "\(label) next menu")
+        let lines = Compose.optionsFile(launch).split(separator: "\n").map(String.init).sorted()
         t.equal(lines, canUseVisuals ? [q + "=1", r + "=1"].sorted() : [], "\(label) next options")
         t.equal(model.profile, saved, "\(label) saved opt-ins survive switching")
     }
@@ -292,4 +304,45 @@ func chipComposeCapabilityChecks(_ t: Checks) {
     model.profile = Profile(name: "Only smoothing blocked", values: rough)
     t.expect(model.isIdle(up) && !model.isIdle(contact), "smoothing off blocks only QHD")
     t.expect(AdvancedPage.requirement(for: q, in: model.build) == nil, "a blocked setting still permits raw overrides")
+
+    @MainActor
+    func review(_ setting: Setting, _ values: Values, _ extra: [String], _ expected: String?,
+                advanced: Bool = false, parent: String? = nil) {
+        let profile = Profile(name: "Preview", values: values, extra: extra)
+        model.profile = profile
+        let launch = model.nextLaunch
+        let shown = PlayPage.reviewSettings(in: model, launch: launch).filter { $0.id == setting.id }
+        let row = shown.first.flatMap { PlayPage.visualRow($0, in: model, launch: launch) }
+        let label = "\(setting.id) \(values) \(extra)"
+        t.equal(shown.count, expected == nil ? 0 : 1, "\(label) review count")
+        t.equal(row?.value, expected, "\(label) launch label")
+        if let row { t.equal(row.advanced, advanced, "\(label) All switches destination") }
+        if let parent, let title = Catalogue.byID[parent]?.title {
+            t.expect(row?.detail.contains(title) == true, "\(label) explains the blocking control")
+        }
+        t.equal(model.profile, profile, "\(label) preview leaves the profile intact")
+    }
+
+    model.builds = [full]
+    review(up, rough, [], "Inactive", parent: "display.smooth")
+    review(contact, dark, [], "Inactive", parent: "light.source")
+    review(contact, x, [], "Inactive", parent: "graphics.console")
+    review(contact, dark, ["-" + a], "Inactive")
+    review(contact, dark, [r + "=1", "-" + a], "Requested", advanced: true)
+    review(up, rough, [q + "=1"], "Requested", advanced: true)
+    review(up, qhd, ["-" + q], "Not requested", advanced: true)
+    review(contact, rays, [r + "=1", r + "=0"], "Not requested", advanced: true)
+    review(contact, rays, [cadence + "=2"], "Requested")
+    review(up, [:], [q + "=1"], "Requested", advanced: true)
+    review(up, [:], [q + "=1", "-" + q], nil)
+    model.builds = [old]
+    review(up, [:], [q + "=1"], nil)
+    review(contact, dark, [r + "=1"], "Unavailable")
+    t.equal(ProfilesPage.savedValue(up, values: qhd, in: model), "On · unavailable here", "another card's saved value")
+    let custom = Profile(name: "M5 Max", about: "My choices", values: both)
+    t.equal(LookWords.profileAbout(custom, in: model), custom.about, "preserve custom descriptions")
+    if let angle = Catalogue.byID["graphics.angle"] {
+        t.equal(ProfilesPage.savedValue(angle, values: ["graphics.angle": "8"], in: model), "8×", "filtering stays available")
+    }
+    t.expect(PlayPage.visualRow(menu, in: model, launch: model.nextLaunch) == nil, "menu keeps its own labels")
 }

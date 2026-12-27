@@ -171,12 +171,24 @@ enum Catalogue {
     /// For the game's own settings: we know their names, not yet what they do here.
     private static let own = "In-game option. Its effect on this Mac hasn’t been measured."
 
+    // The preview matches these opt-ins against Compose's final changes.
+    private static let qhd = (id: "display.qhd", request: Change.env("VICTORY_METAL_UPSCALE_QHD", "1"))
+    private static let contact = (id: "graphics.contactRays", request: Change.env("VICTORY_METAL_CONTACT_RAYS", "1"))
+
+    static func visualRequest(for setting: Setting) -> Change? {
+        switch setting.id {
+        case qhd.id: qhd.request
+        case contact.id: contact.request
+        default: nil
+        }
+    }
+
     // MARK: Display
 
     private static let display: [Setting] = [
         Setting(
             id: outputID, page: .display, group: "Resolution and scaling", title: "Output resolution",
-            help: "Sets the final image size, including menus and text. Higher resolutions exceed the game’s memory budget.",
+            help: "Sets the game’s picture and interface size before scaling to the window. Larger game buffers can exceed the memory budget.",
             kind: .choice([
                 Option(value: "1280x720", label: "1280 × 720"),
                 Option(value: "1664x936", label: "1664 × 936"),
@@ -207,10 +219,10 @@ enum Catalogue {
                 return picture(with)
             }),
         Setting(
-            id: "display.qhd", page: .display, group: "Resolution and scaling", title: "1440p and higher upscaling",
-            help: "On a large enough display, upscale the 1080p scene directly to 2560 × 1440 or higher before adding the HUD. The game still uses 1080p buffers. Experimental and may cost FPS.",
+            id: qhd.id, page: .display, group: "Resolution and scaling", title: "1440p and higher upscaling",
+            help: "Request experimental scaling of the 1080p scene before the HUD. The fitted picture must be at least 2560 × 1440. Pixel Art bypasses this filter. The game keeps its 1080p buffers.",
             kind: .toggle, standard: "0", needs: ("display.output", ["1920x1080"]), alsoNeeds: ("display.smooth", ["1"]),
-            emit: { _, _ in [.env("VICTORY_METAL_UPSCALE_QHD", "1")] }),
+            emit: { _, _ in [qhd.request] }),
         Setting(
             id: "display.upscaler", page: .display, group: "Resolution and scaling", title: "Upscaler",
             help: "Choose how the game scales the rendered scene to the output size.",
@@ -428,10 +440,10 @@ enum Catalogue {
             help: "Off: smoke and dust throw no shadow, which is less work.",
             kind: .toggle, standard: "1", note: own, emit: xmlFlag("shadowParticleShadows")),
         Setting(
-            id: "graphics.contactRays", page: .graphics, group: "Shadows", title: "Ray-traced contact shading",
-            help: "On a compatible GPU, trace short rays through visible surfaces to shade nearby contacts. Requires Series S and Light from walls and ground set to Worked out from the picture. Experimental and may reduce FPS.",
+            id: contact.id, page: .graphics, group: "Shadows", title: "Ray-traced contact shading",
+            help: "Request experimental contact shading on visible surfaces only. It needs Metal ray tracing and fresh depth data. Use Series S and set Light from walls and ground to Worked out from the picture.",
             kind: .toggle, standard: "0", needs: ("graphics.console", ["series-s"]), alsoNeeds: standIn,
-            emit: { _, _ in [.env("VICTORY_METAL_CONTACT_RAYS", "1")] }),
+            emit: { _, _ in [contact.request] }),
         Setting(
             id: "graphics.corners", page: .graphics, group: "Shadows", title: "Darker corners and creases",
             help: "How finely the shade in corners is worked out.",
