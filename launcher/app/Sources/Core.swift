@@ -161,6 +161,20 @@ struct Preferences: Codable, Equatable {
     var lastPage = Page.play
 }
 
+/// The Mac the launcher runs on, as macOS names it.
+enum ThisMac {
+    /// Gigabytes of memory.
+    static let memory = Int((Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824).rounded())
+    /// "Apple M1 Max".
+    static let chip: String = {
+        var size = 0
+        guard sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0) == 0, size > 1 else { return "" }
+        var bytes = [UInt8](repeating: 0, count: size)
+        guard sysctlbyname("machdep.cpu.brand_string", &bytes, &size, nil, 0) == 0 else { return "" }
+        return String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+    }()
+}
+
 // MARK: State
 
 @MainActor @Observable

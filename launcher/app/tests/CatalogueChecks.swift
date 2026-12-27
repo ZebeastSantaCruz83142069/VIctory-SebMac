@@ -164,6 +164,40 @@ private func layerTakes(_ size: String, _ output: String) -> Bool {
         }
         t.expect(Compose.run(preset).notes.isEmpty, "\(preset.name) needs no note")
     }
+    // Those for the player's Mac: one for the chip and one for the memory go together, in either order.
+    t.equal(Presets.chips.map(\.name), ["Pro chip", "Max chip"], "a preset for each chip")
+    t.equal(Presets.memories.map(\.name), ["16 GB memory", "32 GB memory", "64 GB memory"], "a preset for each size of memory")
+    t.equal(Set(Presets.every.map(\.id)).count, Presets.all.count + 6, "each pair has an id of its own")
+    t.equal(Presets.pairs.map { String($0.id.uuidString.suffix(3)) }, ["101", "102", "103", "111", "112", "113"], "the ids of the pairs stay as they are")
+    let (chipKeys, memoryKeys) = (Set(Presets.chips.flatMap(\.values.keys)), Set(Presets.memories.flatMap(\.values.keys)))
+    t.expect(chipKeys.isDisjoint(with: memoryKeys), "a chip's preset and a memory's never set the same thing")
+    t.expect(memoryKeys.allSatisfy { $0.hasPrefix("performance.") }, "a preset for the memory leaves the picture alone")
+    let standardProfile = Presets.all[0], best = Presets.all[3]
+    for (c, chip) in Presets.chips.enumerated() {
+        for (m, memory) in Presets.memories.enumerated() {
+            let pair = Presets.pairs[c * 3 + m]
+            t.expect(Presets.using(memory, after: chip) == pair && Presets.using(chip, after: memory) == pair, "\(pair.name): in either order")
+            t.expect(pair.values == chip.values.merging(memory.values) { a, _ in a } && pair.builtIn, "\(pair.name) has all of both")
+            t.expect(Compose.run(pair).notes.isEmpty, "\(pair.name) needs no note")
+            t.expect(Presets.parts(pair.id).chip == chip && Presets.parts(pair.id).memory == memory, "\(pair.name) is known by its parts")
+            t.expect(Presets.dropping(chip, from: pair) == memory && Presets.dropping(memory, from: pair) == chip, "\(pair.name): one of them can go")
+            t.equal(Presets.using(best, after: pair), best, "\(pair.name) gives way to another preset")
+            for other in Presets.memories { t.equal(Presets.parts(Presets.using(other, after: pair).id).chip, chip, "\(pair.name): another size keeps the chip") }
+        }
+        t.equal(Presets.dropping(chip, from: chip), standardProfile, "\(chip.name) alone gives way to Standard")
+    }
+    t.equal(Presets.using(Presets.memories[2], after: best), Presets.memories[2], "after any other preset it stands alone")
+    for (memory, chip, names) in [
+        (8, "Apple M1", ["Pro chip", "16 GB memory"]), (16, "Apple M1 Pro", ["Pro chip", "16 GB memory"]), (18, "Apple M3 Pro", ["Pro chip", "16 GB memory"]),
+        (24, "Apple M4 Pro", ["Pro chip", "16 GB memory"]), (32, "Apple M2 Pro", ["Pro chip", "32 GB memory"]), (32, "Apple M1 Max", ["Max chip", "32 GB memory"]),
+        (36, "Apple M3 Max", ["Max chip", "32 GB memory"]), (48, "Apple M4 Max", ["Max chip", "64 GB memory"]), (64, "Apple M1 Max", ["Max chip", "64 GB memory"]),
+        (128, "Apple M3 Ultra", ["Max chip", "64 GB memory"]), (64, "", ["Pro chip", "64 GB memory"]),
+    ] {
+        let fitting = Presets.fitting(memory: memory, chip: chip)
+        t.equal(Set(Presets.all.filter { fitting.contains($0.id) }.map(\.name)), Set(names), "what fits \(memory) GB and “\(chip)”")
+    }
+    t.expect(ThisMac.memory >= 8 && ThisMac.chip.hasPrefix("Apple"), "this Mac's memory and chip can be read: \(LookWords.mac)")
+
     // A preset that says it was tested uses only tested values.
     for preset in Presets.all where preset.about.contains("Tested in the game") {
         for (id, value) in preset.values { t.expect(Catalogue.byID[id]?.isTried(value) == true, "\(preset.name): \(id)=\(value) was tried") }

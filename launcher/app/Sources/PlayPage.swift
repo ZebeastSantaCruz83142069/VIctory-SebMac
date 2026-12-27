@@ -168,7 +168,8 @@ struct PlayPage: View {
     private var picker: some View {
         Menu {
             let own = app.profiles.filter { !$0.builtIn }
-            Section("Presets") { ForEach(app.profiles.filter(\.builtIn)) { item($0) } }
+            Section("Presets") { ForEach(Presets.looks) { item($0) } }
+            Section("For your Mac") { ForEach(Presets.chips + Presets.memories) { item($0) } }
             if !own.isEmpty { Section("Yours") { ForEach(own) { item($0) } } }
             Section { Button("Manage profiles…") { app.page = .profiles } }
         } label: {
@@ -195,7 +196,10 @@ struct PlayPage: View {
     }
 
     private func item(_ profile: Profile) -> some View {
-        Toggle(isOn: Binding(get: { profile.id == app.profile.id || (profile.builtIn && profile.name == app.profile.name) }, set: { _ in
+        Toggle(isOn: Binding(get: {
+            let parts = Presets.parts(app.profile.id)
+            return [app.profile.id, parts.chip?.id, parts.memory?.id].contains(profile.id) || (profile.builtIn && profile.name == app.profile.name)
+        }, set: { _ in
             if isEdited { wanted = profile } else { use(profile) }
         })) {
             Text(profile.name)
@@ -204,14 +208,15 @@ struct PlayPage: View {
     }
 
     private func use(_ profile: Profile) {
-        app.profile = profile
-        ProfileStore.saveCurrent(profile)
+        app.profile = Presets.using(profile, after: app.profile)
+        ProfileStore.saveCurrent(app.profile)
         wanted = nil
     }
 
     /// The present values are saved in no profile.
     private var isEdited: Bool {
-        guard let saved = app.profiles.first(where: { $0.id == app.profile.id }) ?? app.profiles.first(where: { $0.name == app.profile.name }) else {
+        let known = app.profiles + Presets.pairs
+        guard let saved = known.first(where: { $0.id == app.profile.id }) ?? known.first(where: { $0.name == app.profile.name }) else {
             return !(app.profile.values.isEmpty && app.profile.extra.isEmpty)
         }
         return saved.values != app.profile.values || saved.extra != app.profile.extra

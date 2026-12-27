@@ -26,6 +26,9 @@ final class LookState {
 enum LookWords {
     static let missingBuild = "Follow the setup guide to build the R7 runtime in ~/Skydive/\(Builds.installedName)-\(Builds.releases[0]), then refresh Builds."
 
+    /// "an Apple M1 Max with 64 GB of memory".
+    static let mac = "\(ThisMac.chip.isEmpty ? "a Mac" : "an \(ThisMac.chip)") with \(ThisMac.memory) GB of memory"
+
     /// A value as the player reads it.
     static func label(_ setting: Setting, _ value: String, _ all: Values) -> String {
         switch setting.kind {

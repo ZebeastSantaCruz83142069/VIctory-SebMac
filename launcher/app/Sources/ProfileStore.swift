@@ -24,7 +24,7 @@ enum ProfileStore {
     /// The presets, then the player's own by name.
     static func all() -> [Profile] {
         let names = ((try? files.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(".json") }.sorted()
-        var ids = Set(Presets.all.map(\.id))
+        var ids = Set(Presets.every.map(\.id))
         let own = names.compactMap { name -> Profile? in
             guard var profile = read(folder / name, usual: Profile(name: ""), needs: ["id", "name", "values"]) else { return nil }
             // A file is named after its profile's identity. A copy made by hand is not one of ours: "Import…" takes it.
@@ -36,7 +36,7 @@ enum ProfileStore {
     }
 
     static func save(_ profile: Profile) throws {
-        guard !profile.builtIn, !Presets.all.contains(where: { $0.id == profile.id }) else {
+        guard !profile.builtIn, !Presets.every.contains(where: { $0.id == profile.id }) else {
             throw SaveError("A preset cannot be changed. Save it under a name of your own.")
         }
         var profile = profile

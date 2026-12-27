@@ -201,6 +201,7 @@ private func profileChecks(_ t: Checks, put: @escaping (String, URL) throws -> V
         t.throwing("a preset cannot be changed") { try ProfileStore.save(preset) }
         t.throwing("a preset cannot be deleted") { try ProfileStore.delete(preset) }
     }
+    t.throwing("a pair of presets cannot be changed") { try ProfileStore.save({ var pair = Presets.pairs[0]; pair.builtIn = false; return pair }()) }
     t.equal(ProfileStore.freeName("Night drive", among: ProfileStore.all()), "Night drive 2", "a free name")
 
     ProfileStore.saveCurrent(mine)

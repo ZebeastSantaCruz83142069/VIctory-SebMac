@@ -304,7 +304,37 @@ final class Hand {
     ProfileStore.saveCurrent(app.profile)
     try? files.removeItem(at: folder)
     hand.window.orderOut(nil)
+    await presetChecks(t)
     await shortcutChecks(t)
+}
+
+/// A chip's preset and a memory's, one after the other, in a window tall enough for all of them.
+@MainActor private func presetChecks(_ t: Checks) async {
+    let app = AppModel.shared
+    let (page, profiles, profile) = (app.page, app.profiles, app.profile)
+    app.profiles = Presets.all
+    app.profile = Presets.all[2]
+    app.page = .profiles
+    let hand = Hand()
+    defer {
+        hand.window.orderOut(nil)
+        (app.page, app.profiles, app.profile) = (page, profiles, profile)
+        ProfileStore.saveCurrent(profile)
+    }
+    for _ in 0..<50 where hand.find("Use Standard", "AXButton") == nil { await hand.settle(100) }
+    let (chip, memory, less) = (Presets.chips[1], Presets.memories[2], Presets.memories[1])
+    t.expect(await hand.press("Use \(chip.name)", "AXButton"), "use a chip's preset")
+    t.equal(app.profile, chip, "it takes the place of another preset")
+    t.expect(await hand.press("Use \(memory.name)", "AXButton"), "use a memory's preset")
+    t.equal(app.profile.name, "Max · 64 GB", "the two are used together")
+    t.equal(ProfileStore.current(), app.profile, "the pair survives reopening")
+    t.expect(hand.find("Use \(chip.name)", "AXButton") == nil && hand.find("Use \(memory.name)", "AXButton") == nil, "both say they are in use")
+    t.expect(await hand.press("Use \(less.name)", "AXButton"), "another size of memory")
+    t.equal(app.profile.name, "Max · 32 GB", "the chip's preset stays")
+    t.expect(hand.find("Use \(memory.name)", "AXButton") != nil, "the size before it can be used again")
+    t.expect(await hand.press("Use Standard", "AXButton"), "back to Standard")
+    t.equal(app.profile, Presets.all[0], "Standard takes the place of both")
+    t.equal(hand.things().filter { $0.value == "Fits this Mac" || $0.label == "Fits this Mac" }.count, 2, "one chip and one size of memory are marked as fitting this Mac")
 }
 
 @MainActor private func shortcutChecks(_ t: Checks) async {

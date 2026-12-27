@@ -681,7 +681,8 @@ enum Catalogue {
             id: "performance.textures", page: .performance, group: "Memory", title: "Texture cache",
             help: "What you turn back to is sharp sooner. Less helps when other apps need memory.",
             kind: .choice([
-                Option(value: "1024", label: "1 GB"), Option(value: "2048", label: "2 GB"), Option(value: "4096", label: "4 GB"), Option(value: "8192", label: "8 GB"),
+                Option(value: "512", label: "512 MB"), Option(value: "1024", label: "1 GB"), Option(value: "2048", label: "2 GB"),
+                Option(value: "4096", label: "4 GB"), Option(value: "8192", label: "8 GB"),
             ]),
             standard: "4096", emit: env("VICTORY_KEPT_MIPS_MB")),
         Setting(
@@ -692,6 +693,15 @@ enum Catalogue {
                 Option(value: "1024", label: "1 GB"), Option(value: "2048", label: "2 GB"),
             ]),
             standard: "512", emit: env("VICTORY_DSTORAGE_INFLATE_CACHE")),
+        Setting(
+            id: "performance.shaders", page: .performance, group: "Memory", title: "Keep shader code on disk",
+            help: "Reads the code of a shader from the disk when it is needed, instead of holding all of it in memory.",
+            kind: .toggle, standard: "0", emit: env("VICTORY_SPILL_SHADERS")),
+        Setting(
+            id: "performance.compact", page: .performance, group: "Memory", title: "Compact graphics buffers",
+            help: "Uses half the working space for geometry and gives empty graphics memory back at once. The graphics chip works a little less in parallel with it.",
+            kind: .toggle, standard: "0",
+            emit: { _, _ in [.env("VICTORY_METAL_MESH_PULL_AHEAD", "0"), .env("VICTORY_METAL_KEEP_HEAPS", "0,0,0")] }),
         Setting(
             id: "performance.graphics", page: .performance, group: "Memory", title: "Graphics memory limit",
             help: "Above this, unused graphics memory is given back at once instead of being kept for later.",
