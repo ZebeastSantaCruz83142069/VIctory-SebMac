@@ -18,6 +18,8 @@ Set `VICTORY_FRAMEGEN_HAND=0` in **All switches** to compare with the previous s
 
 Two separate corrections address movement in the generated picture. One checks an opening behind a moving post before filling a dark streak. The other follows thin moving lines, including detail on a sloping rear window, when the two frames agree. Compare them independently with `VICTORY_FRAMEGEN_UNCOVER=0` and `VICTORY_FRAMEGEN_TRACK=0`. These switches leave the real frames alone. Moving reflections, fine glass detail and dust can still break up.
 
+The generator can combine overlapping updates from adjacent pixels before writing the winning motion key. Both paths produced identical keys in the tested cases. Set `VICTORY_FRAMEGEN_COALESCE=0` to compare separate writes.
+
 ## Profiles and graphics
 
 **Profiles** combines one chip choice and one memory tier. Generic Pro and Max remain available alongside M1 Pro, M2 Pro and M1 through M5 Max. Adding a new chip does not renumber a saved combination. The 16, 32 and 64 GB choices set cache budgets. They cannot cap total process memory. A 16 GB Mac can still run out of memory.

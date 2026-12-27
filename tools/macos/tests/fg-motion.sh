@@ -221,6 +221,59 @@ static BOOL pan_edge(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLCompute
     }
     return YES;
 }
+// Compare the whole key buffer before color resolve. Exercise groups with
+// overlapping footprints, descending and ascending keys, holes and edges.
+static BOOL same_keys(id<MTLDevice> dev, id<MTLCommandQueue> queue,
+                      MTLCompileOptions *opts, id<MTLLibrary> combined) {
+    enum { W = 37, H = 29, COUNT = 6*W*H + 512 };
+    MTLCompileOptions *plain = [MTLCompileOptions new];
+    NSMutableDictionary *macros = [opts.preprocessorMacros mutableCopy];
+    macros[@"COALESCE_FG"] = @0;
+    plain.preprocessorMacros = macros;
+    NSError *err = nil;
+    id<MTLLibrary> separate = [dev newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE]
+                                                 options:plain error:&err];
+    if (!separate) { NSLog(@"%@", err); return NO; }
+    id<MTLBuffer> keys[2];
+    for (int side = 0; side < 2; ++side) {
+        id<MTLLibrary> lib = side ? combined : separate;
+        id<MTLComputePipelineState> pipe = [dev newComputePipelineStateWithFunction:
+            [lib newFunctionWithName:@"mvfg_keys"] error:&err];
+        if (!pipe) { NSLog(@"%@",err); return NO; }
+        float vectors[H][W][4];
+        for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+            float *v = vectors[y][x];
+            v[0] = y < 16 ? 2 : (x < 16 ? 10 : -8);
+            v[1] = y < 16 ? 0 : 2;
+            v[2] = 0.002f * (1 + (y & 1 ? x : W-1-x));
+            v[3] = y < 16 || (x + y) % 7 != 0;
+        }
+        id<MTLTexture> dil = texture(dev,W,H,MTLPixelFormatRGBA32Float,vectors,16);
+        keys[side] = [dev newBufferWithLength:COUNT*4 options:MTLResourceStorageModeShared];
+        if (!keys[side] || !dil) return NO;
+        memset(keys[side].contents, 0, COUNT*4);
+        struct fg_k k = { .rsz={W,H}, .rsz_a={W,H}, .osz={W*2,H*2}, .vscale={1,1},
+            .vscale_a={1,1}, .t=0.5f, .flags=1, .nearp=0.15f, .farp=10000 };
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+        [c setComputePipelineState:pipe];
+        [c setBytes:&k length:sizeof k atIndex:0];
+        [c setBuffer:keys[side] offset:0 atIndex:1];
+        [c setTexture:dil atIndex:6];
+        [c dispatchThreadgroups:MTLSizeMake((W+7)/8,(H+7)/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+        [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return NO; }
+    }
+    const uint32_t *a = keys[0].contents, *b = keys[1].contents;
+    unsigned written = 0;
+    for (int i = 0; i < COUNT; ++i) {
+        if (a[i] != b[i]) { NSLog(@"motion key %d differs: %u vs %u", i, a[i], b[i]); return NO; }
+        if (a[i]) ++written;
+    }
+    printf("Matching motion keys, %u nonzero words\n", written);
+    return written >= W*H/2;
+}
+
 // A fast foreground limb and a slower torso cross at the same pixel. Compare the actual
 // stable scatter winner, before the color resolve can hide a wrong motion field.
 static BOOL crossing(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
@@ -445,6 +498,7 @@ int main(void) {
         if (!lib) { NSLog(@"%@", err); return 1; }
         if (!camera && !moving_edge(dev, queue, lib)) return 1;
         if (halo && !crossing(dev, queue, lib)) return 1;
+        if (full && !same_keys(dev, queue, opts, lib)) return 1;
         if (camera && !full && !tile_notes(dev, queue, lib)) return 1;
         id<MTLComputePipelineState> pipe = [dev newComputePipelineStateWithFunction:
             [lib newFunctionWithName:@"mvfg_resolve_sdr"] error:&err];

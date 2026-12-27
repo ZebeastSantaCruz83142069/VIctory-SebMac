@@ -71,6 +71,7 @@ FRAMEGEN_HAND | 1;0 | Limit the wait for a generated frame when the display take
 FRAMEGEN_LIGHT | 1;0 | Keeps your car's own shadow whole in generated frames. | It needs _CAMERA and _PLANE. Faint outlines remain.
 FRAMEGEN_UNCOVER | 1;0 | Reduce streaks behind fast-moving poles when both frames show the same background. | Needs _ROAD. Set to 0 for the earlier behavior.
 FRAMEGEN_TRACK | 1;0 | Preserve moving detail such as lines on a rear window when both frames agree on its position. | Needs _ROAD. Set to 0 for the earlier behavior.
+FRAMEGEN_COALESCE | 1;0 | Combine matching pixel updates when moving objects project onto the same area. | Needs _ROAD. Use 0 for separate updates.
 FRAMEGEN_DETAIL | 1;0 | Generated frames keep the fine detail of the real ones. | It needs _ROAD.
 FRAMEGEN_SHADE | 1;0 | Road under trees keeps its spots of light and shade in generated frames, without torn patches behind your car. | It needs _ROAD.
 FRAMEGEN_LAMP | 1;0 | At night the road in generated frames stays lit where your car's light falls on it, without a dark strip behind the car. | It needs _ROAD.

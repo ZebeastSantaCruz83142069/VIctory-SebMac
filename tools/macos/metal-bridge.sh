@@ -3011,6 +3011,13 @@ static int fg_uncover(void)
     const char *s = getenv("VICTORY_FRAMEGEN_UNCOVER");
     return s && strcmp(s, "1") == 0 && fg_road();
 }
+// Share the maximum of neighboring projections on complete 32-lane groups.
+// Partial groups and older shading language versions use the individual writes.
+static int fg_coalesce(void)
+{
+    const char *s = getenv("VICTORY_FRAMEGEN_COALESCE");
+    return s && strcmp(s, "1") == 0 && fg_road();
+}
 // VICTORY_FRAMEGEN_TRACK=1 enables the correction only with the R7 road passes.
 static int fg_track(void)
 {
@@ -3472,7 +3479,13 @@ static const char *MVFG_SOURCE =
     "    }\n"
     "    return key;\n"
     "}\n"
+    "#ifndef COALESCE_FG\n"
+    "#define COALESCE_FG 1\n"
+    "#endif\n"
     "kernel void mvfg_keys(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
+    "#if COALESCE_FG == 1 && STABLE_FG && ROAD_FG && __METAL_VERSION__ >= 300\n"
+    "                      uint lane [[thread_index_in_simdgroup]], uint groupWidth [[threads_per_simdgroup]],\n"
+    "#endif\n"
     "                      device atomic_uint *keys [[buffer(1)]], T dil [[texture(6)]])\n"
     "{\n"
     "    const K k = kc;\n"
@@ -3492,6 +3505,33 @@ static const char *MVFG_SOURCE =
     "#endif\n"
     "    const uint key = scatter_key(float4(v.xy, then, v.w));\n"
     "    const int2 f = int2(floor(pos));\n"
+    "#if COALESCE_FG == 1 && STABLE_FG && ROAD_FG && __METAL_VERSION__ >= 300\n"
+    "    // Count live interior footprints after the returns above. Never shuffle from an inactive lane.\n"
+    "    const bool inside = all(f >= int2(0)) && all(f < int2(k.rsz) - int2(1));\n"
+    "    const uint participating = simd_sum(inside ? 1u : 0u);\n"
+    "    if (groupWidth == 32u && participating == 32u) {\n"
+    "        const uint w = k.rsz.x, d = uint(f.y) * w + uint(f.x);\n"
+    "        const ushort prevLane = ushort(lane == 0u ? 0u : lane - 1u);\n"
+    "        const ushort nextLane = ushort(min(lane + 1u, 31u));\n"
+    "        const uint prevD = simd_shuffle(d, prevLane);\n"
+    "        const uint prevKey = simd_shuffle(key, prevLane);\n"
+    "        const uint nextD = simd_shuffle(d, nextLane);\n"
+    "        // Interior origins cannot wrap rows. Each shared column has addresses d and d+w\n"
+    "        // in its receiving lane. Pass the original key along a chain, never a prefix max.\n"
+    "        const bool takeLeft = lane != 0u && prevD + 1u == d;\n"
+    "        const bool giveRight = lane != 31u && d + 1u == nextD;\n"
+    "        if (takeLeft || giveRight) {\n"
+    "            const uint leftKey = takeLeft ? max(prevKey, key) : key;\n"
+    "            atomic_fetch_max_explicit(keys + d, leftKey, memory_order_relaxed);\n"
+    "            atomic_fetch_max_explicit(keys + d + w, leftKey, memory_order_relaxed);\n"
+    "            if (!giveRight) {\n"
+    "                atomic_fetch_max_explicit(keys + d + 1u, key, memory_order_relaxed);\n"
+    "                atomic_fetch_max_explicit(keys + d + w + 1u, key, memory_order_relaxed);\n"
+    "            }\n"
+    "            return;\n"
+    "        }\n"
+    "    }\n"
+    "#endif\n"
     "    for (int j = 0; j < 4; ++j) {\n"
     "        const int2 q = f + int2(j & 1, j >> 1);\n"
     "        if (q.x < 0 || q.y < 0 || q.x >= int(k.rsz.x) || q.y >= int(k.rsz.y))\n"
@@ -6601,13 +6641,14 @@ static BOOL fg_pipelines(void)
                                         @"CAMERA_FG": @(fg_camera()), @"PLANE_FG": @(fg_plane()), @"LIGHT_FG": @(fg_light()),
                                         @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road),
                                         @"UNCOVER_FG": @(fg_uncover()),
-                                        @"TRACK_FG": @(fg_track()),
+                                        @"TRACK_FG": @(fg_track()), @"COALESCE_FG": @(fg_coalesce()),
                                         @"DETAIL_FG": @(fg_detail()), @"SHADE_FG": @(fg_shade()), @"LAMP_FG": @(fg_lamp())};
             if (fg_camera()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_CAMERA=1: what stands still in the world follows the camera's own step\n");
             if (fg_plane()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_PLANE=1: with the HUD on its own plane no text is looked for in the frames\n");
             if (fg_light()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_LIGHT=1: the road under the camera's own car keeps the light of its place\n");
             if (road) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_ROAD=1: the road under the camera's own car is the one seen ahead of it before\n");
             if (fg_uncover()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_UNCOVER=1: check the projection around newly visible surfaces\n");
+            if (fg_coalesce()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_COALESCE=1: combine overlapping motion keys on supported groups\n");
             if (fg_track()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_TRACK=1: keep matching moving detail out of the screen text mask\n");
             if (fg_detail()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_DETAIL=1: generated frames keep the fine detail of the title's\n");
             if (fg_shade()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_SHADE=1: road under trees keeps its spots of light and shade\n");

@@ -154,6 +154,8 @@ export VICTORY_FRAMEGEN_ROAD=1
 export VICTORY_FRAMEGEN_UNCOVER=1
 # Follow moving lines backed by neighboring samples in both pictures.
 export VICTORY_FRAMEGEN_TRACK=1
+# Combine writes to the same projected pixel within a full SIMD group.
+export VICTORY_FRAMEGEN_COALESCE=1
 # The picture itself (visual pass, 24 December 2026); each of them is off with =0.
 export VICTORY_FRAMEGEN_DETAIL=1  # generated frames: the fine detail of the real ones
 export VICTORY_FRAMEGEN_SHADE=1  # generated frames: road under trees keeps its spots of light and shade
