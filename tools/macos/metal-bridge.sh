@@ -7576,20 +7576,28 @@ static void fg_capture_note(const uint32_t *c, id<MTLTexture> depth, id<MTLTextu
 // VICTORY_METAL_TOUR. =2: also the camera's own car's lamps frame by frame ("blink series": stop:red as the title has it, as upscaled, as shown, as
 // made between this frame and the one before; then the whole picture's light the same four times), and where in the title's frame it begins: before each
 // render pass onto a picture of light in the title's size, what that holds so far is measured the same way ("blink stages", every 30 s: the pass's first
-// pipeline, which of those it is, frames, red and its jump in %, light and its jump in %; by stop).
+// pipeline, which of those it is, frames, red and its jump in %, light and its jump in %; by stop). And where on the screen a trail stands while the
+// road runs by fast ("blink map", every 30 s: 32 x 11 blocks of the picture's lower part, row by row): how much brighter the made picture is than the two
+// beside it, how far off, its detail across and down in % of theirs, how much brighter the upscaler's is than the title's, and the shown picture's detail
+// across and down in thousandths (mean step between neighbours, log light).
 enum { BM_W = 160, BM_H = 90, BM_CELLS = BM_W * BM_H, BM_FRAMES = 8, BM_TITLE = 0, BM_SCALED, BM_REAL, BM_MADE, BM_WAY, BM_PARTS, BM_KINDS = 9, BM_AGES = 6 };
 static const char *BLINK_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "struct K { uint2 size; uint at, coded; float2 scale; uint inverted, pad; };\n"
     "constant uint2 CELLS(160, 90);\n"
+    "constant float3 LUM(0.2126f, 0.7152f, 0.0722f);\n"
+    "static inline float3 light(texture2d<float> t, uint2 p, constant K &k) { float3 c = max(t.read(p).rgb, 0.0f); c = select(float3(0), c, isfinite(c)); return k.coded ? pow(c, 2.2f) : c; }\n"
     "kernel void blink_light(texture2d<float> t [[texture(0)]], device float4 *out [[buffer(0)]], constant K &k [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
-    "    const uint2 a = p * k.size / CELLS, b = max((p + 1) * k.size / CELLS, a + 1); float3 sum = 0; float most = 0;\n"
+    "    const uint2 a = p * k.size / CELLS, b = max((p + 1) * k.size / CELLS, a + 1); float3 sum = 0; const float n = float((b.x - a.x) * (b.y - a.y));\n"
+    "    for (uint y = a.y; y < b.y; ++y) for (uint x = a.x; x < b.x; ++x) sum += light(t, uint2(x, y), k);\n"
+    "    sum /= n; float2 fine = 0; const float e = 0.05f * dot(sum, LUM) + 1e-6f; // (fine: how far neighbours are apart, across and down, in log light)\n"
     "    for (uint y = a.y; y < b.y; ++y) for (uint x = a.x; x < b.x; ++x) {\n"
-    "        float3 c = max(t.read(uint2(x, y)).rgb, 0.0f); c = select(float3(0), c, isfinite(c)); if (k.coded) c = pow(c, 2.2f);\n"
-    "        sum += c; most = max(most, dot(c, float3(0.2126f, 0.7152f, 0.0722f)));\n"
+    "        const uint2 q(x, y); const float l = log(dot(light(t, q, k), LUM) + e);\n"
+    "        fine += abs(l - log(float2(dot(light(t, min(q + uint2(1, 0), k.size - 1), k), LUM), dot(light(t, min(q + uint2(0, 1), k.size - 1), k), LUM)) + e));\n"
     "    }\n"
-    "    out[k.at + p.y * CELLS.x + p.x] = float4(sum / float((b.x - a.x) * (b.y - a.y)), most);\n"
+    "    const float2 f = floor(clamp(fine / n * 1000.0f, 0.0f, 2047.0f));\n"
+    "    out[k.at + p.y * CELLS.x + p.x] = float4(sum, f.x * 2048.0f + f.y);\n"
     "}\n"
     "kernel void blink_way(texture2d<float> depth [[texture(0)]], texture2d<float> motion [[texture(1)]], device float4 *out [[buffer(0)]], constant K &k [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
     "    const uint2 a = p * k.size / CELLS, b = max((p + 1) * k.size / CELLS, a + 1); float near = -1, sum = 0; uint2 at = a;\n"
@@ -7708,6 +7716,35 @@ static void bm_stages(const struct bm_frame *n, float red, float all)
         memset(k->by, 0, sizeof k->by);
     }
 }
+enum { BM_MW = 32, BM_MH = 18, BM_MTOP = 7, BM_MAPS = 7 };
+static struct { long frames; double at[BM_MAPS + 2][BM_MW * BM_MH]; long made[BM_MW * BM_MH], first[BM_MW * BM_MH]; } bm_map;
+static float bm_fine(const float *c, int down) { const uint32_t v = (uint32_t)c[3]; return (down ? v % 2048u : v / 2048u) / 1000.0f; }
+// The road runs by fast: a third of the cells of the lower two fifths moved by more than 16 pixels.
+static BOOL bm_fast(const bm_cell *way) { int n = 0; for (int i = BM_CELLS * 3 / 5; i < BM_CELLS; i++) n += way[i][0] < 1e8f && way[i][0] * way[i][0] + way[i][1] * way[i][1] > 256; return n > BM_CELLS * 2 / 15; }
+static void bm_map_add(const struct bm_frame *n, const struct bm_frame *m, int first, float mean0, float mean1)
+{
+    #define BM_PART(f, p) ((const bm_cell *)(f)->cells.contents + (p) * BM_CELLS)
+    const bm_cell *t = BM_PART(n, BM_TITLE), *u = BM_PART(n, BM_SCALED), *a = BM_PART(m, BM_REAL), *b = BM_PART(n, BM_REAL), *g = BM_PART(n, BM_MADE); bm_map.frames += !first;
+    for (int i = 0; i < BM_CELLS; i++) {
+        const int q = (i / BM_W) * BM_MH / BM_H * BM_MW + (i % BM_W) * BM_MW / BM_W;
+        if (first) { bm_map.at[4][q] += logf((bm_light(u[i]) + 0.05f * mean1) / (bm_light(t[i]) + 0.05f * mean0) * mean0 / mean1); bm_map.first[q]++; continue; }
+        const float e = 0.05f * mean0, r = logf(bm_light(g[i]) + e) - 0.5f * (logf(bm_light(a[i]) + e) + logf(bm_light(b[i]) + e)); bm_map.made[q]++; bm_map.at[0][q] += r; bm_map.at[1][q] += fabsf(r);
+        for (int d = 0; d < 2; d++) { bm_map.at[2 + d][q] += bm_fine(g[i], d); bm_map.at[5 + d][q] += 0.5f * (bm_fine(a[i], d) + bm_fine(b[i], d)); }
+    }
+}
+static void bm_map_say(void)
+{
+    static u64 said; const u64 now = now_ns(); if (!said) said = now; if (now - said < 30000000000ull) return; said = now; if (bm_map.frames < 60) return;
+    static const char *what[BM_MAPS] = { "made light", "made off", "made across", "made down", "scaled light", "shown across", "shown down" }; char l[4000];
+    for (int k = 0; k < BM_MAPS; k++) {
+        int at = snprintf(l, sizeof l, "victory_metal: blink map %s (%ld):", what[k], bm_map.frames);
+        for (int q = BM_MTOP * BM_MW; q < BM_MH * BM_MW; q++) {
+            const long n = k == 4 ? bm_map.first[q] : bm_map.made[q]; const double v = bm_map.at[k][q] / MAX(n, 1);
+            at += snprintf(l + at, sizeof l - (size_t)at, " %.0f", k == 2 || k == 3 ? 100 * bm_map.at[k][q] / MAX(bm_map.at[k + 3][q], 1e-9) : 1000 * v); }
+        fprintf(stderr, "%s\n", l);
+    }
+    memset(&bm_map, 0, sizeof bm_map);
+}
 static void bm_say(u64 number)
 {
     const u64 now = now_ns(); if (!bm_said) bm_said = now; if (now - bm_said < 5000000000ull) return; bm_said = now;
@@ -7787,6 +7824,8 @@ static void bm_done(u64 number, int parts)
             if (y >= BM_H / 3) s->age[n->age[i]].made += logf((bm_light(g) + 0.05f * mean) / (bm_light(b) + 0.05f * mean)) - 0.5f * logf((bm_light(a) + 0.05f * mean) / (bm_light(b) + 0.05f * mean));
         }
     }
+    if (blink_on() == 2 && two && n->side >= 0 && (first || (n->has & 8)) && bm_fast(way)) bm_map_add(n, m, first, first ? mean0 : bm_mean(n, BM_REAL), first ? bm_mean(n, BM_SCALED) : 1);
+    if (blink_on() == 2) bm_map_say();
     bm_say(number);
 }
 static void bm_light_pass(id<MTLComputeCommandEncoder> c, id<MTLTexture> t, id<MTLTexture> motion, struct bm_frame *f, int part, uint32_t w, uint32_t h, const float *scale, int inverted)
