@@ -358,7 +358,7 @@ enum Catalogue {
             standard: "0", note: own, emit: xmlWhole("anisotropicFiltering")),
         Setting(
             id: "graphics.texture", page: .graphics, group: "Textures", title: "Texture detail by distance",
-            help: "Finer textures farther away need more memory and more loading.",
+            help: "Coarser textures in the distance may save memory at the cost of detail. Memory presets leave this choice alone.",
             kind: .choice([
                 Option(value: "0.5", label: "Finest"), Option(value: "0.75", label: "Finer"), Option(value: "1", label: "As on the console"),
                 Option(value: "1.5", label: "Coarser"), Option(value: "2", label: "Coarsest"),
@@ -679,7 +679,7 @@ enum Catalogue {
             kind: .toggle, standard: "1", emit: { _, _ in [.unset("VICTORY_METAL_NOBOUNDS"), .unset("VICTORY_METAL_NOBOUNDS_ALL")] }),
         Setting(
             id: "performance.textures", page: .performance, group: "Memory", title: "Texture cache",
-            help: "What you turn back to is sharp sooner. Less helps when other apps need memory.",
+            help: "A smaller cache leaves less room for previously seen textures. They may take longer to sharpen when you turn back.",
             kind: .choice([
                 Option(value: "512", label: "512 MB"), Option(value: "1024", label: "1 GB"), Option(value: "2048", label: "2 GB"),
                 Option(value: "4096", label: "4 GB"), Option(value: "8192", label: "8 GB"),
@@ -687,7 +687,7 @@ enum Catalogue {
             standard: "4096", emit: env("VICTORY_KEPT_MIPS_MB")),
         Setting(
             id: "performance.files", page: .performance, group: "Memory", title: "File cache",
-            help: "Saves unpacking the same file twice in a row.",
+            help: "Keeps unpacked files in memory. A smaller cache can mean unpacking the same file again.",
             kind: .choice([
                 Option(value: "0", label: "None"), Option(value: "256", label: "256 MB"), Option(value: "512", label: "512 MB"),
                 Option(value: "1024", label: "1 GB"), Option(value: "2048", label: "2 GB"),
@@ -699,12 +699,12 @@ enum Catalogue {
             kind: .toggle, standard: "0", emit: env("VICTORY_SPILL_SHADERS")),
         Setting(
             id: "performance.compact", page: .performance, group: "Memory", title: "Compact graphics buffers",
-            help: "Uses half the working space for geometry and gives empty graphics memory back at once. The graphics chip works a little less in parallel with it.",
+            help: "Reduces geometry buffering and releases unused graphics memory sooner. The GPU may do less work in parallel.",
             kind: .toggle, standard: "0",
             emit: { _, _ in [.env("VICTORY_METAL_MESH_PULL_AHEAD", "0"), .env("VICTORY_METAL_KEEP_HEAPS", "0,0,0")] }),
         Setting(
             id: "performance.graphics", page: .performance, group: "Memory", title: "Graphics memory limit",
-            help: "Above this, unused graphics memory is given back at once instead of being kept for later.",
+            help: "Above this threshold, the game releases unused graphics memory sooner. Total memory use can still exceed this value.",
             kind: .choice([
                 Option(value: "0", label: "No limit"), Option(value: "12", label: "12 GB"), Option(value: "16", label: "16 GB"), Option(value: "24", label: "24 GB"),
             ]),

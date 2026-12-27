@@ -9,6 +9,8 @@ enum Compose {
         var changes: [Change] = []
         /// Plain sentences for the player: what was left out or adjusted, and why.
         var notes: [String] = []
+        /// Settings with at least one switch changed by a final custom line.
+        var overridden: Set<String> = []
     }
 
     static func run(_ profile: Profile) -> Result {
@@ -34,12 +36,17 @@ enum Compose {
         }
 
         var list = Changes()
+        var sources: [Change: Set<String>] = [:]
         // What cannot act (generated frames' repairs with generated frames off) is not passed on: a start stays as near
         // to the tested one as the player's choices allow.
         for setting in Catalogue.all {
             guard let value = values[setting.id], Catalogue.acts(setting, values) else { continue }
-            setting.emit(value, values).forEach { list.add($0) }
+            for change in setting.emit(value, values) {
+                list.add(change)
+                if !profile.extra.isEmpty { sources[change, default: []].insert(setting.id) }
+            }
         }
+        let beforeOverrides = list.all
         for line in profile.extra {
             let line = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty || line.hasPrefix("#") { continue }
@@ -50,6 +57,11 @@ enum Compose {
             }
         }
         result.changes = list.all
+        if !sources.isEmpty {
+            for replaced in Set(beforeOverrides).subtracting(result.changes) {
+                result.overridden.formUnion(sources[replaced] ?? [])
+            }
+        }
         return result
     }
 

@@ -204,6 +204,38 @@ private func profileChecks(_ t: Checks, put: @escaping (String, URL) throws -> V
     t.throwing("a pair of presets cannot be changed") { try ProfileStore.save({ var pair = Presets.pairs[0]; pair.builtIn = false; return pair }()) }
     t.equal(ProfileStore.freeName("Night drive", among: ProfileStore.all()), "Night drive 2", "a free name")
 
+    for preset in Presets.chips + Presets.memories + Presets.pairs {
+        ProfileStore.saveCurrent(preset)
+        t.equal(ProfileStore.current(), preset, "\(preset.name) reopens with its identity and settings")
+    }
+    var legacy = Presets.pairs[0]
+    legacy.id = UUID()
+    legacy.about = "Previous release"
+    ProfileStore.saveCurrent(legacy)
+    t.equal(ProfileStore.current(), Presets.pairs[0], "a legacy built-in pair resolves by name")
+    legacy.builtIn = false
+    ProfileStore.saveCurrent(legacy)
+    t.equal(ProfileStore.current(), legacy, "a custom namesake keeps its identity")
+    let legacyPicker = AppModel()
+    legacyPicker.profiles = Presets.all + [legacy]
+    legacyPicker.profile = legacy
+    t.expect(legacyPicker.uses(legacy) && !legacyPicker.uses(Presets.chips[0]), "a custom copy never checks the hardware controls")
+    t.equal(legacyPicker.selection(Presets.memories[1]), Presets.memories[1], "a custom copy contributes no hidden chip")
+
+    var edited = Presets.pairs[0]
+    edited.name = "Old pair name"
+    edited.about = "Old description"
+    edited.values["performance.compact"] = nil
+    edited.values["performance.textures"] = "1024"
+    edited.extra = ["VICTORY_KEPT_MIPS_MB=2048", "-VICTORY_SPILL_SHADERS"]
+    ProfileStore.saveCurrent(edited)
+    let before = try Data(contentsOf: Paths.support / "current.json")
+    let reopened = ProfileStore.current()
+    t.equal(reopened?.name, Presets.pairs[0].name, "a stable id takes precedence over an old name")
+    t.equal(reopened?.values, edited.values, "upgrading never fills in a removed value")
+    t.equal(reopened?.extra, edited.extra, "upgrading keeps explicit switch overrides")
+    t.equal(try Data(contentsOf: Paths.support / "current.json"), before, "reading a legacy selection never rewrites it")
+
     ProfileStore.saveCurrent(mine)
     t.equal(ProfileStore.current(), mine, "the profile of the next start comes back")
     var preferences = Preferences()

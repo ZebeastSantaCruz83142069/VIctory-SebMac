@@ -51,14 +51,14 @@ enum Presets {
     static let chips: [Profile] = [
         preset(
             7, "Pro chip",
-            "Less work for the graphics chip: renders at 1024 × 576 with less distant detail, simpler shadows and reflections.",
+            "Renders at 1024 × 576 with less distant detail and simpler reflections. The picture is softer. Untested on Pro chips.",
             [
                 "display.render": "1024x576", "graphics.lod": "0.80", "graphics.small": "2.00", "graphics.vehicles": "0.00", "graphics.grass": "0.4",
                 "graphics.smokeshadow": "0", "graphics.mirror": "256x128", "graphics.corners": "1", "graphics.marks": "2", "effects.flares": "3",
             ]),
         preset(
             8, "Max chip",
-            "The full 1280 × 720 picture and its detail. Leaves out shadows of smoke and draws water reflections smaller.",
+            "Keeps 1280 × 720 and standard draw distance. Turns off smoke shadows and lowers water reflection resolution.",
             ["graphics.smokeshadow": "0", "graphics.mirror": "256x128"]),
     ]
 
@@ -66,15 +66,15 @@ enum Presets {
     static let memories: [Profile] = [
         preset(
             9, "16 GB memory",
-            "Keeps as little as possible for later. The game still takes about 15 GB: close other apps before you play.",
+            "Experimental. Even with compact buffers and smaller caches, the game alone can use about 15 GB. A 16 GB Mac may run out of memory.",
             ["performance.textures": "512", "performance.files": "0", "performance.shaders": "1", "performance.compact": "1"]),
         preset(
             10, "32 GB memory",
-            "Smaller caches, so that macOS and other apps keep room beside the game.",
+            "Uses a 2 GB texture cache and a 256 MB file cache. Smaller caches can mean more reloading.",
             ["performance.textures": "2048", "performance.files": "256"]),
         preset(
             11, "64 GB memory",
-            "Larger caches: places you return to load from memory instead of the disk.",
+            "Allows up to 8 GB for cached textures and 2 GB for files. Revisiting areas may need fewer disk reads.",
             ["performance.textures": "8192", "performance.files": "2048"]),
     ]
 
@@ -88,6 +88,14 @@ enum Presets {
     }
     /// All that have an identity of their own: a pair is found again after an update too.
     static let every = all + pairs
+
+    /// Older versions could save a built-in selection under a different id. Never infer
+    /// a hardware selection from the name of a custom profile or from its settings.
+    static func original(_ profile: Profile) -> Profile? {
+        if let known = every.first(where: { $0.id == profile.id }) { return known }
+        guard profile.builtIn || profile.name == looks[0].name else { return nil }
+        return every.first { $0.name == profile.name }
+    }
 
     /// The parts of a preset for a Mac, or of a pair; nil for what it says nothing about.
     static func parts(_ id: UUID) -> (chip: Profile?, memory: Profile?) {
@@ -109,8 +117,10 @@ enum Presets {
 
     /// The one in use without this part of it: the other part, or Standard.
     static func dropping(_ preset: Profile, from current: Profile) -> Profile {
-        let gone = parts(preset.id), now = parts(current.id)
-        return together(gone.chip == nil ? now.chip : nil, gone.memory == nil ? now.memory : nil) ?? looks[0]
+        let now = parts(current.id)
+        if preset.id == now.chip?.id { return now.memory ?? looks[0] }
+        if preset.id == now.memory?.id { return now.chip ?? looks[0] }
+        return current
     }
 
     private static func together(_ chip: Profile?, _ memory: Profile?) -> Profile? {
@@ -119,12 +129,17 @@ enum Presets {
         return pairs[c * memories.count + m]
     }
 
-    /// Which of them fit a Mac with so much memory (GB) and this chip, as macOS names it. A Mac without “Max” or “Ultra” in
-    /// its chip's name has at most the graphics cores of a Pro. 24 GB counts as 16, and 48 as 64: see the README.
-    static func fitting(memory: Int, chip: String) -> Set<UUID> {
-        let size = memory < 28 ? 0 : memory < 48 ? 1 : 2
-        let strong = chip.contains("Max") || chip.contains("Ultra")
-        return [memories[size].id, chips[strong ? 1 : 0].id]
+    /// Independent hints for the picker. Installed memory is an upper bound, not free space.
+    /// Recognise complete Apple chip names only. Ultra shares the Max graphics suggestion.
+    static func suggested(memory: Int, chip: String) -> Set<UUID> {
+        var ids: Set<UUID> = []
+        let model = chip.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if model.wholeMatch(of: #/apple m[1-9][0-9]* pro/#) != nil { ids.insert(chips[0].id) }
+        if model.wholeMatch(of: #/apple m[1-9][0-9]* (max|ultra)/#) != nil { ids.insert(chips[1].id) }
+        if memory >= 64 { ids.insert(memories[2].id) }
+        else if memory >= 32 { ids.insert(memories[1].id) }
+        else if memory >= 16 { ids.insert(memories[0].id) }
+        return ids
     }
 
     private static func short(_ preset: Profile) -> String {

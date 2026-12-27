@@ -406,6 +406,22 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     t.expect(recovered.ok && lines.contains("VICTORY_BCPACK_TABLES=\((old.url / table).path)"), "automatic lookup finds the existing local table")
     t.expect(Set(expected).isSubset(of: lines), "the saved edits override the new runtime defaults")
     t.equal(try Data(contentsOf: current), original, "selection and preflight leave the active profile unchanged")
+    var pair = Presets.pairs[0]
+    pair.values["performance.textures"] = "1024"
+    pair.extra = ["VICTORY_KEPT_MIPS_MB=2048", "-VICTORY_SPILL_SHADERS"]
+    ProfileStore.saveCurrent(pair)
+    let savedPair = try Data(contentsOf: current)
+    let upgraded = AppModel()
+    upgraded.load()
+    t.equal(upgraded.profile, pair, "the new build honours the edited pair")
+    let plan = await runner.dryRun(upgraded.profile, build: selected, preferences: upgraded.preferences)
+    let actual = Set(plan.text.components(separatedBy: .newlines))
+    let wanted: Set<String> = ["VICTORY_RENDER_SIZE=1024x576", "VICTORY_METAL_CONSERVATIVE_GRID=32x18",
+                               "VICTORY_KEPT_MIPS_MB=2048", "VICTORY_DSTORAGE_INFLATE_CACHE=0",
+                               "VICTORY_METAL_MESH_PULL_AHEAD=0", "VICTORY_METAL_KEEP_HEAPS=0,0,0"]
+    t.expect(plan.ok && wanted.isSubset(of: actual), "the chip, compact buffers and explicit cache override reach the new build")
+    t.expect(!actual.contains { $0.hasPrefix("VICTORY_SPILL_SHADERS=") }, "an explicit unset wins over the memory preset")
+    t.equal(try Data(contentsOf: current), savedPair, "checking the new build leaves the edited pair untouched")
     t.expect(!files.fileExists(atPath: (new.url / table).path), "the launcher does not copy the old table into the new runtime")
     t.expect(!files.fileExists(atPath: Paths.lock.path), "preflight never takes the Wine lock")
 }

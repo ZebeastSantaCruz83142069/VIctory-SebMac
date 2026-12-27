@@ -155,7 +155,7 @@ private func layerTakes(_ size: String, _ output: String) -> Bool {
     t.equal(Set(Presets.all.map(\.id)).count, Presets.all.count, "presets have ids of their own")
     t.equal(Presets.all.first?.id.uuidString, "5EB3AC00-0000-4000-8000-000000000001", "the ids stay as they are")
     t.expect(Presets.all.first?.values.isEmpty == true, "the first preset is the standard")
-    for preset in Presets.all {
+    for preset in Presets.every {
         t.expect(preset.builtIn && !preset.name.isEmpty && !preset.about.isEmpty, "\(preset.name) is built in and says what it is for")
         for (id, value) in preset.values {
             let setting = Catalogue.byID[id]
@@ -183,20 +183,59 @@ private func layerTakes(_ size: String, _ output: String) -> Bool {
             t.expect(Presets.dropping(chip, from: pair) == memory && Presets.dropping(memory, from: pair) == chip, "\(pair.name): one of them can go")
             t.equal(Presets.using(best, after: pair), best, "\(pair.name) gives way to another preset")
             for other in Presets.memories { t.equal(Presets.parts(Presets.using(other, after: pair).id).chip, chip, "\(pair.name): another size keeps the chip") }
+            for other in Presets.chips {
+                t.equal(Presets.using(other, after: pair), Presets.using(other, after: memory), "\(pair.name): replacing a chip keeps only the memory settings")
+                if other.id != chip.id { t.equal(Presets.dropping(other, from: pair), pair, "removing an inactive chip has no effect") }
+            }
+            let launch = Compose.run(pair)
+            t.equal(Compose.gameFile(launch), Compose.gameFile(Compose.run(chip)), "\(pair.name): memory leaves picture settings alone")
+            t.equal(Compose.optionsFile(launch), options(chip.values) + options(memory.values), "\(pair.name): both sets of switches reach the launch")
         }
         t.equal(Presets.dropping(chip, from: chip), standardProfile, "\(chip.name) alone gives way to Standard")
     }
     t.equal(Presets.using(Presets.memories[2], after: best), Presets.memories[2], "after any other preset it stands alone")
+    let compact = Presets.memories[0]
+    var coarser = compact
+    coarser.values["graphics.texture"] = "1.5"
+    t.equal(Compose.gameFile(Compose.run(compact)), "", "compact buffers leave texture detail alone")
+    t.equal(Compose.gameFile(Compose.run(coarser)), "texLodScale_Global=1.500000\n", "coarser textures are a separate opt-in")
+    t.equal(options(coarser.values), options(compact.values), "optional detail changes leave memory switches intact")
+    let compactOptions = ["VICTORY_KEPT_MIPS_MB=512", "VICTORY_DSTORAGE_INFLATE_CACHE=0", "VICTORY_SPILL_SHADERS=1",
+                          "VICTORY_METAL_MESH_PULL_AHEAD=0", "VICTORY_METAL_KEEP_HEAPS=0,0,0"]
+    t.equal(options(compact.values), compactOptions.joined(separator: "\n") + "\n", "compact memory settings are explicit and leave detail alone")
+    t.equal(options(Presets.memories[1].values), "VICTORY_KEPT_MIPS_MB=2048\nVICTORY_DSTORAGE_INFLATE_CACHE=256\n", "32 GB resets compact buffers and shader spill")
+    t.equal(options(Presets.memories[2].values), "VICTORY_KEPT_MIPS_MB=8192\nVICTORY_DSTORAGE_INFLATE_CACHE=2048\n", "64 GB changes only the two caches")
+    var overridden = Presets.pairs[0]
+    overridden.extra = ["VICTORY_KEPT_MIPS_MB=2048", "-VICTORY_METAL_KEEP_HEAPS", "VICTORY_SPILL_SHADERS=0", "VICTORY_SPILL_SHADERS=1"]
+    let launch = Compose.run(overridden)
+    t.equal(launch.overridden, ["performance.textures", "performance.compact"], "review flags only final overrides, including one half of compact buffers")
+    t.expect(launch.changes.contains(.env("VICTORY_METAL_MESH_PULL_AHEAD", "0")) && launch.changes.contains(.unset("VICTORY_METAL_KEEP_HEAPS")), "the other compact switch stays active")
+    t.expect(!launch.changes.contains(.env("VICTORY_KEPT_MIPS_MB", "512")), "the old cache value is absent")
+    t.expect(compact.about.contains("Experimental") && compact.about.contains("run out"), "small caches do not guarantee a 16 GB launch")
     for (memory, chip, names) in [
-        (8, "Apple M1", ["Pro chip", "16 GB memory"]), (16, "Apple M1 Pro", ["Pro chip", "16 GB memory"]), (18, "Apple M3 Pro", ["Pro chip", "16 GB memory"]),
+        (-1, "", []), (0, "Unknown", []), (8, "Apple M1", []), (15, "Intel Max", []),
+        (0, "Apple M1 Pro", ["Pro chip"]), (16, "Apple M1 Pro", ["Pro chip", "16 GB memory"]), (18, "Apple M3 Pro", ["Pro chip", "16 GB memory"]),
+        (28, "Apple M4", ["16 GB memory"]), (31, "Maxwell", ["16 GB memory"]),
         (24, "Apple M4 Pro", ["Pro chip", "16 GB memory"]), (32, "Apple M2 Pro", ["Pro chip", "32 GB memory"]), (32, "Apple M1 Max", ["Max chip", "32 GB memory"]),
-        (36, "Apple M3 Max", ["Max chip", "32 GB memory"]), (48, "Apple M4 Max", ["Max chip", "64 GB memory"]), (64, "Apple M1 Max", ["Max chip", "64 GB memory"]),
-        (128, "Apple M3 Ultra", ["Max chip", "64 GB memory"]), (64, "", ["Pro chip", "64 GB memory"]),
-    ] {
-        let fitting = Presets.fitting(memory: memory, chip: chip)
-        t.equal(Set(Presets.all.filter { fitting.contains($0.id) }.map(\.name)), Set(names), "what fits \(memory) GB and “\(chip)”")
+        (36, "Apple M3 Max", ["Max chip", "32 GB memory"]), (48, "Apple M4 Max", ["Max chip", "32 GB memory"]), (64, "Apple M1 Max", ["Max chip", "64 GB memory"]),
+        (63, "  apple  M12 MAX\n", ["Max chip", "32 GB memory"]), (64, "Apple M3 Maximus", ["64 GB memory"]),
+        (128, "Apple M3 Ultra", ["Max chip", "64 GB memory"]), (64, "", ["64 GB memory"]),
+    ] as [(Int, String, [String])] {
+        let suggested = Presets.suggested(memory: memory, chip: chip)
+        t.equal(Set(Presets.every.filter { suggested.contains($0.id) }.map(\.name)), Set(names), "suggestions for \(memory) GB and “\(chip)”")
     }
-    t.expect(ThisMac.memory >= 8 && ThisMac.chip.hasPrefix("Apple"), "this Mac's memory and chip can be read: \(LookWords.mac)")
+    t.equal(LookWords.hardware(chip: "  ", memory: 0), "Chip unknown · Memory unknown", "missing detection never displays 0 GB")
+    t.expect(LookWords.memoryHelp(8).contains("less memory") && LookWords.memoryHelp(0).contains("unknown"), "too little memory and unknown memory are distinct")
+    t.equal(ThisMac.memory, Int(ProcessInfo.processInfo.physicalMemory >> 30), "only whole GB count toward a suggestion")
+    let picker = AppModel()
+    t.equal(picker.profile, standardProfile, "detection never applies a suggestion")
+    picker.profile = Presets.pairs[0]
+    t.equal(picker.selection(Presets.chips[0]), compact, "unchecking the active chip leaves memory")
+    t.equal(picker.selection(compact), Presets.chips[0], "unchecking memory leaves the chip")
+    picker.profile.extra = ["-VICTORY_SPILL_SHADERS"]
+    t.expect(picker.profileIsEdited && !picker.uses(compact), "overrides require confirmation before replacing the pair")
+    t.equal(picker.selection(Presets.chips[1]), Presets.pairs[3], "the confirmation previews the full replacement")
+    t.equal(picker.profile.extra, ["-VICTORY_SPILL_SHADERS"], "preview keeps the override")
 
     // A preset that says it was tested uses only tested values.
     for preset in Presets.all where preset.about.contains("Tested in the game") {

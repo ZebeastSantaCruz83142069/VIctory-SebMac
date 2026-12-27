@@ -163,8 +163,8 @@ struct Preferences: Codable, Equatable {
 
 /// The Mac the launcher runs on, as macOS names it.
 enum ThisMac {
-    /// Gigabytes of memory.
-    static let memory = Int((Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824).rounded())
+    /// Whole GB only, so a partial GB cannot bump a suggestion up to the next tier.
+    static let memory = Int(ProcessInfo.processInfo.physicalMemory >> 30)
     /// "Apple M1 Max".
     static let chip: String = {
         var size = 0
@@ -184,7 +184,7 @@ final class AppModel {
     var page = Page.play
     var search = ""
     /// What the next start uses.
-    var profile = Profile(name: "Standard")
+    var profile = Presets.looks[0]
     var profiles: [Profile] = []
     var preferences = Preferences()
     var builds: [Build] = []
@@ -235,6 +235,30 @@ final class AppModel {
 
     /// Settings that differ from the standard, in the catalogue's order.
     var changed: [Setting] { Catalogue.all.filter(isChanged) }
+
+    /// Play and Profiles must agree about unsaved edits and both halves of a selection.
+    var profileOrigin: Profile? {
+        profiles.first { $0.id == profile.id } ?? Presets.original(profile)
+    }
+
+    var profileIsEdited: Bool {
+        guard let saved = profileOrigin else { return !profile.values.isEmpty || !profile.extra.isEmpty }
+        return saved.values != profile.values || saved.extra != profile.extra
+    }
+
+    func uses(_ choice: Profile) -> Bool {
+        guard let saved = profileOrigin, !profileIsEdited else { return false }
+        let parts = Presets.parts(saved.id)
+        return choice.id == saved.id || choice.id == parts.chip?.id || choice.id == parts.memory?.id
+    }
+
+    /// Resolve the full target before asking about discarded edits. Only a confirmed
+    /// selection changes the current profile or its file.
+    func selection(_ choice: Profile) -> Profile {
+        let current = profileOrigin ?? profile
+        if Presets.isPart(choice), uses(choice) { return Presets.dropping(choice, from: current) }
+        return Presets.using(choice, after: current)
+    }
 
     /// Reads everything from the disk. Called at the start and when the window comes back.
     func load() {

@@ -323,6 +323,9 @@ final class Hand {
     }
     for _ in 0..<50 where hand.find("Use Standard", "AXButton") == nil { await hand.settle(100) }
     let (chip, memory, less) = (Presets.chips[1], Presets.memories[2], Presets.memories[1])
+    t.equal(app.profile, Presets.all[2], "opening Profiles does not apply a suggestion")
+    let count = Presets.suggested(memory: ThisMac.memory, chip: ThisMac.chip).count
+    t.equal(hand.things().filter { $0.value == "Suggested" || $0.label == "Suggested" }.count, count, "only detected suggestions are marked")
     t.expect(await hand.press("Use \(chip.name)", "AXButton"), "use a chip's preset")
     t.equal(app.profile, chip, "it takes the place of another preset")
     t.expect(await hand.press("Use \(memory.name)", "AXButton"), "use a memory's preset")
@@ -332,9 +335,20 @@ final class Hand {
     t.expect(await hand.press("Use \(less.name)", "AXButton"), "another size of memory")
     t.equal(app.profile.name, "Max · 32 GB", "the chip's preset stays")
     t.expect(hand.find("Use \(memory.name)", "AXButton") != nil, "the size before it can be used again")
+    t.expect(await hand.press("Use Pro chip", "AXButton"), "replace just the chip")
+    t.equal(app.profile, Presets.pairs[1], "replacing Max keeps 32 GB")
+    t.expect(await hand.press("Stop using Pro chip", "AXButton"), "remove the active chip")
+    t.equal(ProfileStore.current(), less, "only the memory selection persists")
+    t.expect(await hand.press("Use Max chip", "AXButton"), "combine in reverse order")
+    t.expect(await hand.press("Stop using 32 GB memory", "AXButton"), "remove just the memory preset")
+    t.equal(ProfileStore.current(), chip, "only the chip selection persists")
+    t.expect(await hand.press("Stop using Max chip", "AXButton"), "remove the last part")
+    t.equal(ProfileStore.current(), Presets.looks[0], "removing the last part returns to Standard")
+    await hand.press("Use Pro chip", "AXButton")
+    await hand.press("Use 16 GB memory", "AXButton")
+    t.equal(app.profile, Presets.pairs[0], "experimental memory stays manually selectable")
     t.expect(await hand.press("Use Standard", "AXButton"), "back to Standard")
     t.equal(app.profile, Presets.all[0], "Standard takes the place of both")
-    t.equal(hand.things().filter { $0.value == "Fits this Mac" || $0.label == "Fits this Mac" }.count, 2, "one chip and one size of memory are marked as fitting this Mac")
 }
 
 @MainActor private func shortcutChecks(_ t: Checks) async {

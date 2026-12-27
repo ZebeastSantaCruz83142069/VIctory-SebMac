@@ -26,8 +26,20 @@ final class LookState {
 enum LookWords {
     static let missingBuild = "Follow the setup guide to build the R7 runtime in ~/Skydive/\(Builds.installedName)-\(Builds.releases[0]), then refresh Builds."
 
-    /// "an Apple M1 Max with 64 GB of memory".
-    static let mac = "\(ThisMac.chip.isEmpty ? "a Mac" : "an \(ThisMac.chip)") with \(ThisMac.memory) GB of memory"
+    static let mac = hardware(chip: ThisMac.chip, memory: ThisMac.memory)
+
+    static func hardware(chip: String, memory: Int) -> String {
+        let name = chip.trimmingCharacters(in: .whitespacesAndNewlines)
+        let capacity = memory > 0 ? "\(memory) GB of memory" : "Memory unknown"
+        return "\(name.isEmpty ? "Chip unknown" : name) · \(capacity)"
+    }
+
+    static func memoryHelp(_ memory: Int) -> String {
+        if memory <= 0 { return "Memory size is unknown, so there’s no memory suggestion." }
+        if memory < 16 { return "This Mac has less memory than any preset targets. The game may run out of memory." }
+        if memory < 32 { return "The 16 GB preset is experimental. macOS and other apps also need memory." }
+        return "Suggestions use installed memory. They don’t guarantee the game will run."
+    }
 
     /// A value as the player reads it.
     static func label(_ setting: Setting, _ value: String, _ all: Values) -> String {

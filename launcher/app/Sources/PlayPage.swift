@@ -169,7 +169,8 @@ struct PlayPage: View {
         Menu {
             let own = app.profiles.filter { !$0.builtIn }
             Section("Presets") { ForEach(Presets.looks) { item($0) } }
-            Section("For your Mac") { ForEach(Presets.chips + Presets.memories) { item($0) } }
+            Section("Chip presets") { ForEach(Presets.chips) { item($0) } }
+            Section("Memory presets") { ForEach(Presets.memories) { item($0) } }
             if !own.isEmpty { Section("Yours") { ForEach(own) { item($0) } } }
             Section { Button("Manage profiles…") { app.page = .profiles } }
         } label: {
@@ -196,11 +197,9 @@ struct PlayPage: View {
     }
 
     private func item(_ profile: Profile) -> some View {
-        Toggle(isOn: Binding(get: {
-            let parts = Presets.parts(app.profile.id)
-            return [app.profile.id, parts.chip?.id, parts.memory?.id].contains(profile.id) || (profile.builtIn && profile.name == app.profile.name)
-        }, set: { _ in
-            if isEdited { wanted = profile } else { use(profile) }
+        Toggle(isOn: Binding(get: { app.uses(profile) }, set: { _ in
+            let target = app.selection(profile)
+            if isEdited { wanted = target } else { use(target) }
         })) {
             Text(profile.name)
             if !profile.about.isEmpty { Text(profile.about) }
@@ -208,35 +207,37 @@ struct PlayPage: View {
     }
 
     private func use(_ profile: Profile) {
-        app.profile = Presets.using(profile, after: app.profile)
-        ProfileStore.saveCurrent(app.profile)
+        app.profile = profile
+        ProfileStore.saveCurrent(profile)
         wanted = nil
     }
 
     /// The present values are saved in no profile.
-    private var isEdited: Bool {
-        let known = app.profiles + Presets.pairs
-        guard let saved = known.first(where: { $0.id == app.profile.id }) ?? known.first(where: { $0.name == app.profile.name }) else {
-            return !(app.profile.values.isEmpty && app.profile.extra.isEmpty)
-        }
-        return saved.values != app.profile.values || saved.extra != app.profile.extra
-    }
+    private var isEdited: Bool { app.profileIsEdited }
 
     // MARK: The panels
 
     @ViewBuilder private var differences: some View {
-        let notes = Compose.run(app.profile).notes
+        let launch = Compose.run(app.profile)
+        let notes = launch.notes
         let changed = app.changed
         if !changed.isEmpty || !app.profile.extra.isEmpty || !notes.isEmpty {
             Card("Changes from tested settings") {
                 ForEach(changed) { setting in
                     let values = app.profile.values
-                    Button { LookState.shared.show(setting, in: app) } label: {
-                        row(setting.title, "\(setting.page.title) · tested with \(LookWords.label(setting, setting.standard, values))",
-                            LookWords.label(setting, LookWords.used(setting, values), values))
+                    let overridden = launch.overridden.contains(setting.id)
+                    Button {
+                        if overridden { app.page = .advanced } else { LookState.shared.show(setting, in: app) }
+                    } label: {
+                        let chosen = LookWords.label(setting, LookWords.used(setting, values), values)
+                        if overridden {
+                            row(setting.title, "\(setting.page.title) · profile value \(chosen)", "Override in All switches")
+                        } else {
+                            row(setting.title, "\(setting.page.title) · tested with \(LookWords.label(setting, setting.standard, values))", chosen)
+                        }
                     }
                     .buttonStyle(RowButton())
-                    .accessibilityHint("Goes to this setting")
+                    .accessibilityHint(overridden ? "Opens All switches" : "Goes to this setting")
                     if setting.id != changed.last?.id || !app.profile.extra.isEmpty { Rectangle().fill(Theme.line).frame(height: 1).padding(.leading, 20) }
                 }
                 if !app.profile.extra.isEmpty {

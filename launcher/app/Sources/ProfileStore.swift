@@ -72,7 +72,15 @@ enum ProfileStore {
     // MARK: The next start
 
     /// The profile the next start uses, kept apart from the saved ones.
-    static func current() -> Profile? { read(currentFile, usual: Profile(name: ""), needs: ["id", "name", "values"]) }
+    static func current() -> Profile? {
+        guard let saved = read(currentFile, usual: Profile(name: ""), needs: ["id", "name", "values"]) else { return nil }
+        // Refresh only the preset identity and description. Even a built-in id can carry
+        // edits, removed settings and switch overrides from a previous release.
+        guard var preset = Presets.original(saved) else { return saved }
+        preset.values = saved.values
+        preset.extra = saved.extra
+        return preset
+    }
     static func saveCurrent(_ profile: Profile) { try? write(profile, currentFile) }
 
     static func preferences() -> Preferences { read(preferencesFile, usual: Preferences(), needs: []) ?? Preferences() }
