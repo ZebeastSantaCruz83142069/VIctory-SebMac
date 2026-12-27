@@ -44,9 +44,13 @@ export WINEDEBUG="${WINEDEBUG:--all}"
 # tests need neither. Wine's crash dialog is turned off for the same reason.
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUNNER="$LINK"
-cargo build --quiet --manifest-path tests/fixtures/hle-probe/Cargo.toml \
-    --target-dir target/fixtures --target "$TARGET"
-VICTORY_HLE_PROBE="Z:$(printf '%s' "$ROOT" | tr / '\\')\\target\\fixtures\\$TARGET\\debug\\hle_probe.dll"
+# Keep a private Cargo target and its fixture together. Do not reuse the
+# checkout's probe in a clean-room run.
+out=${CARGO_TARGET_DIR:-"$ROOT/target"}
+case "$out" in /*) ;; *) out="$ROOT/$out" ;; esac
+cargo build --quiet --locked --manifest-path tests/fixtures/hle-probe/Cargo.toml \
+    --target-dir "$out/fixtures" --target "$TARGET"
+VICTORY_HLE_PROBE="Z:$(printf '%s' "$out/fixtures/$TARGET/debug/hle_probe.dll" | tr / '\\')"
 export VICTORY_HLE_PROBE
 # Tests must not inherit the game launchers' defaults: VICTORY_NULL_PAGE=1
 # (a launcher default since 28 Nov) and VICTORY_POINTER_PAGES change what the
