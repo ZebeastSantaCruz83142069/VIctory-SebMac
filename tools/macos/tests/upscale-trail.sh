@@ -127,9 +127,11 @@ static uint32_t c[20];
 static u64 words[8];
 static _Atomic u64 done, errors, ns;
 static __fp16 *px, *mv, *back;
+static double last; static int restarted; // (the bridge starts the history afresh after half a second without a picture)
 static void through(int first) {
     [color replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px bytesPerRow:W * 8];
     [motion replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:mv bytesPerRow:W * 4];
+    const double at = CACurrentMediaTime(); if (!first && last && at - last > 0.4) restarted++; last = at;
     id<MTLCommandBuffer> b = [own_queue commandBuffer]; id<MTLBlitCommandEncoder> e = [b blitCommandEncoder];
     [e copyFromBuffer:zb sourceOffset:0 sourceBytesPerRow:W * 4 sourceBytesPerImage:W * H * 4 sourceSize:MTLSizeMake(W, H, 1) toTexture:depth destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     [e endEncoding]; [b commit]; [b waitUntilCompleted];
@@ -151,8 +153,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     motion = tex(MTLPixelFormatRG16Float, W, H, MTLTextureUsageShaderRead);
     picture = tex(MTLPixelFormatRGBA16Float, OW, OH, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
     zb = [device newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> rows = [device newBufferWithLength:OW * OH * 8 options:MTLResourceStorageModeShared];
-    px = calloc(W * H, 8); mv = calloc(W * H, 4); back = rows.contents; uint8_t *want = malloc(OW * OH * 4), *got = malloc(OW * OH * 4); uint16_t *where = malloc(OW * OH * 2);
+    id<MTLBuffer> rows = [device newBufferWithLength:(NSUInteger)SCORED * OW * OH * 8 options:MTLResourceStorageModeShared];
+    px = calloc(W * H, 8); mv = calloc(W * H, 4); uint8_t *want = malloc(OW * OH * 4), *got = malloc(OW * OH * 4); uint16_t *where = malloc(OW * OH * 2);
     union { float f; uint32_t u; } v;
     c[0] = W; c[1] = H; c[2] = OW; c[3] = OH; c[11] = 1; c[12] = W; c[13] = H; c[14] = OW; c[15] = OH;
     v.f = 1; c[6] = c[7] = c[9] = v.u; v.f = 0.4f; c[10] = v.u; v.f = 10000; c[16] = v.u; v.f = 0.1f; c[17] = v.u; v.f = 0.75f; c[18] = v.u; v.f = 62; c[19] = v.u;
@@ -162,15 +164,25 @@ int main(int argc, char **argv) { @autoreleasepool {
     assert(up_state == 2);
     for (int i = 0; i < 40; i++) { through(1); usleep(5000); } // (and so are the passes before it)
     const int frames = trail_frames(d); double sum[PARTS] = {0}, tone[PARTS] = {0}, fine[PARTS] = {0}, fine0[PARTS] = {0}; long count[PARTS] = {0}, wrong[PARTS] = {0}; double lamps[SCORED] = {0};
-    for (int n = 0; n < frames; n++) @autoreleasepool {
+    // Every frame is drawn first, then all go through one after another as in play, then the last ones are judged.
+    __fp16 *pxs[64], *mvs[64]; float *zs[64], js2[64][2]; assert(frames <= 64);
+    for (int n = 0; n < frames; n++) {
         // The title's own sequence: 0.2451 to the right and 0.4302 down from frame to frame, wrapped to one pixel.
-        const float j[2] = { (float)(fmod(n * 0.2451223338 + 0.13, 1) - 0.5), (float)(fmod(n * 0.4301597090 + 0.37, 1) - 0.5) };
-        trail_input(d, n, seat, j, light, px, zb.contents, mv); v.f = sx * j[0]; c[4] = v.u; v.f = sy * j[1]; c[5] = v.u;
+        js2[n][0] = (float)(fmod(n * 0.2451223338 + 0.13, 1) - 0.5); js2[n][1] = (float)(fmod(n * 0.4301597090 + 0.37, 1) - 0.5);
+        pxs[n] = malloc(W * H * 8); mvs[n] = malloc(W * H * 4); zs[n] = malloc(W * H * 4); assert(pxs[n] && mvs[n] && zs[n]);
+        trail_input(d, n, seat, js2[n], light, pxs[n], zs[n], mvs[n]);
+    }
+    for (int n = 0; n < frames; n++) @autoreleasepool {
+        px = pxs[n]; mv = mvs[n]; memcpy(zb.contents, zs[n], W * H * 4); v.f = sx * js2[n][0]; c[4] = v.u; v.f = sy * js2[n][1]; c[5] = v.u;
         through(n == 0 || alone);
         if (n < frames - SCORED) continue;
         id<MTLCommandBuffer> b = [own_queue commandBuffer]; id<MTLBlitCommandEncoder> e = [b blitCommandEncoder];
-        [e copyFromTexture:picture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(OW, OH, 1) toBuffer:rows destinationOffset:0 destinationBytesPerRow:OW * 8 destinationBytesPerImage:OW * OH * 8];
+        [e copyFromTexture:picture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(OW, OH, 1) toBuffer:rows destinationOffset:(NSUInteger)(n - frames + SCORED) * OW * OH * 8 destinationBytesPerRow:OW * 8 destinationBytesPerImage:OW * OH * 8];
         [e endEncoding]; [b commit]; [b waitUntilCompleted];
+    }
+    assert(!restarted);
+    for (int n = frames - SCORED; n < frames; n++) @autoreleasepool {
+        back = (__fp16 *)rows.contents + (size_t)(n - frames + SCORED) * OW * OH * 4;
         trail_truth(d, n, seat, want); trail_regions(d, n, seat, where); double red = 0, red0 = 0;
         for (int i = 0; i < OW * OH; i++) for (int k = 0; k < 4; k++) got[4*i+k] = k == 3 ? 255 : (uint8_t)(255 * powf(fminf(fmaxf((float)back[4*i+k] / light, 0), 1), 1 / 2.2f) + 0.5f);
         for (int y = 2; y < OH - 2; y++) for (int x = 2; x < OW - 2; x++) { const int i = y * OW + x; int most = 0, all = 0, way = 0;
@@ -184,7 +196,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     printf("T\t%s\n", trail_name(d));
     for (int r = 0; r < PARTS; r++) if (count[r] >= 400 * SCORED) printf("%d\t%s\t%ld\t%.3f\t%.3f\t%.2f\t%.0f\n", r, trail_parts[r], count[r] / SCORED, sum[r] / count[r], tone[r] / count[r], 100.0 * wrong[r] / count[r], 100 * fine[r] / fmax(fine0[r], 1));
     if (lamps[0] > 0) { double lo = 1e9, hi = 0, m = 0; for (int i = 0; i < SCORED; i++) { lo = fmin(lo, lamps[i]); hi = fmax(hi, lamps[i]); m += lamps[i] / SCORED; } printf("L\t%.1f\t%.1f\t%.1f\n", m, lo, hi); }
-    if (getenv("VICTORY_METAL_BLINK_METER")) { usleep(5200000); for (int i = 0; i < 3; i++) through(0); usleep(300000); } // (its line comes every 5 s)
+    if (getenv("VICTORY_METAL_BLINK_METER")) { usleep(5200000); for (int i = 0; i < 3; i++) through(1); usleep(300000); } // (its line comes every 5 s)
     return 0;
 } }
 C
