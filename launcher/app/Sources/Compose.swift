@@ -23,6 +23,10 @@ enum Compose {
         var result = run(profile)
         if build?.supportsMaxVisuals != true {
             let before = result.changes.count
+            let requested = result.changes.contains { change in
+                guard case .env(let key, "1") = change else { return false }
+                return key == "VICTORY_METAL_UPSCALE_QHD" || key == "VICTORY_METAL_CONTACT_RAYS"
+            }
             result.changes.removeAll { change in
                 switch change {
                 case .env(let key, _), .unset(let key):
@@ -32,8 +36,12 @@ enum Compose {
             }
             if before != result.changes.count {
                 result.overridden.subtract(["display.qhd", "graphics.contactRays"])
+            }
+            if requested {
                 result.notes.append("This build skips 1440p presentation and contact rays. Select a compatible R7 v0.1.7 build to use them.")
             }
+        } else {
+            noteVisualRequirements(menuAvailable: ModMenu.available(in: build), result: &result)
         }
         if !ModMenu.available(in: build) {
             result.modMenu = .unavailable
@@ -45,6 +53,35 @@ enum Compose {
             }
         }
         return result
+    }
+
+    /// Resolve custom lines last, just like start.sh. Preserve the player's
+    /// lines and distinguish an incompatible request from hardware detection.
+    private static func noteVisualRequirements(menuAvailable: Bool, result: inout Result) {
+        var env = [String: String]()
+        for change in result.changes {
+            switch change {
+            case .env(let key, let value): env[key] = value
+            case .unset("VICTORY_OUTPUT"): env["VICTORY_OUTPUT"] = "1280x720" // forjavi-play.sh default
+            case .unset, .xml: break
+            }
+        }
+        if env["VICTORY_METAL_UPSCALE_QHD"] == "1" {
+            if env["VICTORY_METAL_PRESENT_SHARP"] == "0" || (env["VICTORY_OUTPUT"] ?? "1920x1080") != "1920x1080" {
+                result.notes.append("1440p upscaling needs 1920 × 1080 output and Smooth scaling. Your other settings take priority.")
+            } else if menuAvailable && result.modMenu == .enabled {
+                result.notes.append("Choosing Pixel Art in the mod menu temporarily turns off 1440p upscaling. Switch lenses to restore it.")
+            }
+        }
+        if env["VICTORY_METAL_CONTACT_RAYS"] == "1" {
+            // play-main-mac.sh defaults an unset VICTORY_AMBIENT to estimate.
+            let light = (env["VICTORY_AMBIENT"] ?? "estimate").trimmingCharacters(in: .whitespaces).lowercased()
+            if light != "estimate" && !light.hasPrefix("estimate:") {
+                result.notes.append("Contact shading needs Light from walls and ground set to Worked out from the picture. Your lighting choice takes priority.")
+            } else if let console = env["VICTORY_CONSOLE"], !console.isEmpty, console != "series-s" {
+                result.notes.append("Ray-traced contact shading is supported only with the Series S profile.")
+            }
+        }
     }
 
     static func run(_ profile: Profile) -> Result {

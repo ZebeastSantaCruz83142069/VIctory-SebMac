@@ -218,9 +218,17 @@ final class AppModel {
         ProfileStore.saveCurrent(profile)
     }
 
+    func unavailable(_ setting: Setting) -> Bool {
+        switch setting.id {
+        case ModMenu.id: return !modMenuAvailable
+        case "display.qhd", "graphics.contactRays": return build?.supportsMaxVisuals != true
+        default: return false
+        }
+    }
+
     /// Whether the selected runtime or another setting keeps this one from acting.
     func isIdle(_ setting: Setting) -> Bool {
-        (setting.id == ModMenu.id && !modMenuAvailable) || !Catalogue.acts(setting, profile.values)
+        unavailable(setting) || !Catalogue.acts(setting, profile.values)
     }
 
     /// Whether the game of this session still runs: its log is there from the first second on.

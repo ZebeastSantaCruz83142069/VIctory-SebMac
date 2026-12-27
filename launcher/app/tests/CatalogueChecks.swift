@@ -36,6 +36,7 @@ private func layerTakes(_ size: String, _ output: String) -> Bool {
 
 @MainActor func catalogueChecks(_ t: Checks) async throws {
     modMenuChecks(t)
+    chipComposeCapabilityChecks(t)
     // The list itself.
     t.equal(Set(Catalogue.all.map(\.id)).count, Catalogue.all.count, "ids are unique")
     for page in Page.settings { t.expect(Catalogue.all.contains { $0.page == page }, "the page \(page.rawValue) has settings") }

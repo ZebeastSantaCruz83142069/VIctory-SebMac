@@ -429,8 +429,8 @@ enum Catalogue {
             kind: .toggle, standard: "1", note: own, emit: xmlFlag("shadowParticleShadows")),
         Setting(
             id: "graphics.contactRays", page: .graphics, group: "Shadows", title: "Ray-traced contact shading",
-            help: "Experimental on M3 and newer. Traces short rays through visible surfaces for local shading. Cannot reflect objects outside the view. May reduce FPS.",
-            kind: .toggle, standard: "0", needs: ("graphics.console", ["series-s"]),
+            help: "On a compatible GPU, trace short rays through visible surfaces to shade nearby contacts. Requires Series S and Light from walls and ground set to Worked out from the picture. Experimental and may reduce FPS.",
+            kind: .toggle, standard: "0", needs: ("graphics.console", ["series-s"]), alsoNeeds: standIn,
             emit: { _, _ in [.env("VICTORY_METAL_CONTACT_RAYS", "1")] }),
         Setting(
             id: "graphics.corners", page: .graphics, group: "Shadows", title: "Darker corners and creases",
@@ -551,7 +551,7 @@ enum Catalogue {
             kind: .toggle, standard: "1", emit: env("VICTORY_EXPOSURE_REALTIME")),
         Setting(
             id: "light.source", page: .light, group: "Light in the shade", title: "Light from walls and ground",
-            help: "The console traces this light with hardware this Mac does not have, so this build makes its own.",
+            help: "Estimate indirect light from the scene. Turning this off also disables ray-traced contact shading.",
             kind: .choice([
                 Option(value: "estimate", label: "Worked out from the picture"),
                 Option(value: "0", label: "None", note: "Expect very dark rooms and shade, and fewer frames a second."),

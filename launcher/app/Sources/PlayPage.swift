@@ -253,7 +253,7 @@ struct PlayPage: View {
                         if overridden { app.page = .advanced } else { LookState.shared.show(setting, in: app) }
                     } label: {
                         let chosen = LookWords.label(setting, LookWords.used(setting, values), values)
-                        if setting.id == ModMenu.id && launch.modMenu == .unavailable {
+                        if app.unavailable(setting) {
                             row(setting.title, "Saved for R7 v0.1.7", "Unavailable")
                         } else if overridden {
                             row(setting.title, "\(setting.page.title) · profile value \(chosen)", "Override in All switches")

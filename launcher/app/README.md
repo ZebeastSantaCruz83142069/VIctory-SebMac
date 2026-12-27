@@ -80,8 +80,8 @@ For **M2 Pro · 16 GB**, choose **M2 Pro** and then **16 GB memory**. Check both
 
 **M3 Max, M4 Max and M5 Max** request two experimental features. Start with Standard for comparison. Change one setting at a time and use the same route.
 
-- **1440p presentation** applies a spatial filter after MetalFX and before drawing the separate interface. It requires a 1920 × 1080 scene and a fitted picture area at least 2560 × 1440. The filter scales directly to that area. A smaller window uses the usual presentation path. No display mode is changed.
-- **Ray-traced contact shading** uses short Metal rays against a mesh built from the visible depth image. Only nearby surfaces can add contact shade. Hidden objects and off-screen geometry cannot contribute. It requires a compatible GPU and current depth data. R7 bypasses it on M1 and M2. It does not enable full-scene ray tracing.
+- **1440p presentation** applies a spatial filter after scene upscaling and before drawing the separate interface. Standard uses MetalFX. Select **Smooth scaling**. The menu’s **Pixel art** lens bypasses this filter. It requires a 1920 × 1080 scene and a fitted picture area at least 2560 × 1440. The filter scales directly to that area. A smaller window uses the usual presentation path. No display mode is changed.
+- **Ray-traced contact shading** uses short Metal rays against a mesh built from the visible depth image. Only nearby surfaces can add contact shade. Hidden objects and off-screen geometry cannot contribute. It requires a compatible GPU, Series S, current depth data and **Light from walls and ground → Worked out from the picture**. R7 bypasses it on M1 and M2. It does not enable full-scene ray tracing.
 
 Older runtimes skip these two switches. Compatible filtering and water settings still apply. Either effect may reduce frame rate. On moving edges, check for shimmer or incorrect shading as surfaces appear. Return to Standard to compare. The frame-delivery and menu features are independent of these choices.
 
@@ -139,12 +139,13 @@ The app also writes settings and restored saves in the play prefix, a session lo
 
 | Option | Purpose |
 | --- | --- |
-| `--print-options PROFILE.json` | Show what a start with this profile would use |
+| `--print-options PROFILE.json [BUILD_DIR]` | Show the proposed switches and game settings. Give a build directory to apply its feature checks without changing the selection. |
 | `--game-settings WANTED SETTINGS.XML MEMORY.json` | Update settings while the game is closed, called by `start.sh` |
 | `--snapshot DIR [page …]` | Render pages off-screen at 1180 × 780 points by default. Set `SNAPSHOT_WIDTH` and `SNAPSHOT_HEIGHT` to check other sizes |
 | `--play PROFILE.json` | Test Play with `VICTORY_LAUNCHER_HOME`. Print states and the foreground app. Send `USR1` to stop |
 | `--restore BACKUP` | Test Restore by backup folder name with `VICTORY_LAUNCHER_HOME` |
-| `--presets DIR` | Write every preset to a file for tests |
+| `--presets DIR` | Write each individual preset to a file for tests |
+| `--all-presets DIR` | Include the 27 chip and memory combinations alongside the individual presets |
 | `--icon DIR` | Generate icon sizes for `build.sh` |
 
 With `VICTORY_LAUNCHER_HOME` set, the window also accepts `USR1` for Stop. Setting `VICTORY_LAUNCHER_PLAY=1` in this mode presses Play when the window opens.

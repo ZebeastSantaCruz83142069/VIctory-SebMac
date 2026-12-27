@@ -118,7 +118,8 @@ struct SettingRow: View {
         let values = app.profile.values, wanted = app.value(setting), changed = app.isChanged(setting)
         // The row shows what a start will use, which can differ from what was chosen.
         let value = LookWords.used(setting, values)
-        let idle = LookWords.idle(setting, values)
+        let unavailable = app.unavailable(setting)
+        let idle = unavailable ? "Requires a compatible R7 v0.1.7 runtime" : LookWords.idle(setting, values)
         let options = Catalogue.options(setting, values)
         return HStack(alignment: .center, spacing: 32) {
             VStack(alignment: .leading, spacing: 5) {
@@ -127,7 +128,15 @@ struct SettingRow: View {
                 if let note = options.first(where: { $0.value == value })?.note, !note.isEmpty { line(note, "checkmark.seal") }
                 if !setting.note.isEmpty { line(setting.note, "info.circle") }
                 if value != wanted { line("\(LookWords.label(setting, wanted, values)) does not fit this output size, so the nearest one is used.", "exclamationmark.triangle") }
-                if let idle, let required = LookWords.blocking(setting, values) {
+                if unavailable, let idle {
+                    Button { app.page = .builds } label: {
+                        Label(idle, systemImage: "arrow.up.right")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.selection)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Choose a build")
+                } else if let idle, let required = LookWords.blocking(setting, values) {
                     Button { LookState.shared.show(required, in: app) } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Image(systemName: "lock").font(.system(size: 11, weight: .medium))
