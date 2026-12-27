@@ -444,6 +444,7 @@ struct Slot {
     history: VecDeque<Ref>,
 }
 
+#[cfg_attr(test, derive(Default))]
 struct State {
     slots: [Slot; DEVICES],
     /// Host slots that have reported non-rest input on their current connection.
@@ -770,7 +771,12 @@ impl State {
         if !*ON {
             return;
         }
-        let rumble = f32::from_bits(TRIGGER_RUMBLE.load(Ordering::Relaxed)) > 0.01;
+        self.sample_auto_drive(now, f32::from_bits(TRIGGER_RUMBLE.load(Ordering::Relaxed)));
+    }
+
+    #[inline]
+    fn sample_auto_drive(&mut self, now: Instant, trigger_level: f32) {
+        let rumble = trigger_level > 0.01;
         let firing = self.mouse.is_some_and(|m| m.right_trigger > 0.0 || m.left_trigger > 0.0);
         if rumble {
             self.trig_last = Some(now);
@@ -779,7 +785,11 @@ impl State {
             } else {
                 self.trig_since.get_or_insert(now);
             }
-        } else if self.trig_last.is_none_or(|t| now - t > Duration::from_millis(2500)) {
+        } else if !self.auto_driving
+            || self.trig_last.is_none_or(|t| now - t > Duration::from_millis(2500))
+        {
+            // The grace period keeps an established driving mode alive.
+            // A short pulse must not finish qualifying during silence.
             self.trig_since = None;
         }
         let auto = self.trig_since.is_some_and(|t| now - t >= Duration::from_millis(800));
@@ -2701,6 +2711,70 @@ mod tests {
         host.lock().unwrap().pads[0] = Some(input);
         hub.poll();
         assert_eq!(latest_pad(hub, FALLBACK), input);
+    }
+
+    // Absolute sample times. No sleeps, host polls, env changes or shared rumble writes.
+    fn drive_trace(samples: &[(u64, f32, bool)]) {
+        let mut state = State::default();
+        let start = Instant::now();
+        for &(ms, level, expected) in samples {
+            state.sample_auto_drive(start + Duration::from_millis(ms), level);
+            assert_eq!(state.auto_driving, expected, "at {ms} ms, level {level}");
+        }
+    }
+
+    #[test]
+    fn auto_drive_collision_cannot_qualify_during_silence() {
+        drive_trace(&[
+            (0, 1.0, false), (8, 0.0, false),
+            (799, 0.0, false), (800, 0.0, false), (2508, 0.0, false),
+        ]);
+    }
+
+    #[test]
+    fn auto_drive_interrupted_candidate_needs_a_fresh_800_ms() {
+        // A second pulse at the old deadline must not inherit the collision.
+        // A changing amplitude above the floor still counts as continuous.
+        drive_trace(&[
+            (0, 1.0, false), (8, 0.0, false),
+            (800, 0.25, false), (1200, 0.03, false),
+            (1599, 0.5, false), (1600, 0.1, true),
+        ]);
+    }
+
+    #[test]
+    fn auto_drive_engine_pulses_refresh_only_the_active_release_grace() {
+        // The current strict > 2500 comparison retains the exact boundary.
+        drive_trace(&[
+            (0, 0.2, false), (799, 0.3, false), (800, 0.2, true),
+            (808, 0.0, true), (3199, 0.0, true), (3200, 0.05, true),
+            (3208, 0.0, true), (3301, 0.0, true), // past the first deadline
+            (5699, 0.0, true), (5700, 0.0, true), (5701, 0.0, false),
+            (5800, 1.0, false), (6599, 0.2, false), (6600, 0.2, true),
+        ]);
+        // A level exactly at the motor floor cannot start or refresh driving.
+        drive_trace(&[
+            (0, 0.01, false), (800, 0.01, false),
+            (900, 0.02, false), (1700, 0.02, true),
+            (4200, 0.01, true), (4201, 0.01, false),
+        ]);
+    }
+
+    #[test]
+    fn auto_drive_aim_or_fire_breaks_pending_qualification() {
+        let start = Instant::now();
+        for (left_trigger, right_trigger) in [(1.0, 0.0), (0.0, 1.0)] {
+            let mut state = State::default();
+            state.sample_auto_drive(start, 0.5);
+            state.mouse = Some(PadState { left_trigger, right_trigger, ..Default::default() });
+            state.sample_auto_drive(start + Duration::from_millis(800), 0.5);
+            assert!(!state.auto_driving);
+            state.mouse = Some(PadState::default());
+            for (ms, expected) in [(808, false), (1607, false), (1608, true)] {
+                state.sample_auto_drive(start + Duration::from_millis(ms), 0.5);
+                assert_eq!(state.auto_driving, expected, "at {ms} ms");
+            }
+        }
     }
 
     #[test]
