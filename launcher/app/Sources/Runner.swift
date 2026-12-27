@@ -105,7 +105,7 @@ final class Runner {
                 state = stopAsked ? .idle : .failed(error.localizedDescription)
                 return
             }
-            if stopAsked { claim.cancel(); state = .idle; return }
+            if stopAsked { await Task.detached { claim.cancel() }.value; state = .idle; return }
             if preferences.backupBeforePlay {
                 state = .starting("Backing up your saves")
                 let keep = preferences.keepBackups
@@ -114,9 +114,9 @@ final class Runner {
                 }.value
                 if let failure { notes.append("Your saves could not be backed up before this start: \(failure)") }
             }
-            if stopAsked { claim.cancel(); state = .idle; return }
+            if stopAsked { await Task.detached { claim.cancel() }.value; state = .idle; return }
             do { try begin(profile, build, preferences, claim) } catch {
-                claim.cancel()
+                await Task.detached { claim.cancel() }.value
                 state = .failed("The game could not be started: \(error.localizedDescription)")
             }
         }
@@ -163,8 +163,17 @@ final class Runner {
 
         func cancel() {
             try? reply.close()
-            DispatchQueue.global(qos: .utility).async { [pid] in _ = Runner.reap(pid) }
+            Runner.collectRefusal(pid)
         }
+    }
+
+    // The shell reports a refusal before its EXIT trap gives up the launch
+    // lock. Let it finish before returning to Play. All callers are detached.
+    // An unresponsive helper keeps its own lock. Never unlink or signal it.
+    nonisolated private static func collectRefusal(_ pid: pid_t) {
+        let done = DispatchGroup()
+        DispatchQueue.global(qos: .userInitiated).async(group: done) { _ = reap(pid) }
+        _ = done.wait(timeout: .now() + 2)
     }
 
     nonisolated private static func reap(_ pid: pid_t) -> Bool {
@@ -259,7 +268,7 @@ final class Runner {
             try? reply.close()
             // Close both directions before collecting a child that may still be writing.
             try? ready.fileHandleForReading.close()
-            DispatchQueue.global(qos: .utility).async { _ = Runner.reap(pid) }
+            collectRefusal(pid)
             throw error
         }
     }

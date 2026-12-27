@@ -570,8 +570,8 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     var preferences = Preferences()
     preferences.backupBeforePlay = false
     var profile = Profile(name: "Checks")
-    let first = Catalogue.all.first { if case .toggle = $0.kind { true } else { false } }
-    if let first { profile.values[first.id] = first.standard == "1" ? "0" : "1" }
+    // This older stand-in must receive exactly one compatible change.
+    profile.values["controls.rumble"] = "1"
     let build = try standIn(names[0])
 
     let legacy = Paths.support / "run"
@@ -809,6 +809,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     try files.moveItem(at: Paths.saves, to: Paths.data / ".saves-old-99999999")
     let during = await runner().dryRun(profile, build: build, preferences: preferences)
     t.expect(!during.ok && during.text.contains("interrupted restore"), "preview preserves pending restore")
+    t.expect(!files.fileExists(atPath: Paths.lock.path), "refused preview releases its own claim before returning to Play")
     t.expect(files.fileExists(atPath: (Paths.data / ".saves-old-99999999/one").path), "pending restore left intact")
     s.play(profile, build: build, preferences: preferences)
     t.expect(await wait { if case .running = s.state { true } else { false } }, "a start after recovery: \(s.state)")
