@@ -1,44 +1,87 @@
-# VIctory-SebMac v0.1.7
+# VIctory-SebMac
 
-**Apple silicon · macOS 26 or later · R7 Visual · Launcher 1.1.10 (build 14)**
+**R7 Visual for Apple silicon · macOS 26 or later**
 
-VIctory-SebMac pairs a native Mac launcher with a runtime you build locally. Choose a build, tune MetalFX and frame generation, and review frame timing after you play. The launcher and source ship together. The game and playable runtime stay on your Mac.
+VIctory-SebMac pairs a native Mac launcher with a runtime you build locally. Choose a build, tune MetalFX and frame generation, and review frame timing after play.
 
-[**Download the launcher and source**](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.7/VIctory-SebMac-v0.1.7-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.7/VIctory-SebMac-v0.1.7-macOS-arm64.zip.sha256) · [Release notes](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.7)
+| Choose a release | Download | What to expect |
+| --- | --- | --- |
+| **[v0.1.7 prerelease](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.7)** | [Launcher 1.1.10 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.7/VIctory-SebMac-v0.1.7-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.7/VIctory-SebMac-v0.1.7-macOS-arm64.zip.sha256) | Smoother frame delivery in short tests, new motion fixes, chip presets and the F7 menu. |
+| **[v0.1.6 stable](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.6)** | [Launcher 1.1.9 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.6/VIctory-SebMac-v0.1.6-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.6/VIctory-SebMac-v0.1.6-macOS-arm64.zip.sha256) | Previous release for regular play and rollback. [v0.1.6 setup](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.6/docs/sebmac-setup.md) |
 
-[Setup](docs/sebmac-setup.md) · [Mod Menu](docs/mod-menu.md) · [Benchmarks](#benchmarks) · [Changes and limitations](docs/changes-v0.1.7.md) · [Upgrade and rollback](launcher/app/README.md#upgrade-an-existing-installation)
+The launcher's update checker follows stable releases. Download the **v0.1.7 prerelease** manually. Choose the **macOS-arm64.zip** asset to get the app. GitHub's automatic source archives contain source only.
+
+[Setup](docs/sebmac-setup.md) · [Menu controls](#victory-sebmac-mod-menu) · [Presets](#choose-a-preset) · [Benchmarks](#benchmarks) · [Release history](WHATS-NEW.md)
 
 ## Get started
 
-1. **Verify the download.** Put the ZIP and checksum in the same folder, then run `shasum -a 256 -c VIctory-SebMac-v0.1.7-macOS-arm64.zip.sha256` there. Extract the ZIP after the check reports `OK`. Read `START HERE.txt`. The app is ad hoc signed and unnotarized.
-2. **Keep your previous build and back up your saves.** The ZIP contains the launcher and matching source. Follow the [R7 setup guide](docs/sebmac-setup.md) to build the runtime. You supply the game files, [texture table](docs/sebmac-setup.md#packed-textures) and local dependencies.
-3. **Open Builds → Refresh.** Select **v0.1.7**, choose **Verify files** and check the **Selected** badge. Upgrades keep your previous selection. Let shader preparation finish before the first play.
+1. **Verify the ZIP.** Save the ZIP and its checksum in the same folder. For v0.1.7, open Terminal in that folder and run the command below. Wait for `OK` before extracting.
 
-## What changed
+   ```sh
+   shasum -a 256 -c VIctory-SebMac-v0.1.7-macOS-arm64.zip.sha256
+   ```
 
-- **Frame delivery.** R7 limits how long a rendered frame waits for a late display callback from the generated frame before it. The previous behavior is available with `VICTORY_FRAMEGEN_HAND=0` in **All switches**.
-- **Victory-SebMac Mod Menu.** Press **F7** in the game, or **Fn + F7** on a media keyboard. Change view effects and controller behavior with the arrows. **R** resets the changes. **Esc** closes the panel. The game keeps running. See the [complete list and limitations](docs/mod-menu.md).
-- **Hardware presets.** In **Profiles**, combine a base **M1** or **M2**, **M1 Pro**, **M2 Pro** or **M1 Max** through **M5 Max** with 16, 32 or 64 GB memory. Generic Pro and Max stay available. These are optional starting points. Base and Pro choices render a softer image. **16 GB** is experimental and can still run out of memory. [Compare the presets](launcher/app/README.md#presets-for-your-mac).
-- **Experimental graphics on M3 Max through M5 Max.** These presets request 1440p or higher presentation and short ray-traced contact shading. The display and GPU determine which effects run. They cost extra GPU time and remain off in Standard.
-- **Shader recovery.** The launcher detects more changes to translation inputs, including a file rewritten in place within one second. It checks the selected archive and its segments before reusing prepared shaders.
+2. **Keep your previous build and back up your saves.** Extract the ZIP and read `START HERE.txt`. The app is ad hoc signed and unnotarized. It opens without a runtime.
+3. **Build R7 locally to play.** Follow the [setup guide](docs/sebmac-setup.md). You supply your own compatible game files, [texture table](docs/sebmac-setup.md#packed-textures) and local dependencies. The game and playable runtime stay on your Mac.
+4. **Open Builds → Refresh.** Select the **v0.1.7 runtime**, choose **Verify files** and check the **Selected** badge. A launcher upgrade preserves your previous selection. Let shader preparation finish before the first play.
 
-**Rollback.** Keep the previous launcher and verified v0.1.6 runtime. To switch back, quit the game, select v0.1.6 in **Builds** and choose **Verify files**. R7 builds share the play prefix. Switching builds leaves the saves in place.
+**To roll back**, quit the game, select v0.1.6 in **Builds**, verify its files and reopen the previous launcher. R7 builds share the play prefix. Changing builds keeps the same saves. [Upgrade and rollback guide](launcher/app/README.md#upgrade-an-existing-installation)
+
+## Victory-SebMac Mod Menu
+
+The menu requires the **v0.1.7 runtime** and native Metal. Leave **Controls → In-game overlay → Victory-SebMac Mod Menu** on. Start the game and press **F7** with the game in front. Use **Fn + F7** or **Globe + F7** if the top row controls media.
+
+| Key | Action |
+| --- | --- |
+| ↑ / ↓ | Move between rows |
+| ← / → or Return | Change or activate a setting |
+| R | Restore the current profile's settings |
+| Esc or F7 | Close the panel |
+
+Try night vision, neon edges, fisheye, camera speed, steering response or a throttle limit. The game keeps running while the menu is open. Changes last for the session. The menu leaves saves, money, inventory and mission progress alone. [All effects and controls](docs/mod-menu.md)
+
+## Choose a preset
+
+Start with **Standard** to keep the reference image quality. In **Profiles**, combine a chip choice with one memory tier. Suggestions leave existing choices in place.
+
+| Chip | Starting point |
+| --- | --- |
+| M1 · M2 | Separate lighter presets. M1 renders at 960 × 540 and M2 at 1024 × 576. |
+| M1 Pro · M2 Pro | Separate 1024 × 576 and 1152 × 648 presets. Lower render sizes soften the image. |
+| M1 Max · M2 Max | Separate presets that keep the 1280 × 720 scene. |
+| M3 Max · M4 Max · M5 Max | Experimental 1440p or higher presentation after MetalFX and short ray-traced contact shadows on visible surfaces. Both can increase GPU time. |
+
+Generic **Pro** and **Max** remain available. The **16, 32 and 64 GB** options set cache budgets. A 16 GB Mac may still run out of memory. Hardware measurements for this release cover a **64 GB M1 Max** only. [Preset details and tradeoffs](launcher/app/README.md#presets-for-your-mac)
 
 ## Benchmarks
 
-The [measurement report](docs/benchmarks-v0.1.7.md) separates real frame rate from displayed frame rate, including generated frames. Standard settings retain the 1280 × 720 scene, 1920 × 1080 output and UI, MetalFX, MVFG and 4 GiB texture cache. Hardware presets are reported separately.
+R7 now limits how long a real frame waits for a late generated-frame callback. Standard keeps the 1280 × 720 scene, 1920 × 1080 output and UI, MetalFX, frame generation and 4 GiB texture cache. Set `VICTORY_FRAMEGEN_HAND=0` in **All switches** to compare the previous scheduling behavior.
 
-The moving-car test compares an interpolated frame with a separately drawn midpoint. The night test counts brightness errors in stable parts of the scene. Both use a 1280 × 720 scene and 1920 × 1080 output.
+The first drives between common landmarks used the same starting save on a 24-core GPU M1 Max. The v0.1.7 test runtime was built from `c976fc46`, before the final launcher changes. Traffic and trip lengths varied.
 
-| Synthetic test | v0.1.6 | v0.1.7 review |
+| First drive | v0.1.6 | v0.1.7 test build |
+| --- | ---: | ---: |
+| Duration | 91.36 s | 102.55 s |
+| Title handoffs per second | 16.20 | 16.15 |
+| Displayed FPS including generated frames | 32.34 | 32.29 |
+| Display interval p95 / p99 | 37.5 / 41.6 ms | 37.5 / 41.7 ms |
+| Longest display interval | 137.5 ms | 62.5 ms |
+| Gaps ≥90 ms | 9 | 0 |
+| Unshown pictures | 8 | 3 |
+
+The short samples show fewer large pauses. They do not establish an FPS gain. The full 355-second restart sample still had one 116.7 ms display gap on v0.1.7. Sustained driving, live visual quality and physical controller reconnects need further testing.
+
+### Motion and lighting
+
+These controlled tests use synthetic scenes with a known midpoint. Lower values mean fewer errors.
+
+| Synthetic test | v0.1.6 | v0.1.7 test build |
 | --- | ---: | ---: |
 | Rear glass mean error in a lateral pan, 8-bit RGB levels | 2.398 | 0.144 |
 | Rear glass ghost rate, eligible endpoint comparisons | 26.06% | 0.41% |
 | Brightness outliers in dim light, out of 586,232 samples | 13,409 | 5,471 |
 
-Sliding reflections still break up in the harder test. Some text embedded in the scene is slightly less accurate. The [test instructions](docs/benchmarks-v0.1.7.md#motion-and-lighting) explain the limits of these measurements.
-
-[Earlier v0.1.6 report](docs/benchmarks-v0.1.6.md)
+Sliding reflections still break up in the harder test. Some text embedded in the scene is slightly less accurate. See [measurements and reproduction steps](docs/benchmarks-v0.1.7.md), [changes and limitations](docs/changes-v0.1.7.md) and the [v0.1.6 report](docs/benchmarks-v0.1.6.md).
 
 ## Project
 

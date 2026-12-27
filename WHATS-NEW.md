@@ -2,6 +2,10 @@
 
 ## v0.1.7 · R7 Visual and VIctory Launcher 1.1.10
 
+**[Download the prerelease](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.7)** · [ZIP checksum](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.7/VIctory-SebMac-v0.1.7-macOS-arm64.zip.sha256) · [Stable v0.1.6](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.6)
+
+The launcher checks for stable releases only. To try the prerelease, download the macOS arm64 ZIP manually and keep your verified v0.1.6 build for rollback.
+
 R7 limits the wait for a late frame-generation callback. Press **F7** in the game to open the [Victory-SebMac Mod Menu](docs/mod-menu.md). The launcher adds optional chip and memory presets and detects more stale shader caches.
 
 Base M1 and M2, M1 Pro and M2 Pro have separate profiles. Max presets cover M1 through M5. The M3, M4 and M5 Max profiles request experimental 1440p presentation and ray-traced contact shading on visible surfaces. Check [preset requirements](launcher/app/README.md#presets-for-your-mac) before enabling them.

@@ -1,5 +1,7 @@
 # Build R7 for VIctory-SebMac v0.1.7
 
+**Prerelease.** Use the macOS arm64 ZIP below or follow the [stable v0.1.6 guide](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.6/docs/sebmac-setup.md). The launcher offers stable versions under **Builds → Check for updates**.
+
 [Download VIctory Launcher 1.1.10 and the matching source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.7/VIctory-SebMac-v0.1.7-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.7/VIctory-SebMac-v0.1.7-macOS-arm64.zip.sha256) · [Release notes](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.7)
 
 The [release launcher](../launcher/app/README.md) runs on Apple silicon with macOS 26 or later. It opens without a runtime. To play, build R7 on your Mac and select it in **Builds**. The [developer apps](#developer-apps) have separate runtime and save locations.

@@ -1,6 +1,6 @@
 # VIctory-SebMac v0.1.7
 
-R7 Visual and VIctory Launcher 1.1.10, build 14. This is a local review build. See the [measurement report](benchmarks-v0.1.7.md) for test coverage and the [setup guide](sebmac-setup.md) for the required local components.
+R7 Visual and VIctory Launcher 1.1.10, build 14. This [prerelease](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.7) is available as a manual download. The stable update channel remains on [v0.1.6](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.6). See the [measurement report](benchmarks-v0.1.7.md) for test coverage and the [setup guide](sebmac-setup.md) for the required local components.
 
 ## Start, upgrade and rollback
 
