@@ -385,16 +385,10 @@ fn the_binding_contract_runs_on_metal_through_the_converter() {
     run_binding(m, BINDING, name);
 }
 
-/// The same shader built with no root signature, given one by
-/// `victory_shader::emit::root` (the Metal backend's way): the converter
-/// must read it as DXC's.
+/// The static sampler at s0 in binding-test.hlsl, also used for the converter's table.
 #[cfg(victory_dxc_metal)]
-#[test]
-fn a_root_signature_of_ours_binds_as_dxcs_does() {
-    use victory_shader::emit::root::{Param, ParamKind, RootLayout, RootSampler, Visibility, with_root_signature};
-    let name = "a_root_signature_of_ours_binds_as_dxcs_does";
-    let Some(m) = bridge(name) else { return };
-    let view = |kind, register, space| Param { kind, register, space, visibility: Visibility::All };
+fn binding_sampler() -> victory_shader::emit::root::RootSampler {
+    use victory_shader::emit::root::{RootSampler, Visibility};
     let linear = victory_shader::emit::StaticSampler {
         filter: 0x15,
         address: [1, 1, 1],
@@ -405,6 +399,19 @@ fn a_root_signature_of_ours_binds_as_dxcs_does() {
         min_lod: 0.0,
         max_lod: f32::MAX,
     };
+    RootSampler { sampler: linear, filter: 0x15, register: 0, space: 0, visibility: Visibility::All }
+}
+
+/// The same shader built with no root signature, given one by
+/// `victory_shader::emit::root` (the Metal backend's way): the converter
+/// must read it as DXC's.
+#[cfg(victory_dxc_metal)]
+#[test]
+fn a_root_signature_of_ours_binds_as_dxcs_does() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_root_signature_of_ours_binds_as_dxcs_does";
+    let Some(m) = bridge(name) else { return };
+    let view = |kind, register, space| Param { kind, register, space, visibility: Visibility::All };
     let layout = RootLayout {
         params: vec![
             view(ParamKind::Constants { dwords: 16 }, 0, 0),
@@ -415,7 +422,7 @@ fn a_root_signature_of_ours_binds_as_dxcs_does() {
             view(ParamKind::Uav, 0, 2),
             view(ParamKind::Srv, 1, 2),
         ],
-        samplers: vec![RootSampler { sampler: linear, filter: 0x15, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: vec![binding_sampler()],
         flags: RootLayout::flags_for(true),
     };
     let container = with_root_signature(BARE, &layout.serialize()).expect("container");
@@ -471,7 +478,8 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
         words[0x8000 / 4 + i] = 7 * i as u32;
     }
     // The top-level argument buffer, as the converter's reflection lays it
-    // out: 16 user-data dwords, then each root view's GPU address.
+    // out: 16 user-data dwords, each root view's GPU address, then the
+    // static sampler table. The heap sampler and s0 use separate bindings.
     let mut arguments = [0u8; 128];
     for (i, v) in [5u32, 3, 7].iter().enumerate() {
         arguments[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
@@ -479,6 +487,8 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
     for (i, offset) in [0x5000u64, 0x6000, 0x3000, 0x8000, 0x4000, 0x7000].iter().enumerate() {
         arguments[64 + i * 8..72 + i * 8].copy_from_slice(&at(*offset).to_le_bytes());
     }
+    let table = crate::descriptor::metal::static_sampler_table(&[binding_sampler()]).expect("static sampler table");
+    arguments[112..120].copy_from_slice(&table.to_le_bytes());
     let mut s = Stream::default();
     s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, ws.handle), &arguments, [1, 1, 1]);
     let serial = m.submit(&mut s).expect("submit");
