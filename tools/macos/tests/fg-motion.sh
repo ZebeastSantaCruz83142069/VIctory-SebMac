@@ -97,6 +97,71 @@ static BOOL camera_step(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibr
     }
     return YES;
 }
+// At 1.5x, the half rotation has cos=12/13 and sin=+/-5/13.
+// A point 26 output pixels below the moving center at the midpoint
+// is (+/-10,24) at the real taps. The straight chord misses by two
+// pixels. Only the two correct taps together make gray 246.
+static BOOL rolling_detail(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePipelineState> sdr,
+                           id<MTLComputePipelineState> plain, BOOL full) {
+    enum { rw=128, rh=240, ow=3*rw/2, oh=3*rh/2, n=rw*rh, px=90, py=245 };
+    enum { turn, generic, slide, unrelated, reset, disagree, modes };
+    static uint32_t image[2][ow*oh];
+    static float motion[2][n][2];
+    const uint32_t from=py, zero=0;
+    const int count=4*n+4+64+32*18*8+ow*(oh/2)/4;
+    id<MTLBuffer> keys=[dev newBufferWithLength:4*count options:MTLResourceStorageModeShared];
+    id<MTLTexture> z=field(dev,rw,rh,.02f,0,0);
+    if (!keys) return NO;
+    for (int sign=-1; sign<=1; sign+=2) for (int mode=0; mode<modes; ++mode) @autoreleasepool {
+        const int bx=84+sign*10, ax=96-sign*10, src=(2*240+1)/3*rw+(2*bx+1)/3;
+        for (int h=0; h<2; h++) {
+            for (int i=0; i<ow*oh; ++i) image[h][i]=0xff000000u;
+            for (int i=0; i<n; ++i) {
+                const float x=i%rw+.5f-(h?84.5f:96.5f)/1.5f, y=i/rw+.5f-(h?216.5f:222.5f)/1.5f;
+                // The carrier above the wheel is translating. For the negative
+                // control only its previous step disagrees with the wheel.
+                float u=h?8:-4, v=h?4:2;
+                if (y>=0 && mode!=slide) {
+                    u+=(-50*x-sign*120*y)/169;
+                    v+=(sign*120*x-50*y)/169;
+                } else if (!h && mode==unrelated) u+=3;
+                motion[h][i][0]=u; motion[h][i][1]=v;
+            }
+        }
+        image[0][246*ow+ax]=mode==disagree?0xff808080u:0xfff0f0f0u;
+        image[1][240*ow+bx]=0xfffcfcfcu;
+        uint32_t *words=keys.contents;
+        memset(words,0,4*count);
+        for (int i=0; i<n; i++) { words[i]=1; words[n+i]=0xf0000000u|src; }
+        struct fg_k k={.rsz={rw,rh},.rsz_a={rw,rh},.osz={ow,oh},.vscale={1,1},.vscale_a={1,1},
+                       .t=.5f,.flags=mode==reset?1537u:513u,.nearp=.1f,.farp=100};
+        id<MTLTexture> level=field(dev,rw,rh,motion[1][src][0],motion[1][src][1],.02f);
+        id<MTLTexture> tex[]={texture(dev,ow,oh,MTLPixelFormatRGBA8Unorm,image[0],4),
+                             texture(dev,ow,oh,MTLPixelFormatRGBA8Unorm,image[1],4),
+                             z,texture(dev,rw,rh,MTLPixelFormatRG32Float,motion[1],8),
+                             z,texture(dev,rw,rh,MTLPixelFormatRG32Float,motion[0],8),
+                             level,level,texture(dev,ow,oh,MTLPixelFormatRGBA8Unorm,NULL,4)};
+        id<MTLCommandBuffer> cb=[queue commandBuffer];
+        id<MTLComputeCommandEncoder> c=[cb computeCommandEncoder];
+        [c setComputePipelineState:mode==generic || mode==reset ? plain : sdr];
+        [c setBytes:&k length:sizeof k atIndex:0]; [c setBuffer:keys offset:0 atIndex:1];
+        [c setBytes:&zero length:4 atIndex:2]; [c setBytes:&from length:4 atIndex:4];
+        for (int i=0; i<9; i++) [c setTexture:tex[i] atIndex:i];
+        [c setTexture:tex[0] atIndex:9];
+        [c dispatchThreadgroups:MTLSizeMake(ow/8,1,1) threadsPerThreadgroup:MTLSizeMake(8,1,1)];
+        [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status!=MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); return NO; }
+        uint8_t p[4];
+        [tex[8] getBytes:p bytesPerRow:4 fromRegion:MTLRegionMake2D(px,py,1,1) mipmapLevel:0];
+        int want=full && (mode==turn || mode==generic) ? 246 : 0;
+        if (abs(p[0]-want)>1 || p[1]!=p[0] || p[2]!=p[0] || p[3]!=255) {
+            NSLog(@"rolling detail full=%d sign=%d mode=%d expected %d, got %d,%d,%d,%d",
+                  full,sign,mode,want,p[0],p[1],p[2],p[3]);
+            return NO;
+        }
+    }
+    return YES;
+}
 // The dilated vector points to foreground, but both of its color taps land on a wall.
 // Probe the wall's true midpoint. A and B are identical green at the center in case 1,
 // so an endpoint or a screen-space crossfade cannot return the required 85 there.
@@ -527,6 +592,7 @@ int main(void) {
             [lib newFunctionWithName:@"mvfg_resolve"] error:&err] : nil;
         if (halo && !plain) { NSLog(@"%@", err); return 1; }
         if (halo && !moving_wall(dev, queue, pipe, plain)) return 1;
+        if (halo && !rolling_detail(dev, queue, pipe, plain, full)) return 1;
         if (halo && !pan_edge(dev, queue, plain)) return 1;
         for (int standard = 0; standard <= 1; ++standard)
         for (int edge = 0; edge <= 22*halo; ++edge)
