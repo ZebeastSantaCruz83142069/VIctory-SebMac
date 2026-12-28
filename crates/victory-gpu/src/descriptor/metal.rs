@@ -728,9 +728,9 @@ mod made {
     }
 
     const SLOTS: usize = 1 << 17;
+    static TABLE: OnceLock<Box<[Mutex<Option<Made>>]>> = OnceLock::new();
 
     fn table() -> &'static [Mutex<Option<Made>>] {
-        static TABLE: OnceLock<Box<[Mutex<Option<Made>>]>> = OnceLock::new();
         TABLE.get_or_init(|| (0..SLOTS).map(|_| Mutex::new(None)).collect())
     }
 
@@ -1513,6 +1513,11 @@ mod made {
         // All thread tables observe the step. Only thread2 can retire
         // a single record without invalidating unrelated entries.
         retire(key);
+        // A release under VIEWS need not allocate the shared table. R7
+        // keeps records locally and never inserts into this table.
+        if TABLE.get().is_none() && (by_thread2() || by_thread()) {
+            return;
+        }
         let mut kept = place(key).lock().unwrap_or_else(|e| e.into_inner());
         if kept.as_ref().is_some_and(|m| m.key == key) {
             *kept = None;
