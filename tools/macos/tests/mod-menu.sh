@@ -304,7 +304,7 @@ int main(int argc, char **argv) {
         // F6 with the panel closed: a word in its own place, then the plain picture again.
         // What was done in the panel says nothing on a closed one.
         const struct mod_layout note = mod_note_fit(W,H,atomic_load(&layer_scale));
-        for (u64 code=0;code<=5;code++) {
+        for (u64 code=0;code<=MOD_VIEW_PENDING;code++) {
             atomic_store(&state[6],code);
             render(1ull<<22,NO,NO,NO,NO,actual);
             assert(code < MOD_VIEW_ON ? !changed(plain,actual) : changed(plain,actual) > 500);

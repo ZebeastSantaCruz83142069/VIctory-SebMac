@@ -52,13 +52,13 @@ Other combinations show **Custom**. Selecting a preset replaces all seven Drive 
 
 ### First person
 
-1. Park the vehicle and press **F6**, or **Fn + F6** if the top row controls media. **First person on** appears at the top of the screen for a moment. No control is taken away while you drive.
+1. Park the vehicle and press **F6**, or **Fn + F6** if the top row controls media. **First person pending** appears until the game acknowledges the request or the brief message expires. **First person on** confirms the game picked it up. No control is taken away while you drive.
 2. Press **F6** again for the normal camera.
 3. To enable it from the panel, press **F7 → 3**, highlight **First person** on the View page and, if it is off, press **Return → Esc**. Delete (⌫) on that row turns it off. **R** resets all controls, effects and timing too. To remove the feature entirely, quit and select **v0.1.7-F7-Race.noindex** in Builds.
 
 The camera starts off at every launch. The cockpit build asks the game’s own camera selector for the view from the character’s eyes. The same switch applies on foot. Steering, acceleration and right-stick look keep their current mappings. No phone, zoom or special driving input is needed. The title controls transitions and can choose a different view for scripted scenes. Changing cameras can briefly darken the picture. Turn the setting off before a mission or cutscene if the view behaves unexpectedly.
 
-**Waiting** in the panel means the choice was made more than a second ago and the game’s camera code has not picked it up yet, as in a load or a scripted scene. **On** means it has. The game can still show another view of its own after that.
+**Pending** appears in the panel during the first second of a camera request. **Waiting** means the choice was made more than a second ago and the game’s camera code has not picked it up yet, as in a load or a scripted scene. **On** means it has. The game can still show another view of its own after that.
 
 This local option requires native Metal and the exact supported Series 1.0.2.1 build. The loader checks compatibility at launch. **Unavailable** means the check failed or the camera module was disabled. Normal driving and the other View controls are still available. The camera changes only this session.
 

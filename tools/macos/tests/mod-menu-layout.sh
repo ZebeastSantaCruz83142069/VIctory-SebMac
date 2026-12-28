@@ -197,6 +197,7 @@ static void truth(void) {
     const struct { u64 state, extra; struct mod_race race; BOOL effects; NSString *row, *value, *also[2], *never[2]; } rows[] = {
         {seat, 0, none, YES, @"First person", @"Off", {0}, {@"Unavailable",@"Waiting"}},
         {seat|on, 0, none, YES, @"First person", @"On", {0}, {@"Unavailable",@"Waiting"}},
+        {seat|on, 1<<6, none, YES, @"First person", @"Pending", {@"Asked for. The game has not switched its camera yet."}, {@"Waiting",nil}},
         {seat|on, 1<<5, none, YES, @"First person", @"Waiting", {@"Asked for. The game has not switched its camera yet."}, {0}},
         {seat|(1<<23), 0, none, YES, @"First person", @"Unavailable", {@"The menu cannot switch the camera in this session."}, {0}},
         {23ull<<56, 0, none, NO, @"Color", @"Unavailable", {@"The picture effects did not load. The rest works."}, {@"Original"}},
@@ -246,7 +247,7 @@ int main(int argc, char **argv) {
                 }
                 paint(state,signs<<3,none,NO,wide);
             }
-            for(u64 code=1;code<=5;code++) for (u64 row=0;row<MOD_ROWS;row+=9) paint(OPEN|(row<<56),code|(signs<<3),usual,YES,wide);
+            for(u64 code=1;code<=MOD_VIEW_PENDING;code++) for (u64 row=0;row<MOD_ROWS;row+=9) paint(OPEN|(row<<56),code|(signs<<3),usual,YES,wide);
             paint(OPEN|(12ull<<56)|(1ull<<23),signs<<3,none,YES,wide);
             paint(OPEN|(12ull<<56)|(1ull<<22),(signs<<3)|(1<<5),none,NO,wide);
             // The highest value of every row at once, on every page.
@@ -264,12 +265,14 @@ int main(int argc, char **argv) {
         truth();
         stableNumbers();
         readout();
-        for (int on=0;on<=1;on++) {
+        for (unsigned code=MOD_VIEW_ON;code<=MOD_VIEW_PENDING;code++) {
             w = NOTE_W; h = NOTE_H; n = 0; margin = 0;
             CGContextRef c = mod_canvas(w,h);
             assert(c);
-            mod_paint_note(c,on);
-            must(YES,on ? @"First person on" : @"First person off",@"note");
+            mod_paint_note(c,code);
+            NSString *label = code == MOD_VIEW_PENDING ? @"First person pending" : code == MOD_VIEW_ON ? @"First person on" : @"First person off";
+            must(YES,label,@"note");
+            assert(find(label)->size.width + 60 <= NOTE_W);
             assert(((uint8_t *)CGBitmapContextGetData(c))[3] == 0);
             CGContextRelease(c);
         }

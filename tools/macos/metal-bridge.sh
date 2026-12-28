@@ -2363,7 +2363,7 @@ static unsigned mod_value(u64 state, unsigned index)
 
 // What the menu says beyond its choices (the last shared word): bits 0 to 2 what was just done, 3 and 4 whose key
 // signs to show (0 the keyboard's, 1 Xbox, 2 PlayStation), 5 that the title has not taken first person up yet.
-enum { MOD_VIEW_ON = 4, MOD_VIEW_OFF = 5 };
+enum { MOD_VIEW_ON = 4, MOD_VIEW_OFF = 5, MOD_VIEW_PENDING = 6 };
 // Lap marks and pad readings of the player's own, never a speed or a place read from the game.
 struct mod_race { u64 clock, stats, inputs; };
 struct mod_laps { unsigned now, last, best, mode, done; BOOL gap, recent; int delta; };
@@ -2564,7 +2564,7 @@ static void mod_paint(CGContextRef ctx, u64 state, u64 extra, struct mod_race ra
 #undef MOD_N
     const unsigned selected = (state >> 56) & 31, row = selected < MOD_ROWS ? selected : 0;
     const unsigned notice = extra & 7, signs = (extra >> 3) & 3;
-    const BOOL noCamera = (state >> 23) & 1, waiting = (extra >> 5) & 1;
+    const BOOL noCamera = (state >> 23) & 1, waiting = (extra >> 5) & 1, pending = (extra >> 6) & 1;
     const struct mod_laps laps = mod_laps(race);
     const BOOL timed = laps.mode || laps.now || laps.done;
     unsigned page = 0, changes[5] = {0}, all = 0;
@@ -2632,8 +2632,8 @@ static void mod_paint(CGContextRef ctx, u64 state, u64 extra, struct mod_race ra
             }
             if (focus) idle = rest;
         } else {
-            NSString *word = i == 12 && value && waiting ? @"Waiting" : options[i][value];
-            mod_text(ctx,word,edge,base,size,value != 0,1,i == 12 && value && waiting ? MOD_AMBER : value ? MOD_INK : MOD_MUTED);
+            NSString *word = i == 12 && value && (waiting || pending) ? (waiting ? @"Waiting" : @"Pending") : options[i][value];
+            mod_text(ctx,word,edge,base,size,value != 0,1,i == 12 && value && (waiting || pending) ? MOD_AMBER : value ? MOD_INK : MOD_MUTED);
             mod_control(ctx,i,value,slot,mid);
             if (focus) for (int d = -1; d <= 1; d += 2)
                 MOD_DRAW(ctx, 1.8, MOD_ACCENT, slot+25*d-2*d,mid-4, slot+25*d+2*d,mid, slot+25*d-2*d,mid+4);
@@ -2658,10 +2658,10 @@ static void mod_paint(CGContextRef ctx, u64 state, u64 extra, struct mod_race ra
     NSString *hint = [lines[MIN((NSUInteger)value,lines.count-1)] stringByReplacingOccurrencesOfString:@"%@"
         withString:options[row].count ? options[row][value] : @""];
     if (notice) hint = (@[@"", @"Lap times cleared.", @"Handling is back to stock.", @"Everything is back to normal.",
-        @"First person on.", @"First person off.", @"", @""])[notice];
+        @"First person on.", @"First person off.", @"First person requested.", @""])[notice];
     else if (row == 0 && timed && (value == 1 || value == 2)) hint = @"Paused. Close the menu, then 7 or 8 resumes.";
     else if (row == 12 && noCamera) hint = @"The menu cannot switch the camera in this session.";
-    else if (row == 12 && value && waiting) hint = @"Asked for. The game has not switched its camera yet.";
+    else if (row == 12 && value && (waiting || pending)) hint = @"Asked for. The game has not switched its camera yet.";
     else if (!effects && row >= 21 && row <= 25) hint = @"The picture effects did not load. The rest works.";
     else if (idle) hint = row == 3 ? @"Nothing is on the clock." : row == 4 ? @"All seven Drive controls are stock." : @"Everything is as the game has it.";
     const double help = wide ? 257 : 345, room = right-inset-2;
@@ -2776,12 +2776,16 @@ static struct mod_layout mod_note_fit(double width, double height, double densit
     const double w = floor(NOTE_W*scale);
     return (struct mod_layout){NO, floor((width-w)*0.5), floor(16*scale), w, floor(NOTE_H*scale)};
 }
-static void mod_paint_note(CGContextRef ctx, BOOL on)
+static void mod_paint_note(CGContextRef ctx, unsigned code)
 {
-    NSString *word = on ? @"First person on" : @"First person off";
+    const BOOL on = code == MOD_VIEW_ON;
+    NSString *word = code == MOD_VIEW_PENDING ? @"First person pending" : on ? @"First person on" : @"First person off";
     const double w = mod_text(NULL,word,0,0,15,YES,-1,0)+60, x = (NOTE_W-w)/2;
     mod_box(ctx,x,0,w,NOTE_H,NOTE_H/2,0x0b1017,0.94);
-    mod_control(ctx,12,on,x+27,NOTE_H/2);
+    if (code == MOD_VIEW_PENDING)
+        mod_box(ctx,x+23,NOTE_H/2-4,8,8,4,MOD_AMBER,1);
+    else
+        mod_control(ctx,12,on,x+27,NOTE_H/2);
     mod_text(ctx,word,x+48,21,15,YES,-1,MOD_INK);
 }
 
@@ -2879,20 +2883,22 @@ static BOOL mod_draw_race(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, 
     }
     return mod_put(e, tex, mod_race_fit(target.width,target.height,atomic_load(&layer_scale),state));
 }
-static BOOL mod_draw_note(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, BOOL on)
+static BOOL mod_draw_note(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, unsigned code)
 {
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
-    static id<MTLTexture> kept[2];
+    static id<MTLTexture> kept[3];
+    if (code < MOD_VIEW_ON || code > MOD_VIEW_PENDING) return NO;
+    const unsigned index = code - MOD_VIEW_ON;
     os_unfair_lock_lock(&lock);
-    id<MTLTexture> note = kept[on != NO];
+    id<MTLTexture> note = kept[index];
     os_unfair_lock_unlock(&lock);
     if (!note) {
         CGContextRef ctx = mod_canvas(NOTE_W, NOTE_H);
         if (!ctx) return NO;
-        mod_paint_note(ctx, on);
+        mod_paint_note(ctx, code);
         note = mod_texture(ctx);
         os_unfair_lock_lock(&lock);
-        kept[on != NO] = note;
+        kept[index] = note;
         os_unfair_lock_unlock(&lock);
     }
     return mod_put(e, note, mod_note_fit(target.width, target.height, atomic_load(&layer_scale)));
@@ -2963,7 +2969,7 @@ static unsigned mod_draw_panel(id<MTLRenderCommandEncoder> e, id<MTLTexture> tar
     if (!(state >> 63)) {
         const unsigned note = extra & 7;
         const BOOL race = !mod_value(state, 0) || mod_draw_race(e, target, state);
-        const BOOL told = (note != MOD_VIEW_ON && note != MOD_VIEW_OFF) || mod_draw_note(e, target, note == MOD_VIEW_ON);
+        const BOOL told = note < MOD_VIEW_ON || note > MOD_VIEW_PENDING || mod_draw_note(e, target, note);
         return race && told ? MOD_SEEN : MOD_BARE;
     }
     // The laps stand still while the panel is open. A half-written set waits for the next picture.

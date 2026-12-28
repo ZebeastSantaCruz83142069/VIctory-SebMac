@@ -124,6 +124,7 @@ const STOCK_HANDLING: u64 = 2;
 const ALL_RESET: u64 = 3;
 const VIEW_ON: u64 = 4;
 const VIEW_OFF: u64 = 5;
+const VIEW_PENDING: u64 = 6;
 
 /// First person as asked for here and as the title's own camera code has it.
 #[derive(Clone, Copy, Default)]
@@ -410,15 +411,20 @@ impl Menu {
     }
 
     /// What the menu says beyond the choices. Bits 0 to 2 are what was just
-    /// done, 3 and 4 the key signs, 5 that the title has not taken first
-    /// person up yet.
+    /// done, 3 and 4 the key signs, 5 a long camera wait, 6 a new request.
     fn extra(&self) -> u64 {
         if self.away {
             return 0;
         }
         let now = self.last_poll.unwrap_or(0);
         let waiting = matches!(self.camera, Camera::Asked(_, t) if now.saturating_sub(t) >= CAMERA_US);
-        self.notice.map_or(0, |(code, _)| code) | u64::from(self.signs) << 3 | u64::from(waiting) << 5
+        let pending = matches!(self.camera, Camera::Asked(..)) && !waiting;
+        let code = match self.notice {
+            Some((VIEW_ON, _)) if !matches!(self.camera, Camera::Taken) => VIEW_PENDING,
+            Some((code, _)) => code,
+            None => 0,
+        };
+        code | u64::from(self.signs) << 3 | u64::from(waiting) << 5 | u64::from(pending) << 6
     }
 
     pub(super) fn extra_sample(&mut self) -> Option<u64> {
@@ -669,6 +675,15 @@ impl Menu {
             && (self.values[WHEEL..FIRST_PERSON].iter().any(|&v| v != 0)
                 || self.values[VIEW_KEYS..=JUMP].iter().any(|&v| v != 0));
         if give_up {
+            // These belonged to the lap timer up to this poll. Releasing
+            // them is the only way to start a new press in the game.
+            if self.timed() {
+                for vk in [F8, F9, b'7', b'8'] {
+                    if raw.has(vk) {
+                        self.held.insert(vk);
+                    }
+                }
+            }
             tracing::warn!("mod menu: cannot be drawn, every choice is back to the launch profile");
             self.reset();
             self.row = 0;
@@ -1652,6 +1667,33 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_hud_keeps_lap_keys_until_release_without_stopping_the_car() {
+        for mode in [1, 2] {
+            let mut m = Menu::default();
+            m.values[HUD] = mode;
+            for now in [0, LEASE_US - 1, LEASE_US, LEASE_US + 1] {
+                m.last_poll = Some(now);
+                let mut physical = sample(&[F8, F9, b'7', b'8', b'W']);
+                let mut script = sample(&[F8, F9, b'7', b'8', b'A']);
+                m.keys(true, Panel::Broken, &mut physical, &mut script);
+                assert_eq!(m.timed(), now < LEASE_US);
+                assert_eq!(physical, sample(&[b'W']));
+                assert_eq!(script, sample(&[b'A']));
+            }
+            let mut physical = sample(&[b'7', F9]);
+            let mut script = sample(&[F8, b'8']);
+            m.keys(true, Panel::Shown, &mut physical, &mut script);
+            assert!(physical.is_empty() && script.is_empty());
+            consumed(&mut m, true, &[], &[]);
+            let keys = sample(&[F8, F9, b'7', b'8']);
+            let (mut physical, mut script) = (keys.clone(), keys.clone());
+            m.keys(true, Panel::Shown, &mut physical, &mut script);
+            assert_eq!(physical, keys);
+            assert_eq!(script, keys);
+        }
+    }
+
+    #[test]
     fn laps_are_opt_in_edge_triggered_and_can_be_cleared_independently() {
         let mut m = Menu::default();
         let mut forwarded = sample(&[F8, F9, b'7', b'8']);
@@ -1765,6 +1807,13 @@ mod tests {
             assert_eq!(poll(&mut m, true, Panel::Shown, &[F6, b'W']), sample(&[b'W']));
             assert!(m.first_person() && !m.open && !m.capturing());
         }
+        assert_eq!(m.extra(), VIEW_PENDING);
+        m.camera(8);
+        assert_eq!(m.extra(), VIEW_PENDING | (1 << 6));
+        m.last_poll = Some(CAMERA_US);
+        m.camera(8);
+        assert_eq!(m.extra(), VIEW_PENDING | (1 << 5));
+        m.camera(9);
         assert_eq!(m.extra(), VIEW_ON);
         m.last_poll = Some(1_500_000);
         poll(&mut m, true, Panel::Shown, &[]);
@@ -1813,7 +1862,7 @@ mod tests {
         let waited = |m: &mut Menu, now, taken| {
             m.last_poll = Some(now);
             m.camera(taken);
-            m.extra() >> 5 == 1
+            m.extra() & (1 << 5) != 0
         };
         for on in [1_000, 200_000_000] {
             assert!(!waited(&mut m, on - 1, 7));
