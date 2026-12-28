@@ -13,6 +13,7 @@ Use **Standard** to retain smoke and dust shadows on an M1 Max. If you previousl
 The frame generator makes a picture between two real ones. The following changes affect these intermediate pictures.
 
 - The road uncovered by a moving car draws on both real pictures. The aim is to keep the car’s shadow, reflected red light and the road moving at their own speeds.
+- At the corner of a moving object, the generator checks the motion of nearby pixels before relying on the older picture alone. This avoids carrying a trailing edge forward when every nearby foreground pixel moves the other way.
 - The camera follows the road and the scenery even when the dashboard takes up much of the screen. A cut clears the old car bounds. Oncoming vehicles, their shadows and their lights get separate motion estimates.
 - Fine windshield streaks can move with the cabin while the scenery moves behind them. A light passing behind a faint streak retains its color even if it has the same brightness as its surroundings. The check looks at both real pictures and rejects repeating patterns that also match the world motion.
 - In first person, bright pairs moving sideways in a reflection can slide across the mirror while its housing stays still. Both lights must move together and lie at the expected depth. The previous real picture helps reject alternating flashes. It supplies no color. A camera cut resets tracking.
@@ -39,6 +40,8 @@ A draw that needs a queued pipeline can now raise its priority only after the qu
 Drawn scenes provide a known true middle picture. In four moving mirror cases, 83–90% of the reflected lamp pixels were wrong by over 24 color levels with cabin motion alone. With the reflection correction this fell to 11–28%. In eight controls, including alternating lights, the images were byte-identical with the correction on or off. A narrow pair of lights moving ten pixels per frame matched the reference at the measured lamp and trail samples. The windshield tests include a stationary cabin and camera sway. In the latter, mean error on a bright streak fell from 95.60 to 13.30 levels.
 
 In a separate crossing test, a red light passes behind a faint streak against a blue background. The earlier correction lost its color at all 183 samples. The new correction kept the light red at all 183 and reduced mean color error there from 95.67 to 9.67 on an eight-bit scale.
+
+In a separate test of overlapping edges, the earlier renderer selected the old color incorrectly in 160 of 416 cases. The new check passed all 416, including controls where one neighboring pixel moved with the object.
 
 These figures measure the test scenes. For the remaining checks in the title, see [the validation guide](r7-validation.md).
 

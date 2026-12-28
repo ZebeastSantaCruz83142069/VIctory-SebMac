@@ -525,6 +525,10 @@ int main(void) {
         // A still background, with or without a static glyph, can hide a moving detail.
         // Try a reset A, a missing A vector, and a reset with contradictory B motion.
         for (int history = 0; history <= (full && (edge == 10 || edge == 11) && (shine == 0 || shine == 4) ? 3 : 0); ++history)
+        // Extend the opposing edge (17) and stationary glyphs (21,22) around corners.
+        // With one aligned neighbor the edge must still survive the other votes.
+        for (int flanks = 1; flanks <= (full && (edge == 17 || edge == 21 || edge == 22) ? 4 : 1); ++flanks)
+        for (int mixed = 0; mixed <= (edge == 17 && flanks > 1); ++mixed)
         for (int doubled = 0; doubled <= 1; ++doubled) {
             // Eight render pixels travel 12 output pixels at Standard and 16 at 2x.
             const int side = standard ? 3*R/2 : W;
@@ -571,7 +575,7 @@ int main(void) {
                     float near_[4] = {surface,0,0,1};
                     if (edge != 8) [inputs[4] replaceRegion:MTLRegionMake2D(ax,ay,1,1) mipmapLevel:0 withBytes:near_ bytesPerRow:16];
                     if (lone) {
-                        // The only adjacent near sample must move with the selected part.
+                        // At least one adjacent near sample must move with the selected part.
                         // The velocity carried from two texels away can belong to another limb.
                         const int ux = vertical ? 0 : doubled ? -1 : 1, uy = vertical ? (doubled ? -1 : 1) : 0;
                         const float amount[] = {1,0.75f,-0.5f,0,0,0,-0.5f,-0.5f};
@@ -581,6 +585,13 @@ int main(void) {
                         for (int step = 1; step <= 2; ++step)
                             [inputs[2] replaceRegion:MTLRegionMake2D(bx+ux*step,by+uy*step,1,1) mipmapLevel:0 withBytes:near_ bytesPerRow:16];
                         [inputs[3] replaceRegion:MTLRegionMake2D(bx+ux,by+uy,1,1) mipmapLevel:0 withBytes:m bytesPerRow:16];
+                        const int sx[] = {ux,-uy,-ux,uy}, sy[] = {uy,ux,-uy,-ux};
+                        for (int i = 1; i < flanks; ++i) {
+                            const MTLRegion tap = MTLRegionMake2D(bx+sx[i],by+sy[i],1,1);
+                            if (mixed && i == flanks-1) { m[0] = dx; m[1] = dy; }
+                            [inputs[2] replaceRegion:tap mipmapLevel:0 withBytes:near_ bytesPerRow:16];
+                            [inputs[3] replaceRegion:tap mipmapLevel:0 withBytes:m bytesPerRow:16];
+                        }
                     } else if (edge != 9) [inputs[2] replaceRegion:MTLRegionMake2D(bx+1,by,1,1) mipmapLevel:0 withBytes:near_ bytesPerRow:16];
                 }
                 float landed[4] = {wall ? surface : 0.003f,0,0,1};
@@ -641,10 +652,12 @@ int main(void) {
                 // at matching depth (13), and preserve a distinct static marking (14).
                 int expected = glyph ? (edge == 21 ? 255 : 0) : letter ? 85 : cut || edge == 2 || edge == 8 || edge == 13 ? 0 : hole || edge == 1 || backdrop || edge == 15 || edge == 16 ? 255
                     : edge == 5 ? 119 : 128;
+                if (mixed && !cut) expected = 255;
                 if (history == 3 && !letter) expected = 0;
                 int tolerance = cut ? 0 : 1;
                 if (abs(p[0]-expected) > tolerance || p[1] != (glyph ? expected : 255) ||
                     abs(p[2]-expected) > tolerance || p[3] != 255) {
+                    if (flanks > 1) NSLog(@"near neighbors %d mixed %d", flanks, mixed);
                     NSLog(@"A %dx%d output %d vertical %d hole %d cut %d variant %d edge %d light %d history %d got %d %d %d %d",
                         aw,ah,side,vertical,hole,cut,variant,edge,shine,history,p[0],p[1],p[2],p[3]);
                     return 1;
