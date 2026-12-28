@@ -6,6 +6,10 @@
 # Requires macOS with Metal; no game. The CPU draws every picture, the one
 # half way between two of them too, so what a generated frame should show is known exactly. The last four pictures count, in the fast
 # drives all of those from one street lamp to the next: as the car passes one its own shadow swings around it.
+# FG_SEAT_GLASS=1..4 and FG_SEAT_MIRROR=1..11 are separate tests with --drive 3 --view seat.
+# Mirrors 1..4 move in either direction with and without cabin sway. 5..9 are
+# stationary, blinking, repeated, alternating and far-depth controls.
+# Each must remain byte-identical with tracking on and off.
 # Usage: sh tools/macos/tests/fg-seat.sh [--bridge FILE] [--drive 0..10] [--view seat|chase] [--out FOLDER]
 # Each drive runs with the values of v0.1.7 (VICTORY_FRAMEGEN_CABIN=0, _SHADE=1, _TRAFFIC=0, _LAMP=1: "before") and with those of R7 now
 # (1, 2, 2 and 2: "now") on the same pictures. All twenty-two run one after the other unless
@@ -35,6 +39,9 @@ done
 layout_() { sed -n '/^struct fg_k {/p; /^#define FG_CUT_PCT /p' "$1"; }
 [ "$(layout_ "$src")" = "$(layout_ "$here/../metal-bridge.sh")" ] || { echo 'FG layout mismatch' >&2; exit 2; }
 grep -q 'CABIN_FG' "$src" && has=1 || has=0
+if [ -n "${FG_SEAT_MIRROR:-}" ]; then
+    grep -q '#if MIRROR_FG' "$src" && grep -q '@"MIRROR_FG": @(mirror_enabled)' "$here/fg-motion.sh" || { echo 'Mirror tracking unavailable' >&2; exit 2; }
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 {
@@ -66,20 +73,22 @@ enum { SCORED = 4, BAND = 12 };
 // How many of the last pictures count: where the car is fast all of those from one street lamp to the next, because its shadow swings around it as it passes one.
 static int scored_(int d) { return drives[d].step < 2 ? SCORED : (int)ceilf(LAMP_EVERY/drives[d].step); }
 struct pose { float x, z, yaw; };
-struct moment { struct pose car[3]; float wheel, sway[2]; BOOL night, seat; int extra; }; // car[0]: the camera's own
+static int mirror;
+struct moment { struct pose car[3]; float n; float wheel, sway[2]; BOOL night, seat; int extra; }; // car[0]: the camera's own
 struct eye { float at[3], right[3], ahead[3], down[3], n; };
 enum { SKY, ROAD_, STANDS, CABIN, OWN, AHEAD, ONCOMING, WHEEL };
 struct hit { float c[3], z, lit; int id; };
 static float ease_(float a, float b, float x) { const float t = fminf(fmaxf((x-a)/(b-a), 0), 1); return t*t*(3-2*t); }
 static struct moment moment_of(int d, float n, BOOL seat) {
     const struct drive *v = &drives[d]; const float turn = v->turn*(float)M_PI/180, yaw = turn*n, last = v->frames - 1;
-    struct moment m = { .night = v->night, .seat = seat, .extra = v->extra };
+    struct moment m = { .n=n, .night = v->night, .seat = seat, .extra = v->extra };
     if (turn > 0) { const float r = v->step/turn; m.car[0] = (struct pose){ v->x + r*(1-cosf(yaw)), 40 + r*sinf(yaw), yaw }; }
     else m.car[0] = (struct pose){ v->x, 40 + v->step*n, 0 };
     m.car[1] = v->extra & OPEN ? (struct pose){ 4.6f, 40 + 16 + v->step*n + 0.25f*(last - n), 0 } : (struct pose){ 0.3f + 0.03f*n, 40 + 10 + v->step*n + 0.25f*(last - n), 0 }; // ahead, ever closer
     m.car[2] = (struct pose){ -3.7f, 40 + v->step*last + 9 + (v->extra & CALM ? 1.5f : v->step + 1.6f)*(last - n), (float)M_PI };  // meets the camera at the end
     m.wheel = 0.35f*sinf(0.35f*n);
     m.sway[0] = 0.0016f*sinf(1.7f*n); m.sway[1] = 0.0011f*sinf(2.3f*n + 1); // (the cabin moves by a pixel or two against the camera)
+    if (mirror==1 || mirror==3) m.sway[0]=m.sway[1]=0;
     return m;
 }
 static struct eye eye_of(const struct moment *m) {
@@ -143,6 +152,32 @@ static void glow(const struct moment *m, const struct eye *e, float x, float y, 
         c[0] += g; c[1] += i < 4 ? 0.09f*g : 0.93f*g; c[2] += i < 4 ? 0.06f*g : 0.8f*g;
     }
 }
+// A vehicle approaches in the mirror. Its reflected light moves sideways
+// even though the only depth and velocity available are the mirror's.
+static int reflection(const struct moment *m, float x, float y, float *rgb) {
+    if (!mirror) return 0;
+    const float u=(x-.24f)*.5f*OW, v=(y+.43f)*.5f*OW;
+    if (fabsf(u)>.165f*.5f*OW-6 || fabsf(v)>.05f*.5f*OW-6) return 0;
+    const float r=mirror>=5 && mirror!=9 ? 2.0f : drives[3].frames-1-m->n, scale=180/(8+.25f*r);
+    const float X=u/scale-(mirror==3 || mirror==4 ? -.4f : .4f)*(r-2), Y=1.15f-v/scale;
+    const float a=fabsf(fabsf(X)-.62f)*scale, b=fabsf(Y-.6f)*scale;
+    BOOL lamp=a<.23f*scale && b<.19f*scale;
+    if (mirror==6 && ((int)m->n%2)) lamp=NO;
+    if (mirror==8 || mirror>=10) lamp = fabsf(u-((int)m->n%2 ? 4.5f : -4.5f)) < 4.f && b<.19f*scale;
+    // An unrelated stationary light and a matching pair on another surface.
+    if (mirror==10 && fabsf(u-27)<7.f && b<.19f*scale) lamp=YES;
+    if (mirror==11 && fabsf(u-27-((int)m->n%2 ? 4.5f : -4.5f))<4.f && b<.19f*scale) lamp=YES;
+    if (mirror==7) lamp = fabsf(remainderf(u,13.f))<4.f && b<.19f*scale;
+    if (rgb) {
+        const float k=(fabsf(X)<.95f && Y>=.16f && Y<1.08f) ? .14f :
+            (fabsf(X)<.72f && Y>=1.08f && Y<1.38f) ? .07f : v>0 ? .09f : .035f;
+        rgb[0]=lamp ? 1.0f : k; rgb[1]=lamp ? .94f : k; rgb[2]=lamp ? .80f : k*1.15f;
+    }
+    if (lamp) return 1;
+    if (mirror==8 || mirror>=10) return b<.19f*scale && fabsf(u)<20 ? 2 : 0;
+    if (mirror==7) return b<.19f*scale ? 2 : 0;
+    return b<.19f*scale && a>.23f*scale+1 && a<.23f*scale+12 ? 2 : 0;
+}
 static BOOL cabin_at(const struct moment *m, float x, float y, struct hit *h) { // the driver's seat, over everything else
     x -= m->sway[0]; y -= m->sway[1];
     const float b = m->night ? 0.10f : 0.35f, rx = x + 0.30f, ry = y - 0.50f, rr = hypotf(rx, ry), a = atan2f(ry, rx) - m->wheel;
@@ -156,7 +191,7 @@ static BOOL cabin_at(const struct moment *m, float x, float y, struct hit *h) { 
         const float g = 0.32f*b*(fmodf(x*40 + y*13 + 80, 1) < 0.12f ? 1.6f : 1); h->c[0] = h->c[1] = h->c[2] = g; return YES;
     }
     const float g = b; h->c[0] = 0.5f*g; h->c[1] = 0.48f*g; h->c[2] = 0.46f*g;
-    if (fabsf(x - 0.24f) < 0.165f && fabsf(y + 0.43f) < 0.05f) { h->z = 0.55f; h->c[0] = 0.18f*g; return YES; }
+    if (fabsf(x - 0.24f) < 0.165f && fabsf(y + 0.43f) < 0.05f) { h->z = mirror==9 ? 3.0f : mirror==11 && (x-.24f)*.5f*OW>13.f ? 0.40f : 0.55f; h->c[0] = 0.18f*g; reflection(m,x,y,h->c); return YES; }
     if (fabsf(x - 0.99f + (0.24f-y)*0.22f) < 0.045f) { h->z = 1.3f; return YES; }
     if (fabsf(x + 0.90f - (0.24f-y)*0.36f) < 0.07f) { h->z = 0.6f; return YES; }
     if (y < -0.505f + 0.02f*x*x) { h->z = 0.5f; return YES; }
@@ -276,8 +311,8 @@ static struct shot shoot(id<MTLDevice> dev, const struct moment *b, const struct
     const struct shot o = { texture(dev, OW, OH, MTLPixelFormatRGBA8Unorm, picture_, 4), texture(dev, DW, DH, MTLPixelFormatR32Float, depth, 4), texture(dev, DW, DH, MTLPixelFormatRG32Float, move, 8) };
     free(depth); free(move); return o;
 }
-enum { R_ROAD, R_LIGHT, R_STANDS, R_CARS, R_AROUND, R_OWN, R_CABIN, R_BESIDE, R_GLOW, R_BEHIND, R_ALL, R_GLASS, R_TRAIL, R_SHOULDER, REGIONS };
-static const char *names_[REGIONS] = { "road nearer than 25 m", "edges of light on it", "rails, posts, lamps", "the other cars", "just beside a car", "the camera's own car", "the cabin", "just beside the cabin", "lamps and their glow", "road behind the own car", "the whole picture", "thin pane detail", "pane halo", "detail shoulders" };
+enum { R_ROAD, R_LIGHT, R_STANDS, R_CARS, R_AROUND, R_OWN, R_CABIN, R_BESIDE, R_GLOW, R_BEHIND, R_ALL, R_GLASS, R_TRAIL, R_SHOULDER, R_MLAMP, R_MTRAIL, REGIONS };
+static const char *names_[REGIONS] = { "road nearer than 25 m", "edges of light on it", "rails, posts, lamps", "the other cars", "just beside a car", "the camera's own car", "the cabin", "just beside the cabin", "lamps and their glow", "road behind the own car", "the whole picture", "thin pane detail", "pane halo", "detail shoulders", "mirror lamps", "beside reflected lamps" };
 static uint16_t *regions_(const struct moment *m) { // of the true middle, a bit for each region
     uint8_t *id = malloc(OW*OH); float *lit = malloc(OW*OH*4), *far_ = malloc(OW*OH*4); uint16_t *o = calloc(OW*OH, 2); assert(id && lit && far_ && o); const struct eye e = eye_of(m);
     dispatch_apply(OH, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t y) { for (int x = 0; x < OW; ++x) { const struct hit h = seen(m, &e, UX(x+0.5f, OW), UX((float)y+0.5f, OH)); const size_t i = y*OW+x; id[i] = (uint8_t)h.id; lit[i] = h.lit; far_[i] = h.z; } });
@@ -301,6 +336,10 @@ static uint16_t *regions_(const struct moment *m) { // of the true middle, a bit
                 if (u<=1.4f) b |= 1 << R_GLASS;
                 else if (u<3) b |= 1 << R_SHOULDER; else if (u<=12) b |= 1 << R_TRAIL;
             }
+        }
+        if (mirror && own==CABIN) {
+            int c=reflection(m,UX(x+.5f,OW)-m->sway[0],UX(y+.5f,OH)-m->sway[1],NULL);
+            if (c) b |= 1 << (c==1 ? R_MLAMP : R_MTRAIL);
         }
         o[i] = b;
     } });
@@ -331,9 +370,16 @@ static void keep(const char *folder, int d, BOOL seat, const char *what, const u
     FILE *o = fopen(f, "wb"); if (!o) return; fprintf(o, "P6\n%d %d\n255\n", OW, OH); for (int i = 0; i < OW*OH; ++i) fwrite(p + 4*i, 1, 3, o); fclose(o);
 }
 static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, const char *folder) {
-    struct maker m[2] = {{0}}; struct score off[3] = {{{0}}}; float step[2][64]; int found[2] = {0}, ground[2] = {0}; BOOL ok = YES; const int frames = drives[d].frames, last = scored_(d);
+    struct maker m[2] = {{0}}; struct score off[3] = {{{0}}}; float step[2][64]; int found[2] = {0}, ground[2] = {0}; BOOL ok = YES; const int frames = drives[d].frames, last = mirror==6 || (mirror==8 || mirror>=10) ? 8 : scored_(d);
+    uint8_t *base = mirror>=5 ? malloc(OW*OH*4) : NULL;
+    if (mirror>=5 && !base) return NO;
     for (int on = 0; on < 2; ++on) {
-        cabin = on; shade = on ? 2 : 1; traffic = on ? 2 : 0; lamp = on ? 2 : 1; if (!ready(&m[on], dev, queue, YES)) return NO;
+        cabin = on; shade = on ? 2 : 1; traffic = on ? 2 : 0; lamp = on ? 2 : 1;
+        if (mirror) {
+            // Hold every other feature fixed on both arms.
+            cabin = 1; shade = 2; traffic = 2; lamp = 2; mirror_enabled = on;
+        }
+        if (!ready(&m[on], dev, queue, YES)) return NO;
         m[on].keys = [dev newBufferWithLength:m[on].keys.length options:MTLResourceStorageModeShared]; if (!m[on].keys) return NO; // (to read the step from)
     }
     struct shot a = {0}; uint8_t *older = NULL;
@@ -346,15 +392,20 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
                 uint8_t *q = make(&m[on], a, b, 513); if (!q) return NO;
                 const uint32_t *w = (const uint32_t *)m[on].keys.contents + 4*DW*DH + 4; // CAM_AT
                 step[on][n] = ((const float *)w)[11]; if (scored) { found[on] += (w[36] & 2u) != 0; ground[on] += (*(const uint32_t *)m[on].held[m[on].now].contents & 1u) != 0; add(&off[on], q, want, where);
-                    if (pane && on) {
+                    if (mirror || (pane && on)) {
                         struct score pair={0}; add(&pair,q,want,where);
-                        printf("pair %d near %08x",n,w[39]);
-                        for (int r=R_GLASS; r<REGIONS; r++)
+                        printf("pair %d trial %d near %08x",n,on,w[39]);
+                        for (int r=mirror ? R_MLAMP : R_GLASS; r<(mirror ? REGIONS : R_MLAMP); r++)
                             printf("  %.2f/%5.1f%%",pair.sum[r]/fmax(pair.n[r],1),100.0*pair.wrong[r]/fmax(pair.n[r],1));
                         printf("\n");
                     }
                 }
                 if (folder && n == frames-1) keep(folder, d, seat, on ? "now" : "before", q);
+                if (base && !on) memcpy(base,q,OW*OH*4);
+                else if (base && memcmp(base,q,OW*OH*4)) {
+                    fprintf(stderr,"changed control %d at pair %d\n",mirror,n);
+                    ok=NO;
+                }
                 free(q);
             }
             if (folder && n == frames-1) { keep(folder, d, seat, "older", older); keep(folder, d, seat, "newer", p); keep(folder, d, seat, "true", want); }
@@ -362,7 +413,7 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
         }
         free(older); older = p; a = b;
     }
-    free(older);
+    free(older); free(base);
     printf("%s, %s\n", drives[d].what, seat ? "from the driver's seat" : "from behind the car");
     for (int on = 0; on <= HAS_CABIN; ++on) printf("  %-8s step found in %d of %d, the last %.2f of %.2f m, the ground in %d\n", on ? "now" : "before", found[on], last, step[on][frames-1], drives[d].step, ground[on]);
     printf("  %-24s %8s   newer frame       before            now\n", "levels off, plainly wrong", "pixels");
@@ -371,6 +422,11 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
         const double e[3] = { off[0].sum[r]/n, off[1].sum[r]/n, off[2].sum[r]/n }, w[3] = { 100*off[0].wrong[r]/n, 100*off[1].wrong[r]/n, 100*off[2].wrong[r]/n };
         const BOOL fine = !HAS_CABIN || (e[1] <= e[0] + 0.5 && w[1] <= w[0] + 1.0 && (r != R_BEHIND || e[1] <= e[2] + 0.3)); ok &= fine; // (behind the own car never worse than the newer frame held still)
         printf("  %-24s %8ld  %6.2f %5.1f%%  %6.2f %5.1f%%", names_[r], off[0].n[r]/last, e[2], w[2], e[0], w[0]); if (HAS_CABIN) printf("  %6.2f %5.1f%%  %s", e[1], w[1], fine ? "ok" : "WORSE"); printf("\n");
+    }
+    if (mirror && (off[1].n[R_MLAMP]<400 || off[1].n[R_MTRAIL]<400)) return NO;
+    if (mirror && mirror<=4) for (int r=R_MLAMP; r<=R_MTRAIL; ++r) {
+        ok &= off[1].sum[r] < .85*off[0].sum[r] && off[1].wrong[r] < .9*off[0].wrong[r];
+        ok &= off[1].sum[r] < off[2].sum[r] && off[1].wrong[r] < off[2].wrong[r];
     }
     if (pane && seat) {
         if (off[1].n[R_GLASS]<400 || off[1].n[R_TRAIL]<400 || off[1].n[R_SHOULDER]<400) return NO;
@@ -382,7 +438,7 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
         ok &= copy < (pane<3 ? 0.02 : 0.01);
     }
     if (HAS_CABIN) { // The step itself has to be right, and from the seat the whole picture nearer to the truth for it.
-        const BOOL right = found[1] == last && fabsf(step[1][frames-1] - drives[d].step) < 0.02f*drives[d].step + 0.004f, nearer = !seat || off[1].sum[R_ALL] < off[0].sum[R_ALL];
+        const BOOL right = found[1] == last && fabsf(step[1][frames-1] - drives[d].step) < 0.02f*drives[d].step + 0.004f, nearer = !seat || (mirror>=5 ? off[1].sum[R_ALL]==off[0].sum[R_ALL] : off[1].sum[R_ALL] < off[0].sum[R_ALL]);
         // The road near the car goes with the car's speed, and an oncoming car is where it was (by day; at night only its lamps show).
         const double road = off[1].sum[R_ROAD]/fmax(off[1].n[R_ROAD], 1); const BOOL runs = road < (drives[d].extra ? 1.8 : 1.2), there = d || off[1].sum[R_CARS] < 0.7*off[0].sum[R_CARS];
         if (!runs) printf("  the road near the car does not go with it\n"); if (!there) printf("  the other cars are not where they were\n"); ok &= runs && there;
@@ -403,6 +459,10 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
 int main(int count, char **args) { @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> queue = [dev newCommandQueue]; if (!queue || count < 3) return 2;
     pane = getenv("FG_SEAT_GLASS") ? atoi(getenv("FG_SEAT_GLASS")) : 0;
+    mirror = getenv("FG_SEAT_MIRROR") ? atoi(getenv("FG_SEAT_MIRROR")) : 0;
+    if (mirror && (mirror<1 || mirror>11 || !HAS_CABIN || pane || atoi(args[1])!=3 || strcmp(args[2],"seat"))) {
+        fprintf(stderr,"FG_SEAT_MIRROR=1..11 needs --drive 3 --view seat and a compatible bridge\n"); return 2;
+    }
     if (pane && (pane<1 || pane>4 || atoi(args[1])!=3 || strcmp(args[2], "seat"))) {
         fprintf(stderr,"FG_SEAT_GLASS=1..4 needs --drive 3 --view seat\n"); return 2;
     }
