@@ -2266,6 +2266,7 @@ impl Recording {
         });
         let p = lod.map_or(p, |pair| &pair.0);
         self.glow_read(p);
+        self.lamp_read(p);
         // VICTORY_METAL_CONSERVATIVE_GRID: a draw that is no triangle list goes
         // without the grid's geometry program, as `geometry_draw` has it.
         let plain = (p.grid_plain != 0 && !matches!(self.geometry_draw(), Ok(Some(_)))).then_some(p.grid_plain);
@@ -2657,6 +2658,86 @@ impl Recording {
             })
         };
         crate::glow_log::note(picture());
+    }
+
+    /// `VICTORY_LAMP_LOG=1` (log only, [`crate::lamp_log`]): what a draw of
+    /// a vehicle's lamps is given.
+    fn lamp_read(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::lamp_log::{self as lamps, Lamp, Named};
+        use victory_shader::native::ResourceType;
+        if !lamps::on() {
+            return;
+        }
+        let Some((shader, _)) = p.stages.iter().find(|(s, v)| *v == Visibility::Pixel && lamps::follows(&s.hash)) else { return };
+        let Some(translated) = shader.translated() else { return };
+        // The table of a buffer the program reads, by the root parameter and its register.
+        let handle = |kind, slot: u16, register: u32| {
+            let used = &translated.used;
+            let u = used.iter().find(|u| u.kind == kind && u.root == RootType::Table && (u32::from(u.slot), u.lower_bound) == (u32::from(slot), register))?;
+            let Some(&Root::Table(table)) = self.roots[0].get(usize::from(slot)) else { return None };
+            Some(table + u64::from(u.table_offset_dwords) * 4)
+        };
+        let lies = |handle: Option<u64>| -> (u64, u64) {
+            use crate::descriptor::View;
+            let range = || {
+                let pin = crate::descriptor::view(handle?)?;
+                match &*pin {
+                    &View::Constant(at, size) => Some((at, u64::from(size))),
+                    View::Shader(resource, desc) => {
+                        let (at, len) = crate::resource::buffer_bytes(*resource as This)?;
+                        let (offset, size) = desc.as_ref().map_or((0, len), |d| crate::descriptor::metal::buffer_range(d, false, len));
+                        Some((at as u64 + offset, size))
+                    }
+                    View::Placed(false, resource, desc) if resource[0] == 1 => {
+                        let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+                        let words: &[u32; 10] = desc[..10].try_into().ok()?;
+                        let (offset, size) = crate::descriptor::metal::buffer_range(words, false, len);
+                        Some((at + offset, size))
+                    }
+                    _ => None,
+                }
+            };
+            range().unwrap_or((0, 0))
+        };
+        let read = |(at, size): (u64, u64), offset: u64, bytes: usize| -> Option<Vec<u8>> {
+            if at == 0 || offset + bytes as u64 > size || !crate::texture::committed((at + offset) as *const u8, bytes) {
+                return None;
+            }
+            // SAFETY: committed bytes of title memory, copied out.
+            Some(unsafe { std::slice::from_raw_parts((at + offset) as *const u8, bytes) }.to_vec())
+        };
+        fn words<const N: usize>(b: &[u8]) -> [u32; N] {
+            std::array::from_fn(|i| u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]))
+        }
+        let lights_at = handle(ResourceType::Srv, 0, 0);
+        let (lights, objects) = (lies(lights_at), lies(handle(ResourceType::Srv, 0, 14)));
+        let (pictures, frame) = (lies(handle(ResourceType::Srv, 0, 26)), lies(handle(ResourceType::Srv, 0, 20)));
+        let (own, material) = (lies(handle(ResourceType::Srv, 1, 16)), lies(handle(ResourceType::Cbv, 2, 4)));
+        let given = || {
+            let object = words::<1>(&read(own, 0x14, 4)?)[0];
+            let record = words::<12>(&read(objects, u64::from(object) * 48, 48)?);
+            let entry = record[4] >> 16;
+            let light = words::<6>(&read(lights, u64::from(entry) * lamps::LIGHT as u64, lamps::LIGHT)?);
+            let [day, night] = words::<2>(&read(material, 0x18, 8)?).map(f32::from_bits);
+            let dark = f32::from_bits(words::<1>(&read(frame, 0x628, 4)?)[0]);
+            let Some(Root::Constants(c)) = self.roots[0].get(4) else { return None };
+            let pictures = words::<8>(&read(pictures, u64::from(*c.get(1)?), 32)?);
+            Some(Lamp { object, record, entry, light, strength: [day, night, dark], pictures })
+        };
+        let named = || {
+            let at = lights_at?;
+            let (_, which) = self.heap_of(at)?;
+            let heap = crate::descriptor::heap(self.heaps[which] as This);
+            let (index, twin) = (heap.index(at)?, heap.metal()?);
+            if twin.needs_mirror(index, at) {
+                return Some(Named::Waits);
+            }
+            let there = crate::metal::memory::translate(lights.0, lights.1)?.gpu;
+            Some(if twin.gpu_at(index) == Some(there) { Named::There } else { Named::Elsewhere })
+        };
+        let table = || read(lights, 0, (lights.1 as usize).min(lamps::LIGHT * lamps::LIGHTS)).unwrap_or_default();
+        lamps::drawn([lights, objects, pictures, own], named().unwrap_or(Named::Elsewhere), given(), material.0, table);
     }
 
     /// Copies the dword of title memory at `va` to `to` on the GPU.
@@ -3638,6 +3719,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         r.current.stream.fix_place(2, 3, dst, bytes);
         r.current.gpu_writes.push((dst as usize, bytes as usize));
     });
+    crate::lamp_log::copied(dst, len);
 }
 
 impl Recording {

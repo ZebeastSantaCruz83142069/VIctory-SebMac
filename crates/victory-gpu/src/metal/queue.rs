@@ -560,6 +560,12 @@ fn pump(s: &mut State) {
                     if complete || u.last.is_some() {
                         newer.store(after, Ordering::Relaxed);
                     }
+                    // mac (`VICTORY_TWIN_LOG=1`): one that stays behind what a
+                    // compute program wrote.
+                    use crate::twin_log::{End, submitted};
+                    let behind = newer.load(Ordering::Relaxed) == super::texture::TWIN;
+                    let size = (u.depth.width, u.depth.height, u.depth.depth_or_layers);
+                    submitted(Arc::as_ptr(&u.depth) as usize, size, if behind { End::Behind } else { End::Current });
                 }
                 // mac (`VICTORY_METAL_CPU_PICTURES=1`): and the pictures the title's
                 // processor draws for its programs, as the memory holds them now.

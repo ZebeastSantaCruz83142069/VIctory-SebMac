@@ -1,11 +1,14 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Generated frames of a drive seen from the driver's seat, and from behind the car: by day, under street lamps, slowly and in a
-# bend, with a car ahead and one coming the other way, with lamps that glow, and with the car's own shadow behind it. Requires macOS with Metal; no game. The CPU draws every picture, the one
-# half way between two of them too, so what a generated frame should show is known exactly.
-# Usage: sh tools/macos/tests/fg-seat.sh [--bridge FILE] [--drive 0..6] [--view seat|chase] [--out FOLDER]
-# Each drive runs with the values of v0.1.7 (VICTORY_FRAMEGEN_CABIN=0, _SHADE=1, _TRAFFIC=0: "before") and with those of R7 now
-# (1, 2 and 2: "now") on the same pictures. All fourteen run one after the other unless
+# bend, with a car ahead and one coming the other way, with lamps that glow, with the car's own shadow behind it, fast on an open road,
+# where nothing hides the lane ahead, and with a car that comes the other way at the speed of ordinary traffic (in the others it is three times as fast).
+# Requires macOS with Metal; no game. The CPU draws every picture, the one
+# half way between two of them too, so what a generated frame should show is known exactly. The last four pictures count, in the fast
+# drives all of those from one street lamp to the next: as the car passes one its own shadow swings around it.
+# Usage: sh tools/macos/tests/fg-seat.sh [--bridge FILE] [--drive 0..10] [--view seat|chase] [--out FOLDER]
+# Each drive runs with the values of v0.1.7 (VICTORY_FRAMEGEN_CABIN=0, _SHADE=1, _TRAFFIC=0, _LAMP=1: "before") and with those of R7 now
+# (1, 2, 2 and 2: "now") on the same pictures. All twenty-two run one after the other unless
 # --drive or --view picks some of them; they do not depend on each other and may run side by side.
 # --bridge: the generator of another bridge of the same layout. One without the first of them is only measured, not judged.
 # --out: pictures of the last pair (the older frame, the true middle, the generated ones) as PPM. Drawings, nothing of a game.
@@ -13,15 +16,15 @@ set -eu
 umask 077
 here=$(cd "$(dirname "$0")" && pwd -P)
 src="$here/../metal-bridge.sh"
-drives='0 1 2 3 4 5 6'
+drives='0 1 2 3 4 5 6 7 8 9 10'
 views='seat chase'
 out=
-usage() { echo 'usage: sh fg-seat.sh [--bridge FILE] [--drive 0..6] [--view seat|chase] [--out FOLDER]' >&2; exit 2; }
+usage() { echo 'usage: sh fg-seat.sh [--bridge FILE] [--drive 0..10] [--view seat|chase] [--out FOLDER]' >&2; exit 2; }
 while [ "$#" -gt 0 ]; do
     [ "$#" -ge 2 ] || usage
     case "$1" in
         --bridge) [ -f "$2" ] || usage; src=$2 ;;
-        --drive) case "$2" in [0-6]) drives=$2 ;; *) usage ;; esac ;;
+        --drive) case "$2" in [0-9]|10) drives=$2 ;; *) usage ;; esac ;;
         --view) case "$2" in seat|chase) views=$2 ;; *) usage ;; esac ;;
         --out) [ -d "$2" ] || usage; out=$2 ;;
         *) usage ;;
@@ -53,11 +56,15 @@ OBJC
 #define LAMP_X 4.0f
 #define LAMP_HIGH 8.0f
 #define FAR_AWAY 9000.0f
-enum { GLOW = 1, SUN = 2 }; // lamps with a glow round them and a red pool behind the car; the sun ahead, so that the car's shadow lies behind it
-static const struct drive { const char *what; float step, turn, x; int night, frames, extra; } drives[7] = {
+enum { GLOW = 1, SUN = 2, OPEN = 4, CALM = 8 }; // lamps with a glow round them and a red pool behind the car; the sun ahead, so that the car's shadow lies behind it; the lane ahead is free; the other cars drive no faster than traffic does
+static const struct drive { const char *what; float step, turn, x; int night, frames, extra; } drives[11] = {
     {"day, 2.0 m a frame", 2.0f, 0, 0, 0, 23}, {"night, 2.0 m a frame", 2.0f, 0, 0, 1, 23}, {"night, 0.5 m a frame", 0.5f, 0, 0, 1, 14}, {"night, a bend at 1.2 m", 1.2f, 0.5f, -3, 1, 32}, {"night, 0.8 m a frame", 0.8f, 0, 0, 1, 36},
-    {"night, 2.0 m a frame, glowing lamps", 2.0f, 0, 0, 1, 23, GLOW}, {"day, 3.0 m a frame, the car's shadow behind it", 3.0f, 0, 0, 0, 20, SUN} };
+    {"night, 2.0 m a frame, glowing lamps", 2.0f, 0, 0, 1, 23, GLOW}, {"day, 3.0 m a frame, the car's shadow behind it", 3.0f, 0, 0, 0, 20, SUN},
+    {"day, 2.6 m a frame, an open road", 2.6f, 0, 0, 0, 22, SUN|OPEN}, {"night, 2.6 m a frame, an open road, glowing lamps", 2.6f, 0, 0, 1, 22, GLOW|OPEN},
+    {"day, 2.6 m a frame, ordinary traffic", 2.6f, 0, 0, 0, 22, SUN|OPEN|CALM}, {"night, 2.0 m a frame, ordinary traffic, glowing lamps", 2.0f, 0, 0, 1, 23, GLOW|CALM} };
 enum { SCORED = 4, BAND = 12 };
+// How many of the last pictures count: where the car is fast all of those from one street lamp to the next, because its shadow swings around it as it passes one.
+static int scored_(int d) { return drives[d].step < 2 ? SCORED : (int)ceilf(LAMP_EVERY/drives[d].step); }
 struct pose { float x, z, yaw; };
 struct moment { struct pose car[3]; float wheel, sway[2]; BOOL night, seat; int extra; }; // car[0]: the camera's own
 struct eye { float at[3], right[3], ahead[3], down[3], n; };
@@ -69,8 +76,8 @@ static struct moment moment_of(int d, float n, BOOL seat) {
     struct moment m = { .night = v->night, .seat = seat, .extra = v->extra };
     if (turn > 0) { const float r = v->step/turn; m.car[0] = (struct pose){ v->x + r*(1-cosf(yaw)), 40 + r*sinf(yaw), yaw }; }
     else m.car[0] = (struct pose){ v->x, 40 + v->step*n, 0 };
-    m.car[1] = (struct pose){ 0.3f + 0.03f*n, 40 + 10 + v->step*n + 0.25f*(last - n), 0 };             // ahead, ever closer
-    m.car[2] = (struct pose){ -3.7f, 40 + v->step*last + 9 + (v->step + 1.6f)*(last - n), (float)M_PI };  // meets the camera at the end
+    m.car[1] = v->extra & OPEN ? (struct pose){ 4.6f, 40 + 16 + v->step*n + 0.25f*(last - n), 0 } : (struct pose){ 0.3f + 0.03f*n, 40 + 10 + v->step*n + 0.25f*(last - n), 0 }; // ahead, ever closer
+    m.car[2] = (struct pose){ -3.7f, 40 + v->step*last + 9 + (v->extra & CALM ? 1.5f : v->step + 1.6f)*(last - n), (float)M_PI };  // meets the camera at the end
     m.wheel = 0.35f*sinf(0.35f*n);
     m.sway[0] = 0.0016f*sinf(1.7f*n); m.sway[1] = 0.0011f*sinf(2.3f*n + 1); // (the cabin moves by a pixel or two against the camera)
     return m;
@@ -245,8 +252,8 @@ static struct shot shoot(id<MTLDevice> dev, const struct moment *b, const struct
     const struct shot o = { texture(dev, OW, OH, MTLPixelFormatRGBA8Unorm, picture_, 4), texture(dev, DW, DH, MTLPixelFormatR32Float, depth, 4), texture(dev, DW, DH, MTLPixelFormatRG32Float, move, 8) };
     free(depth); free(move); return o;
 }
-enum { R_ROAD, R_LIGHT, R_STANDS, R_CARS, R_AROUND, R_OWN, R_CABIN, R_BESIDE, R_GLOW, R_ALL, REGIONS };
-static const char *names_[REGIONS] = { "road nearer than 25 m", "edges of light on it", "rails, posts, lamps", "the other cars", "just beside a car", "the camera's own car", "the cabin", "just beside the cabin", "lamps and their glow", "the whole picture" };
+enum { R_ROAD, R_LIGHT, R_STANDS, R_CARS, R_AROUND, R_OWN, R_CABIN, R_BESIDE, R_GLOW, R_BEHIND, R_ALL, REGIONS };
+static const char *names_[REGIONS] = { "road nearer than 25 m", "edges of light on it", "rails, posts, lamps", "the other cars", "just beside a car", "the camera's own car", "the cabin", "just beside the cabin", "lamps and their glow", "road behind the own car", "the whole picture" };
 static uint16_t *regions_(const struct moment *m) { // of the true middle, a bit for each region
     uint8_t *id = malloc(OW*OH); float *lit = malloc(OW*OH*4), *far_ = malloc(OW*OH*4); uint16_t *o = calloc(OW*OH, 2); assert(id && lit && far_ && o); const struct eye e = eye_of(m);
     dispatch_apply(OH, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t y) { for (int x = 0; x < OW; ++x) { const struct hit h = seen(m, &e, UX(x+0.5f, OW), UX((float)y+0.5f, OH)); const size_t i = y*OW+x; id[i] = (uint8_t)h.id; lit[i] = h.lit; far_[i] = h.z; } });
@@ -259,17 +266,32 @@ static uint16_t *regions_(const struct moment *m) { // of the true middle, a bit
         uint16_t b = 1 << R_ALL;
         if (in_) b |= 1 << R_CABIN; else if (own == OWN) b |= 1 << R_OWN; else if (car) b |= 1 << R_CARS; else if (byCabin) b |= 1 << R_BESIDE; else if (byCar) b |= 1 << R_AROUND; else if (own == STANDS) b |= 1 << R_STANDS;
         else if (own == ROAD_ && far_[i] < 25) b |= roads && change > 0.06f ? 1 << R_LIGHT : 1 << R_ROAD;
+        if (!m->seat && own == ROAD_ && y > OH/2) { // (between the camera and its own car, as wide as the car)
+            const float P[3] = { m->car[0].x, 0, m->car[0].z }; float cx, cy; if (project_(&e, P, &cx, &cy) && fabsf(UX(x+0.5f, OW)-cx) < 0.95f/((e.at[1]*-1)/fmaxf(UX((float)y+0.5f, OH)*SL + (m->extra ? 0.15f : 0.0875f), 0.05f)*SL) && UX((float)y+0.5f, OH) > cy) b |= 1 << R_BEHIND;
+        }
         if (m->extra & GLOW) { float c[3] = {0}; glow(m, &e, UX(x+0.5f, OW), UX((float)y+0.5f, OH), c); if (c[0] > 0.06f && !in_) b |= 1 << R_GLOW; }
         o[i] = b;
     } });
     free(id); free(lit); free(far_); return o;
 }
-struct score { double sum[REGIONS], red[2]; long n[REGIONS], wrong[REGIONS]; }; // red: of the lamps, as it came out and as it should be
+struct score { double sum[REGIONS], red[2], bright[2], fine[2][2]; long n[REGIONS], wrong[REGIONS], seams; }; // red: of the lamps, as it came out and as it should be; bright, fine, seams: of the road behind the car, its light, its detail across and down, and the places with an edge that the true picture does not have (more than 14 levels over two pixels)
+static int lum_(const uint8_t *p) { return 54*p[0] + 183*p[1] + 19*p[2]; }
 static void add(struct score *s, const uint8_t *got, const uint8_t *want, const uint16_t *where) {
+    for (int y = OH/2; y < OH-4; ++y) for (int x = 2; x < OW-4; ++x) {
+        const int i = y*OW+x; if (!(where[i] >> R_BEHIND & 1)) continue;
+        int most = 0; for (int d = 0; d < 2; ++d) for (int j = 0; j < 3; ++j) {
+            const int e = d ? 2*OW : 2; int has = 0; for (int o = -2; o <= 2; ++o) { const int q = i + (d ? o*OW : o); has = MAX(has, abs(want[4*(q+e)+j] - want[4*q+j])); }
+            most = MAX(most, abs(got[4*(i+e)+j] - got[4*i+j]) - has);
+        }
+        s->seams += most > 14;
+    }
     for (int i = 0; i < OW*OH; ++i) {
         int most = 0, all = 0; for (int j = 0; j < 3; ++j) { const int d = abs(got[4*i+j] - want[4*i+j]); all += d; most = MAX(most, d); }
         for (int r = 0; r < REGIONS; ++r) if (where[i] >> r & 1) { s->sum[r] += all/3.0; ++s->n[r]; s->wrong[r] += most > 24; }
         if (where[i] >> R_GLOW & 1) { s->red[0] += got[4*i]; s->red[1] += want[4*i]; }
+        if (where[i] >> R_BEHIND & 1 && where[i+1] >> R_BEHIND & 1 && i + OW < OW*OH && where[i+OW] >> R_BEHIND & 1) for (int j = 0; j < 2; ++j) {
+            const uint8_t *q = (j ? want : got) + 4*i; s->bright[j] += lum_(q); s->fine[j][0] += abs(lum_(q+4)-lum_(q)); s->fine[j][1] += abs(lum_(q+4*OW)-lum_(q));
+        }
     }
 }
 static void keep(const char *folder, int d, BOOL seat, const char *what, const uint8_t *p) {
@@ -277,14 +299,14 @@ static void keep(const char *folder, int d, BOOL seat, const char *what, const u
     FILE *o = fopen(f, "wb"); if (!o) return; fprintf(o, "P6\n%d %d\n255\n", OW, OH); for (int i = 0; i < OW*OH; ++i) fwrite(p + 4*i, 1, 3, o); fclose(o);
 }
 static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, const char *folder) {
-    struct maker m[2] = {{0}}; struct score off[3] = {{{0}}}; float step[2][64]; int found[2] = {0}, ground[2] = {0}; BOOL ok = YES; const int frames = drives[d].frames;
+    struct maker m[2] = {{0}}; struct score off[3] = {{{0}}}; float step[2][64]; int found[2] = {0}, ground[2] = {0}; BOOL ok = YES; const int frames = drives[d].frames, last = scored_(d);
     for (int on = 0; on < 2; ++on) {
-        cabin = on; shade = on ? 2 : 1; traffic = on ? 2 : 0; if (!ready(&m[on], dev, queue, YES)) return NO;
+        cabin = on; shade = on ? 2 : 1; traffic = on ? 2 : 0; lamp = on ? 2 : 1; if (!ready(&m[on], dev, queue, YES)) return NO;
         m[on].keys = [dev newBufferWithLength:m[on].keys.length options:MTLResourceStorageModeShared]; if (!m[on].keys) return NO; // (to read the step from)
     }
-    struct shot a = {0};
+    struct shot a = {0}; uint8_t *older = NULL;
     for (int n = 0; n < frames; ++n) @autoreleasepool {
-        const struct moment now = moment_of(d, n, seat), before = moment_of(d, n-1, seat); uint8_t *p = draw(&now); const struct shot b = shoot(dev, &now, &before, p); const BOOL scored = n >= frames - SCORED;
+        const struct moment now = moment_of(d, n, seat), before = moment_of(d, n-1, seat); uint8_t *p = draw(&now); const struct shot b = shoot(dev, &now, &before, p); const BOOL scored = n >= frames - last;
         if (n) {
             const struct moment half = moment_of(d, n-0.5f, seat); uint8_t *want = scored ? draw(&half) : NULL; uint16_t *where = scored ? regions_(&half) : NULL;
             if (scored) add(&off[2], p, want, where); // (the newer frame shown in place of a generated one)
@@ -295,27 +317,34 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
                 if (folder && n == frames-1) keep(folder, d, seat, on ? "now" : "before", q);
                 free(q);
             }
-            if (folder && n == frames-1) { keep(folder, d, seat, "newer", p); keep(folder, d, seat, "true", want); }
+            if (folder && n == frames-1) { keep(folder, d, seat, "older", older); keep(folder, d, seat, "newer", p); keep(folder, d, seat, "true", want); }
             free(want); free(where);
         }
-        free(p); a = b;
+        free(older); older = p; a = b;
     }
+    free(older);
     printf("%s, %s\n", drives[d].what, seat ? "from the driver's seat" : "from behind the car");
-    for (int on = 0; on <= HAS_CABIN; ++on) printf("  %-8s step found in %d of %d, the last %.2f of %.2f m, the ground in %d\n", on ? "now" : "before", found[on], SCORED, step[on][frames-1], drives[d].step, ground[on]);
+    for (int on = 0; on <= HAS_CABIN; ++on) printf("  %-8s step found in %d of %d, the last %.2f of %.2f m, the ground in %d\n", on ? "now" : "before", found[on], last, step[on][frames-1], drives[d].step, ground[on]);
     printf("  %-24s %8s   newer frame       before            now\n", "levels off, plainly wrong", "pixels");
     for (int r = 0; r < REGIONS; ++r) {
         const double n = off[0].n[r] ? off[0].n[r] : 1; if (off[0].n[r] < 400) continue;
         const double e[3] = { off[0].sum[r]/n, off[1].sum[r]/n, off[2].sum[r]/n }, w[3] = { 100*off[0].wrong[r]/n, 100*off[1].wrong[r]/n, 100*off[2].wrong[r]/n };
-        const BOOL fine = !HAS_CABIN || (e[1] <= e[0] + 0.5 && w[1] <= w[0] + 1.0); ok &= fine;
-        printf("  %-24s %8ld  %6.2f %5.1f%%  %6.2f %5.1f%%", names_[r], off[0].n[r]/SCORED, e[2], w[2], e[0], w[0]); if (HAS_CABIN) printf("  %6.2f %5.1f%%  %s", e[1], w[1], fine ? "ok" : "WORSE"); printf("\n");
+        const BOOL fine = !HAS_CABIN || (e[1] <= e[0] + 0.5 && w[1] <= w[0] + 1.0 && (r != R_BEHIND || e[1] <= e[2] + 0.3)); ok &= fine; // (behind the own car never worse than the newer frame held still)
+        printf("  %-24s %8ld  %6.2f %5.1f%%  %6.2f %5.1f%%", names_[r], off[0].n[r]/last, e[2], w[2], e[0], w[0]); if (HAS_CABIN) printf("  %6.2f %5.1f%%  %s", e[1], w[1], fine ? "ok" : "WORSE"); printf("\n");
     }
     if (HAS_CABIN) { // The step itself has to be right, and from the seat the whole picture nearer to the truth for it.
-        const BOOL right = found[1] == SCORED && fabsf(step[1][frames-1] - drives[d].step) < 0.02f*drives[d].step + 0.004f, nearer = !seat || off[1].sum[R_ALL] < off[0].sum[R_ALL];
+        const BOOL right = found[1] == last && fabsf(step[1][frames-1] - drives[d].step) < 0.02f*drives[d].step + 0.004f, nearer = !seat || off[1].sum[R_ALL] < off[0].sum[R_ALL];
         // The road near the car goes with the car's speed, and an oncoming car is where it was (by day; at night only its lamps show).
         const double road = off[1].sum[R_ROAD]/fmax(off[1].n[R_ROAD], 1); const BOOL runs = road < (drives[d].extra ? 1.8 : 1.2), there = d || off[1].sum[R_CARS] < 0.7*off[0].sum[R_CARS];
         if (!runs) printf("  the road near the car does not go with it\n"); if (!there) printf("  the other cars are not where they were\n"); ok &= runs && there;
+        if (off[1].n[R_BEHIND] >= 400) {
+            printf("  road behind the own car, light, detail across and down, %% of the true:");
+            for (int i = 0; i < 3; ++i) { const struct score *s = &off[(i+2)%3]; printf("  %s %.1f %.0f %.0f", i == 0 ? "newer frame" : i == 1 ? "before" : "now", 100*s->bright[0]/s->bright[1], 100*s->fine[0][0]/s->fine[1][0], 100*s->fine[0][1]/s->fine[1][1]); }
+            const double seams[3] = { 100.0*off[0].seams/off[0].n[R_BEHIND], 100.0*off[1].seams/off[1].n[R_BEHIND], 100.0*off[2].seams/off[2].n[R_BEHIND] }; const BOOL whole = seams[1] <= seams[0] + 0.3;
+            printf("\n  edges in it that are not there: newer frame %.2f%%, before %.2f%%, now %.2f%%  %s\n", seams[2], seams[0], seams[1], whole ? "ok" : "TORN"); ok &= whole;
+        }
         if (off[1].n[R_GLOW] >= 400) {
-            const double share[3] = { 100*off[0].red[0]/off[0].red[1], 100*off[1].red[0]/off[1].red[1], 100*off[2].red[0]/off[2].red[1] }; const BOOL steady = fabs(share[1]-100) < 2.5;
+            const double share[3] = { 100*off[0].red[0]/off[0].red[1], 100*off[1].red[0]/off[1].red[1], 100*off[2].red[0]/off[2].red[1] }; const BOOL steady = fabs(share[1]-100) < (drives[d].extra & CALM ? 1.5 : 4); // (ordinary traffic, or three times as fast)
             printf("  the lamps' light, %% of the true: newer frame %.1f, before %.1f, now %.1f  %s\n", share[2], share[0], share[1], steady ? "ok" : "THEY BLINK"); ok &= steady;
         }
         if (!right) printf("  the camera's step is not found\n"); if (!nearer) printf("  no nearer to the true picture\n"); ok &= right && nearer;

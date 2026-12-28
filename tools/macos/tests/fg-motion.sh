@@ -668,7 +668,7 @@ OBJC
 // A drive drawn by the CPU, every frame and the one half way between two of them exactly known: a road with paint and
 // joints under the camera's own car and its shadow (which stand still on the screen), a wall with thin lines, posts that
 // sweep out of the picture. All passes run as fg_generate records them, pair after pair, 2.6 m a step: 130 km/h at 14 frames.
-enum { DW = 1280, DH = 720, OW = 1920, OH = 1080, KEYW = 4*DW*DH + 4 + 64, ROADW = 32*18*8 + OW*(OH - OH/2)/4, HELD = 1024 + 768*480 + 240*81*7 };
+enum { DW = 1280, DH = 720, OW = 1920, OH = 1080, KEYW = 4*DW*DH + 4 + 64, ROADW = 32*18*8 + OW*(OH - OH/2)/4, HELD = 1024 + 768*480 + 240*81*12 };
 // fg-night.sh also uses 960 x 540. Extra groups in mvfg_edges and mvfg_keys_a
 // would write tile notes into the next row, even if the pixel passes clip.
 enum { GX = (DW+7)/8, GY = (DH+7)/8, TX = (DW+63)/64, TY = (DH+63)/64 };
@@ -763,7 +763,7 @@ static struct shot take(id<MTLDevice> dev, const struct scene *s, float at) {
     free(p); free(d); free(m); return o;
 }
 struct maker { id<MTLDevice> dev; id<MTLCommandQueue> queue; id<MTLLibrary> lib; id<MTLBuffer> keys, held[2]; int now; BOOL road; __strong id<MTLComputePipelineState> pipe[22]; };
-static BOOL lamp = YES; // (fg-night.sh runs the drive without it as well)
+static int lamp = 2; // (fg-night.sh runs the drive without it as well)
 static BOOL cabin = YES; // (and fg-seat.sh without this one and with the values v0.1.7 had for these)
 static int shade = 2, traffic = 2;
 static BOOL ready(struct maker *m, id<MTLDevice> dev, id<MTLCommandQueue> queue, BOOL road) {
@@ -771,7 +771,7 @@ static BOOL ready(struct maker *m, id<MTLDevice> dev, id<MTLCommandQueue> queue,
         @"mvfg_light_sdr", @"mvfg_light", @"mvfg_slope", @"mvfg_slope_fill", @"mvfg_ground", @"mvfg_lit", @"mvfg_tones", @"mvfg_calm", @"mvfg_memory", @"mvfg_road", @"mvfg_long", @"mvfg_edges" };
     NSError *err = nil; MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.preprocessorMacros = @{@"STABLE_FG": @1, @"FILL_FG": @1, @"CUT_PCT": @(FG_CUT_PCT), @"CUT_LOG_FG": @0, @"RIM_FG": @1, @"EDGE_FG": @1, @"CAMERA_FG": @1, @"PLANE_FG": @1, @"LIGHT_FG": @1,
-                                @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road), @"DETAIL_FG": @(road), @"SHADE_FG": @(road ? shade : 0), @"LAMP_FG": @(road && lamp), @"CABIN_FG": @(cabin), @"TRAFFIC_FG": @(traffic)};
+                                @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road), @"DETAIL_FG": @(road), @"SHADE_FG": @(road ? shade : 0), @"LAMP_FG": @(road ? lamp : 0), @"CABIN_FG": @(cabin), @"TRAFFIC_FG": @(traffic)};
     m->dev = dev; m->queue = queue; m->road = road; m->now = 0; m->lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE] options:opts error:&err];
     if (!m->lib) { NSLog(@"%@", err); return NO; }
     if (!road && [m->lib newFunctionWithName:@"mvfg_road"]) { NSLog(@"the source turns its own switches on: VICTORY_FRAMEGEN_ROAD=0 would not be the generator without them"); return NO; }

@@ -840,6 +840,8 @@ extern "system" fn present(
     // mac: the title's frame leaves its hands (`VICTORY_FRAME_LATE`).
     // SAFETY: the title passes `planes` plane parameters.
     crate::late::presented(if planes == 0 || plane_parameters.is_null() { 0 } else { unsafe { (*plane_parameters).token } });
+    // mac: lamp maps left behind what a compute program wrote (`VICTORY_TWIN_LOG`).
+    crate::twin_log::presented();
     // mac: the frame's draws, for `VICTORY_KEYS=menu:` (`last_presented`).
     #[cfg(windows)]
     note_last_frame(

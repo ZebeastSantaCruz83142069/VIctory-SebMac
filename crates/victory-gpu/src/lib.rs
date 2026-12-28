@@ -80,6 +80,7 @@ pub mod dxgi;
 mod blur_log;
 // mac: `VICTORY_GLOW_LOG=1`, log only; its tests run everywhere.
 mod glow_log;
+mod lamp_log;
 // mac: `VICTORY_CULL_LOG=1`, log only; its tests run everywhere.
 mod cull_log;
 // mac: `VICTORY_MASK_COUNT=1`, log only.
@@ -283,6 +284,7 @@ mod texture;
 mod tile_plan;
 #[cfg(windows)]
 mod twin;
+mod twin_log;
 // mac: stage 2's verify mode (`VICTORY_ALIAS_PHYSICAL=verify`): the compare
 // over the tile plan in plain std, so its tests run everywhere; the hooks on
 // Windows.

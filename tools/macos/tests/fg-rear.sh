@@ -118,7 +118,7 @@ static id<MTLTexture> texture(id<MTLDevice> dev, int w, int h, MTLPixelFormat fo
     if (data) [t replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:data bytesPerRow:w*bytes];
     return t;
 }
-enum { DW = REAR_W, DH = DW*9/16, OW = 1920, OH = 1080, KEYW = 4*DW*DH + 4 + 64, ROADW = 32*18*8 + OW*(OH - OH/2)/4, HELD = 1024 + 768*480 + 240*81*7 };
+enum { DW = REAR_W, DH = DW*9/16, OW = 1920, OH = 1080, KEYW = 4*DW*DH + 4 + 64, ROADW = 32*18*8 + OW*(OH - OH/2)/4, HELD = 1024 + 768*480 + 240*81*12 };
 enum { GX = (DW+7)/8, GY = (DH+7)/8, TX = (DW+63)/64, TY = (DH+63)/64 };
 static const float NEARP=0.1f, FARP=10000.0f;
 

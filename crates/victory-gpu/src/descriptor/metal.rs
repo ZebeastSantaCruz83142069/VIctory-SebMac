@@ -1962,6 +1962,14 @@ impl MetalHeap {
         self.memory.as_ref().map(|(t, _, _)| t.first())
     }
 
+    /// Log only ([`crate::lamp_log`]): the GPU address slot `index` names
+    /// now, read without its lock (a slot being written while a list that
+    /// binds it is recorded is the title's race).
+    pub(crate) fn gpu_at(&self, index: u32) -> Option<u64> {
+        // SAFETY: inside the entries, which live as long as the heap.
+        (index < self.count).then(|| unsafe { std::ptr::addr_of!((*self.entries.add(index as usize)).gpu).read_volatile() })
+    }
+
     /// What slot `index` holds now, for a test with no thread writing it.
     #[cfg(test)]
     pub(super) fn entry_at(&self, index: u32) -> Entry {

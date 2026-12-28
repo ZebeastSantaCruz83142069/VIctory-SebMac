@@ -43,7 +43,7 @@ static const char *PROBE =
 "\nkernel void hold_probe(uint i [[thread_position_in_grid]], constant K &k [[buffer(0)]], constant uint *none [[buffer(2)]],\n"
 "    device uint *held [[buffer(4)]], constant float4 *at [[buffer(5)]], T frame [[texture(0)]], T depthA [[texture(4)]], T mvA [[texture(5)]])\n"
 "{ float3 o; const float2 c = at[i].xy + 0.5f; held[i] = hold_at(k, int2(at[i].xy), none, none, frame, frame, depthA, mvA, true, c, c + float2(0.0f, at[i].w), at[i].z, at[i].w, float2(0.0f), o) ? 1u : 0u; }\n";
-enum { N = 128, HELD = 1024 + 768*480 + 240*81*7 };
+enum { N = 128, HELD = 1024 + 768*480 + 240*81*12 };
 int main(void) { @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> queue = [dev newCommandQueue]; NSError *err = nil;
     MTLCompileOptions *opts = [MTLCompileOptions new];
@@ -448,7 +448,7 @@ int main(void) { @autoreleasepool {
     for (int l = 0; l < CASES; ++l) {
         double off[2][3] = {{0}};
         for (int on = 0; on < 2; ++on) @autoreleasepool {
-            struct maker m = {0}; lamp = on; if (!ready(&m, dev, queue, YES)) return 1;
+            struct maker m = {0}; lamp = on ? 2 : 0; if (!ready(&m, dev, queue, YES)) return 1;
             struct shot prior = {0};
             for (int n = 0; n < FRAMES; ++n) @autoreleasepool {
                 uint8_t *p = lit(pic[n], l, &plain, n*STEP);
