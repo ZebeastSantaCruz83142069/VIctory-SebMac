@@ -3303,6 +3303,13 @@ mod tour_tests {
     use super::tour_list;
 
     #[test]
+    fn cull_cut_recognizes_the_title_program_independently_of_translation() {
+        assert!(super::meshlet_cull("4fb416369fc50b6e"));
+        assert!(!super::meshlet_cull("907007b43643644a"));
+        assert!(!super::meshlet_cull("4fb416369fc50b6"));
+    }
+
+    #[test]
     fn stops_name_programs_by_hash_and_leave_words_to_the_bridge() {
         let list = tour_list("9453de2c1f865e27+D52C2286C6B43156,ambient,5cf00dc39042edaf+short,,9453de2c1f865e27");
         assert_eq!(

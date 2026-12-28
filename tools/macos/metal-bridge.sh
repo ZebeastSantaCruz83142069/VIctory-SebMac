@@ -1067,10 +1067,11 @@ static _Atomic u64 enc_compute, enc_blit, cmd_copy, cmd_fill, cmd_upload, cmd_co
 // (K_SYNC_DEPTH: 0 u16->d, 1 d->u16, 2 u32->d, 3 d->u32, 4 u8->s, 5 s->u8) with the texels' bytes they move.
 enum { ENC_TITLE, ENC_PASS_PREP, ENC_INDIRECT_SPLIT, ENC_DEPTH_SYNC, ENC_CLEAR_UAV, ENC_MESH_PULL, ENC_CAUSES };
 static _Atomic u64 enc_cause[ENC_CAUSES], sync_depth_n[6], sync_depth_bytes;
-// VICTORY_METAL_TIMELINE=1: every 20 s the last 40 command buffers (commit, GPU start and end, completed handler) and the
+// VICTORY_METAL_TIMELINE=1: every 20 s the last 96 command buffers (commit, GPU start and end, completed handler) and the
 // presents between them, in ms from the first commit: where a frame waits.
 struct tl_ev { u64 serial; double commit, gs, ge, hdl; unsigned ne_c, nd, ne_r, ndraw; };
-static struct tl_ev tl_ring[64];
+enum { TL_CAPACITY = 128, TL_HISTORY = 96 };
+static struct tl_ev tl_ring[TL_CAPACITY];
 static unsigned tl_head;
 static double tl_pres[32];
 static unsigned tl_phead;
@@ -1109,11 +1110,11 @@ static void tl_setup(void)
 }
 static void tl_dump(void)
 {
-    unsigned n = tl_head < 40 ? tl_head : 40, first = tl_head - n;
-    double t0 = tl_ring[first % 64].commit;
+    unsigned n = tl_head < TL_HISTORY ? tl_head : TL_HISTORY, first = tl_head - n;
+    double t0 = tl_ring[first % TL_CAPACITY].commit;
     for (unsigned i = 0; i < n; i++) {
-        struct tl_ev *e = &tl_ring[(first + i) % 64];
-        double prev = i ? tl_ring[(first + i - 1) % 64].commit : t0 - 1;
+        struct tl_ev *e = &tl_ring[(first + i) % TL_CAPACITY];
+        double prev = i ? tl_ring[(first + i - 1) % TL_CAPACITY].commit : t0 - 1;
         for (unsigned k = 0; k < 32 && k < tl_phead; k++) {
             double pt = tl_pres[k];
             if (pt > prev && pt <= e->commit) fprintf(stderr, "victory_metal: timeline PRESENT +%.2f\n", (pt - t0) * 1e3);
@@ -1457,6 +1458,7 @@ static void fault_priority(void)
 // made once. `completion` and `errors` are PE words this library writes.
 static _Atomic u64 *mod_menu_word;
 static void mod_warm(void);
+static BOOL qhd_requested(void);
 struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; u64 mod_menu; };
 _Static_assert(offsetof(struct init_args, mod_menu) == 264 && sizeof(struct init_args) == 272, "Metal init ABI");
 static NTSTATUS init(void *p)
@@ -1496,7 +1498,7 @@ static NTSTATUS init(void *p)
         error_word = (_Atomic u64 *)(uintptr_t)a->errors;
         gpu_word = (_Atomic u64 *)(uintptr_t)a->gpu_ns;
         mod_menu_word = (_Atomic u64 *)(uintptr_t)a->mod_menu;
-        if (mod_menu_word) mod_warm();
+        if (mod_menu_word || qhd_requested()) mod_warm();
         a->max_buffer = device.maxBufferLength;
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
@@ -2063,7 +2065,7 @@ static NSString *const MOD_SOURCE =
     "// Omit the four very small corner lobes, then restore the DC gain.\n"
     "float3 qhd_image(texture2d<float> image, float2 uv) {\n"
     "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
-    "    float2 size(image.get_width(), image.get_height());\n"
+    "    constexpr float2 size(1920.0f, 1080.0f);\n"
     "    float2 at = saturate(uv) * size - 0.5f, cell = floor(at), f = at - cell;\n"
     "    uint2 a = uint2(clamp(cell, float2(0), size - 1.0f));\n"
     "    uint2 b = uint2(clamp(cell + 1.0f, float2(0), size - 1.0f));\n"
@@ -2072,7 +2074,6 @@ static NSString *const MOD_SOURCE =
     "    float3 low = min(min(c00, c10), min(c01, c11));\n"
     "    float3 high = max(max(c00, c10), max(c01, c11));\n"
     "    float2 side = 0.5f * f * (1.0f - f), core = 1.0f + side;\n"
-    "    float2 l = -side * (1.0f - f), r = -side * f;\n"
     "    float2 z = f * (0.5f + f * (2.0f - 1.5f * f)) / core;\n"
     "    float2 pos = cell + 0.5f, mid = pos + z;\n"
     "    float3 sum = mix(mix(c00, c10, z.x), mix(c01, c11, z.x), z.y) * (core.x * core.y);\n"
@@ -2080,22 +2081,16 @@ static NSString *const MOD_SOURCE =
     "    float3 east = image.sample(lin, float2(pos.x + 2, mid.y) / size).rgb;\n"
     "    float3 north = image.sample(lin, float2(mid.x, pos.y - 1) / size).rgb;\n"
     "    float3 south = image.sample(lin, float2(mid.x, pos.y + 2) / size).rgb;\n"
-    "    sum += (west * l.x + east * r.x) * core.y + (north * l.y + south * r.y) * core.x;\n"
+    "    float3 wx = mix(west,east,f.x), wy = mix(north,south,f.y);\n"
+    "    sum -= wx * (side.x * core.y) + wy * (side.y * core.x);\n"
     "    float3 base = clamp(sum / (1.0f - side.x * side.y), low, high);\n"
-    "    // Steepen only a single high-contrast step between two nearly level\n"
-    "    // surfaces. Preserve fine repeating lines and use one weight for RGB.\n"
-    "    constexpr float3 lum(0.2126f,0.7152f,0.0722f);\n"
-    "    float3 dx = ((c10-c00) + (c11-c01)) * 0.5f, dy = ((c01-c00) + (c11-c10)) * 0.5f;\n"
-    "    float gx = abs(dot(dx,lum)), gy = abs(dot(dy,lum));\n"
-    "    float vx = max(abs(dot(c10-c00,lum)),abs(dot(c11-c01,lum)));\n"
-    "    float vy = max(abs(dot(c01-c00,lum)),abs(dot(c11-c10,lum)));\n"
-    "    float plateau = gx > gy ?\n"
-    "        abs(dot(west-mix(c00,c01,z.y),lum)) + abs(dot(east-mix(c10,c11,z.y),lum)) :\n"
-    "        abs(dot(north-mix(c00,c10,z.x),lum)) + abs(dot(south-mix(c01,c11,z.x),lum));\n"
-    "    float gain = smoothstep(0.22f,0.54f,max(gx,gy)) * (1.0f-smoothstep(0.0f,0.085f,min(vx,vy)))\n"
-    "                 * (1.0f-smoothstep(0.0f,0.16f,plateau));\n"
-    "    float phase = gx > gy ? f.x : f.y;\n"
-    "    return clamp(base + (gx > gy ? dx : dy) * (gain * 0.55f * (smoothstep(0.0f,1.0f,phase)-phase)), low, high);\n"
+    "    // Reuse the cubic taps for bounded sharpening at the selected strength.\n"
+    "    // The four central texels bound every channel, including at a cut.\n"
+    "    float3 x0 = mix(c00,c01,z.y), x1 = mix(c10,c11,z.y);\n"
+    "    float3 y0 = mix(c00,c10,z.x), y1 = mix(c01,c11,z.x);\n"
+    "    float3 hx = mix(x0,x1,3.0f*f.x-1.0f) - wx;\n"
+    "    float3 hy = mix(y0,y1,3.0f*f.y-1.0f) - wy;\n"
+    "    return clamp(base + (0.225f * SHARPNESS) * (hx+hy), low, high);\n"
     "}\n"
     "float3 sample_image(texture2d<float> p, float2 uv, bool sharp) {\n"
     "    constexpr sampler linearClamp(filter::linear, address::clamp_to_edge);\n"
@@ -4051,7 +4046,8 @@ static const char *MVFG_SOURCE =
     "        if (any(c < 0.0f) || any(c >= sB))\n"
     "            continue;\n"
     "        const float4 n = dil.read(uint2(c));\n"
-    "        if (n.w < 4.0f || abs(n.z / (n.w - 4.0f) - rz) > 0.12f * rz)\n"
+    "        // A ratio clamped to one half gives zero prior depth and a zero divisor below.\n"
+    "        if (n.w <= 4.5f || abs(n.z / (n.w - 4.0f) - rz) > 0.12f * rz)\n"
     "            continue;\n"
     "        // (Going on as fast in the world, it goes over the picture faster the closer it is: by twice that growth less one.)\n"
     "        const float2 to = c + (pa - c - n.xy) * (n.w - 4.0f);\n"
@@ -6699,11 +6695,13 @@ static const char *MVFG_SOURCE =
     "            }\n"
     "            if (m_ > 2) older[h] = middle_of(by_a, m_);\n"
     "        }\n"
-    "        // (and where that was)\n"
-    "        if (j == LIT_H - 1u) {\n"
-    "            now[SIDE_AT + 2u * LIT_H] = uint(clamp(side[0], 0, int(LIT_W))); now[SIDE_AT + 2u * LIT_H + 1u] = uint(clamp(side[1], 0, int(LIT_W)));\n"
-    "            now[SIDE_AT + 2u * LIT_H + 2u] = uint(low);\n"
-    "        }\n"
+    "    }\n"
+    "    // The destination is reused. Replace its bounds even when a cut or\n"
+    "    // a missing frame invalidates the old light samples.\n"
+    "    if (j == LIT_H - 1u) {\n"
+    "        now[SIDE_AT + 2u * LIT_H] = uint(clamp(side[0], 0, int(LIT_W)));\n"
+    "        now[SIDE_AT + 2u * LIT_H + 1u] = uint(clamp(side[1], 0, int(LIT_W)));\n"
+    "        now[SIDE_AT + 2u * LIT_H + 2u] = uint(low);\n"
     "    }\n"
     "    const float known = max(newer.x, newer.y) < 8.0f ? 1.0f - smoothstep(0.3f, 0.6f, mixed) : 0.0f, e = agreed(newer); // (not the spots of light under a tree)\n"
     "    now[SIDE_AT + 2u * j] = as_type<uint>(half2(e, abs(newer.x) < abs(newer.y) ? bright.x : bright.y));\n"
@@ -7251,7 +7249,7 @@ static const char *MVFG_SOURCE =
     "    float3 own = float3(0.0f);\n"
     "    // (How much of road_behind counts, and what it says. Nothing where the road beside the car changes as well: a bridge's shadow, a flash.)\n"
     "    const float4 by = beside_at(now, c, lim);\n"
-    "    float ours = (1.0f - max(cross_, spotted(now) ? 0.0f : by.z * smoothstep(0.1f, 0.25f, by.w))) * behind_car(now, c, lim, la, lb);\n"
+    "    float ours = was[0] == 0u ? 0.0f : (1.0f - max(cross_, spotted(now) ? 0.0f : by.z * smoothstep(0.1f, 0.25f, by.w))) * behind_car(now, c, lim, la, lb);\n"
     "    if (ours > 0.0f) {\n"
     "        const float2 at_a = pa * sc, at_b = pb * sc;\n"
     "        const bool inA = all(at_a >= 1.0f) && all(at_a < lim - 1.0f), inB = all(at_b >= 1.0f) && all(at_b < lim - 1.0f);\n"
@@ -8072,9 +8070,9 @@ static const char *BLINK_SOURCE =
     "    if (!lamp(m)) return;\n"
     "    atomic_fetch_add_explicit(&out[k.at + 120 + m], 1, memory_order_relaxed);\n"
     "    const uint4 b = uint4(round(glow.read(q) * 255.0f)); const uint v = b.r | b.g << 8 | b.b << 16 | b.a << 24;\n"
-    "    if (m == 24) atomic_fetch_add_explicit(&out[k.at + 156], uint(min(float(v & 511) * exp2(float(v >> 27) - 24.0f), 4096.0f) * 16.0f), memory_order_relaxed);\n"
-    "    if (m == 24 && i % 30 != 24) atomic_fetch_add_explicit(&out[k.at + 157], 1, memory_order_relaxed);\n"
-    "    if (m == 24 && i % 30 != 24) atomic_store_explicit(&out[k.at + 158], i, memory_order_relaxed);\n"
+    "    if (m == 4) atomic_fetch_add_explicit(&out[k.at + 156], uint(min(float(v & 511) * exp2(float(v >> 27) - 24.0f), 4096.0f) * 16.0f), memory_order_relaxed);\n"
+    "    if (m == 4 && i % 30 != 4) atomic_fetch_add_explicit(&out[k.at + 157], 1, memory_order_relaxed);\n"
+    "    if (m == 4 && i % 30 != 4) atomic_store_explicit(&out[k.at + 158], i, memory_order_relaxed);\n"
     "}\n";
 static int blink_on(void)
 {
@@ -8180,7 +8178,7 @@ static void bm_stages(const struct bm_frame *n, float red, float all)
     }
     bm_stage(n->number, n->side, 1, 0, 0, red, all); // (what the upscaler is handed)
     static u64 said; const u64 now = now_ns(); if (!said) said = now; if (now - said < 30000000000ull) return; said = now;
-    const int stops = MAX(tour_stops(), 1);
+    const int stops = MAX(tour_stops(), 2);
     for (int i = 0; i < bm_key_n; i++) {
         struct bm_key *k = &bm_keys[i]; char l[1200]; int at = snprintf(l, sizeof l, "victory_metal: blink stages: before %llx (%d, format %u)", k->pipe, k->nth, k->format), any = 0;
         for (int h = 0; h < stops; h++) { const long c = k->by[h].n; if (!c) continue; any = 1;
@@ -12768,7 +12766,7 @@ static int pull_batch_level(void)
     return level;
 }
 // VICTORY_METAL_AB=<cull|pad|tile16|merge|bounds|rcp|loops;
-// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, skip, gpu_times, display_free, display_first, display, hand, order, sort, fragwait, reactive, tour, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
+// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, skip, gpu_times, display_free, display_first, display, hand, order, sort, fragwait, reactive, tour, cull, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void);
@@ -13398,10 +13396,10 @@ static u64 pull_batch_end(const u64 *w, u64 words, u64 at, u64 *passes)
     *passes = prepped;
     return end;
 }
-// VICTORY_METAL_BLINK_METER=2: the marks of lamps ("blink marks", a line a frame while the camera's own car shows any). The title lights its picture by
+// VICTORY_METAL_BLINK_METER=2: the marks of lamps ("blink marks", including frames where no lamp marks survive). The title lights its picture by
 // material: a compute program gives every pixel the number of its light (30 materials four times over) as a depth, and each light is one indirect draw
 // that is only made where another program found its material. Counted in the lower middle of the picture, before the first pass of such draws: the
-// pixels whose surface is a lamp (materials 4, 23 and 24), how red the car's lamps (24) glow there, the pixels that have a lamp's light, those of 24 that have
+// pixels whose surface is a lamp (materials 4, 23 and 24), how red ordinary lamps (4) glow there, the pixels that have a lamp's light, those of 4 that have
 // another; then the lamps' draws: record, the number and the part the draw itself was given, and the instances it ran with.
 enum { BM_MARKS = 160, BM_MARK_PASSES = 4, BM_MARK_DRAWS = 256 };
 static struct bm_mark_frame {
@@ -13462,14 +13460,11 @@ static void bm_marks_pass(id<MTLComputeCommandEncoder> c, id<MTLCommandBuffer> c
 }
 static void bm_marks_say(u64 number)
 {
-    const struct bm_mark_frame *f = &bm_mark_frames[number % BM_FRAMES]; static u64 last;
+    const struct bm_mark_frame *f = &bm_mark_frames[number % BM_FRAMES];
     if (f->number != number || !f->counts) return;
-    const uint32_t *c = f->counts.contents; uint32_t any = 0;
-    for (int p = 0; p < f->n; p++) any += c[p * BM_MARKS + 144] + c[p * BM_MARKS + 24] + c[p * BM_MARKS + 54] + c[p * BM_MARKS + 84] + c[p * BM_MARKS + 114];
-    if (any) last = number;
-    if (number > last + 2 && number % 256) return;
+    const uint32_t *c = f->counts.contents;
     char l[4000]; int at = snprintf(l, sizeof l, "victory_metal: blink marks %llu:", number);
-    for (int p = 0; p < f->n; p++) {
+    for (int p = 0; p < f->n && at < (int)sizeof l - 384; p++) {
         const uint32_t *q = c + p * BM_MARKS;
         at += snprintf(l + at, sizeof l - (size_t)at, "%s surface %u/%u/%u red %.1f other %u (%u); light", p ? " |" : "", q[124], q[143], q[144], q[156] / 16.0, q[157], q[158]);
         for (int i = 0; i < 120; i++) if (q[i]) at += snprintf(l + at, sizeof l - (size_t)at, " %d:%u", i, q[i]);
@@ -17248,7 +17243,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
             if (tl_commit > 0 && done.GPUEndTime > done.GPUStartTime) {
                 double hdl = tl_now();
                 os_unfair_lock_lock(&tl_lock);
-                tl_ring[tl_head++ % 64] = (struct tl_ev){ serial, tl_commit, done.GPUStartTime, done.GPUEndTime, hdl, tl_nec, tl_nd, tl_ner, tl_ndraw };
+                tl_ring[tl_head++ % TL_CAPACITY] = (struct tl_ev){ serial, tl_commit, done.GPUStartTime, done.GPUEndTime, hdl, tl_nec, tl_nd, tl_ner, tl_ndraw };
                 if (tl_slow && tl_head >= 40 && hdl - tl_slow_at > 0.12) {
                     fprintf(stderr, "victory_metal: timeline SLOW FRAME (a present %.1f ms after the one before, limit %.0f ms; presents before it %.1f %.1f %.1f ms apart)\n", tl_slow_gap * 1e3, tl_limit_s * 1e3,
                             tl_slow_before[2] * 1e3, tl_slow_before[1] * 1e3, tl_slow_before[0] * 1e3);

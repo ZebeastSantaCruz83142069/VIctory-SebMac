@@ -910,8 +910,12 @@ static BOOL drive(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
     for (int road = 0; road <= 1; ++road) {
         // Poison the old light history. A later pair may otherwise re-use the peak
         // and the shade counters even though the cut itself displayed B exactly.
-        enum { SUNNY = 1022, CELLS = 240*81, RAW = 1024 + 768*480 + 3*CELLS };
+        enum { BOUNDS = 816 + 2*81, SUNNY = 1022, CELLS = 240*81, RAW = 1024 + 768*480 + 3*CELLS };
         if (road) {
+            // Poison the destination too. Its car bounds may still describe
+            // two frames ago when the first unlinked pair reuses it.
+            uint32_t *next = m[road].held[m[road].now ^ 1].contents;
+            next[BOUNDS] = next[BOUNDS+1] = next[BOUNDS+2] = 0xfeedu;
             uint32_t *old = m[road].held[m[road].now].contents;
             if (!old[0]) { NSLog(@"no prior ground for cut test"); return NO; }
             const float peak = 5.5f;
@@ -923,6 +927,10 @@ static BOOL drive(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
             const uint32_t *now = m[road].held[m[road].now].contents;
             unsigned stale = 0;
             for (int j = 0; j < CELLS; ++j) stale += (now[RAW+3*j] & 0xf00u) != 0;
+            if (now[BOUNDS] > 240 || now[BOUNDS+1] > 240 || now[BOUNDS+2] >= 81) {
+                NSLog(@"road cut kept stale car bounds %u/%u/%u",now[BOUNDS],now[BOUNDS+1],now[BOUNDS+2]);
+                ok = NO;
+            }
             if (now[1] || now[SUNNY] || stale) {
                 NSLog(@"road cut kept age %u, peak bits %x, shade in %u cells",now[1],now[SUNNY],stale);
                 ok = NO;

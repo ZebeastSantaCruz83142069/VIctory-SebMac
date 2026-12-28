@@ -25,7 +25,7 @@ trap 'rm -f "$tmp/qhd.m" "$tmp/qhd"; rmdir "$tmp"' EXIT
 #include <stdlib.h>
 #include <string.h>
 typedef uint64_t u64;
-static _Atomic u64 words[6], *mod_menu_word = words;
+static _Atomic u64 words[7], *mod_menu_word = words;
 static _Atomic int layer_scale = 2;
 static id<MTLDevice> device;
 static u64 clock_ns;
@@ -39,7 +39,8 @@ OBJC
     cat <<'OBJC'
 
 static struct fps_hud_uniform testHud;
-static int generatedPath;
+static int generatedPath, r7;
+static double gpu_ms;
 enum { SW = 1920, SH = 1080, QW = 2560, QH = 1440 };
 typedef struct { uint8_t c[4]; } QPixel; // BGRA8Unorm for inputs and readback
 typedef struct { int width, height, top, rows; } QFrame;
@@ -161,6 +162,8 @@ static void draw(QFrame f, id<MTLTexture> target, id<MTLTexture> image, id<MTLTe
         [cb commit];
         [cb waitUntilCompleted];
         REQUIRE(cb.status == MTLCommandBufferStatusCompleted);
+        gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+        if (!out) return;
         [target getBytes:out bytesPerRow:f.width*sizeof(QPixel)
               fromRegion:MTLRegionMake2D(0,0,f.width,f.height) mipmapLevel:0];
     }
@@ -232,8 +235,8 @@ static void profiles(const QPixel *base, const QPixel *qhd) {
     }
     REQUIRE(visible);
     // At phase zero both steps coincide with pixel boundaries on both grids.
-    // The dedicated plateau correction should beat the shipping sharp filter
-    // on those transitions. Aliased stripes have no such ordering guarantee.
+    // At 0.4 require a strict gain. At R7 strength the control is already
+    // exact on aligned edges, so both outputs must match the target exactly.
     if (!phase) {
         Score a = {0}, b = {0};
         for (int edge=640; edge<=1920; edge+=1280) for (int x=edge-1; x<=edge; ++x) {
@@ -242,7 +245,8 @@ static void profiles(const QPixel *base, const QPixel *qhd) {
             measure(&b,qhd[320*QW+x],truth);
         }
         printf("aligned plate edges, target absolute error, baseline/QHD %llu/%llu\n",a.absError,b.absError);
-        REQUIRE(b.absError < a.absError);
+        if (r7) REQUIRE(b.absError == 0 && a.absError == 0);
+        else REQUIRE(b.absError < a.absError);
     }
 }
 static void report(void) {
@@ -250,6 +254,7 @@ static void report(void) {
     for (int i=0; i<3; ++i) {
         Score a = scores[i][0], b = scores[i][1];
         REQUIRE(a.n && a.n == b.n);
+        REQUIRE(b.absError < a.absError && b.sqError < a.sqError);
         printf("%s (%llu channels), target error in UNorm8, baseline/QHD MAE %.6f/%.6f MSE %.6f/%.6f\n",
                names[i],a.n,(double)a.absError/a.n,(double)b.absError/b.n,
                (double)a.sqError/a.n,(double)b.sqError/b.n);
@@ -399,6 +404,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         stage = "configuration";
         REQUIRE(argc == 3);
+        r7 = getenv("VICTORY_METAL_PRESENT_STRENGTH") && atof(getenv("VICTORY_METAL_PRESENT_STRENGTH")) == 1.0;
         REQUIRE(!setenv("VICTORY_METAL_PRESENT_ASPECT","fit",1));
         REQUIRE(!setenv("VICTORY_METAL_FPS_OVERLAY","0",1));
         REQUIRE(!setenv("VICTORY_METAL_UPSCALE_QHD",argv[1],1));
@@ -444,6 +450,19 @@ int main(int argc, char **argv) {
         fitted(bars);
         stage = "4112x2580 fit";
         fitted(large);
+        if (r7) {
+            id<MTLTexture> target = texture(large.width,large.height,YES);
+            double costs[2] = {0};
+            frame(3);
+            for (int i=0; i<36; ++i) for (int j=0; j<2; ++j) {
+                int variant = (i & 1) ^ j;
+                draw(large,target,picture,nil,nil,0,!variant,NULL);
+                REQUIRE(isfinite(gpu_ms) && gpu_ms > 0);
+                if (i >= 4) costs[variant] += gpu_ms;
+            }
+            printf("Fitted GPU time at %dx%d, 32 pairs, baseline/QHD %.4f/%.4f ms\n",
+                   large.width,large.rows,costs[0]/32,costs[1]/32);
+        }
         layers();
         puts("QHD: 12 moving phases, hard cut, fallback paths, fitted bars, UI and controls passed");
     }
@@ -457,4 +476,5 @@ OBJC
 # Each process starts with fresh dispatch_once state for the real switch gates.
 "$tmp/qhd" 0 1
 "$tmp/qhd" 1 0
-"$tmp/qhd" 1 1
+VICTORY_METAL_PRESENT_STRENGTH=0.4 "$tmp/qhd" 1 1
+VICTORY_METAL_PRESENT_STRENGTH=1.0 "$tmp/qhd" 1 1
