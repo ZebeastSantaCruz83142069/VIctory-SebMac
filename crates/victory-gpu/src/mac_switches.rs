@@ -1114,6 +1114,15 @@ pub(crate) fn skip_dispatch(hash: &str) -> bool {
     list.iter().any(|h| h == hash)
 }
 
+/// mac (`VICTORY_METAL_CULL_CUT=1`): whether the title's program with this
+/// hash is `CS_BatchCullBatchCSMeshlets`, which decides which meshlets of
+/// moving parts (vehicles, their lamps) are skinned and drawn. It was told
+/// from others by a sum over its translation, which no translation since R6
+/// has had: the switch did nothing. The title's own hash stays.
+pub(crate) fn meshlet_cull(hash: &str) -> bool {
+    hash.starts_with("4fb416369fc50b6e")
+}
+
 /// `VICTORY_METAL_AB=tour` with `VICTORY_METAL_TOUR=<stop>,<stop>,...` (a
 /// diagnostic; the bridge's `tour_stops`): the stops at which the program with
 /// the title's hash `hash` is left out, one bit each (bit 1: the first stop

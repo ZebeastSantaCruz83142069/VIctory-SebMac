@@ -388,6 +388,12 @@ impl Metal {
         let _ = self.pipeline_of_kind(0x600, &[], pipeline, [stops, 0, 0]);
     }
 
+    /// `VICTORY_METAL_CULL_CUT`: `pipeline` is the title's meshlet cull, which
+    /// the bridge keeps apart from the programs that write its counts.
+    pub(crate) fn meshlet_cull(&self, pipeline: Handle) {
+        let _ = self.pipeline_of_kind(0x600, &[], pipeline, [0, 1, 0]);
+    }
+
     /// `VICTORY_METAL_AB=bounds`: compute encoders that begin with `pipeline`
     /// are timed as chain `chain` (0 or 1) by the bridge's "ab bounds" line.
     pub(crate) fn time_chain(&self, pipeline: Handle, chain: u64) {

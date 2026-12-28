@@ -10124,10 +10124,11 @@ static int split_pipe(u64 handle)
     os_unfair_lock_unlock(&conc_lock);
     return found;
 }
-// VICTORY_METAL_CULL_CUT=1. The translated meshlet visibility shader
-// (4fb416369fc50b6e) has this exact FNV in the R6 release. A different
-// translation stays on the normal path until checked. No per-dispatch
-// hash or pipeline-table lookup. This pipeline is shared by all lists.
+// VICTORY_METAL_CULL_CUT=1. The title's meshlet visibility shader
+// (4fb416369fc50b6e), told by victory-gpu when it is made (`make_pipeline`,
+// kind 0x600). No per-dispatch hash or pipeline-table lookup. This pipeline
+// is shared by all lists. With VICTORY_METAL_AB=cull, in every other
+// AB_FRAMES presents.
 static _Atomic(u64) cull_pipe;
 static _Atomic(u64) cull_cuts;
 static _Atomic(u64) direct_culls;
@@ -10379,6 +10380,15 @@ static NTSTATUS make_pipeline(void *p)
         a->ok = 1;
         return 0;
     }
+    if (a->kind == 0x600 && a->threads_y == 1) { // the title's meshlet cull (VICTORY_METAL_CULL_CUT)
+        const char *cut = getenv("VICTORY_METAL_CULL_CUT");
+        if (cut && !strcmp(cut, "1")) {
+            atomic_store(&cull_pipe, a->handle);
+            fprintf(stderr, "victory_metal: VICTORY_METAL_CULL_CUT=1: meshlet visibility pipeline %#llx\n", a->handle);
+        }
+        a->ok = 1;
+        return 0;
+    }
     if (a->kind == 0x600 && a->threads_x) { // VICTORY_METAL_TOUR: the stops at which it is left out
         tour_add(a->handle, (unsigned)a->threads_x);
         a->ok = 1;
@@ -10482,14 +10492,9 @@ static NTSTATUS make_pipeline(void *p)
         }
         a->handle = hand_out(pipeline);
         const char *conc_list = getenv("VICTORY_METAL_CONCURRENT_PIPES");
-        const char *cut = getenv("VICTORY_METAL_CULL_CUT");
-        if (conc_list || cut || getenv("VICTORY_METAL_GPU_TIMES") || error_detail() || metal_labels()) {
+        if (conc_list || getenv("VICTORY_METAL_GPU_TIMES") || error_detail() || metal_labels()) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
-            if (cut && !strcmp(cut, "1") && h == 0x907007b43643644aull && a->len == 39008) {
-                atomic_store(&cull_pipe, a->handle);
-                fprintf(stderr, "victory_metal: VICTORY_METAL_CULL_CUT=1: meshlet visibility pipeline %#llx\n", a->handle);
-            }
             // VICTORY_METAL_LABELS=1: the hash by handle for an encoder's label (also when no other switch notes it).
             if (metal_labels() && !getenv("VICTORY_METAL_GPU_TIMES") && !error_detail()) pf_note(a->handle, h);
             // What bounds how many of its threads a core keeps (registers: max threads; group memory: its length).
@@ -12776,7 +12781,7 @@ static int ab_by_frames(void)
     static int on = -1;
     if (on < 0) {
         static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "skip", "gpu_times",
-                                          "display_free", "display_first", "display", "hand", "order", "sort", "fragwait", "reactive", "tour"};
+                                          "display_free", "display_first", "display", "hand", "order", "sort", "fragwait", "reactive", "tour", "cull"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;

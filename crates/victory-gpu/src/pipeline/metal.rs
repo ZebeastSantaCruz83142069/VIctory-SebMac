@@ -383,6 +383,9 @@ impl MetalPipeline {
                 if crate::mac_switches::skip_dispatch(&cs.hash) {
                     m.skip_dispatches(p.handle);
                 }
+                if crate::mac_switches::meshlet_cull(&cs.hash) {
+                    m.meshlet_cull(p.handle);
+                }
                 let stops = crate::mac_switches::tour_stops(&cs.hash);
                 if stops != 0 {
                     m.leave_out(p.handle, stops);
