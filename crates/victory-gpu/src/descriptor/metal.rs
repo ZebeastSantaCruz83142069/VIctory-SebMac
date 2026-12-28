@@ -87,6 +87,7 @@ const WRAP_CHUNK_SHIFT: usize = 10;
 /// Metadata collected while building one Metal heap entry (avoids TLS traffic).
 #[derive(Default)]
 struct SlotMeta {
+    wide_r8: bool,
     wrap_id: u64,
     /// mac (`made`): the wrap's (or span's) object, which a lookup pins for
     /// the segment being recorded; a slot written from what was kept pins it
@@ -122,6 +123,26 @@ struct SlotMeta {
     mip: bool,
     mip_ident: u64,
     mip_null: bool,
+}
+
+impl SlotMeta {
+    fn picture_mark(&self, view: &View) -> u32 {
+        // An unordered R8 view may actually address one R32 per pixel.
+        // Packing four byte addresses into a dword a second time sends
+        // transparent tile marks to the wrong pixels.
+        if self.wide_r8 { 0 } else { super::host::narrow_picture(view) }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn mask_mark_for_test(t: Arc<crate::metal::texture::MetalTexture>, w: u32, h: u32) -> u32 {
+    let mut meta = SlotMeta::default();
+    let resource = [3, 0, 0, 0, w, 0, h, 1 | 1 << 16, 62, 1, 0, 1, 4, 0];
+    let mut desc = [0; 16];
+    desc[..2].copy_from_slice(&[62, 4]);
+    texture_entry_of(t, std::ptr::null_mut(), Some(desc[..10].try_into().unwrap()), true, &mut meta)
+        .expect("unordered mask view");
+    meta.picture_mark(&View::Placed(true, resource, desc))
 }
 
 /// mac (`VICTORY_HEAP_SYNC_CACHE=1`, log only): a line for every frame
@@ -1962,6 +1983,14 @@ impl MetalHeap {
         self.memory.as_ref().map(|(t, _, _)| t.first())
     }
 
+    /// Log only ([`crate::lamp_log`]): the GPU address slot `index` names
+    /// now, read without its lock (a slot being written while a list that
+    /// binds it is recorded is the title's race).
+    pub(crate) fn gpu_at(&self, index: u32) -> Option<u64> {
+        // SAFETY: inside the entries, which live as long as the heap.
+        (index < self.count).then(|| unsafe { std::ptr::addr_of!((*self.entries.add(index as usize)).gpu).read_volatile() })
+    }
+
     /// What slot `index` holds now, for a test with no thread writing it.
     #[cfg(test)]
     pub(super) fn entry_at(&self, index: u32) -> Entry {
@@ -2123,6 +2152,33 @@ impl MetalHeap {
         // SAFETY: the caller passes a mapped descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         slot_key(tag, i, generation) != self.keys[index as usize].load(Ordering::Acquire)
+    }
+
+    /// Return the existing GPU view only for a completely mirrored slot
+    /// with this generation. Never force the mirror or wait on its writer.
+    /// Only an existing, current GPU view. No creation or descriptor lookup.
+    pub(crate) fn glass_slot(&self, index: u32) -> Option<u64> {
+        if self.sampler || index >= self.count { return None; }
+        let key = self.keys[index as usize].load(Ordering::Acquire);
+        self.settled_view(index, key)
+    }
+
+    fn settled_view(&self, index: u32, key: u64) -> Option<u64> {
+        if self.sampler || index >= self.count || matches!(key, 0 | FORGOTTEN_KEY) {
+            return None;
+        }
+        let i = index as usize;
+        let _building = crate::metal::memory::BUILDING.try_read().ok()?;
+        let _slot = self.slot_locks[(i >> 8) & (SLOT_LOCKS - 1)].try_lock().ok()?;
+        if self.keys[i].load(Ordering::Acquire) != key
+            || self.late_bits[i >> 6].load(Ordering::Acquire) & (1u64 << (i & 63)) != 0
+        {
+            return None;
+        }
+        // SAFETY: in bounds, with the entry's stripe and resource read guard
+        // held, late writes excluded. No pointer escapes these guards.
+        let view = unsafe { std::ptr::addr_of!((*self.entries.add(i)).view).read_volatile() };
+        (view != 0).then_some(view)
     }
 
     /// Mirrors a batch of changed `(index, handle)` slots, sorting by slot index
@@ -2840,7 +2896,7 @@ impl MetalHeap {
         };
         // What programs that set bits in a picture ask of it (`VICTORY_METAL_NARROW_OR=1`).
         if crate::mac_switches::narrow_or() && let Some(v) = view.as_deref() {
-            words[0] |= super::host::narrow_picture(v);
+            words[0] |= meta.picture_mark(v);
         }
         let stride = if self.strides.is_some() {
             view.as_deref().map_or(0, |v| super::host::view_stride(v) | super::host::view_kind(v))
@@ -4049,6 +4105,13 @@ fn texture_entry_of(
             t = n;
         }
     }
+    let observe = |view: u64| {
+        if crate::list::metal::glass_log() {
+            crate::list::metal::glass_register(&t, view);
+        }
+        view
+    };
+    meta.wide_r8 = t.wide_r8();
     if !t.target {
         meta.texture = Some(t.clone());
     }
@@ -4123,9 +4186,9 @@ fn texture_entry_of(
         if format != t.format || swizzle != 0 {
             let slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
             let view = t.view((format, t.kind, 0, t.mips, 0, slices, swizzle))?;
-            return Some(Entry { gpu: 0, view: view.resource_id, metadata: 0 });
+            return Some(Entry { gpu: 0, view: observe(view.resource_id), metadata: 0 });
         }
-        return Some(Entry { gpu: 0, view: t.resource_id, metadata: 0 });
+        return Some(Entry { gpu: 0, view: observe(t.resource_id), metadata: 0 });
     };
     let (dxgi, dimension) = (d[0], d[1]);
     // Metal texture types by D3D12 view dimension (SRV and UAV numbering
@@ -4229,7 +4292,7 @@ fn texture_entry_of(
             0
         }
     };
-    Some(Entry { gpu: 0, view: view.resource_id, metadata: u64::from(min_lod_bits) })
+    Some(Entry { gpu: 0, view: observe(view.resource_id), metadata: u64::from(min_lod_bits) })
 }
 
 /// A buffer view's entry: `len` bytes of title memory at `at`, as view
@@ -7584,6 +7647,47 @@ mod tests {
         }
         assert_eq!(h.keys[4].load(Ordering::Acquire), 0, "nothing in the way: made at Close");
         assert!(h.put_off.lock().unwrap().is_empty());
+    }
+
+    /// Sampling a typed mip of a typeless texture can use an existing
+    /// integer view. A missing, stale or cleared entry is not that view.
+    #[test]
+    fn glass_resolves_the_mirrored_integer_mip() {
+        use crate::metal::{format::mtl, texture};
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED glass_resolves_the_mirrored_integer_mip: no Metal bridge");
+            return;
+        };
+        let _alone = BUILDING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let resource = crate::resource::test_texture_written_mips(640, 360, 60, 2);
+        let desc = [62u32, 4, 0x1688, 0, 1, 1, 0, 0, 0, 0];
+        let mut slot = [0u32; 8];
+        let at = slot.as_mut_ptr() as u64;
+        crate::descriptor::create_srv(std::ptr::null(), resource, &desc, at);
+        let (_pin, key) = crate::descriptor::view_and_key(at).unwrap();
+        assert_eq!(h.settled_view(2, key), None);
+        assert_eq!(h.glass_slot(2), None);
+        h.mirror(2, at);
+        let id = h.settled_view(2, key).expect("settled");
+        assert_eq!(h.glass_slot(2), Some(id));
+        assert!(h.glass_slot(8).is_none());
+        let tex = texture::texture_made(resource, 62).flatten().expect("existing backing");
+        assert_eq!(texture::shadow_view(&tex, id), Some((mtl::R8_UINT, 1, 0)));
+        use crate::list::metal::{glass_binding_for_test, glass_register};
+        glass_register(&tex, id);
+        let (token, width, height, bytes) = glass_binding_for_test(id).unwrap();
+        assert_eq!((width, height, bytes), (320, 180, 1));
+        assert_ne!(token, 0);
+        glass_register(&tex, id);
+        assert_eq!(glass_binding_for_test(id).unwrap().0, token);
+        assert!(glass_binding_for_test(0).is_none());
+        assert_eq!(texture::shadow_view(&tex, 0), None);
+        assert_eq!(h.settled_view(2, key ^ 1), None);
+        assert_eq!(h.glass_slot(2), Some(id));
+        assert_eq!(h.settled_view(8, key), None);
+        h.mirror(2, [0u32; 8].as_ptr() as u64);
+        assert_eq!(h.settled_view(2, key), None);
+        assert_eq!(h.glass_slot(2), None);
     }
 
     /// mac (`VICTORY_METAL_CPU_PICTURES=1`, `crate::metal::cpu_pictures`): a

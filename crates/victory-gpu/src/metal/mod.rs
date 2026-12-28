@@ -382,6 +382,28 @@ impl Metal {
         let _ = self.pipeline_of_kind(0x600, &[], pipeline, [0; 3]);
     }
 
+    /// `VICTORY_METAL_TOUR`: the bridge leaves out the draws and dispatches of
+    /// `pipeline` at the stops whose bits `stops` has.
+    pub(crate) fn leave_out(&self, pipeline: Handle, stops: u64) {
+        let _ = self.pipeline_of_kind(0x600, &[], pipeline, [stops, 0, 0]);
+    }
+
+    /// `VICTORY_METAL_CULL_CUT`: `pipeline` is the title's meshlet cull, which
+    /// the bridge keeps apart from the programs that write its counts.
+    pub(crate) fn meshlet_cull(&self, pipeline: Handle) {
+        let _ = self.pipeline_of_kind(0x600, &[], pipeline, [0, 1, 0]);
+    }
+
+    /// Identify render pipelines for the opt-in lamp visibility diagnostic.
+    pub(crate) fn lamp_coverage(&self, pipeline: Handle) {
+        let _ = self.pipeline_of_kind(0x600, &[], pipeline, [0, 2, 0]);
+    }
+
+    /// Mark a deferred writer without applying the emissive table layout.
+    pub(crate) fn surface_coverage(&self, pipeline: Handle) {
+        let _ = self.pipeline_of_kind(0x600, &[], pipeline, [0, 3, 0]);
+    }
+
     /// `VICTORY_METAL_AB=bounds`: compute encoders that begin with `pipeline`
     /// are timed as chain `chain` (0 or 1) by the bridge's "ab bounds" line.
     pub(crate) fn time_chain(&self, pipeline: Handle, chain: u64) {
@@ -779,6 +801,8 @@ impl Metal {
                 pipelines_waiting = crate::pipeline::making(),
                 skipped_unmade = format_args!("{:.2}", unmade as f64 / frames),
                 skipped_refused = format_args!("{:.2}", refused as f64 / frames),
+                unmade_count = unmade,
+                refused_count = refused,
                 gpu_errors = self.errors(),
                 completed = self.completed(),
                 worst_ms = format_args!("{:.0}", p.worst_ns as f64 / 1e6),

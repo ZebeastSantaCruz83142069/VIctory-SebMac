@@ -503,7 +503,11 @@ private func switchChecks(_ t: Checks) throws {
     }
     // Check the dry-run values, including switches explicitly disabled by R7.
     let profile = [
-        "VICTORY_MOD_MENU": "1", "VICTORY_FRAMEGEN_HAND": "1",
+        "VICTORY_MOD_MENU": "1", "VICTORY_FRAMEGEN_HAND": "1", "VICTORY_FRAMEGEN_ORDER": "0",
+        "VICTORY_FRAMEGEN_CABIN": "1", "VICTORY_FRAMEGEN_TRAFFIC": "2", "VICTORY_FRAMEGEN_SHADE": "2",
+        "VICTORY_FRAMEGEN_LAMP": "2", "VICTORY_METAL_PREPARE_R7": "1",
+        "VICTORY_METAL_CULL_CUT": "0", "VICTORY_METALFX_REACTIVE": "1",
+        "VICTORY_METAL_PRESENT_STRENGTH": "1.0", "VICTORY_METAL_UPSCALER_SHARPEN": "0.6",
         "VICTORY_HIDE_CURSOR": "1", "VICTORY_SKIP_INTRO": "1", "VICTORY_DSTORAGE_CHECK": "1", "VICTORY_VM_REGION_SHORT": "1",
         "VICTORY_METAL_PULL_IN_TITLE": "1", "VICTORY_METAL_PULL_ONCE": "1", "VICTORY_METAL_R8_ATOMICS": "1",
         "VICTORY_ARGS_PLAN": "1", "VICTORY_SLOT_NULLS": "1", "VICTORY_TYPED_VIEW_SWEEP": "1200",
@@ -513,7 +517,7 @@ private func switchChecks(_ t: Checks) throws {
     ]
     for (name, value) in profile {
         t.expect(all.contains { $0.name == name && $0.state == .used && $0.installed == value && !$0.isKept },
-                 "\(name) matches the packaged v0.1.7 profile")
+                 "\(name) matches the packaged Standard profile")
     }
     t.expect(!all.contains { $0.what.hasPrefix("0.6;") || $0.what.hasPrefix("0.6 (") }, "version numbers stay intact in switch descriptions")
     for setting in Catalogue.all {

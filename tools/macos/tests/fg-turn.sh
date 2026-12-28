@@ -1,8 +1,9 @@
 #!/bin/sh
 # The order in which generated and real pictures go to the display (VICTORY_FRAMEGEN_PACE=seen, with and without
-# VICTORY_FRAMEGEN_HAND), on a display that is made up: it can lose a picture, answer late, twice or out of order, and
-# as CoreAnimation does it holds a lock while it answers: with VICTORY_FRAMEGEN_HAND nothing may be presented there.
-# The code under test is the shipping code of metal-bridge.sh (FG_TURN). Needs macOS, no Metal, no window.
+# VICTORY_FRAMEGEN_HAND and VICTORY_FRAMEGEN_ORDER), on a display that is made up: it can lose a picture, answer late, twice
+# or out of order, and as CoreAnimation does it holds a lock while it answers: with VICTORY_FRAMEGEN_HAND nothing may be
+# presented there. And how even the pictures are while the title is ahead of the GPU by up to three frames.
+# The code under test is the shipping code of metal-bridge.sh (FG_WAIT, FG_TURN). Needs macOS, no Metal, no window.
 set -eu
 src="$(dirname "$0")/../metal-bridge.sh"
 tmp=$(mktemp -d)
@@ -27,9 +28,13 @@ static double real_now(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME
 static void nap(unsigned us) { if (atomic_load(&real_time)) (usleep)(us); else clock_now += us * 1e-6; }
 #define usleep(us) nap(us)
 OBJC
+    sed -n '/^\/\/ FG_WAIT_BEGIN/,/^\/\/ FG_WAIT_END/p' "$src"
     sed -n '/^\/\/ FG_TURN_BEGIN/,/^\/\/ FG_TURN_END/p' "$src"
     cat <<'OBJC'
 static double fg_clock(void) { return atomic_load(&real_time) ? real_now() : clock_now; }
+static int order;            // the switch, as fg_submit tells it with a frame
+static _Atomic u64 finished; // the newest frame whose pictures the GPU has finished
+static int fg_finished(u64 frame) { return atomic_load(&finished) >= frame; }
 
 // What went to the display, in order: pair, generated or not, the time asked for (0: at once).
 struct shown { u64 pair; int made; double at, asked; };
@@ -54,9 +59,11 @@ static void shown(u64 pair, double at, double half) { answering = 1; fg_turn_sho
 static void reset(void)
 {
     settle();
-    fg_turn.drawable = nil; fg_turn.pair = fg_turn.frame = 0; fg_turn.half = 0;
+    fg_turn.drawable = nil; fg_turn.pair = fg_turn.frame = 0; fg_turn.half = 0; fg_turn.order = 0;
+    fg_waiting_n = 0; atomic_store(&finished, 0);
     fg_seen_pair = fg_pair = fg_timed_pair = fg_shown_pair = fg_gone_pair = fg_late_pair = fg_at_work = 0;
     fg_seen_at = fg_lead = fg_due = fg_made_when = fg_made_hold = 0;
+    fg_watch_min = 0.014;
     fg_made_pair = fg_lag_n = 0; memset(fg_lags, 0, sizeof fg_lags);
     atomic_store(&fg_turn_going, 0); atomic_store(&fg_newest, 0);
     atomic_store(&fg_n_lost, 0); atomic_store(&fg_n_hurried, 0); atomic_store(&fg_n_early, 0); atomic_store(&fg_n_unseen, 0);
@@ -65,7 +72,7 @@ static void reset(void)
 static void title(u64 pair, double half) // as fg_show leaves a title's frame that has a generated one before it
 {
     os_unfair_lock_lock(&fg_turn_lock);
-    fg_turn.drawable = picture(pair, 0); fg_turn.half = half; fg_turn.pair = pair; fg_turn.frame = pair;
+    fg_turn.drawable = picture(pair, 0); fg_turn.half = half; fg_turn.pair = pair; fg_turn.frame = pair; fg_turn.order = order;
     os_unfair_lock_unlock(&fg_turn_lock);
     fg_turn_go(0);
 }
@@ -73,7 +80,7 @@ static void made(u64 pair) { [picture(pair, 1) present]; } // a generated one go
 // Its completed handler: in how long it is due. (fg_show calls fg_made_late when the wait after that is over, too.)
 static double due_in(double hold)
 {
-    const double wait = fg_made_done(fg_made_pair + 1, hold);
+    const double wait = fg_made_done(fg_made_pair + 1, hold, 0);
     os_unfair_lock_lock(&fg_turn_lock);
     const double due = wait - fg_seen_wait();
     os_unfair_lock_unlock(&fg_turn_lock);
@@ -89,7 +96,7 @@ static double wait_after(int n, double lag)
         pair++;
         fg_due = 0; // due at once
         made(pair);
-        (void)fg_made_done(pair, 0.025);
+        (void)fg_made_done(pair, 0.025, 0);
         title(pair, 0.030);
         clock_now += lag;
         seen(pair, clock_now);
@@ -141,13 +148,20 @@ static void cases(void)
     assert(logged == 2);
     shown(1, clock_now + 0.009, 0.030); // and how late it was says nothing about the display
     assert(fg_lead == 0.0 && fg_timed_pair == 0);
-    // Two newer frames are waiting: at once, seen or not.
-    reset();
-    made(1);
-    title(1, 0.030);
-    atomic_store(&fg_newest, 3);
-    seen(1, clock_now);
-    assert(logged == 2 && log_[1].at == 0.0 && fg_n_early == 1 && fg_n_unseen == 0);
+    // Two newer frames are waiting: at once. With VICTORY_FRAMEGEN_ORDER=1 they wait their turn and this one goes at its
+    // time, unless the GPU has finished the next one already.
+    for (u64 done = 1; done <= 2; done++) {
+        reset();
+        made(1);
+        title(1, 0.030);
+        atomic_store(&fg_newest, 3);
+        atomic_store(&finished, done);
+        at = clock_now;
+        seen(1, at);
+        const int hurried = !order || done == 2;
+        assert(logged == 2 && fg_n_early == (u64)hurried && fg_n_unseen == 0);
+        NEAR(log_[1].at, hurried ? 0.0 : at + 0.030);
+    }
     // The same when the watch runs out before the title's frame is there.
     reset();
     made(1);
@@ -168,7 +182,7 @@ static void cases(void)
     double from = clock_now;
     made(2);
     clock_now = from + 0.005;
-    NEAR(fg_made_done(2, 0.030), 0.014);
+    NEAR(fg_made_done(2, 0.030, 0), 0.014);
     title(2, 0.030);
     clock_now = from + 0.012;
     shown(1, clock_now, 0.0);
@@ -176,7 +190,7 @@ static void cases(void)
     NEAR(fg_made_late(2), 0.012 + 0.030 + 0.014 - 0.019);
     assert(logged == 1 && fg_n_unseen == 0);
     clock_now = from + 0.0565;
-    assert(fg_made_done(1, 0.025) == 0.0 && fg_made_pair == 2);
+    assert(fg_made_done(1, 0.025, 0) == 0.0 && fg_made_pair == 2);
     shown(1, clock_now, 0.0);
     NEAR(fg_due, from + 0.012);
     assert(fg_made_late(2) == 0.0 && logged == 2 && log_[1].at == 0.0 && fg_n_unseen == 1);
@@ -188,7 +202,7 @@ static void cases(void)
     seen(1, from);
     made(2);
     clock_now = from + 0.010;
-    NEAR(fg_made_done(2, 0.025), 0.045 + 0.014);
+    NEAR(fg_made_done(2, 0.025, 0), 0.045 + 0.014);
     title(2, 0.030);
     clock_now = from + 0.050;
     shown(1, clock_now, 0.030);
@@ -202,7 +216,7 @@ static void cases(void)
     // A time further away than any hold is a clock gone wrong: no longer wait for that.
     reset();
     made(1);
-    (void)fg_made_done(1, 0.025);
+    (void)fg_made_done(1, 0.025, 0);
     title(1, 0.030);
     fg_due = clock_now + 30;
     assert(fg_made_late(1) == 0.0 && logged == 2 && fg_n_unseen == 1);
@@ -212,14 +226,14 @@ static void cases(void)
     made(1);
     title(1, 0.030);
     seen(1, clock_now);
-    assert(fg_made_done(1, 0.025) == 0.0);
+    assert(fg_made_done(1, 0.025, 0) == 0.0);
     shown(2, clock_now + 0.045, 0.0);
     shown(1, clock_now + 0.080, 0.030);
     NEAR(fg_due, clock_now + 0.045);
     assert(fg_lead == 0.0);
     made(3);
-    (void)fg_made_done(3, 0.025);
-    assert(fg_made_done(3, 0.010) == 0.0);
+    (void)fg_made_done(3, 0.025, 0);
+    assert(fg_made_done(3, 0.010, 0) == 0.0);
     clock_now += 0.1;
     assert(fg_made_late(3) == 0.0 && fg_n_unseen == 1);
     assert(fg_made_late(3) == 0.0 && fg_n_unseen == 1);
@@ -297,14 +311,143 @@ static void waits(void)
     NEAR(wait_after(15, 0.0125), 0.025);
     // One the display dropped, one of another pair and one shown before its time teach nothing wrong.
     const u64 n = fg_lag_n, pair = fg_seen_pair;
-    (void)fg_made_done(pair + 1, 0.025); seen(pair + 1, 0.0);
+    (void)fg_made_done(pair + 1, 0.025, 0); seen(pair + 1, 0.0);
     seen(pair + 2, clock_now);
     assert(fg_lag_n == n);
     fg_due = clock_now + 0.005;
-    NEAR(fg_made_done(pair + 3, 0.025), 0.055);
+    NEAR(fg_made_done(pair + 3, 0.025, 0), 0.055);
     clock_now += 0.020;
     seen(pair + 3, clock_now);
     assert(fg_lag_n == n + 1 && fg_lags[n % FG_LAGS] == 0.0);
+
+    // A callback after one slow display step still owns the pair. A
+    // missing one must never strand the title or release it twice.
+    reset();
+    made(1);
+    NEAR(fg_made_done(1, 0.0, 1), 0.018);
+    title(1, 0.028);
+    clock_now += 0.016;
+    seen(1, clock_now); settle();
+    assert(logged == 2 && fg_n_unseen == 0);
+    assert(fg_made_late(1) == 0.0 && fg_n_unseen == 0);
+    reset();
+    made(1);
+    NEAR(fg_made_done(1, 0.0, 1), 0.018);
+    title(1, 0.028);
+    clock_now += 0.018;
+    assert(fg_made_late(1) == 0.0 && fg_n_unseen == 1 && logged == 2);
+    assert(fg_made_late(1) == 0.0 && fg_n_unseen == 1 && logged == 2);
+    reset();
+    NEAR(wait_after(15, 0.006), 0.014);
+    fg_due=0;
+    NEAR(fg_made_done(fg_seen_pair+1, 0.0, 1), 0.018);
+    assert(fg_made_done(fg_seen_pair+1, 0.0, 0)==0.0);
+    NEAR(fg_seen_wait(), 0.018);
+    reset();
+}
+
+// A title that is ahead of the GPU: it tells of a frame every `every` seconds, and the pictures are there `behind` later. The
+// queue and the hand-over are the shipping ones, the rest of the display thread is as in fg_thread. The display has steps of
+// 1/240 s, keeps a picture for two of them at least, and shows nothing new for `still` seconds from `stop` on.
+enum { FRAMES = 400 };
+static _Atomic int reading[FRAMES + 1];
+static double from, every, behind, stop, still;
+static u64 told;
+static double told_at(u64 frame) { return from + (double)frame * every; }
+static void tell(double until) // what the title and the GPU have done by then
+{
+    while (told < FRAMES && told_at(told + 1) <= until) {
+        told++;
+        atomic_store(&fg_newest, told);
+        const struct fg_frame f = { .seq = told, .slot = (int)told, .previous = (int)told - 1, .generated = 1, .order = order,
+                                    .dt = every, .middle = every, .put = told_at(told) };
+        fg_wait_put(f, order ? FG_WAITING : 1, reading);
+    }
+    u64 n = atomic_load(&finished);
+    while (n < told && told_at(n + 1) + behind <= until) n++;
+    atomic_store(&finished, n);
+}
+static double step_after(double at, double last)
+{
+    at = fmax(at, last + 1.0 / 120);
+    if (at >= from + stop && at < from + stop + still) at = from + stop + still;
+    return ceil(at * 240 - 1e-6) / 240;
+}
+struct rhythm { u64 lost, uneven, pairs; double late[FRAMES + 1]; };
+static void play(struct rhythm *r)
+{
+    reset();
+    memset(r, 0, sizeof *r);
+    for (int i = 0; i <= FRAMES; i++) atomic_store(&reading[i], 0);
+    told = 0;
+    from = clock_now + 1;
+    const double half = fmin(every * 0.5, 0.05), hold = fmin(every * 0.4, 1.0 / 30);
+    double t = told_at(1), made_at = 0, title_at = 0; // the thread's time; when the last two pictures were on the screen
+    tell(t);
+    struct fg_frame f = fg_wait_take();
+    for (u64 last = 0; f.seq < FRAMES - 4;) {
+        r->lost += f.seq - last - 1;
+        last = f.seq;
+        t = fmax(t, made_at); // a drawable is free again once the picture after its own is on the screen
+        const double drawn = fmax(t, told_at(f.seq) + behind) + 0.001;
+        const double seen_at = step_after(title_at > 0.0 ? fmax(drawn, title_at + hold - fg_lead) : drawn, title_at);
+        if (title_at > 0.0 && seen_at - made_at < 0.2) {
+            r->pairs++;
+            if (fabs((title_at - made_at) - (seen_at - title_at)) * 0.5 > 0.012) r->uneven++;
+        }
+        t = fmax(t, title_at) + 0.001; // the title's frame is drawn and waits: the thread is done with this one
+        const double heard = seen_at + 0.005;
+        tell(t);
+        const double begun = fg_waiting_n ? t : told_at(told + 1); // when it begins with the next
+        struct fg_frame next = f;
+        if (begun <= heard) { tell(begun); next = fg_wait_take(); }
+        tell(heard);
+        clock_now = heard;
+        made(f.seq);
+        title(f.seq, half);
+        seen(f.seq, seen_at);
+        const double asked = log_[logged - 1].at;
+        assert(logged % 2 == 0 && !log_[logged - 1].made);
+        made_at = seen_at;
+        title_at = step_after(asked > 0.0 ? asked : heard, seen_at);
+        shown(f.seq, title_at, half);
+        r->late[f.seq] = title_at - told_at(f.seq);
+        if (begun > heard) { tell(begun); next = fg_wait_take(); }
+        atomic_fetch_sub(&reading[f.slot], 1); // it lets go of a slot when it begins with the next
+        f = next;
+        t = begun;
+    }
+    int pins = 0;
+    for (int i = 0; i <= FRAMES; i++) { assert(reading[i] == 0 || reading[i] == 1); pins += reading[i]; }
+    assert(pins == 1 + fg_waiting_n); // the one at work and those that wait
+}
+static void ahead(void)
+{
+    static struct rhythm r;
+    every = 0.0625; stop = still = 0;
+    // Most of the time the title has told of the next frame before the pictures of this one are there.
+    behind = 1.26 * every;
+    play(&r);
+    assert(r.pairs > 390 && !r.lost && !r.uneven && !fg_n_early);
+    const double usual = r.late[300];
+    // Two frames ahead nothing is late either, but every title's frame was hurried.
+    behind = 2.05 * every;
+    play(&r);
+    if (order) assert(r.pairs > 390 && !r.lost && !r.uneven && !fg_n_early); else assert(r.uneven > r.pairs * 9 / 10);
+    // Further ahead frames were left out as well.
+    behind = 3.2 * every;
+    play(&r);
+    if (order) assert(r.pairs > 390 && !r.lost && !r.uneven && !fg_n_early); else assert(r.lost > 100);
+    // Short frames, where half a pair is little more than a step of the display.
+    every = 0.0225; behind = 2.05 * every;
+    play(&r);
+    if (order) assert(r.pairs > 390 && !r.lost && !r.uneven && !fg_n_early);
+    // The display stands still for 0.3 s (at frame 160): the oldest are given up, and the title's frames are soon as
+    // recent as before.
+    every = 0.0625; behind = 1.26 * every; stop = 10; still = 0.3;
+    play(&r);
+    assert(r.lost >= 1 && r.lost <= 4 && r.uneven <= 2);
+    for (u64 i = 175; i < FRAMES - 4; i++) assert(fabs(r.late[i] - usual) < 0.010);
 }
 
 // Three threads, as in the game: the display thread, the GPU's completed handlers and the display's answers. Now and
@@ -321,7 +464,7 @@ static void *gpu(void *unused)
         while (atomic_load(&done_pair) < pair) (usleep)(5);
         if (rand_r(&seed) % 40 == 0) (usleep)(rand_r(&seed) % 900);
         const int lost = rand_r(&seed) % 100 == 0;
-        double wait = hand ? fg_made_done(pair, 0.0001) : 0.0;
+        double wait = hand ? fg_made_done(pair, 0.0001, 0) : 0.0;
         if (!lost) atomic_store(&answered, pair);
         else while (wait > 0.0) { (usleep)((unsigned)(wait * 1e6)); wait = fg_made_late(pair); } // (off: nobody looks for it)
     }
@@ -354,6 +497,7 @@ static void threads(void)
     for (u64 pair = 1; pair <= PAIRS; pair++) @autoreleasepool {
         fg_turn_first();
         atomic_store(&fg_newest, pair + (rand_r(&seed) % 20 == 0 ? 2 : 0));
+        atomic_store(&finished, atomic_load(&fg_newest));
         fg_at_work = pair; fg_pair = pair;
         made(pair);
         atomic_store(&done_pair, pair);
@@ -377,14 +521,20 @@ static void threads(void)
     }
     for (int i = 1; i <= PAIRS; i++) assert(titles[i] == 1 && mades[i] == 1);
     assert(!hand || !atomic_load(&inside));
-    printf("Frame order, VICTORY_FRAMEGEN_HAND %s: %d pairs on three threads, %llu title frames not kept waiting\n",
-           hand ? "on" : "off", PAIRS, (u64)fg_n_hurried);
+    printf("Frame order, VICTORY_FRAMEGEN_HAND %s, _ORDER %s: %d pairs on three threads, %llu title frames not kept waiting\n",
+           hand ? "on" : "off", order ? "on" : "off", PAIRS, (u64)fg_n_hurried);
 }
 int main(void)
 {
     @autoreleasepool {
         fg_hand_queue = dispatch_queue_create("hand over", DISPATCH_QUEUE_SERIAL);
-        for (hand = 0; hand < 2; hand++) { atomic_store(&real_time, 0); cases(); waits(); threads(); }
+        for (hand = 0; hand < 2; hand++) for (order = 0; order < 2; order++) {
+            atomic_store(&real_time, 0);
+            cases();
+            waits();
+            ahead();
+            threads();
+        }
     }
     return 0;
 }

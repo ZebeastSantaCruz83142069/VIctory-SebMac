@@ -14,14 +14,14 @@
 
 import Foundation
 
-/// Only the v0.1.7 R7 runtime supplies the overlay and enables it by default.
+/// R7 builds supporting the overlay enable it by default starting in v0.1.7.
 /// Use the feature recorded in the manifest-covered provenance. Early local builds may share the tag.
 enum ModMenu: Equatable {
     case enabled, disabled, custom, unavailable
 
     static let id = "controls.modMenu"
     static let name = "VICTORY_MOD_MENU"
-    static let requirement = "Choose an R7 v0.1.7 build that includes the Mod Menu. Earlier builds don’t include it."
+    static let requirement = "Choose R7 v0.1.7 or later with the Mod Menu."
 
     static func available(in build: Build?) -> Bool { build?.supportsModMenu == true }
 
@@ -235,7 +235,7 @@ enum Catalogue {
         Setting(
             id: "display.sharpen", page: .display, group: "Resolution and scaling", title: "Sharpening",
             help: "Increase edge contrast after upscaling. High values can make edges look harsh.",
-            kind: .slider(0...1, step: 0.05, unit: ""), standard: "0.20", needs: ("display.upscaler", ["metalfx"]),
+            kind: .slider(0...1, step: 0.05, unit: ""), standard: "0.60", needs: ("display.upscaler", ["metalfx"]),
             emit: env("VICTORY_METAL_UPSCALER_SHARPEN")),
         Setting(
             id: "display.fullscreen", page: .display, group: "Window and screen", title: "Full screen",

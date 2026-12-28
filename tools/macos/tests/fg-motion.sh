@@ -36,14 +36,16 @@ static id<MTLTexture> field(id<MTLDevice> dev, int w, int h, float x, float y, f
     return t;
 }
 // A camera that turns by 12 degrees and goes 0.4 m ahead between two frames, among points 2 to 60 m away of which one in
-// nine moves by itself: mvfg_steps must find the step, and its half.
+// nine moves by itself: mvfg_steps must find the step, and its half. The same with half of the picture hidden by what goes
+// along with the camera, as seen from a driver's seat: the cabin says that nothing moved, and is not to be believed.
 enum { CW = 320, CH = 180 };
 struct cam { float m[12]; };
 static void carry(const struct cam *c, float x, float y, float iz, float out[3]) {
     for (int i = 0; i < 3; ++i) out[i] = c->m[4*i]*x + c->m[4*i+1]*y + c->m[4*i+2] + c->m[4*i+3]*iz;
 }
-static BOOL camera_step(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib, BOOL reset_a) {
-    const float lens = 1.2f, turn = 12.0f * (float)M_PI / 180.0f, ahead = 0.4f; // half a width = lens of the distance
+static BOOL camera_step(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib, BOOL reset_a, float cabin) {
+    // cabin: 0, or how far the camera goes ahead with a dashboard and two pillars half a metre to 1.1 m away around it.
+    const float lens = 1.2f, turn = (cabin > 0 ? 1.0f : 12.0f) * (float)M_PI / 180.0f, ahead = cabin > 0 ? cabin : 0.4f; // half a width = lens of the distance
     // (x, y, 1, 1/z) of B in half widths to (x, y, 1) z'/z of A.
     const float C = cosf(turn), S = sinf(turn);
     const struct cam step = {{ C,0,S*lens,0,  0,1,0,0,  -S/lens,0,C,ahead }};
@@ -52,12 +54,14 @@ static BOOL camera_step(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibr
     const float nearp = 0.1f, farp = 10000.0f;
     for (int i = 0; i < CW*CH; ++i) {
         const float px = i%CW + 0.5f, py = i/CW + 0.5f, x = (px-0.5f*CW)/(0.5f*CW), y = (py-0.5f*CH)/(0.5f*CW);
-        const float z = 2.0f + 58.0f * (float)((i*7919u) % 1000u) / 1000.0f;
+        const BOOL inside = cabin > 0 && (y > 0.12f || fabsf(fabsf(x) - 0.86f) < 0.08f);
+        const float z = inside ? 0.5f + 0.1f*(i%7) : 2.0f + 58.0f * (float)((i*7919u) % 1000u) / 1000.0f;
         float to[3]; carry(&step, x, y, 1.0f/z, to);
         depth[i][0] = nearp * (farp - z) / (z * (farp - nearp)); // 1 at the near plane, 0 at the far one
         move[i][0] = to[0]/to[2]*(0.5f*CW) + 0.5f*CW - px;
         move[i][1] = to[1]/to[2]*(0.5f*CW) + 0.5f*CH - py;
         if ((i/8 + i/CW/8*5) % 9 == 0) { move[i][0] += 25; move[i][1] -= 9; }
+        if (inside) move[i][0] = move[i][1] = 0;
     }
     id<MTLTexture> d = texture(dev,CW,CH,MTLPixelFormatRGBA32Float,depth,16), m = texture(dev,CW,CH,MTLPixelFormatRGBA32Float,move,16);
     free(depth); free(move);
@@ -152,7 +156,9 @@ static BOOL moving_wall(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComp
         const uint32_t from = 0;
         [c setBytes:&from length:4 atIndex:4]; [c setBuffer:keys offset:0 atIndex:1];
         for (int n = 0; n < 6; ++n) [c setTexture:bound[n] atIndex:n];
-        [c setTexture:field(dev,R,R,dx,dy,0.03f) atIndex:7]; [c setTexture:out atIndex:8];
+        id<MTLTexture> directField = field(dev,R,R,dx,dy,0.03f);
+        [c setTexture:directField atIndex:6]; [c setTexture:directField atIndex:7]; [c setTexture:out atIndex:8];
+        [c setTexture:bound[0] atIndex:9]; [c setBytes:&from length:4 atIndex:2];
         [c dispatchThreadgroups:MTLSizeMake(side/8,side/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
         [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); return NO; }
@@ -207,7 +213,9 @@ static BOOL pan_edge(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLCompute
         const uint32_t from = 0;
         [c setBytes:&from length:4 atIndex:4];
         for (int j = 0; j < 6; ++j) [c setTexture:bound[j] atIndex:j];
-        [c setTexture:field(dev,R,R,dx,dy,0.03f) atIndex:7]; [c setTexture:out atIndex:8];
+        id<MTLTexture> directField = field(dev,R,R,dx,dy,0.03f);
+        [c setTexture:directField atIndex:6]; [c setTexture:directField atIndex:7]; [c setTexture:out atIndex:8];
+        [c setTexture:bound[0] atIndex:9]; [c setBytes:&from length:4 atIndex:2];
         [c dispatchThreadgroups:MTLSizeMake(side/8,side/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
         [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); return NO; }
@@ -491,7 +499,7 @@ int main(void) {
         opts.preprocessorMacros = @{@"STABLE_FG": @1, @"FILL_FG": @1, @"CUT_PCT": @(FG_CUT_PCT),
             @"CAMERA_FG": @(camera), @"PLANE_FG": @(camera), @"HALO_FG": @(halo),
             @"RIM_FG": @(full), @"EDGE_FG": @(full), @"LIGHT_FG": @(full), @"SLOPE_FG": @(full),
-            @"ROAD_FG": @(full), @"LEFT_FG": @(full), @"DETAIL_FG": @(full), @"SHADE_FG": @(full), @"LAMP_FG": @(full)};
+            @"ROAD_FG": @(full), @"LEFT_FG": @(full), @"DETAIL_FG": @(full), @"SHADE_FG": @(full ? 2 : 0), @"LAMP_FG": @(full), @"TRAFFIC_FG": @(full ? 2 : 0)};
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE]
                                             options:opts error:&err];
@@ -517,6 +525,10 @@ int main(void) {
         // A still background, with or without a static glyph, can hide a moving detail.
         // Try a reset A, a missing A vector, and a reset with contradictory B motion.
         for (int history = 0; history <= (full && (edge == 10 || edge == 11) && (shine == 0 || shine == 4) ? 3 : 0); ++history)
+        // Extend the opposing edge (17) and stationary glyphs (21,22) around corners.
+        // With one aligned neighbor the edge must still survive the other votes.
+        for (int flanks = 1; flanks <= (full && (edge == 17 || edge == 21 || edge == 22) ? 4 : 1); ++flanks)
+        for (int mixed = 0; mixed <= (edge == 17 && flanks > 1); ++mixed)
         for (int doubled = 0; doubled <= 1; ++doubled) {
             // Eight render pixels travel 12 output pixels at Standard and 16 at 2x.
             const int side = standard ? 3*R/2 : W;
@@ -563,7 +575,7 @@ int main(void) {
                     float near_[4] = {surface,0,0,1};
                     if (edge != 8) [inputs[4] replaceRegion:MTLRegionMake2D(ax,ay,1,1) mipmapLevel:0 withBytes:near_ bytesPerRow:16];
                     if (lone) {
-                        // The only adjacent near sample must move with the selected part.
+                        // At least one adjacent near sample must move with the selected part.
                         // The velocity carried from two texels away can belong to another limb.
                         const int ux = vertical ? 0 : doubled ? -1 : 1, uy = vertical ? (doubled ? -1 : 1) : 0;
                         const float amount[] = {1,0.75f,-0.5f,0,0,0,-0.5f,-0.5f};
@@ -573,6 +585,13 @@ int main(void) {
                         for (int step = 1; step <= 2; ++step)
                             [inputs[2] replaceRegion:MTLRegionMake2D(bx+ux*step,by+uy*step,1,1) mipmapLevel:0 withBytes:near_ bytesPerRow:16];
                         [inputs[3] replaceRegion:MTLRegionMake2D(bx+ux,by+uy,1,1) mipmapLevel:0 withBytes:m bytesPerRow:16];
+                        const int sx[] = {ux,-uy,-ux,uy}, sy[] = {uy,ux,-uy,-ux};
+                        for (int i = 1; i < flanks; ++i) {
+                            const MTLRegion tap = MTLRegionMake2D(bx+sx[i],by+sy[i],1,1);
+                            if (mixed && i == flanks-1) { m[0] = dx; m[1] = dy; }
+                            [inputs[2] replaceRegion:tap mipmapLevel:0 withBytes:near_ bytesPerRow:16];
+                            [inputs[3] replaceRegion:tap mipmapLevel:0 withBytes:m bytesPerRow:16];
+                        }
                     } else if (edge != 9) [inputs[2] replaceRegion:MTLRegionMake2D(bx+1,by,1,1) mipmapLevel:0 withBytes:near_ bytesPerRow:16];
                 }
                 float landed[4] = {wall ? surface : 0.003f,0,0,1};
@@ -617,7 +636,8 @@ int main(void) {
                 [c setBytes:&k length:sizeof k atIndex:0]; { const uint32_t from = 0; [c setBytes:&from length:4 atIndex:4]; }
                 [c setBuffer:keys offset:0 atIndex:1];
                 for (int i = 0; i < 6; ++i) [c setTexture:inputs[i] atIndex:i];
-                [c setTexture:level atIndex:7]; [c setTexture:out atIndex:8];
+                [c setTexture:level atIndex:6]; [c setTexture:level atIndex:7]; [c setTexture:out atIndex:8];
+                [c setTexture:inputs[0] atIndex:9]; { const uint32_t none=0; [c setBytes:&none length:4 atIndex:2]; }
                 [c dispatchThreadgroups:MTLSizeMake(side/8,side/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
                 [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
                 if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return 1; }
@@ -632,17 +652,20 @@ int main(void) {
                 // at matching depth (13), and preserve a distinct static marking (14).
                 int expected = glyph ? (edge == 21 ? 255 : 0) : letter ? 85 : cut || edge == 2 || edge == 8 || edge == 13 ? 0 : hole || edge == 1 || backdrop || edge == 15 || edge == 16 ? 255
                     : edge == 5 ? 119 : 128;
+                if (mixed && !cut) expected = 255;
                 if (history == 3 && !letter) expected = 0;
                 int tolerance = cut ? 0 : 1;
                 if (abs(p[0]-expected) > tolerance || p[1] != (glyph ? expected : 255) ||
                     abs(p[2]-expected) > tolerance || p[3] != 255) {
+                    if (flanks > 1) NSLog(@"near neighbors %d mixed %d", flanks, mixed);
                     NSLog(@"A %dx%d output %d vertical %d hole %d cut %d variant %d edge %d light %d history %d got %d %d %d %d",
                         aw,ah,side,vertical,hole,cut,variant,edge,shine,history,p[0],p[1],p[2],p[3]);
                     return 1;
                 }
             }
         }
-        if (camera && !full && (!camera_step(dev, queue, lib, NO) || !camera_step(dev, queue, lib, YES))) return 1;
+        if (camera && !full && (!camera_step(dev, queue, lib, NO, 0) || !camera_step(dev, queue, lib, YES, 0) ||
+                                !camera_step(dev, queue, lib, NO, 2.0f) || !camera_step(dev, queue, lib, YES, 0.6f))) return 1;
         }
     }
     return 0;
@@ -663,7 +686,7 @@ OBJC
 // A drive drawn by the CPU, every frame and the one half way between two of them exactly known: a road with paint and
 // joints under the camera's own car and its shadow (which stand still on the screen), a wall with thin lines, posts that
 // sweep out of the picture. All passes run as fg_generate records them, pair after pair, 2.6 m a step: 130 km/h at 14 frames.
-enum { DW = 1280, DH = 720, OW = 1920, OH = 1080, KEYW = 4*DW*DH + 4 + 64, ROADW = 32*18*8 + OW*(OH - OH/2)/4, HELD = 1024 + 768*480 + 240*81*7 };
+enum { DW = 1280, DH = 720, OW = 1920, OH = 1080, KEYW = 4*DW*DH + 4 + 64, ROADW = 32*18*8 + OW*(OH - OH/2)/4, HELD = 1024 + 768*480 + 240*81*12 };
 // fg-night.sh also uses 960 x 540. Extra groups in mvfg_edges and mvfg_keys_a
 // would write tile notes into the next row, even if the pixel passes clip.
 enum { GX = (DW+7)/8, GY = (DH+7)/8, TX = (DW+63)/64, TY = (DH+63)/64 };
@@ -757,14 +780,19 @@ static struct shot take(id<MTLDevice> dev, const struct scene *s, float at) {
     o.picture = texture(dev, OW, OH, MTLPixelFormatRGBA8Unorm, p, 4); o.depth = texture(dev, DW, DH, MTLPixelFormatR32Float, d, 4); o.move = texture(dev, DW, DH, MTLPixelFormatRG32Float, m, 8);
     free(p); free(d); free(m); return o;
 }
-struct maker { id<MTLDevice> dev; id<MTLCommandQueue> queue; id<MTLLibrary> lib; id<MTLBuffer> keys, held[2]; int now; BOOL road; __strong id<MTLComputePipelineState> pipe[22]; };
-static BOOL lamp = YES; // (fg-night.sh runs the drive without it as well)
+struct maker { id<MTLDevice> dev; id<MTLTexture> prior[2], latest[2]; id<MTLCommandQueue> queue; id<MTLLibrary> lib; id<MTLBuffer> keys, held[2]; int now; BOOL road; __strong id<MTLComputePipelineState> pipe[22]; };
+static int lamp = 2; // (fg-night.sh runs the drive without it as well)
+static BOOL cabin = YES; // (and fg-seat.sh without this one and with the values v0.1.7 had for these)
+static int shade = 2, traffic = 2;
+static int mirror_enabled = 1;
+static int glass_enabled = -1;
 static BOOL ready(struct maker *m, id<MTLDevice> dev, id<MTLCommandQueue> queue, BOOL road) {
     static NSString *names[22] = { @"mvfg_prep", @"mvfg_keys", @"mvfg_scatter", @"mvfg_tiled", @"mvfg_resolve_sdr", @"mvfg_resolve", @"mvfg_cut", @"mvfg_steps", @"mvfg_keys_a", @"mvfg_scatter_a",
         @"mvfg_light_sdr", @"mvfg_light", @"mvfg_slope", @"mvfg_slope_fill", @"mvfg_ground", @"mvfg_lit", @"mvfg_tones", @"mvfg_calm", @"mvfg_memory", @"mvfg_road", @"mvfg_long", @"mvfg_edges" };
     NSError *err = nil; MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.preprocessorMacros = @{@"STABLE_FG": @1, @"FILL_FG": @1, @"CUT_PCT": @(FG_CUT_PCT), @"CUT_LOG_FG": @0, @"RIM_FG": @1, @"EDGE_FG": @1, @"CAMERA_FG": @1, @"PLANE_FG": @1, @"LIGHT_FG": @1,
-                                @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road), @"DETAIL_FG": @(road), @"SHADE_FG": @(road), @"LAMP_FG": @(road && lamp)};
+                                @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road), @"DETAIL_FG": @(road), @"SHADE_FG": @(road ? shade : 0), @"LAMP_FG": @(road ? lamp : 0), @"GLASS_FG": @(glass_enabled < 0 ? cabin : glass_enabled), @"MIRROR_FG": @(mirror_enabled), @"CABIN_FG": @(cabin), @"TRAFFIC_FG": @(traffic)};
+    for (int h=0; h<2; ++h) { m->prior[h]=nil; m->latest[h]=nil; }
     m->dev = dev; m->queue = queue; m->road = road; m->now = 0; m->lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE] options:opts error:&err];
     if (!m->lib) { NSLog(@"%@", err); return NO; }
     if (!road && [m->lib newFunctionWithName:@"mvfg_road"]) { NSLog(@"the source turns its own switches on: VICTORY_FRAMEGEN_ROAD=0 would not be the generator without them"); return NO; }
@@ -785,6 +813,10 @@ static uint8_t *make(struct maker *m, struct shot a, struct shot b, uint32_t fla
     static const int GROUPS[22][3] = { {GX,GY,8}, {GX,GY,8}, {GX,GY,8}, {TX,TY,16}, {240,135,8}, {240,135,8}, {TX,TY,8}, {2,1,16}, {GX,GY,8}, {GX,GY,8}, {240,68,8}, {240,68,8},
                                        {32,18,8}, {1,1,16}, {1,1,16}, {30,11,8}, {1,1,16}, {30,11,8}, {96,60,8}, {240,68,8}, {240,68,8}, {GX,GY,8} };
     struct fg_k k = { .rsz={DW,DH}, .rsz_a={DW,DH}, .osz={OW,OH}, .vscale={1,1}, .vscale_a={1,1}, .t=0.5f, .flags=flags, .nearp=NEARP, .farp=FARP };
+    id<MTLTexture> prev = m->prior[m->now];
+    if (prev && m->latest[m->now] == a.picture && prev != a.picture && prev != b.picture &&
+        m->road && (flags & (512u|1024u)) == 512u && prev.width == a.picture.width &&
+        prev.height == a.picture.height && prev.pixelFormat == a.picture.pixelFormat) k.pad = 1;
     id<MTLTexture> (^scratch)(int, int, MTLPixelFormat) = ^(int w, int h, MTLPixelFormat f) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
         d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; return [m->dev newTextureWithDescriptor:d]; };
@@ -794,6 +826,7 @@ static uint8_t *make(struct maker *m, struct shot a, struct shot b, uint32_t fla
     [c setBytes:&k length:sizeof k atIndex:0]; [c setBuffer:m->keys offset:0 atIndex:1]; [c setBuffer:m->held[m->now] offset:0 atIndex:2]; m->now ^= 1; [c setBuffer:m->held[m->now] offset:0 atIndex:3];
     id<MTLTexture> bound[9] = { a.picture, b.picture, b.depth, b.move, a.depth, a.move, scratch(DW, DH, MTLPixelFormatRGBA16Float), scratch(DW, DH, MTLPixelFormatRGBA16Float), out };
     for (int i = 0; i < 9; ++i) [c setTexture:bound[i] atIndex:i];
+    [c setTexture:k.pad ? prev : a.picture atIndex:9];
     for (int s = 0; s < (m->road ? 13 : 10); ++s) {
         if (s) [c memoryBarrierWithScope:MTLBarrierScopeTextures | MTLBarrierScopeBuffers];
         for (int i = 0; i < 3; ++i) {
@@ -812,6 +845,8 @@ static uint8_t *make(struct maker *m, struct shot a, struct shot b, uint32_t fla
         }
     }
     [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    m->prior[m->now] = (flags & 512u) && cb.status == MTLCommandBufferStatusCompleted ? a.picture : nil;
+    m->latest[m->now] = b.picture;
     if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return NULL; }
     uint8_t *p = malloc(OW*OH*4); assert(p);
     [out getBytes:p bytesPerRow:OW*4 fromRegion:MTLRegionMake2D(0,0,OW,OH) mipmapLevel:0];
@@ -903,8 +938,12 @@ static BOOL drive(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
     for (int road = 0; road <= 1; ++road) {
         // Poison the old light history. A later pair may otherwise re-use the peak
         // and the shade counters even though the cut itself displayed B exactly.
-        enum { SUNNY = 1022, CELLS = 240*81, RAW = 1024 + 768*480 + 3*CELLS };
+        enum { BOUNDS = 816 + 2*81, SUNNY = 1022, CELLS = 240*81, RAW = 1024 + 768*480 + 3*CELLS };
         if (road) {
+            // Poison the destination too. Its car bounds may still describe
+            // two frames ago when the first unlinked pair reuses it.
+            uint32_t *next = m[road].held[m[road].now ^ 1].contents;
+            next[BOUNDS] = next[BOUNDS+1] = next[BOUNDS+2] = 0xfeedu;
             uint32_t *old = m[road].held[m[road].now].contents;
             if (!old[0]) { NSLog(@"no prior ground for cut test"); return NO; }
             const float peak = 5.5f;
@@ -916,6 +955,10 @@ static BOOL drive(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
             const uint32_t *now = m[road].held[m[road].now].contents;
             unsigned stale = 0;
             for (int j = 0; j < CELLS; ++j) stale += (now[RAW+3*j] & 0xf00u) != 0;
+            if (now[BOUNDS] > 240 || now[BOUNDS+1] > 240 || now[BOUNDS+2] >= 81) {
+                NSLog(@"road cut kept stale car bounds %u/%u/%u",now[BOUNDS],now[BOUNDS+1],now[BOUNDS+2]);
+                ok = NO;
+            }
             if (now[1] || now[SUNNY] || stale) {
                 NSLog(@"road cut kept age %u, peak bits %x, shade in %u cells",now[1],now[SUNNY],stale);
                 ok = NO;

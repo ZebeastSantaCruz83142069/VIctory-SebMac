@@ -26,7 +26,7 @@ known = re.search(
     r"grep -Fqx ((?:-e 'Runtime release [^']+'\s+)+)\"\$rt/PROVENANCE\.txt\"; then\s+track_segments=1 archive_tag_required=1",
     start_sh,
 )
-assert known and pack["RELEASE"] in re.findall(r"-e 'Runtime release ([^']+)'", known.group(1)), known
+assert known and {"v0.1.7", pack["RELEASE"]} <= set(re.findall(r"-e 'Runtime release ([^']+)'", known.group(1))), known
 
 
 def reject(command, env, message):
@@ -81,7 +81,10 @@ def staged_build(src, runtime, env):
     assert regular != optional
     wine_stamp.write_text(regular)
     (src / "Cargo.lock").write_text("# fixture\n")
-    git("add", ".gitignore", "tools", "Cargo.lock")
+    seed = src / "launcher/app/Resources/first-pipelines.txt"
+    seed.parent.mkdir(parents=True, exist_ok=True)
+    seed.write_text("0" * 32 + "\n")
+    git("add", ".gitignore", "tools", "Cargo.lock", "launcher/app/Resources/first-pipelines.txt")
     git("commit", "-qm", "fixture")
     original = git("rev-parse", "HEAD")
     refused("build-manifest.txt")
@@ -98,8 +101,12 @@ def staged_build(src, runtime, env):
     # An early runtime with the right release name and fresh checksums must
     # never advertise controls it does not implement.
     for name, missing in ((pack["BINARY"], "VICTORY_MOD_MENU"),
+                          (pack["BINARY"], "VICTORY_METAL_PREPARE_R7"),
                           (pack["BINARIES"][2], "VICTORY_METAL_CONTACT_RAYS"),
                           (pack["BINARIES"][2], "VICTORY_METAL_UPSCALE_QHD"),
+                          (pack["BINARIES"][2], "VICTORY_FRAMEGEN_ORDER"),
+                          (pack["BINARIES"][2], "VICTORY_FRAMEGEN_CABIN"),
+                          (pack["BINARIES"][2], "VICTORY_FRAMEGEN_TRAFFIC"),
                           (pack["BINARIES"][2], "VICTORY_FRAMEGEN_HAND")):
         binary = src / name
         content = binary.read_bytes()
@@ -141,6 +148,15 @@ def staged_build(src, runtime, env):
     revised = git("rev-parse", "HEAD")
     refused("wrong checkout revision")
     stamp(revised, original)
+    refused("Executable sources changed")
+    stamp(revised)
+
+    # The seed embedded in the runtime must match even on a bridge-only build.
+    seed.write_text("1" * 32 + "\n")
+    refused("uncommitted changes")
+    git("commit", "-qam", "change embedded preparation seed")
+    previous, revised = revised, git("rev-parse", "HEAD")
+    stamp(revised, previous)
     refused("Executable sources changed")
     stamp(revised)
 
@@ -197,9 +213,10 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
         if rel.startswith("tools/"):
             shutil.copy2(ROOT / rel, p)
         elif rel == pack["BINARY"]:
-            p.write_text("synthetic VICTORY_MOD_MENU\n")
+            p.write_text("synthetic VICTORY_MOD_MENU VICTORY_METAL_PREPARE_R7\n")
         elif rel == pack["BINARIES"][2]:
-            p.write_text("synthetic Victory-SebMac Mod Menu VICTORY_FRAMEGEN_HAND "
+            p.write_text("synthetic Victory-SebMac Mod Menu VICTORY_FRAMEGEN_HAND VICTORY_FRAMEGEN_ORDER "
+                         "VICTORY_FRAMEGEN_CABIN VICTORY_FRAMEGEN_TRAFFIC "
                          "VICTORY_METAL_UPSCALE_QHD VICTORY_METAL_CONTACT_RAYS\n")
         elif rel.endswith("/wineserver"):
             p.write_text('#!/bin/sh\n[ "$1" = -w ] && touch "$HOME/WAITED"\n')
@@ -273,6 +290,20 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
                                          env=dict(supplied, FORJAVI_DRY_RUN="1"), text=True)
         for label in ("CPU", "GPU"):
             assert (f"VICTORY_METAL_{label}_TIMES=" in output) == (value == "1"), value
+    # The new release and its predecessor both require the controller driver.
+    # Even a consistent list of all other hashes must fail on the missing entry.
+    listing = runtime / "RELEASE.sha256"
+    metadata = runtime / "PROVENANCE.txt"
+    original_list, original_metadata = listing.read_text(), metadata.read_text()
+    for version in ("v0.1.7", pack["RELEASE"]):
+        metadata.write_text(original_metadata.replace(f"Runtime release {pack['RELEASE']}", f"Runtime release {version}"))
+        rows = [row for row in original_list.splitlines() if not row.endswith(("/winebus.so", "  PROVENANCE.txt"))]
+        rows.append(f"{pack['digest'](metadata)}  PROVENANCE.txt")
+        listing.write_text("\n".join(rows) + "\n")
+        for command in commands:
+            reject(command, env, "Incomplete file list")
+    listing.write_text(original_list)
+    metadata.write_text(original_metadata)
     manifest = (runtime / "RELEASE.sha256").rename(home / "manifest")
     reject(launch, env, "Missing RELEASE.sha256")
     manifest.rename(runtime / "RELEASE.sha256")

@@ -19,6 +19,7 @@ struct Build: Identifiable, Hashable {
     var requiresSelection = false
     /// Set from the packer's provenance, never by sorting version strings.
     var currentRelease = false
+    var requiresWineBus = false
     var supportsModMenu = false
     var supportsMaxVisuals = false
     /// What it is called in the launcher.
@@ -32,8 +33,16 @@ enum Builds {
 
     /// The releases whose runtime prepares Metal pipelines, the newest first, by the name the packer writes into
     /// PROVENANCE.txt. pack-r7.py and start.sh know the same ones.
-    static let releases = ["v0.1.7", "v0.1.6", "V1.05", "v0.1.4"]
+    static let releases = ["v0.1.8", "v0.1.7", "v0.1.6", "V1.05", "v0.1.4"]
     static let wineBus = "target/wine-cx/lib/wine/x86_64-unix/winebus.so"
+
+    /// The controller driver and feature markers arrived together. Updating the
+    /// newest release must keep those checks for an older installed runtime.
+    static func usesFeatureMarkers(_ release: String, in ordered: [String] = Builds.releases) -> Bool {
+        guard let firstSupported = ordered.firstIndex(of: "v0.1.7"),
+              let index = ordered.firstIndex(of: release) else { return false }
+        return index <= firstSupported
+    }
 
     /// Check components only within the chosen package. System paths above the
     /// package may legitimately be aliases (for example /var on macOS).
@@ -108,6 +117,7 @@ enum Builds {
         else { return nil }
         var build = Build(url: folder)
         build.installed = build.name == installedName
+        build.requiresWineBus = usesFeatureMarkers(identity.release)
         build.manifest = String(hex(SHA256.hash(data: list)).prefix(12))
         build.date = (try? (folder / "RELEASE.sha256").resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
         if let found = identity.text.prefix(4000).firstMatch(of: #/(?:Base commit|Checkout at staging|Source base) ([0-9a-f]{12})/#) {
@@ -126,8 +136,8 @@ enum Builds {
         } else if releases.contains(identity.release) {
             let release = identity.release
             build.currentRelease = release == releases[0]
-            build.supportsModMenu = build.currentRelease && identity.menu
-            build.supportsMaxVisuals = build.currentRelease && identity.maxVisuals
+            build.supportsModMenu = build.requiresWineBus && identity.menu
+            build.supportsMaxVisuals = build.requiresWineBus && identity.maxVisuals
             // The packer produces unique manifests for local builds. A renamed folder alone cannot establish a version.
             build.title = suffix.isEmpty || suffix == release || suffix.hasPrefix("before-") ? "\(release) · \(identifier)" : suffix
             build.about = "Built from \(release) source. Prepares Metal pipelines before play."
@@ -191,7 +201,10 @@ enum Builds {
             let paths = Set(files.map { $0.1 })
             guard paths.count == files.count else { return .unreadable }
             var needed = required
-            if build.currentRelease || identity.release == releases[0] { needed.formUnion([wineBus, "PROVENANCE.txt"]) }
+            if FileManager.default.fileExists(atPath: (folder / "PROVENANCE.txt").path) { needed.insert("PROVENANCE.txt") }
+            if build.currentRelease || build.requiresWineBus || usesFeatureMarkers(identity.release) {
+                needed.formUnion([wineBus, "PROVENANCE.txt"])
+            }
             let missing = needed.subtracting(paths)
             guard missing.isEmpty else { return .damaged(missing.sorted()) }
             let redirected = needed.filter { !direct($0, in: folder) }

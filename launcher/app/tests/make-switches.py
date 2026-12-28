@@ -43,12 +43,14 @@ METAL_UPSCALER_JITTER | x,y | What the small shift of each frame is multiplied b
 METALFX_FAST_PACK | 1;0 | A shorter way to hand the picture to MetalFX and take it back. |
 METALFX_WIRES | 1;0 | Wires and thin masts are drawn as lines before MetalFX takes the picture, not as strings of beads. |
 METALFX_DITHER | 1;0 | The dots at the edges of shadows are evened out before MetalFX takes the picture. |
+METALFX_REACTIVE | 1;0 | Road that a car or its shadow has just left keeps no trail of them, and what moves fast keeps more of its detail. |
 METALFX_CLEAN_INPUT | 1;0 | Broken pixels (negative or endless brightness) are cleaned before MetalFX takes the picture, so that they do not spread. | Shares the wire or dither pass when available. Otherwise it adds one pass per frame.
 METAL_SHARPEN_LIMIT | 1;0 | Keeps the sharpening from drawing bright or dark rims at hard edges. |
 METAL_SHARPEN_TILE | 1;0 | The sharpening reads each pixel once for a whole tile. The same picture, faster. |
-METAL_UPSCALE_QHD | 0;1 | Requests a bounded cubic filter on the 1080p scene before the HUD. | Experimental. Needs Smooth scaling and a fitted picture of at least 2560 × 1440. Pixel Art and blended frames bypass the filter.
+METAL_UPSCALE_QHD | 0;1 | Requests a bounded cubic filter on the 1080p scene before the HUD. | Experimental. Needs Smooth scaling and a fitted picture of at least 2560 × 1440. Pixel Art bypasses the filter. Frame Blend filters both matching inputs.
 METAL_CONTACT_RAYS | 0;1 | Requests short Metal rays against visible surfaces only. | Experimental. Requires Apple GPU family 9 support, Metal ray tracing and fresh depth data from the R7 lighting estimate.
 METAL_PRESENT_SHARP | 1;0 | How the finished picture is fitted to the display: smooth and slightly sharpened (1, also when not set) or pixel by pixel (0). |
+METAL_PRESENT_STRENGTH | 0 to 2 | How strongly the finished picture is sharpened where it is fitted to the display. 0.4 when it is not set. | It has no effect with VICTORY_METAL_PRESENT_SHARP=0.
 METAL_PRESENT_ASPECT | fit | Keeps the picture in 16:9 with black bars. Without it the picture is stretched to the whole display. |
 METAL_FULLSCREEN | 1;0 | The game goes to full screen with its first picture. |
 METAL_RETINA | 1;0 | The game's window has all the pixels of the display, not half of them in each direction. |
@@ -66,16 +68,20 @@ FRAMEGEN_PAIR | 1;0 | Real and generated frame are handed to the display as a pa
 FRAMEGEN_QUEUE | 1;0 | Frames go to the display by a queue of their own, so that none is left out. | It cannot be compared by GPU time, only by real frames a second.
 FRAMEGEN_FREE | 1;0 | Finished frames are handed to the display without waiting for the thread that sends the game's work to the GPU. | It needs _QUEUE.
 FRAMEGEN_FIRST | 1;0 | The thread that hands frames to the display goes before all others, so that none comes late. |
-MOD_MENU | 1;0 | Press F7 in the game to change the view and controls for this session. | Requires the v0.1.7 R7 runtime. On a media keyboard use Fn+F7.
+MOD_MENU | 1;0 | Press F7 in the game to change the view and controls for this session. | Requires R7 v0.1.7 or later with the Mod Menu. On a media keyboard use Fn+F7.
 FRAMEGEN_HAND | 1;0 | Limit the wait for a generated frame when the display takes too long to report it. | Uses 14–35 ms with _PAIR=1, _QUEUE=1 and _PACE=seen.
+FRAME_LATE | 1;log;2 to 40 | The game begins its next frame a little later where it would only wait for the GPU, so that the picture follows the controls sooner. A number is how many milliseconds of work the GPU keeps in hand (10). |
+FRAMEGEN_ORDER | 0;1 | With 1, two real frames may wait their turn while the game is ahead of the GPU. They reach the screen a little later. | Needs _PAIR=1, _QUEUE=1 and _PACE=seen.
 FRAMEGEN_LIGHT | 1;0 | Keeps your car's own shadow whole in generated frames. | It needs _CAMERA and _PLANE. Faint outlines remain.
 FRAMEGEN_UNCOVER | 1;0 | Reduce streaks behind fast-moving poles when both frames show the same background. | Needs _ROAD. Set to 0 for the earlier behavior.
 FRAMEGEN_TRACK | 1;0 | Preserve moving detail such as lines on a rear window when both frames agree on its position. | Needs _ROAD. Set to 0 for the earlier behavior.
 FRAMEGEN_COALESCE | 1;0 | Combine matching pixel updates when moving objects project onto the same area. | Needs _ROAD. Use 0 for separate updates.
 FRAMEGEN_DETAIL | 1;0 | Generated frames keep the fine detail of the real ones. | It needs _ROAD.
-FRAMEGEN_SHADE | 1;0 | Road under trees keeps its spots of light and shade in generated frames, without torn patches behind your car. | It needs _ROAD.
-FRAMEGEN_LAMP | 1;0 | At night the road in generated frames stays lit where your car's light falls on it, without a dark strip behind the car. | It needs _ROAD.
+FRAMEGEN_SHADE | 2;1;0 | Road under trees and between street lamps keeps its light and shade in generated frames, without torn patches around your car. | It needs _ROAD. Set to 1 for the earlier behavior.
+FRAMEGEN_LAMP | 2;1;0 | At night the light around your car, the red of its tail lamps too, stays with the car in generated frames instead of running away with the road. | It needs _ROAD. Set to 1 for the earlier behavior.
 FRAMEGEN_CAMERA | 1;0 | Works out how the camera itself moved, so that what stands still stays sharp in generated frames. |
+FRAMEGEN_CABIN | 1;0 | Works out the camera's movement from the road and what stands beside it, not from your own car or its dashboard. | Needs _CAMERA. Set to 0 for the earlier behavior.
+FRAMEGEN_TRAFFIC | 2;1;0 | Other cars that come closer or drive away appear where they really were in generated frames. | Needs _CAMERA. With 1 a car ahead can still shift in bends. Set to 0 for the earlier behavior.
 FRAMEGEN_PLANE | 1;0 | Generated frames are made without the HUD, so that text does not smear. |
 FRAMEGEN_STABLE | 1;0 | Parts of the picture that do not move are taken over as they are. |
 FRAMEGEN_FILL | 1;0 | Fills the gaps that near, fast things leave with the background around them. |
@@ -167,6 +173,7 @@ STARTUP_REPORT | 1;0 | Notes in the log what a start waits for when it stands st
 QOS | 1;app;0 | Starts the game with the system's highest priority. |
 METAL_HIGH_PRIORITY | 0;1;2;submit | The threads that hand work to the GPU go first (1), and those that prepare textures as well (2). submit puts the one that sends the work before all others. |
 METAL_QOS | 1;0 | Threads that hand over or show pictures stay on the fast processor cores. |
+METAL_PREPARE_R7 | 1;0 | Prepare missing R7 pipelines before play when using an older launcher. | Keeps the order of the local list. A valid list is still required.
 PIPELINE_WAIT_MS | milliseconds | How long a frame waits for a program that is not translated yet. Longer: fewer gaps in the picture, more jerks. |
 PIPELINE_WAITED_FAST | 1;0 | Programs that a frame waits for are translated first. |
 DISPATCH_WAIT | 1;0 | Calculations wait for their program and are never left out. That prevents damage that would stay in the picture. |
@@ -234,7 +241,14 @@ METAL_MESH_PULL | 1;0 | Draws the game's geometry in a way that suits the M1, wh
 METAL_MESH_PULL_AHEAD | 1;0 | Prepares that geometry ahead. |
 METAL_MESH_PULL_MORE | clip,linked | Two rarer kinds of geometry take the short way of VICTORY_METAL_MESH_PULL too. |
 METAL_PULL_SIMD | 1;0 | A faster way to read that geometry. |
-METAL_CULL_CUT | 1;0 | Counts of visible geometry are finished before they are used. |
+METAL_CULL_CUT | 0;1 | Tests a separate submission for the mesh visibility pass. | The daytime test still showed alternating lamps with this enabled.
+GLASS_LOG | 0;1 | Reports shadow dispatches and a sample of tile counts. | Diagnostics only. The extra copy can affect timing.
+LAMP_COVERAGE | 0;1 | Measures visible vehicle lights and material changes in the surface pass. | Diagnostic only. Requires blink meter level 2. Changes timing.
+LAMP_PHASE | 0;1 | Reorders camera samples to check alternating lights. | Diagnostic only. Requires blink meter level 2. Off in normal play.
+LAMP_MATH | 0;1;quad | Checks arithmetic on vehicle lamps. | Test 1 for exact legacy multiplication or quad for native pixel swaps. Each selects a separate shader variant.
+FRAMEGEN_MIRROR | 1;0 | Tracks reflected headlights in generated pictures. | Requires glass tracking. Set to 0 to compare with cabin motion alone.
+FRAMEGEN_GLASS | 1;0 | Tracks thin windshield reflections during camera motion. | Requires cabin tracking and a reliable estimate from nearby surfaces. Set to 0 to compare against world motion alone.
+METAL_MESH_PULL_SCOPE | all;depth;color;except-lamps | Selects which draws use the mesh optimization. | Diagnostic. The last option uses native mesh draws for vehicle lamp surfaces.
 METAL_MERGE_PASSES | 1;0 | Drawing steps into the same picture are joined. |
 METAL_RR_FRAG_WAIT | 0;1;2;3 | How early a drawing step may start while the one before still runs. |
 METAL_CLAMP_NO_SPLIT | 1;0 | Fewer breaks between calculations. |
@@ -517,7 +531,7 @@ def stands_alone(text):
 LAB = re.compile(r"_CHILD$|^VICTORY_(PROFILE|RECORD|STACKS|XMA_|WIDE_|REF_|PAIRS|PC_DXC|P10|P20|INFLATE_|MESH_PROBE|METAL_SEQUENCE|METAL_SPLIT_FNV|METAL_LABELS|"
                  r"METAL_PAD$|METAL_SPY|SAVE_|RELAUNCHED_FROM|METAL_ARCHIVE_FAIL|METAL_DIRTY_WHY|METAL_ERROR_DETAIL|METAL_GPU_BY_PASS|METAL_UPLOAD_REPEATS|METAL_CPU_WRITES|"
                  r"METAL_BOX|MEMORY_KINDS|HOT_PAGES|PHYSICAL_RUNS|MIRROR_COVER|WHOLE_CHANGED|PEEK|PRESENT_TARGET|BCPACK_CASES|COPY_MODE|CONSOLE_DXC|DXIL|REQUIRE_MSC|FRAMEGEN_OFF|"
-                 r"SHADER_SOURCE_HASH|SHADER_CLEAN_TESTS|AUDIO_CAPTURE|PILOT|RENDER_SIZE_LOG|MERGE_MESH_ROWS|OPENED_FAULTS|FAST_KEYS)")
+                 r"SHADER_SOURCE_HASH|SHADER_CLEAN_TESTS|AUDIO_CAPTURE|PILOT|RENDER_SIZE_LOG|MERGE_MESH_ROWS|OPENED_FAULTS|LAMP_COVERAGE|LAMP_PHASE|LAMP_MATH|FAST_KEYS)")
 
 TESTS = re.compile(
     r"(_LOG|_REPORT|_STATS|_TRACE|_DUMP|_PROBE|_SHOT|_SHOTS|_COUNT|_WATCH|_CAPTURE|_TIMES|_CHECK|_CHECKS|_VERIFY|_DEBUG|_AB|_BENCH|_AUDIT|_DRY_RUN|_TIMELINE|_MEMLOG|_SAVE|_FIND|_EVERY|_SPLIT|_ONLY|_CENSUS|_REPLAY|_BREAKPOINTS|_DELAY_US|_WARP|_GBV|_DRED)$"

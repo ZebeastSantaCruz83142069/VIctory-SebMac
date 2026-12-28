@@ -43,12 +43,12 @@ static const char *PROBE =
 "\nkernel void hold_probe(uint i [[thread_position_in_grid]], constant K &k [[buffer(0)]], constant uint *none [[buffer(2)]],\n"
 "    device uint *held [[buffer(4)]], constant float4 *at [[buffer(5)]], T frame [[texture(0)]], T depthA [[texture(4)]], T mvA [[texture(5)]])\n"
 "{ float3 o; const float2 c = at[i].xy + 0.5f; held[i] = hold_at(k, int2(at[i].xy), none, none, frame, frame, depthA, mvA, true, c, c + float2(0.0f, at[i].w), at[i].z, at[i].w, float2(0.0f), o) ? 1u : 0u; }\n";
-enum { N = 128, HELD = 1024 + 768*480 + 240*81*7 };
+enum { N = 128, HELD = 1024 + 768*480 + 240*81*12 };
 int main(void) { @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> queue = [dev newCommandQueue]; NSError *err = nil;
     MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.preprocessorMacros = @{@"STABLE_FG": @1, @"FILL_FG": @1, @"CUT_PCT": @(FG_CUT_PCT), @"CUT_LOG_FG": @0, @"RIM_FG": @1, @"EDGE_FG": @1, @"CAMERA_FG": @1, @"PLANE_FG": @1,
-                                @"LIGHT_FG": @1, @"SLOPE_FG": @1, @"ROAD_FG": @1, @"LEFT_FG": @1, @"HALO_FG": @1, @"DETAIL_FG": @1, @"SHADE_FG": @1};
+                                @"LIGHT_FG": @1, @"SLOPE_FG": @1, @"ROAD_FG": @1, @"LEFT_FG": @1, @"HALO_FG": @1, @"DETAIL_FG": @1, @"SHADE_FG": @2, @"TRAFFIC_FG": @2};
     id<MTLLibrary> lib = [dev newLibraryWithSource:[[NSString stringWithUTF8String:MVFG_SOURCE] stringByAppendingString:[NSString stringWithUTF8String:PROBE]] options:opts error:&err];
     if (!lib) { NSLog(@"%@", err); return 1; }
     id<MTLComputePipelineState> pipe = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"hold_probe"] error:&err]; assert(pipe);
@@ -233,6 +233,8 @@ static uint8_t *exit_replay(struct maker *other, const struct maker *live, struc
     const uint32_t *old=live->held[live->now ^ 1].contents;
     if (!(old[0]&1u) || (old[0]&4u) || !old[1]) return NULL;
     memcpy(other->held[other->now].contents,old,HELD*4);
+    other->prior[other->now]=live->prior[live->now ^ 1];
+    other->latest[other->now]=live->latest[live->now ^ 1];
     uint8_t *q=make(other,a,b,513);
     const uint32_t *now=other->held[other->now].contents;
     if (!(now[0]&1u) || (now[0]&4u) || !now[1]) { free(q); return NULL; }
@@ -339,6 +341,7 @@ static BOOL exposure_reset(struct maker *m, struct shot a, struct shot b, const 
     for (int reset = 0; reset <= 1; ++reset) {
         const uint32_t flags = 513u | (reset ? 1024u : 0u);
         memset(m->held[m->now].contents,0,HELD*4);
+        m->prior[m->now]=m->latest[m->now]=nil;
         uint8_t *clean = make(m,a,b,flags);
         if (!clean) return NO;
         uint32_t *old = m->held[m->now].contents;
@@ -369,6 +372,7 @@ static BOOL exposure_cut(struct maker *m, struct shot a) {
     if (!after) return NO;
     // Replay the same cut cold. The first post-cut pair may use B's new road.
     for (int j = 0; j < 2; ++j) memset(m->held[j].contents,0,HELD*4);
+    m->prior[m->now]=m->latest[m->now]=nil;
     cut = make(m,a,b,513);
     uint8_t *cold = cut ? make(m,b,c,513) : NULL;
     const double diff = cold ? off_by(after,cold,0,0,OW,OH,NULL) : INFINITY;
@@ -400,7 +404,11 @@ static BOOL exposure_steps(const struct maker *day, struct shot a, uint8_t *cons
                           texture(m.dev,DW,DH,MTLPixelFormatRG32Float,move[n],8) };
         if (!j && !exposure_reset(&m,a,b,warm,p)) ok = NO;
         free(p);
-        if (!j) memcpy(m.held[m.now].contents,warm,HELD*4);
+        if (!j) {
+            memcpy(m.held[m.now].contents,warm,HELD*4);
+            m.prior[m.now]=day->prior[day->now];
+            m.latest[m.now]=day->latest[day->now];
+        }
         uint8_t *q = make(&m,a,b,513);
         if (!q) return NO;
         const uint32_t *now = m.held[m.now].contents;
@@ -448,7 +456,7 @@ int main(void) { @autoreleasepool {
     for (int l = 0; l < CASES; ++l) {
         double off[2][3] = {{0}};
         for (int on = 0; on < 2; ++on) @autoreleasepool {
-            struct maker m = {0}; lamp = on; if (!ready(&m, dev, queue, YES)) return 1;
+            struct maker m = {0}; lamp = on ? 2 : 0; if (!ready(&m, dev, queue, YES)) return 1;
             struct shot prior = {0};
             for (int n = 0; n < FRAMES; ++n) @autoreleasepool {
                 uint8_t *p = lit(pic[n], l, &plain, n*STEP);

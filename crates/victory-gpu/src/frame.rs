@@ -180,6 +180,8 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        // mac: held first where the GPU is behind (`VICTORY_FRAME_LATE`).
+        crate::late::begin(frame);
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
@@ -223,7 +225,7 @@ fn direct() -> bool {
 /// sleep of zero, for a tick that has passed, is `Sleep(0)`, which Wine turns
 /// into `sched_yield`: a frame that was late already gave its core away,
 /// twice, and could wait 10 ms for the next one. `direct` does neither.
-fn rest(sleep: Duration, direct: bool) {
+pub(crate) fn rest(sleep: Duration, direct: bool) {
     if !direct {
         return std::thread::sleep(sleep);
     }

@@ -1143,6 +1143,7 @@ fn options_of(container: &[u8], options: victory_shader::emit::Options) -> victo
     // The same program may match several rules. Hash its bytes just once.
     let digest = blake3::hash(container).to_hex();
     let hash = &digest[..16];
+    crate::lamp_log::material_options(hash, &mut options);
     // The fog classifier alone (mac, `VICTORY_FOG_FIX=1`).
     options.fog_fix = crate::mac_switches::fog_fix() && victory_shader::emit::fog_fix_for(&digest);
     // Seven of the water's programs (mac, `VICTORY_WATER_FIX=1`).

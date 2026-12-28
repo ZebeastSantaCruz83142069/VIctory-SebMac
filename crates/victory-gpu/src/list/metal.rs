@@ -151,6 +151,138 @@ pub(crate) fn twin_submitted(first: u8, late: Option<u8>, last: Option<u8>, newe
     (copy, last.unwrap_or(start))
 }
 
+pub(crate) fn glass_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_GLASS_LOG"))
+}
+
+// Keep weak identities for the two observed grids. Registration is on
+// descriptor creation only. A missed lock is missing data, never a reason
+// to force a mirror or prolong a resource's lifetime across submissions.
+struct MaskView {
+    id: u64,
+    token: u64,
+    owner: std::sync::Weak<MetalTexture>,
+}
+static MASK_VIEWS: std::sync::Mutex<Vec<MaskView>> = std::sync::Mutex::new(Vec::new());
+static MASK_TOKEN: AtomicU64 = AtomicU64::new(1);
+fn mask_extent(width: u32, height: u32) -> bool {
+    matches!((width, height), (320, 180) | (80, 45))
+}
+
+// Register the actual view once it exists. A lazy SRV can create its
+// backing's successor during view creation. Only accept an exact live ID.
+pub(crate) fn glass_register(t: &Arc<MetalTexture>, id: u64) {
+    if id == 0 || t.samples != 1 || !(0..t.mips.min(32)).any(|n| mask_extent(t.width >> n, t.height >> n)) {
+        return;
+    }
+    let promoted = t.promoted();
+    let lookup = |owner: &Arc<MetalTexture>| crate::metal::texture::shadow_view(owner, id);
+    let (t, (format, level, _)) = if let Some(pair) = promoted.as_ref().and_then(|n| lookup(n).map(|v| (n, v))) {
+        pair
+    } else if let Some(v) = lookup(t) {
+        // The original view can have been selected before promotion.
+        (t, v)
+    } else {
+        return;
+    };
+    if !matches!(format, format::mtl::R8_UINT | format::mtl::R32_UINT)
+        || !mask_extent(t.width >> level, t.height >> level)
+    {
+        return;
+    }
+    let Ok(mut seen) = MASK_VIEWS.try_lock() else { return };
+    let owner = Arc::downgrade(t);
+    seen.retain(|v| v.owner.strong_count() != 0);
+    if seen.len() >= 256 || seen.iter().any(|v| v.id == id && v.owner.ptr_eq(&owner)) {
+        return;
+    }
+    let token = seen.iter().find(|v| v.owner.ptr_eq(&owner))
+        .map_or_else(|| MASK_TOKEN.fetch_add(1, Ordering::Relaxed), |v| v.token);
+    seen.push(MaskView { id, token, owner });
+}
+
+struct MaskBinding {
+    texture: Arc<MetalTexture>,
+    token: u64,
+    width: u32,
+    height: u32,
+    level: u32,
+    slice: u32,
+    bytes: usize,
+}
+
+fn mask_binding(id: u64) -> Option<MaskBinding> {
+    let (token, owner) = {
+        let seen = MASK_VIEWS.try_lock().ok()?;
+        let mut matches = seen.iter().filter(|v| v.id == id && v.owner.strong_count() != 0);
+        let v = matches.next()?;
+        if matches.next().is_some() { return None; }
+        (v.token, v.owner.clone())
+    };
+    // No registry or descriptor lock is held while resolving the view.
+    let texture = owner.upgrade()?;
+    let (format, level, slice) = crate::metal::texture::shadow_view(&texture, id)?;
+    let width = (texture.width >> level).max(1);
+    let height = (texture.height >> level).max(1);
+    if !mask_extent(width, height) { return None; }
+    let bytes = match format {
+        format::mtl::R8_UINT => 1,
+        format::mtl::R32_UINT => 4,
+        _ => return None,
+    };
+    Some(MaskBinding { texture, token, width, height, level, slice, bytes })
+}
+
+#[cfg(test)]
+pub(crate) fn glass_binding_for_test(id: u64) -> Option<(u64, u32, u32, usize)> {
+    mask_binding(id).map(|m| (m.token, m.width, m.height, m.bytes))
+}
+
+// Diagnostic for the directional shadow classifier. No pixels or
+// descriptors leave the process. Count the two independent flags and
+// combinations, without counting padding as unmarked tiles.
+struct MaskRead {
+    base: usize,
+    width: usize,
+    height: usize,
+    token: u64,
+    pitch: usize,
+    bytes: usize,
+    ordinal: u64,
+    frame: u64,
+    format: u32,
+    finished: std::sync::atomic::AtomicBool,
+    _storage: TempBuffer,
+}
+
+impl Drop for MaskRead {
+    fn drop(&mut self) {
+        // A recorded segment can be replayed. Count once at final
+        // retirement while this read's storage is still exclusively owned.
+        if self.finished.load(Ordering::Acquire) {
+            // SAFETY: the allocation covers all padded rows and lives
+            // through this destructor. Each GPU submission has retired.
+            let data = unsafe { std::slice::from_raw_parts(self.base as *const u8, self.pitch * self.height) };
+            let (counts, flagged) = tile_histogram(data, self.pitch, self.width, self.bytes);
+            tracing::info!(frame = self.frame, call = self.ordinal, bytes = self.bytes, format = self.format, width = self.width, height = self.height, token = self.token, ?counts, flagged, "glass mask: 0, 1, 2, 3, other");
+        }
+    }
+}
+
+fn tile_histogram(data: &[u8], pitch: usize, width: usize, bytes: usize) -> ([u32; 5], u32) {
+    let mut flagged = 0;
+    let mut histogram = [0; 5];
+    for row in data.chunks_exact(pitch) {
+        for texel in row[..width * bytes].chunks_exact(bytes) {
+            let value = texel.iter().rev().fold(0u32, |a, b| a << 8 | u32::from(*b));
+            histogram[value.min(4) as usize] += 1;
+            flagged += u32::from(value & 2 != 0);
+        }
+    }
+    (histogram, flagged)
+}
+
 /// What a list has recorded and keeps until the queue has run it.
 #[derive(Default)]
 pub(crate) struct Segment {
@@ -176,6 +308,7 @@ pub(crate) struct Segment {
     buffer_uploads: Vec<BufferUpload>,
     /// Unwrapped texture-to-buffer staging downloads copied back on completion.
     buffer_downloads: Vec<BufferDownload>,
+    mask_read: Option<Box<MaskRead>>,
     /// `VICTORY_TEXTURE_BACK` GPU->CPU texture copy-backs tiled into title memory on completion.
     pub(crate) texbacks: Vec<Arc<crate::texback::MetalBack>>,
     /// Title memory ranges written directly on the GPU (`copy_memory`, `t2b`),
@@ -240,6 +373,9 @@ impl Segment {
     /// memory once the GPU has finished running this segment, and notifies
     /// `crate::watch` of any GPU writes into title memory.
     pub(crate) fn finish_downloads(&self) {
+        if let Some(read) = &self.mask_read {
+            read.finished.store(true, Ordering::Release);
+        }
         for d in &self.buffer_downloads {
             if d.len > 0 {
                 crate::crash_trail::note(crate::crash_trail::Kind::BackBuffer, d.dst_va, d.len as u64, 0, 0);
@@ -2250,6 +2386,12 @@ impl Recording {
         };
         let lod = if self.lod_excluded != 0 {
             if self.lod_excluded == 15 && crate::mask_count::all() {
+                static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *CHECK.get_or_init(|| crate::switch::on("VICTORY_LAMP_COVERAGE"))
+                    && p.stages.iter().any(|(s, v)| *v == Visibility::Pixel && crate::lamp_log::follows(&s.hash))
+                {
+                    tracing::info!(frame = crate::frame::current(), "lamp coverage: fully excluded by LOD mask");
+                }
                 return None; // no pixel of any quad is kept
             }
             let lod = crate::pipeline::lod_pipeline(self.pipeline as This);
@@ -2265,10 +2407,35 @@ impl Recording {
             pair.0.geometry.is_some() == p.geometry.is_some() && (!self.rect_draw || pair.0.rect_vertex.is_some())
         });
         let p = lod.map_or(p, |pair| &pair.0);
+        self.glow_read(p);
+        self.lamp_read(p);
         // VICTORY_METAL_CONSERVATIVE_GRID: a draw that is no triangle list goes
         // without the grid's geometry program, as `geometry_draw` has it.
         let plain = (p.grid_plain != 0 && !matches!(self.geometry_draw(), Ok(Some(_)))).then_some(p.grid_plain);
-        let pull = if pullable && p.mesh { self.pull_variant(lod.and_then(|pair| pair.1.as_ref())) } else { None };
+        let mut pull = if pullable && p.mesh { self.pull_variant(lod.and_then(|pair| pair.1.as_ref())) } else { None };
+        // Isolate vertex attributes on the lamp surface while keeping
+        // depth and unrelated mesh draws on the same path.
+        let scope = if pull.is_some() { crate::pipeline::pull_scope() } else { 0 };
+        if scope == 3
+            && p.stages.iter().any(|(s, v)| *v == Visibility::Pixel && crate::lamp_log::follows(&s.hash))
+        {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::info!("vehicle lamp draw moved from pull to native mesh"));
+            pull = None;
+        }
+        if scope == 4
+            && let [(a, _), (b, _)] = p.stages.as_slice()
+            && crate::lamp_log::surface_pair(&a.hash, &b.hash)
+        {
+            static LOG: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+            if let Ok(mut seen) = LOG.try_lock()
+                && !seen.iter().any(|(x, y)| x == &a.hash && y == &b.hash)
+            {
+                seen.push((a.hash.clone(), b.hash.clone()));
+                tracing::info!(moved = seen.len(), "vehicle material moved from pull to native mesh");
+            }
+            pull = None;
+        }
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
@@ -2302,6 +2469,9 @@ impl Recording {
         if !ok_stages {
             self.stage_args = stages;
             return None;
+        }
+        if glass_log() {
+            self.glass_writer(p);
         }
         self.apply_pending_twin_uses();
         if !self.pass() {
@@ -2566,6 +2736,162 @@ impl Recording {
         SAID.call_once(|| tracing::info!(size, "metal: probe ray directions zeroed before EvaluateRayRequests"));
     }
 
+    fn glass_writer(&self, p: &crate::pipeline::metal::MetalPipeline) {
+        for (shader, stage) in &p.stages {
+            if !matches!(stage, Visibility::Pixel) {
+                continue;
+            }
+            let which = match shader.hash.as_str() {
+                "9a326171ff144fc9" => 0,
+                "bd7357cd42c1dd88" => 1,
+                "7e34468f0fdf57bf" => 2,
+                _ => continue,
+            };
+            static CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+            let ordinal = CALLS[which].fetch_add(1, Ordering::Relaxed) + 1;
+            if ordinal > 3 && !ordinal.is_multiple_of(127) {
+                continue;
+            }
+            let Some(tr) = shader.translated() else { continue };
+            let mut candidates = tr.used.iter().filter(|u| u.kind == victory_shader::native::ResourceType::Uav
+                && u.root == RootType::Table && (u.lower_bound == 5 || (u.slot, u.table_offset_dwords) == (0, 1928)));
+            if let Some(u) = candidates.next() && candidates.next().is_none() {
+                self.glass_picture(u, true, ordinal, which);
+            } else if ordinal <= 3 {
+                tracing::info!(which, "glass mask: producer missing or ambiguous");
+            }
+        }
+    }
+
+    // The table entry at the start of the range is a candidate. A buffer
+    // stride is not a descriptor index. Never search adjacent heap slots.
+    fn glass_entry(&self, u: &victory_shader::native::UsedResource, compute: bool) -> Option<MaskBinding> {
+        use victory_shader::native::ResourceType;
+        if !matches!(u.kind, ResourceType::Uav | ResourceType::Srv) || u.root != RootType::Table || u.dwords != 8 {
+            return None;
+        }
+        let Some(&Root::Table(table)) = self.roots[usize::from(compute)].get(usize::from(u.slot)) else { return None };
+        let Some((begin, end, step, heap)) = self.heap_spans[0] else { return None };
+        let Some(at) = table.checked_add(u64::from(u.table_offset_dwords) * 4) else { return None };
+        if table == 0 || table < begin || step == 0
+            || !(table - begin).is_multiple_of(step) || !(at - begin).is_multiple_of(step)
+            || at.checked_add(step).is_none_or(|next| next > end) {
+            return None;
+        }
+        let Ok(index) = u32::try_from((at - begin) / step) else { return None };
+        mask_binding(heap.glass_slot(index)?)
+    }
+
+    fn glass_picture(&self, u: &victory_shader::native::UsedResource, writer: bool, ordinal: u64, which: usize) -> Option<MaskBinding> {
+        let view = self.glass_entry(u, !writer)?;
+        tracing::info!(writer, ordinal, which, frame = crate::frame::current(), token = view.token,
+            level = view.level, slice = view.slice, bytes = view.bytes,
+            width = view.width, height = view.height, "glass mask: matched view");
+        Some(view)
+    }
+
+    // Unordered vs sampled and compute vs graphics are independent.
+    // Co-binding is evidence of a possible relation only.
+    fn glass_grid_edges(&self, shader: &crate::pipeline::Shader, groups: Option<[u32; 3]>) {
+        use victory_shader::native::ResourceType;
+        let Some(tr) = shader.translated() else { return };
+        let mut masks = Vec::new();
+        for u in &tr.used {
+            let Some(v) = self.glass_entry(u, true) else { continue };
+            let write = u.kind == ResourceType::Uav;
+            let item = (write, v.width, v.height, v.token, v.level, v.slice, u.slot, u.table_offset_dwords);
+            if !masks.contains(&item) { masks.push(item); }
+        }
+        if masks.is_empty() { return; }
+        let fine = masks.iter().any(|m| !m.0 && m.1 == 320);
+        let coarse = masks.iter().any(|m| m.0 && m.1 == 80);
+        if fine && coarse {
+            type Edge = (String, Vec<(bool, u64, u32, u32)>);
+            static SEEN: std::sync::Mutex<Vec<Edge>> = std::sync::Mutex::new(Vec::new());
+            let mut views: Vec<_> = masks.iter().map(|m| (m.0, m.3, m.4, m.5)).collect();
+            views.sort_unstable();
+            views.dedup();
+            let key = (shader.hash.clone(), views);
+            let Ok(mut seen) = SEEN.try_lock() else { return };
+            if seen.len() >= 256 || seen.contains(&key) { return; }
+            seen.push(key);
+            drop(seen);
+            tracing::info!(program = shader.hash.as_str(), frame = crate::frame::current(), ?groups,
+                fine, coarse, ?masks, "glass mask: grid bindings");
+        }
+    }
+
+    /// VICTORY_GLASS_LOG=1. Observe the actual input to alpha shadow
+    /// classification in a diagnostic session. A blit can change scheduling,
+    /// so the run must be kept separate from timing comparisons.
+    fn glass_mask(&mut self, p: &crate::pipeline::metal::MetalPipeline, groups: Option<[u32; 3]>) {
+        if !glass_log() {
+            return;
+        }
+        let Some((shader, _)) = p.stages.first() else { return };
+        let program = shader.hash.as_str();
+        let frame = crate::frame::current();
+        if frame != 0 && frame.is_multiple_of(89) && !groups.is_some_and(|v| v.contains(&0)) {
+            self.glass_grid_edges(shader, groups);
+        }
+        let which = match program {
+            "9991e29feaa26e3e" => 0,
+            "1b665832ef2a0ca6" => 1,
+            "eae3498e6553afa8" => 2,
+            "b8f3f7979d6bbc50" => 3,
+            "eb9a057a81d18c42" => 4,
+            "e6ac855a4cddb16d" => 5,
+            "922e1d0ee1e19a85" => 6,
+            "be6ce5d849d51127" => 7,
+            "0a5ecfee6b79e13b" => 8,
+            _ => return,
+        };
+        static CALLS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+        let ordinal = CALLS[which].fetch_add(1, Ordering::Relaxed) + 1;
+        if ordinal > 3 && !ordinal.is_multiple_of(61) {
+            return;
+        }
+        tracing::info!(program, ordinal, ?groups, "glass mask: recorded a shadow dispatch");
+        if which != 0 || groups.is_some_and(|v| v.contains(&0)) || self.current.mask_read.is_some() {
+            return;
+        }
+        let Some(tr) = shader.translated() else { return };
+        let mut srvs = tr.used.iter().filter(|u| u.kind == victory_shader::native::ResourceType::Srv
+            && u.root == RootType::Table && (u.lower_bound == 247 || (u.slot, u.table_offset_dwords) == (1, 56)));
+        let Some(u) = srvs.next() else { return };
+        if srvs.next().is_some() {
+            if ordinal <= 3 {
+                tracing::info!("glass mask: ambiguous register");
+            }
+            return;
+        }
+        let Some(MaskBinding { texture: t, level, slice, bytes, width, height, token, .. }) =
+            self.glass_picture(u, false, ordinal, 3) else { return };
+        let Some(m) = crate::metal::metal() else { return };
+        let pitch = (width as usize * bytes).next_multiple_of(256);
+        let size = pitch * height as usize;
+        let Some(buf) = m.new_buffer(size) else { return };
+        let storage = TempBuffer(buf.handle);
+        if buf.cpu == 0 {
+            return;
+        }
+        let stream = &mut self.current.stream;
+        stream.barrier();
+        stream.download(t.handle, level, slice, [0; 3], [width, height, 1], buf.handle, 0, pitch as u64, size as u64);
+        stream.barrier();
+        self.current.mask_read = Some(Box::new(MaskRead {
+            base: buf.cpu, width: width as usize, height: height as usize, token,
+            pitch,
+            bytes,
+            ordinal,
+            frame: crate::frame::current(),
+            format: t.console_format,
+            finished: std::sync::atomic::AtomicBool::new(false),
+            _storage: storage,
+        }));
+        self.current.keep.push(t);
+    }
+
     /// `VICTORY_CULL_LOG=1` (log only, [`crate::cull_log`]): before an indirect
     /// dispatch whose record is at `records`, if a culling list's group count
     /// is there, that count is copied out for the log.
@@ -2612,6 +2938,150 @@ impl Recording {
                 }
             }
         }
+    }
+
+    /// `VICTORY_BLUR_LOG=1` (log only, [`crate::blur_log`]): the constants a
+    /// dispatch of the motion blur's first program has.
+    fn blur_read(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::blur_log::{AT, BYTES, SLOT};
+        let Some((shader, _)) = p.stages.first() else { return };
+        if !crate::blur_log::follows(&shader.hash) {
+            return;
+        }
+        let Some(&Root::Table(table)) = self.roots[1].get(SLOT) else { return };
+        let Some(pin) = crate::descriptor::view(table + AT) else { return };
+        let &crate::descriptor::View::Constant(at, size) = &*pin else { return };
+        if (size as usize) < BYTES || !crate::texture::committed(at as *const u8, BYTES) {
+            return;
+        }
+        // SAFETY: `BYTES` committed bytes of title memory.
+        crate::blur_log::note(&unsafe { (at as *const [u8; BYTES]).read_unaligned() });
+    }
+
+    /// `VICTORY_GLOW_LOG=1` (log only, [`crate::glow_log`]): the depth picture
+    /// a draw of the title's lamp glows reads.
+    fn glow_read(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::descriptor::View;
+        let Some((shader, _)) = p.stages.first() else { return };
+        if !crate::glow_log::follows(&shader.hash) {
+            return;
+        }
+        let (slot, at) = crate::glow_log::DEPTH;
+        let picture = || {
+            let Some(&Root::Table(table)) = self.roots[0].get(slot) else { return None };
+            let pin = crate::descriptor::view(table + at)?;
+            let t = match &*pin {
+                &View::Shader(resource, _) => crate::metal::texture::texture(resource as This)?,
+                _ => return None,
+            };
+            Some(crate::glow_log::Picture {
+                address: std::sync::Arc::as_ptr(&t) as usize,
+                size: (t.width, t.height),
+                format: t.format,
+                written: t.written.load(Ordering::Relaxed),
+            })
+        };
+        crate::glow_log::note(picture());
+    }
+
+    /// `VICTORY_LAMP_LOG=1` (log only, [`crate::lamp_log`]): what a draw of
+    /// a vehicle's lamps is given.
+    fn lamp_read(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::lamp_log::{self as lamps, Lamp, Named};
+        use victory_shader::native::ResourceType;
+        if !lamps::on() {
+            return;
+        }
+        let Some((shader, _)) = p.stages.iter().find(|(s, v)| *v == Visibility::Pixel && lamps::follows(&s.hash)) else { return };
+        let Some(translated) = shader.translated() else { return };
+        // The table of a buffer the program reads, by the root parameter and its register.
+        let handle = |kind, slot: u16, register: u32| {
+            let used = &translated.used;
+            let u = used.iter().find(|u| u.kind == kind && u.root == RootType::Table && (u32::from(u.slot), u.lower_bound) == (u32::from(slot), register))?;
+            let Some(&Root::Table(table)) = self.roots[0].get(usize::from(slot)) else { return None };
+            Some(table + u64::from(u.table_offset_dwords) * 4)
+        };
+        let lies = |handle: Option<u64>| -> (u64, u64) {
+            use crate::descriptor::View;
+            let range = || {
+                let pin = crate::descriptor::view(handle?)?;
+                match &*pin {
+                    &View::Constant(at, size) => Some((at, u64::from(size))),
+                    View::Shader(resource, desc) => {
+                        let (at, len) = crate::resource::buffer_bytes(*resource as This)?;
+                        let (offset, size) = desc.as_ref().map_or((0, len), |d| crate::descriptor::metal::buffer_range(d, false, len));
+                        Some((at as u64 + offset, size))
+                    }
+                    View::Placed(false, resource, desc) if resource[0] == 1 => {
+                        let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+                        let words: &[u32; 10] = desc[..10].try_into().ok()?;
+                        let (offset, size) = crate::descriptor::metal::buffer_range(words, false, len);
+                        Some((at + offset, size))
+                    }
+                    _ => None,
+                }
+            };
+            range().unwrap_or((0, 0))
+        };
+        let read = |(at, size): (u64, u64), offset: u64, bytes: usize| -> Option<Vec<u8>> {
+            if at == 0 || offset + bytes as u64 > size || !crate::texture::committed((at + offset) as *const u8, bytes) {
+                return None;
+            }
+            // SAFETY: committed bytes of title memory, copied out.
+            Some(unsafe { std::slice::from_raw_parts((at + offset) as *const u8, bytes) }.to_vec())
+        };
+        fn words<const N: usize>(b: &[u8]) -> [u32; N] {
+            std::array::from_fn(|i| u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]))
+        }
+        let lights_at = handle(ResourceType::Srv, 0, 0);
+        let (lights, objects) = (lies(lights_at), lies(handle(ResourceType::Srv, 0, 14)));
+        // The others, in the order of `lamps::PARTS`.
+        let rest = [(ResourceType::Srv, 0, 14), (ResourceType::Srv, 1, 16), (ResourceType::Srv, 0, 26), (ResourceType::Cbv, 2, 4), (ResourceType::Srv, 0, 20), (ResourceType::Srv, 0, 104)]
+            .map(|(kind, slot, register)| handle(kind, slot, register));
+        let [_, own, pictures, material, frame, exposed] = rest.map(lies);
+        let given = || {
+            let object = words::<1>(&read(own, 0x14, 4)?)[0];
+            let record = words::<12>(&read(objects, u64::from(object) * 48, 48)?);
+            let entry = record[4] >> 16;
+            let light = words::<6>(&read(lights, u64::from(entry) * lamps::LIGHT as u64, lamps::LIGHT)?);
+            let [day, night] = words::<2>(&read(material, 0x18, 8)?).map(f32::from_bits);
+            let dark = f32::from_bits(words::<1>(&read(frame, 0x628, 4)?)[0]);
+            let Some(Root::Constants(c)) = self.roots[0].get(4) else { return None };
+            let pictures = words::<8>(&read(pictures, u64::from(*c.get(1)?), 32)?);
+            let exposure = words::<4>(&read(exposed, 0, 16)?);
+            let c = u64::from(*c.get(1)?);
+            Some((Lamp { object, record, entry, light, strength: [day, night, dark], pictures, exposure }, c))
+        };
+        let named = |at: Option<u64>, (from, bytes): (u64, u64)| {
+            let at = at?;
+            let (_, which) = self.heap_of(at)?;
+            let heap = crate::descriptor::heap(self.heaps[which] as This);
+            let (index, twin) = (heap.index(at)?, heap.metal()?);
+            if twin.needs_mirror(index, at) {
+                return Some(Named::Waits);
+            }
+            let there = crate::metal::memory::translate(from, bytes)?.gpu;
+            Some(if twin.gpu_at(index) == Some(there) { Named::There } else { Named::Elsewhere })
+        };
+        let given = given();
+        let at = |table: (u64, u64), offset: u64, bytes: usize| if table.0 == 0 { (0, 0) } else { (table.0 + offset, bytes) };
+        let places = given.as_ref().map_or([(0, 0); 7], |(l, c)| {
+            [
+                at(lights, u64::from(l.entry) * lamps::LIGHT as u64, lamps::LIGHT),
+                at(objects, u64::from(l.object) * 48, 48),
+                at(own, 0, 32),
+                at(pictures, *c, 32),
+                at(material, 0x18, 8),
+                at(frame, 0x628, 4),
+                at(exposed, 0, 16),
+            ]
+        });
+        let tables = [lights, objects, own, pictures, material, frame, exposed];
+        let handles = [lights_at, rest[0], rest[1], rest[2], rest[3], rest[4], rest[5]];
+        let parts = std::array::from_fn(|i| (places[i], named(handles[i], tables[i]).unwrap_or(Named::Elsewhere)));
+        let table = || read(lights, 0, (lights.1 as usize).min(lamps::LIGHT * lamps::LIGHTS)).unwrap_or_default();
+        lamps::drawn([lights, objects, pictures, exposed], parts, given.map(|(l, _)| l), material.0, table);
     }
 
     /// Copies the dword of title memory at `va` to `to` on the GPU.
@@ -3241,6 +3711,7 @@ impl Recording {
         r.apply_pending_twin_uses();
         r.wave_dry_dispatch(p, &[]);
         r.init_probe_rays(p);
+        r.glass_mask(p, Some(groups));
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
         if p.barrier_after {
@@ -3251,6 +3722,7 @@ impl Recording {
         r.ambient(p);
         r.alpha_light(p);
         r.cull_counts(p);
+        r.blur_read(p);
     }
 }
 
@@ -3592,6 +4064,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         r.current.stream.fix_place(2, 3, dst, bytes);
         r.current.gpu_writes.push((dst as usize, bytes as usize));
     });
+    crate::lamp_log::copied(dst, len);
 }
 
 impl Recording {
@@ -3682,6 +4155,7 @@ impl Recording {
             let read = [(records_va, len), (count_va.unwrap_or(0), 4)];
             self.wave_dry_dispatch(p, &read[..if count_va.is_some() { 2 } else { 1 }]);
             self.init_probe_rays(p);
+            self.glass_mask(p, None);
             self.cull_list_read(records_va);
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
@@ -3695,6 +4169,7 @@ impl Recording {
             self.ambient(p);
             self.alpha_light(p);
             self.cull_counts(p);
+            self.blur_read(p);
             return true;
         }
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
@@ -4855,6 +5330,33 @@ mod tests {
         assert_eq!(ops[0], Kind::Barrier as u64);
         assert_eq!(twin_submitted(DEPTH, None, None, TWIN), (Some(true), BOTH));
         assert_eq!(twin_submitted(DEPTH, None, None, BOTH), (None, BOTH));
+    }
+
+    #[test]
+    fn glass_coarse_grid_includes_the_odd_final_row_and_skips_padding() {
+        let mut tile = vec![255u8; 45 * 512];
+        for row in tile.chunks_exact_mut(512) {
+            for (x, v) in row[..320].chunks_exact_mut(4).enumerate() {
+                v.copy_from_slice(&[0u32, 1, 2, 3, 0x100][x % 5].to_le_bytes());
+            }
+        }
+        assert_eq!(tile_histogram(&tile, 512, 80, 4), ([720; 5], 1440));
+        assert!(mask_extent(80, 45) && mask_extent(320, 180) && !mask_extent(80, 44));
+    }
+
+    #[test]
+    fn glass_tile_counts_keep_both_bits_and_ignore_padding() {
+        for bytes in [1usize, 4] {
+            let pitch = (320 * bytes).next_multiple_of(256);
+            let mut tile = vec![255u8; 180 * pitch];
+            for row in tile.chunks_exact_mut(pitch) {
+                for (x, texel) in row[..320 * bytes].chunks_exact_mut(bytes).enumerate() {
+                    let values = [0u32, 1, 2, 3, if bytes == 1 { 255 } else { 0x100 }];
+                    texel.copy_from_slice(&values[x % 5].to_le_bytes()[..bytes]);
+                }
+            }
+            assert_eq!(tile_histogram(&tile, pitch, 320, bytes), ([11520; 5], if bytes == 1 { 34560 } else { 23040 }));
+        }
     }
 
     /// A lamp's shadow map is written by compute. The next reader can use a

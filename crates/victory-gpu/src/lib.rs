@@ -76,6 +76,11 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+// mac: `VICTORY_BLUR_LOG=1`, log only; its tests run everywhere.
+mod blur_log;
+// mac: `VICTORY_GLOW_LOG=1`, log only; its tests run everywhere.
+mod glow_log;
+mod lamp_log;
 // mac: `VICTORY_CULL_LOG=1`, log only; its tests run everywhere.
 mod cull_log;
 // mac: `VICTORY_MASK_COUNT=1`, log only.
@@ -130,10 +135,24 @@ mod native_write_dests;
 pub(crate) mod metal;
 
 /// A session-only snapshot for the Metal overlay. The input thread is the sole writer.
-/// The bridge reads a single aligned word. No renderer calls or locks on the input thread.
-// The renderer owns the second word. The high bits order display callbacks and
-// the low bit means the drawable actually reached the screen with a usable overlay.
-static MOD_MENU: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// The bridge reads the menu settings in one aligned word. No renderer calls or locks on the input thread.
+// The renderer owns the second word. The high bits order display callbacks and the
+// low two say what became of that picture (ABI 54): 0 it never reached the screen,
+// 1 it did with a usable overlay, 2 the overlay could not be drawn.
+// ABI 52 adds a race readout. The last word (ABI 54) is what the menu says beyond the
+// choices: what was just done, whose key signs to show, a camera still waited for.
+static MOD_MENU: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Publish three race words under one sequence number. No spin or waiting
+/// on the display path. A concurrent read simply skips that HUD frame.
+pub fn set_mod_race(readout: [u64; 3]) {
+    use std::sync::atomic::Ordering::SeqCst;
+    MOD_MENU[2].fetch_add(1, SeqCst);
+    for (dst, value) in MOD_MENU[3..6].iter().zip(readout) {
+        dst.store(value, SeqCst);
+    }
+    MOD_MENU[2].fetch_add(1, SeqCst);
+}
 
 /// Ordered presentation feedback for the input thread. Zero until the first display.
 pub fn mod_menu_feedback() -> u64 {
@@ -145,12 +164,19 @@ pub fn set_mod_menu(state: u64) {
     MOD_MENU[0].store(state, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Publish what the menu says beyond its choices.
+pub fn set_mod_extra(extra: u64) {
+    MOD_MENU[6].store(extra, std::sync::atomic::Ordering::Relaxed);
+}
+
 // Streamed mip levels on the card only, under handles (`VICTORY_MIPS_ON_CARD`).
 pub mod mips;
 // mac: quicker keys on the recording path (`VICTORY_FAST_KEYS=1`); plain std.
 mod fast_keys;
 // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`); plain std.
 mod debug_delay;
+// mac: the title's next frame begins later where its work would wait for the GPU (`VICTORY_FRAME_LATE`); plain std.
+mod late;
 // mac: the frames' times by half for the runtime's own `VICTORY_METAL_AB` names; a line.
 mod ab_frames;
 // mac: slots mirrored while recording and the waits for BUILDING (`VICTORY_MIRROR_COVER=1`); counts only.
@@ -258,6 +284,7 @@ mod texture;
 mod tile_plan;
 #[cfg(windows)]
 mod twin;
+mod twin_log;
 // mac: stage 2's verify mode (`VICTORY_ALIAS_PHYSICAL=verify`): the compare
 // over the tile plan in plain std, so its tests run everywhere; the hooks on
 // Windows.

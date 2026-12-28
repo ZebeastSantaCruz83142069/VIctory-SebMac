@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 51;
+pub(crate) const ABI: u64 = 54;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -260,7 +260,8 @@ pub(crate) struct InitArgs {
     pub(crate) max_samplers: u64,
     pub(crate) name: [u8; 64],
     pub(crate) err: [u8; 128],
-    /// ABI 51. Two process-lifetime atomic u64s (selection and display readiness).
+    /// Six process-lifetime atomic u64s: selection, what became of the pictures (ABI 54: two low bits), race
+    /// sequence and three data words. Camera and availability fit in two unused selection bits (ABI 53).
     /// Append after the error buffer so even an old caller can read a mismatch.
     pub(crate) mod_menu: u64,
 }

@@ -679,7 +679,11 @@ impl Shader {
 fn with_bits(options: victory_shader::emit::Options, ps: Option<&Shader>) -> victory_shader::emit::Options {
     let narrow_or = crate::mac_switches::narrow_or()
         && ps.is_some_and(|p| victory_shader::emit::sets_bits_in_pictures(&p.console_container()));
-    victory_shader::emit::Options { narrow_or, ..options }
+    let mut options = victory_shader::emit::Options { narrow_or, ..options };
+    if let Some(p) = ps {
+        crate::lamp_log::material_options(&p.hash, &mut options);
+    }
+    options
 }
 
 /// Re-translates a mesh shader together with its paired pixel shader (if any)
@@ -1053,12 +1057,13 @@ pub(crate) fn mesh_pull() -> bool {
     })
 }
 
-/// `VICTORY_METAL_MESH_PULL_SCOPE=all|depth|color` (a diagnostic, default
+/// `VICTORY_METAL_MESH_PULL_SCOPE=all|depth|color|except-lamps|except-surfaces` (a diagnostic, default
 /// `all`): which passes' mesh draws are pulled: every pass's, only those of
 /// passes without a colour target (depth pre-passes, shadow maps), or only
 /// those of passes with one. For telling a wrong depth from wrong
 /// attributes where a picture is wrong with the pull on. 0 all, 1 depth, 2
-/// colour.
+/// colour, 3 all except vehicle emissive passes, 4 all except the
+/// observed deferred material writers.
 #[cfg(windows)]
 pub(crate) fn pull_scope() -> u8 {
     static SCOPE: OnceLock<u8> = OnceLock::new();
@@ -1066,10 +1071,12 @@ pub(crate) fn pull_scope() -> u8 {
         let scope = match std::env::var("VICTORY_METAL_MESH_PULL_SCOPE").ok().as_deref().map(str::trim) {
             Some("depth") => 1,
             Some("color" | "colour") => 2,
+            Some("except-lamps") => 3,
+            Some("except-surfaces") => 4,
             _ => 0,
         };
         if scope != 0 && mesh_pull() {
-            tracing::info!(scope = ["all", "depth", "color"][usize::from(scope)], "VICTORY_METAL_MESH_PULL_SCOPE: only these passes' mesh draws are pulled");
+            tracing::info!(scope = ["all", "depth", "color", "except-lamps", "except-surfaces"][usize::from(scope)], "VICTORY_METAL_MESH_PULL_SCOPE: only these passes' mesh draws are pulled");
         }
         scope
     })
@@ -1241,6 +1248,9 @@ pub(crate) fn metal_pull<'a>(this: This) -> Option<&'a metal::PullPipeline> {
 #[cfg(windows)]
 pub(crate) struct Pulled {
     pub(crate) compute: Arc<Shader>,
+    /// Only sibling states using this exact translation may share the
+    /// compute pipeline. Never extend the lifetime of a Metal handle.
+    plain: Mutex<std::sync::Weak<metal::MetalPipeline>>,
     /// The vertex program's container (no root signature yet) and the bytes
     /// of a vertex in the scratch ring.
     pub(crate) vertex: Vec<u8>,
@@ -1288,7 +1298,7 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
             match made {
                 Ok((t, vertex, stride)) => {
                     tracing::debug!(mesh = %ms.hash, from_cache, stride, "mesh pull: compute form translated");
-                    Some(Arc::new(Pulled { compute: ms.with_translation(t), vertex, stride }))
+                    Some(Arc::new(Pulled { compute: ms.with_translation(t), plain: Mutex::default(), vertex, stride }))
                 }
                 Err(e) => {
                     tracing::info!(mesh = %ms.hash, error = %e, "mesh pull: compute form not translated; no pull variant");
@@ -1297,8 +1307,14 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
             }
         }
     };
-    PULL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, result.clone());
-    result
+    // Workers may translate the same mesh concurrently. Keep the first
+    // successful publication, including its weak cache of the live PSO.
+    let mut forms = PULL.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = forms.get_or_insert_with(HashMap::new).entry(key).or_default();
+    if entry.is_none() {
+        *entry = result;
+    }
+    entry.clone()
 }
 
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs

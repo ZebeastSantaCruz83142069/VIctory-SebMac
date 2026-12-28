@@ -14,6 +14,7 @@ trap 'rm -rf "$tmp"' EXIT
     echo 'typedef unsigned long long u64;'
     sed -n '/^\/\/ UPSCALE_HISTORY_BEGIN/,/^\/\/ UPSCALE_HISTORY_END/p' "$src"
     sed -n '/^#define FG_SLOTS /p; /^\/\/ FG_SLOT_BEGIN/,/^\/\/ FG_SLOT_END/p' "$src"
+    sed -n '/^\/\/ FG_WAIT_BEGIN/,/^\/\/ FG_WAIT_END/p' "$src"
     sed -n '/^struct fg_inputs {/p' "$src"
     echo 'static struct fg_inputs fg_pin; static int fg_road_slot, fg_mfx_last; static struct upscale_history up_previous;'
     sed -n '/^static void missing_picture_locked(void)$/,/^}$/p' "$src"
@@ -92,6 +93,45 @@ int main(void) {
     assert(fg_write_slot(0, 1, readers) == -1);
     atomic_fetch_sub(&readers[3], 1);
     assert(fg_write_slot(0, 1, readers) == 3);
+    // Frames that wait for the display thread, oldest first. Whatever the title, that thread and the GPU do in between, a
+    // frame is never written over one that waits, is being shown or is still drawn from, and there is a slot for each.
+    for (int limit = 1; limit <= FG_WAITING; ++limit) {
+        unsigned dice = 1;
+        int last = -1, before = -1, held = -1, drawing = -1;
+        u64 seq = 0, begun = 0, left_out = 0;
+        for (int i = 0; i < FG_SLOTS; ++i) atomic_store(&readers[i], 0);
+        fg_waiting_n = 0;
+        for (int i = 0; i < 300000; ++i) {
+            dice = dice * 1103515245u + 12345u;
+            const unsigned who = dice >> 16 & 3;
+            if (who < 2) { // the title has a frame, now and then (a cut) without the one before it
+                const int w = fg_write_slot(last, before, readers);
+                assert(w >= 0 && w != held && w != drawing);
+                for (int k = 0; k < fg_waiting_n; ++k) assert(w != fg_waiting[k].slot);
+                before = dice >> 18 & 15 ? last : -1;
+                last = w;
+                const struct fg_frame f = { .seq = ++seq, .slot = w, .previous = before, .generated = 1, .order = limit > 1,
+                                            .dt = 0, .middle = 0, .put = 0 };
+                fg_wait_put(f, limit, readers);
+                assert(fg_waiting_n >= 1 && fg_waiting_n <= limit);
+            } else if (who == 2 && fg_waiting_n) { // the display thread begins with the next; the last one may still be drawn
+                const struct fg_frame f = fg_wait_take();
+                assert(f.seq > begun && f.seq + (u64)limit > seq && atomic_load(&readers[f.slot]) > 0);
+                left_out += f.seq - begun - 1;
+                begun = f.seq;
+                if (drawing >= 0) atomic_fetch_sub(&readers[drawing], 1);
+                drawing = held;
+                held = f.slot;
+            } else if (who == 3 && drawing >= 0) { // the GPU has drawn it
+                atomic_fetch_sub(&readers[drawing], 1);
+                drawing = -1;
+            }
+        }
+        assert(begun > 50000 && left_out > 0);
+        int pins = 0;
+        for (int i = 0; i < FG_SLOTS; ++i) pins += atomic_load(&readers[i]);
+        assert(pins == fg_waiting_n + (held >= 0) + (drawing >= 0));
+    }
     return 0;
 }
 C

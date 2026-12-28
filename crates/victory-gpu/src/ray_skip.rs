@@ -269,12 +269,17 @@ pub(crate) fn announce() {
     }
 }
 
-/// What the program of shader container `container` is to this module:
-/// bits of [`RESOLVE`] and [`ACTIVATE`], 0 for nothing.
+/// Only skip shadow variants that depend on the absent acceleration
+/// structure. The screen-space variants trace against the depth image.
 fn kind_of(container: &[u8]) -> u8 {
+    let contains = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
     NAMES
         .iter()
-        .filter(|(_, name)| container.windows(name.len()).any(|w| w == *name))
+        .filter(|(_, name)| {
+            contains(name) && !(*name == b"CS_TraceShadowRays"
+                && (contains(b"CS_TraceShadowRays_ScreenSpaceOnlyFullRes_")
+                    || contains(b"CS_TraceShadowRays_ScreenSpaceOnlyCheckerboard_")))
+        })
         .fold(0, |kind, (k, _)| kind | k)
 }
 
@@ -494,6 +499,8 @@ mod tests {
         assert_eq!(kind_of(&container("CS_RaytraceVBuffer")), 0);
         assert_eq!(kind_of(&container("CS_RaytraceShadows_Mixed_22f3acbc")), SHADOW);
         assert_eq!(kind_of(&container("CS_TraceShadowRays_Checkerboard_c568be8a")), SHADOW);
+        assert_eq!(kind_of(&container("CS_TraceShadowRays_ScreenSpaceOnlyFullRes_x")), 0);
+        assert_eq!(kind_of(&container("CS_TraceShadowRays_ScreenSpaceOnlyCheckerboard_x")), 0);
         assert_eq!(kind_of(&container("CS_RTDistantShadowTrace32_Tiled")), 0);
         assert_eq!(kind_of(&container("CS_RaytracingResolv")), 0);
         assert_eq!(kind_of(b""), 0);

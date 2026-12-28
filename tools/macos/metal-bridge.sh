@@ -83,7 +83,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 51
+#define ABI 54
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -171,7 +171,11 @@ static int msc_flags_set(uint64_t *mask)
     if (set && mask) *mask = value;
     return set;
 }
-static int msc_flags_custom(void) { return msc_flags_set(NULL); }
+// On Apple7 the converter's 0x100 collapses UINT texture loads of
+// 1,2,4,...128 to 1, losing the transparency classifier bit. R7 already
+// supplies a mask without it. Separate the corrected unconfigured cache
+// as well, including the in-memory IR key. Explicit masks remain exact.
+static int msc_mask_key(void) { return msc_flags_set(NULL) || (gpu_family == 1007 && !apple10_flags()); }
 // VICTORY_MSC_STAGE_FLAGS=1 (off by default until it is measured; from the macbox-gdk fork: 4f37e27, 69f8ec3,
 // 7bf7c24 and the converter part of a7b3583): the converter is set up for the program's stage, read from its
 // DXIL container (`configure`), not the same for every program. A compute program: no float-to-unorm patch,
@@ -188,7 +192,7 @@ static int msc_stage_flags(void) { static int on = -1; if (on < 0) { const char 
 static uint64_t msc_compat_flags(void)
 {
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
-    if (gpu_family < 1010 && !apple10_flags()) flags |= 8 | 32 | 0x100;
+    if (gpu_family < 1010 && !apple10_flags()) flags |= 8 | 32 | (gpu_family == 1007 ? 0 : 0x100);
     msc_flags_set(&flags);
     static _Atomic int told;
     if (!atomic_exchange(&told, 1))
@@ -226,7 +230,7 @@ static void init_cache(void)
     NSString *base = [NSString stringWithUTF8String:buf];
     NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d%s%s", gpu_family, apple10_flags() ? "-a10" : "",
                      msc_coherent() ? "" : "-c0"];
-    if (msc_flags_custom()) tag = [tag stringByAppendingFormat:@"-m%llx", (unsigned long long)msc_compat_flags()];
+    if (msc_mask_key()) tag = [tag stringByAppendingFormat:@"-m%llx", (unsigned long long)msc_compat_flags()];
     if (msc_stage_flags()) tag = [tag stringByAppendingString:@"-s1"];
     // The same DXIL can produce different libraries and reflection after
     // an Apple converter update. Fingerprint once per process, independent
@@ -541,7 +545,6 @@ static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs;
 // The present command buffers' GPU time (not in the PE side's gpu_ns, which sums the title's command buffers).
 static _Atomic u64 present_gpu_ns;
 // VICTORY_METAL_GPU_BY_PASS (with its table, further on): presents since its last lines, and a command buffer's note.
-static _Atomic u64 bp_presents;
 static void bp_cb_note(id<MTLCommandBuffer> done);
 // What a hole of the GPU, over 1 ms with nothing of ours to run, was spent on: until the title's call that the next
 // command buffer is of; from there until it was handed on (its heaps synced, its textures uploaded); until the thread
@@ -731,6 +734,68 @@ static _Atomic u64 pa_presents, pa_said_ns;
 static _Atomic int cp_last;
 static _Atomic int ab_b; // VICTORY_METAL_AB: this window is B (the switch on)
 enum { AB_FRAMES = 64 }; // presents a half lasts at a time (`ab_by_frames`)
+// VICTORY_METAL_AB=tour with VICTORY_METAL_TOUR=<stop>,<stop>,... (a diagnostic, seven stops at most): in turn, for AB_FRAMES presents each,
+// everything as it is (stop 0), then one stop after the other changed: the title's programs it names by 16-digit hashes with + between them,
+// whose dispatches and draws are then not encoded (the barriers around them stay), or a word: `ambient` (our own soft light is not made),
+// `reactive` (VICTORY_METALFX_REACTIVE marks nothing), `barriers` (a barrier before every dispatch of the title's). One drive so tells which of
+// them makes a light blink (VICTORY_METAL_BLINK_METER counts by stop), and what each costs the GPU ("tour" line, every 30 s).
+enum { TOUR_STOPS = 8, TOUR_PIPES = 512, TOUR_SETTLE = 8 };
+static _Atomic int tour_at, tour_since, tour_pipe_n; // the stop it is at, for how many presents, and the pipelines named
+static char tour_names[TOUR_STOPS][20];
+static struct { _Atomic u64 handle; unsigned stops; } tour_pipes[TOUR_PIPES];
+static _Atomic u64 tour_gpu_ns[TOUR_STOPS], tour_presents[TOUR_STOPS], tour_left[TOUR_STOPS], tour_said;
+static os_unfair_lock tour_lock = OS_UNFAIR_LOCK_INIT;
+static int tour_stops(void) // with stop 0; 0: no tour
+{
+    static int n; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("VICTORY_METAL_AB"), *s = getenv("VICTORY_METAL_TOUR");
+        if (!v || strcmp(v, "tour") != 0 || !s || !*s) return;
+        int k = 1;
+        snprintf(tour_names[0], sizeof tour_names[0], "all");
+        for (; *s && k < TOUR_STOPS; k++) {
+            const size_t l = strcspn(s, ",");
+            snprintf(tour_names[k], sizeof tour_names[k], "%.*s", (int)(l < 16 ? l : 16), s);
+            s += l; if (*s) s++;
+        }
+        n = k;
+        fprintf(stderr, "victory_metal: VICTORY_METAL_TOUR: %d stops of %d presents each, the first with everything as it is\n", n, AB_FRAMES);
+    });
+    return n;
+}
+static int tour_word(int at, const char *word) { return at > 0 && strcmp(tour_names[at], word) == 0; }
+static void tour_add(u64 handle, unsigned stops)
+{
+    os_unfair_lock_lock(&tour_lock);
+    const int n = atomic_load(&tour_pipe_n); int i = 0;
+    while (i < n && atomic_load(&tour_pipes[i].handle)) i++;
+    if (i < TOUR_PIPES) { tour_pipes[i].stops = stops; atomic_store(&tour_pipes[i].handle, handle); if (i == n) atomic_store(&tour_pipe_n, n + 1); }
+    os_unfair_lock_unlock(&tour_lock);
+}
+static void tour_drop(u64 handle)
+{
+    for (int i = 0, n = atomic_load(&tour_pipe_n); i < n; i++) if (atomic_load(&tour_pipes[i].handle) == handle) atomic_store(&tour_pipes[i].handle, 0);
+}
+static int tour_has(u64 handle, int at)
+{
+    for (int i = 0, n = atomic_load(&tour_pipe_n); i < n; i++) if (atomic_load(&tour_pipes[i].handle) == handle) return tour_pipes[i].stops >> at & 1;
+    return 0;
+}
+// A command buffer of stop `at` took `ns` on the GPU; the line when it is due.
+static u64 now_ns(void);
+static void tour_note(int at, u64 ns)
+{
+    atomic_fetch_add(&tour_gpu_ns[at], ns);
+    const u64 now = now_ns(); u64 said = atomic_load(&tour_said);
+    if (!said) { atomic_store(&tour_said, now); return; }
+    if (now - said < 30000000000ull || !atomic_compare_exchange_strong(&tour_said, &said, now)) return;
+    char l[900]; int n = snprintf(l, sizeof l, "victory_metal: tour (30 s, %d pipelines named): GPU ms a present (presents, left out a present)", atomic_load(&tour_pipe_n));
+    for (int i = 0, m = tour_stops(); i < m; i++) {
+        const u64 g = atomic_exchange(&tour_gpu_ns[i], 0), f = atomic_exchange(&tour_presents[i], 0), o = atomic_exchange(&tour_left[i], 0);
+        n += snprintf(l + n, sizeof l - (size_t)n, "; %d %s %.2f (%llu, %.1f)", i, tour_names[i], f ? (double)g * 1e-6 / (double)f : 0, f, f ? (double)o / (double)f : 0);
+    }
+    fprintf(stderr, "%s\n", l);
+}
 static int ab_by_frames(void);
 static void present_half(void);
 static _Atomic u64 present_no; // presents asked for so far, with a window or without (VICTORY_METAL_LIGHT_EVERY)
@@ -1005,10 +1070,11 @@ static _Atomic u64 enc_compute, enc_blit, cmd_copy, cmd_fill, cmd_upload, cmd_co
 // (K_SYNC_DEPTH: 0 u16->d, 1 d->u16, 2 u32->d, 3 d->u32, 4 u8->s, 5 s->u8) with the texels' bytes they move.
 enum { ENC_TITLE, ENC_PASS_PREP, ENC_INDIRECT_SPLIT, ENC_DEPTH_SYNC, ENC_CLEAR_UAV, ENC_MESH_PULL, ENC_CAUSES };
 static _Atomic u64 enc_cause[ENC_CAUSES], sync_depth_n[6], sync_depth_bytes;
-// VICTORY_METAL_TIMELINE=1: every 20 s the last 40 command buffers (commit, GPU start and end, completed handler) and the
+// VICTORY_METAL_TIMELINE=1: every 20 s the last 96 command buffers (commit, GPU start and end, completed handler) and the
 // presents between them, in ms from the first commit: where a frame waits.
 struct tl_ev { u64 serial; double commit, gs, ge, hdl; unsigned ne_c, nd, ne_r, ndraw; };
-static struct tl_ev tl_ring[64];
+enum { TL_CAPACITY = 128, TL_HISTORY = 96 };
+static struct tl_ev tl_ring[TL_CAPACITY];
 static unsigned tl_head;
 static double tl_pres[32];
 static unsigned tl_phead;
@@ -1047,11 +1113,11 @@ static void tl_setup(void)
 }
 static void tl_dump(void)
 {
-    unsigned n = tl_head < 40 ? tl_head : 40, first = tl_head - n;
-    double t0 = tl_ring[first % 64].commit;
+    unsigned n = tl_head < TL_HISTORY ? tl_head : TL_HISTORY, first = tl_head - n;
+    double t0 = tl_ring[first % TL_CAPACITY].commit;
     for (unsigned i = 0; i < n; i++) {
-        struct tl_ev *e = &tl_ring[(first + i) % 64];
-        double prev = i ? tl_ring[(first + i - 1) % 64].commit : t0 - 1;
+        struct tl_ev *e = &tl_ring[(first + i) % TL_CAPACITY];
+        double prev = i ? tl_ring[(first + i - 1) % TL_CAPACITY].commit : t0 - 1;
         for (unsigned k = 0; k < 32 && k < tl_phead; k++) {
             double pt = tl_pres[k];
             if (pt > prev && pt <= e->commit) fprintf(stderr, "victory_metal: timeline PRESENT +%.2f\n", (pt - t0) * 1e3);
@@ -1394,6 +1460,8 @@ static void fault_priority(void)
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
 static _Atomic u64 *mod_menu_word;
+static void mod_warm(void);
+static BOOL qhd_requested(void);
 struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; u64 mod_menu; };
 _Static_assert(offsetof(struct init_args, mod_menu) == 264 && sizeof(struct init_args) == 272, "Metal init ABI");
 static NTSTATUS init(void *p)
@@ -1433,6 +1501,7 @@ static NTSTATUS init(void *p)
         error_word = (_Atomic u64 *)(uintptr_t)a->errors;
         gpu_word = (_Atomic u64 *)(uintptr_t)a->gpu_ns;
         mod_menu_word = (_Atomic u64 *)(uintptr_t)a->mod_menu;
+        if (mod_menu_word || qhd_requested()) mod_warm();
         a->max_buffer = device.maxBufferLength;
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
@@ -1631,7 +1700,11 @@ static NSString *const PRESENT_SOURCE = @
     "    return float4(plane.read(at).rgb, 1);\n"
     "}\n"
     // The picture scaled to the drawable with a filter (VICTORY_METAL_PRESENT_SHARP, on unless 0): bilinear,
-    // then sharpened against its four neighbours and held within their range so edges do not ring.
+    // then sharpened against its four neighbours and held within their range so edges do not ring
+    // (SHARPNESS: VICTORY_METAL_PRESENT_STRENGTH).
+    "#ifndef SHARPNESS\n"
+    "#define SHARPNESS 0.4f\n"
+    "#endif\n"
     "fragment float4 present_sharp_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
     "    float2 t = 1.0 / float2(plane.get_width(), plane.get_height());\n"
@@ -1639,7 +1712,7 @@ static NSString *const PRESENT_SOURCE = @
     "    float3 n = plane.sample(lin, v.uv + float2(0, -t.y)).rgb, s = plane.sample(lin, v.uv + float2(0, t.y)).rgb;\n"
     "    float3 w = plane.sample(lin, v.uv + float2(-t.x, 0)).rgb, e = plane.sample(lin, v.uv + float2(t.x, 0)).rgb;\n"
     "    float3 lo = min(c, min(min(n, s), min(w, e))), hi = max(c, max(max(n, s), max(w, e)));\n"
-    "    float3 r = clamp(c + 0.4 * (4.0 * c - n - s - w - e) * 0.25, lo, hi);\n"
+    "    float3 r = clamp(c + SHARPNESS * (4.0f * c - n - s - w - e) * 0.25f, lo, hi);\n"
     "    return float4(r, 1);\n"
     "}\n"
     "fragment float4 overlay_linear_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
@@ -1743,7 +1816,7 @@ static NSString *const PRESENT_SOURCE = @
 
 static int fps_overlay_enabled(u64 state)
 {
-    unsigned mode = (state >> 20) & 15u;
+    unsigned mode = (state >> 20) & 3u; // 22 and 23 belong to the native camera.
     if (mode == 1 || mode == 2) return mode == 1;
     static int on = -1;
     if (on < 0) {
@@ -1856,11 +1929,27 @@ static BOOL prepare_fps_hud(struct fps_hud_uniform *hud, u64 state, float target
     return YES;
 }
 
+// VICTORY_METAL_PRESENT_STRENGTH=<0 to 2>: how strongly the picture fitted to the screen is sharpened (0.4 when it is not
+// set). On a 1920 x 1080 picture shown at 4112 x 2313, against the same scene drawn at that size: 0.4 is 4.09 levels off and
+// keeps 50 % of the fine detail, 1.0 3.59 and 59 %, at the same cost (27 December 2026).
+static MTLCompileOptions *fitted_sharpness(void)
+{
+    const char *strength = getenv("VICTORY_METAL_PRESENT_STRENGTH");
+    char *end = NULL;
+    const float wanted = strength ? strtof(strength, &end) : 0.4f;
+    if (!strength || end == strength || *end || !(wanted >= 0 && wanted <= 2)) return nil;
+    static _Atomic int told;
+    if (!atomic_exchange(&told, 1))
+        fprintf(stderr, "victory_metal: the picture fitted to the screen is sharpened by %.2f (0.40 is the standard)\n", wanted);
+    MTLCompileOptions *how = [MTLCompileOptions new];
+    how.preprocessorMacros = @{ @"SHARPNESS": [NSString stringWithFormat:@"%.3ff", wanted] };
+    return how;
+}
 static id<MTLRenderPipelineState> make_present_pipeline(void)
 {
     if (present_pipeline) return present_pipeline;
     NSError *e = nil;
-    id<MTLLibrary> library = [device newLibraryWithSource:PRESENT_SOURCE options:nil error:&e];
+    id<MTLLibrary> library = [device newLibraryWithSource:PRESENT_SOURCE options:fitted_sharpness() error:&e];
     if (!library) {
         fprintf(stderr, "victory_metal: present shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         return nil;
@@ -1906,27 +1995,38 @@ static u64 mod_snapshot(void)
 {
     return mod_menu_word ? atomic_load_explicit(mod_menu_word, memory_order_relaxed) : 0;
 }
+// Beside the choices (ABI 54): the painter below says what its bits are.
+static u64 mod_extra(void)
+{
+    return mod_menu_word ? atomic_load_explicit(mod_menu_word + 6, memory_order_relaxed) : 0;
+}
 
+// What became of a picture, in the low two bits of its ticket (ABI 54): it never reached the screen (no drawable, a
+// failed command buffer), it did with the menu's layer on it, or that layer could not be drawn. The input thread keeps
+// the player's choices through the first and gives them up only when the last goes on: nothing could undo them then.
+enum { MOD_LOST, MOD_SEEN, MOD_BARE };
 // Order by submission, not callback arrival. Failures revoke capture immediately.
 // Only a later positive presentation may re-enable it, including after a resize.
 static u64 mod_ticket(void)
 {
     static _Atomic u64 serial;
-    return mod_menu_word ? atomic_fetch_add_explicit(&serial, 2, memory_order_relaxed) + 2 : 0;
+    return mod_menu_word ? atomic_fetch_add_explicit(&serial, 4, memory_order_relaxed) + 4 : 0;
 }
-static void mod_feedback(u64 ticket, BOOL visible)
+static void mod_feedback(u64 ticket, unsigned outcome)
 {
     if (!ticket) return;
     _Atomic u64 *word = mod_menu_word + 1;
     u64 last = atomic_load_explicit(word, memory_order_relaxed);
     while (last < ticket && !atomic_compare_exchange_weak_explicit(
-        word, &last, ticket | (visible ? 1 : 0), memory_order_relaxed, memory_order_relaxed)) {}
+        word, &last, ticket | outcome, memory_order_relaxed, memory_order_relaxed)) {}
 }
-static u64 mod_encoded(BOOL valid)
+// MOD_SEEN is only a promise here: its ticket is reported once the picture is on the screen.
+static u64 mod_encoded(unsigned outcome)
 {
     u64 ticket = mod_ticket();
-    if (!valid) { mod_feedback(ticket, NO); return 0; }
-    return ticket;
+    if (outcome == MOD_SEEN) return ticket;
+    mod_feedback(ticket, outcome);
+    return 0;
 }
 // Keep R7's 1080p allocations. Reconstruct directly at the fitted drawable's
 // actual pixel count. No extra texture, resized layer or additional present.
@@ -1959,13 +2059,16 @@ static NSString *const MOD_SOURCE =
     "    float2 uv = float2((id << 1) & 2, id & 2);\n"
     "    return V{float4(uv * float2(2, -2) + float2(-1, 1), 0, 1), uv};\n"
     "}\n"
+    "#ifndef SHARPNESS\n"
+    "#define SHARPNESS 0.4f\n"
+    "#endif\n"
     "struct Look { uint settings, blend, sharp, qhd; float2 output; };\n"
     "// A bounded cubic reconstruction. Four center samples provide exact\n"
     "// channel limits. Pair the two positive weights for each outer tap.\n"
     "// Omit the four very small corner lobes, then restore the DC gain.\n"
     "float3 qhd_image(texture2d<float> image, float2 uv) {\n"
     "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
-    "    float2 size(image.get_width(), image.get_height());\n"
+    "    constexpr float2 size(1920.0f, 1080.0f);\n"
     "    float2 at = saturate(uv) * size - 0.5f, cell = floor(at), f = at - cell;\n"
     "    uint2 a = uint2(clamp(cell, float2(0), size - 1.0f));\n"
     "    uint2 b = uint2(clamp(cell + 1.0f, float2(0), size - 1.0f));\n"
@@ -1974,7 +2077,6 @@ static NSString *const MOD_SOURCE =
     "    float3 low = min(min(c00, c10), min(c01, c11));\n"
     "    float3 high = max(max(c00, c10), max(c01, c11));\n"
     "    float2 side = 0.5f * f * (1.0f - f), core = 1.0f + side;\n"
-    "    float2 l = -side * (1.0f - f), r = -side * f;\n"
     "    float2 z = f * (0.5f + f * (2.0f - 1.5f * f)) / core;\n"
     "    float2 pos = cell + 0.5f, mid = pos + z;\n"
     "    float3 sum = mix(mix(c00, c10, z.x), mix(c01, c11, z.x), z.y) * (core.x * core.y);\n"
@@ -1982,22 +2084,16 @@ static NSString *const MOD_SOURCE =
     "    float3 east = image.sample(lin, float2(pos.x + 2, mid.y) / size).rgb;\n"
     "    float3 north = image.sample(lin, float2(mid.x, pos.y - 1) / size).rgb;\n"
     "    float3 south = image.sample(lin, float2(mid.x, pos.y + 2) / size).rgb;\n"
-    "    sum += (west * l.x + east * r.x) * core.y + (north * l.y + south * r.y) * core.x;\n"
+    "    float3 wx = mix(west,east,f.x), wy = mix(north,south,f.y);\n"
+    "    sum -= wx * (side.x * core.y) + wy * (side.y * core.x);\n"
     "    float3 base = clamp(sum / (1.0f - side.x * side.y), low, high);\n"
-    "    // Steepen only a single high-contrast step between two nearly level\n"
-    "    // surfaces. Preserve fine repeating lines and use one weight for RGB.\n"
-    "    constexpr float3 lum(0.2126f,0.7152f,0.0722f);\n"
-    "    float3 dx = ((c10-c00) + (c11-c01)) * 0.5f, dy = ((c01-c00) + (c11-c10)) * 0.5f;\n"
-    "    float gx = abs(dot(dx,lum)), gy = abs(dot(dy,lum));\n"
-    "    float vx = max(abs(dot(c10-c00,lum)),abs(dot(c11-c01,lum)));\n"
-    "    float vy = max(abs(dot(c01-c00,lum)),abs(dot(c11-c10,lum)));\n"
-    "    float plateau = gx > gy ?\n"
-    "        abs(dot(west-mix(c00,c01,z.y),lum)) + abs(dot(east-mix(c10,c11,z.y),lum)) :\n"
-    "        abs(dot(north-mix(c00,c10,z.x),lum)) + abs(dot(south-mix(c01,c11,z.x),lum));\n"
-    "    float gain = smoothstep(0.22f,0.54f,max(gx,gy)) * (1.0f-smoothstep(0.0f,0.085f,min(vx,vy)))\n"
-    "                 * (1.0f-smoothstep(0.0f,0.16f,plateau));\n"
-    "    float phase = gx > gy ? f.x : f.y;\n"
-    "    return clamp(base + (gx > gy ? dx : dy) * (gain * 0.55f * (smoothstep(0.0f,1.0f,phase)-phase)), low, high);\n"
+    "    // Reuse the cubic taps for bounded sharpening at the selected strength.\n"
+    "    // The four central texels bound every channel, including at a cut.\n"
+    "    float3 x0 = mix(c00,c01,z.y), x1 = mix(c10,c11,z.y);\n"
+    "    float3 y0 = mix(c00,c10,z.x), y1 = mix(c01,c11,z.x);\n"
+    "    float3 hx = mix(x0,x1,3.0f*f.x-1.0f) - wx;\n"
+    "    float3 hy = mix(y0,y1,3.0f*f.y-1.0f) - wy;\n"
+    "    return clamp(base + (0.225f * SHARPNESS) * (hx+hy), low, high);\n"
     "}\n"
     "float3 sample_image(texture2d<float> p, float2 uv, bool sharp) {\n"
     "    constexpr sampler linearClamp(filter::linear, address::clamp_to_edge);\n"
@@ -2009,12 +2105,16 @@ static NSString *const MOD_SOURCE =
     "    float3 s = p.sample(linearClamp, uv + float2(0, t.y)).rgb;\n"
     "    float3 w = p.sample(linearClamp, uv - float2(t.x, 0)).rgb;\n"
     "    float3 e = p.sample(linearClamp, uv + float2(t.x, 0)).rgb;\n"
-    "    return clamp(c + 0.1f * (4 * c - n - s - w - e),\n"
+    "    return clamp(c + 0.25f * SHARPNESS * (4 * c - n - s - w - e),\n"
     "                 min(c, min(min(n,s), min(w,e))), max(c, max(max(n,s), max(w,e))));\n"
     "}\n"
     "fragment float4 mod_fragment(V v [[stage_in]], texture2d<float> a [[texture(0)]],\n"
     "                             texture2d<float> b [[texture(1)]], constant Look &h [[buffer(0)]]) {\n"
-    "    if (h.qhd && h.settings == 0) return float4(qhd_image(a, v.uv), 1);\n"
+    "    if (h.qhd && h.settings == 0) {\n"
+    "        float3 c = qhd_image(a, v.uv);\n"
+    "        if (h.blend) c = mix(c, qhd_image(b, v.uv), 0.5f);\n"
+    "        return float4(c, 1);\n"
+    "    }\n"
     "    uint mode = h.settings & 15, lens = (h.settings >> 4) & 15, zoom = (h.settings >> 8) & 15;\n"
     "    uint aim = (h.settings >> 12) & 15, guide = (h.settings >> 16) & 15;\n"
     "    float aspect = h.output.x / h.output.y;\n"
@@ -2039,7 +2139,10 @@ static NSString *const MOD_SOURCE =
     "    }\n"
     "    uv += 0.5f;\n"
     "    float3 c = (h.qhd && lens != 5) ? qhd_image(a, uv) : sample_image(a, uv, h.sharp != 0 && h.blend == 0 && lens != 5);\n"
-    "    if (h.blend) c = mix(c, sample_image(b, uv, false), 0.5f);\n"
+    "    if (h.blend) {\n"
+    "        float3 other = (h.qhd && lens != 5) ? qhd_image(b, uv) : sample_image(b, uv, false);\n"
+    "        c = mix(c, other, 0.5f);\n"
+    "    }\n"
     "    float l = saturate(dot(c, float3(0.2126f, 0.7152f, 0.0722f)));\n"
     "    if (mode == 1) c = mix(c, float3(1.12f*c.r + 0.14f*l, 0.94f*c.g + 0.02f, 0.76f*c.b + 0.04f), 0.8f);\n"
     "    else if (mode == 2) c = float3(smoothstep(0.05f, 0.95f, l));\n"
@@ -2077,7 +2180,7 @@ static id<MTLRenderPipelineState> mod_pipeline(void)
     static id<MTLRenderPipelineState> result;
     dispatch_once(&once, ^{
         NSError *err = nil;
-        id<MTLLibrary> lib = [device newLibraryWithSource:MOD_SOURCE options:nil error:&err];
+        id<MTLLibrary> lib = [device newLibraryWithSource:MOD_SOURCE options:fitted_sharpness() error:&err];
         if (lib) {
             MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
             p.vertexFunction = [lib newFunctionWithName:@"mod_vertex"];
@@ -2116,7 +2219,7 @@ static BOOL mod_effects(id<MTLRenderCommandEncoder> e, id<MTLTexture> picture, i
 // Repaint only when the selection, a value or the panel layout changes.
 // A new texture lets previously submitted frames finish reading their own menu.
 #import <CoreText/CoreText.h>
-enum { MOD_W = 484, MOD_H = 684, MOD_WIDE_W = 680, MOD_WIDE_H = 350, MOD_ROWS = 14, MOD_SCALE = 2 };
+enum { MOD_W = 480, MOD_H = 422, MOD_WIDE_W = 606, MOD_WIDE_H = 334, MOD_ROWS = 28, MOD_SCALE = 2 };
 struct mod_layout { BOOL wide; double x, y, w, h; };
 
 // Prefer one column. On short windows choose the larger readable fit.
@@ -2144,108 +2247,560 @@ static struct mod_layout mod_fit(double width, double height, double density)
     }
     return best;
 }
+
+// One accent for what is chosen and for better times. Every state also has a shape or a word of its own.
+enum { MOD_ACCENT = 0xd4fa73, MOD_INK = 0xf4f6fb, MOD_SOFT = 0xd3dae4, MOD_MUTED = 0xb0b9c7, MOD_AMBER = 0xffba79,
+       MOD_WARN = 0xff986c, MOD_BASE = 0x10151c, MOD_CAP = 0x26303c, MOD_DIM = 0x6b7583 };
+// Points from the top left corner, whatever the bitmap's own origin.
 static void mod_box(CGContextRef ctx, double x, double y, double w, double h, double radius, unsigned rgb, double alpha)
 {
+    radius = fmin(radius, fmin(w, h) / 2);
     CGPathRef path = CGPathCreateWithRoundedRect(CGRectMake(x, -y - h, w, h), radius, radius, NULL);
     CGContextSetRGBFillColor(ctx, (rgb >> 16) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255., alpha);
     CGContextAddPath(ctx, path);
     CGContextFillPath(ctx);
     CGPathRelease(path);
 }
-static void mod_label(CGContextRef ctx, NSString *s, double x, double baseline, double size, BOOL bold, BOOL right, unsigned rgb)
+static void mod_dot(CGContextRef ctx, double x, double y, double radius, unsigned rgb)
 {
-    CTFontRef font = CTFontCreateUIFontForLanguage(bold ? kCTFontUIFontEmphasizedSystem : kCTFontUIFontSystem, size, NULL);
-    if (!font) return;
+    mod_box(ctx, x - radius, y - radius, 2 * radius, 2 * radius, radius, rgb, 1);
+}
+// The outline alone, inside the same bounds.
+static void mod_ring(CGContextRef ctx, double x, double y, double w, double h, double radius, double line, unsigned rgb)
+{
+    const double iw = w - line, ih = h - line;
+    radius = fmax(0, fmin(radius - line / 2, fmin(iw, ih) / 2));
+    CGPathRef path = CGPathCreateWithRoundedRect(CGRectMake(x + line / 2, -y - h + line / 2, iw, ih), radius, radius, NULL);
+    CGContextSetRGBStrokeColor(ctx, (rgb >> 16) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255., 1);
+    CGContextSetLineWidth(ctx, line);
+    CGContextAddPath(ctx, path);
+    CGContextStrokePath(ctx);
+    CGPathRelease(path);
+}
+// A line through n points with round ends, or with no width the shape they close.
+static void mod_draw(CGContextRef ctx, const double *p, size_t n, double line, unsigned rgb)
+{
+    CGContextMoveToPoint(ctx, p[0], -p[1]);
+    for (size_t i = 1; i < n; ++i) CGContextAddLineToPoint(ctx, p[2 * i], -p[2 * i + 1]);
+    if (line > 0) {
+        CGContextSetRGBStrokeColor(ctx, (rgb >> 16) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255., 1);
+        CGContextSetLineWidth(ctx, line);
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+        CGContextSetLineJoin(ctx, kCGLineJoinRound);
+        CGContextStrokePath(ctx);
+    } else {
+        CGContextSetRGBFillColor(ctx, (rgb >> 16) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255., 1);
+        CGContextFillPath(ctx);
+    }
+}
+#define MOD_DRAW(ctx, line, rgb, ...) do { \
+    const double points_[] = {__VA_ARGS__}; \
+    mod_draw(ctx, points_, sizeof(points_) / sizeof(points_[0]) / 2, line, rgb); \
+} while (0)
+
+// The race readout is painted many times a second, so each font is made once and kept.
+static CTFontRef mod_font(double size, BOOL bold, BOOL figures)
+{
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static NSMutableDictionary<NSNumber *, id> *kept;
+    NSNumber *key = @((int)round(size * 4) * 4 + (bold ? 2 : 0) + (figures ? 1 : 0));
+    os_unfair_lock_lock(&lock);
+    CTFontRef font = (__bridge CTFontRef)kept[key];
+    os_unfair_lock_unlock(&lock);
+    if (font) return font;
+    font = CTFontCreateUIFontForLanguage(bold ? kCTFontUIFontEmphasizedSystem : kCTFontUIFontSystem, size, NULL);
+    if (font && figures) {
+        // Figures of one width: a time keeps every digit in place as the last one changes, even between 11 and 88.
+        CTFontDescriptorRef base = CTFontCopyFontDescriptor(font);
+        CTFontDescriptorRef digits = CTFontDescriptorCreateCopyWithFeature(base,
+            (__bridge CFNumberRef)@(kNumberSpacingType), (__bridge CFNumberRef)@(kMonospacedNumbersSelector));
+        CTFontRef fixed = digits ? CTFontCreateCopyWithAttributes(font, size, NULL, digits) : NULL;
+        if (fixed) { CFRelease(font); font = fixed; }
+        if (digits) CFRelease(digits);
+        CFRelease(base);
+    }
+    if (!font) return NULL;
+    os_unfair_lock_lock(&lock);
+    if (!kept) kept = [NSMutableDictionary new];
+    if (kept[key]) CFRelease(font);
+    else kept[key] = CFBridgingRelease(font);
+    font = (__bridge CTFontRef)kept[key];
+    os_unfair_lock_unlock(&lock);
+    return font;
+}
+// One line of text: from x on (-1), centered on x (0), or up to x (1). Returns its width, and only that with no context.
+// Whatever ends at a fixed edge and has digits gets figures of one width.
+static double mod_text(CGContextRef ctx, NSString *s, double x, double baseline, double size, BOOL bold, int align, unsigned rgb)
+{
+    const BOOL figures = align > 0 && [s rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet].location != NSNotFound;
+    CTFontRef font = mod_font(size, bold, figures);
+    if (!font) return 0;
     NSDictionary *attributes = @{ (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
         (__bridge NSString *)kCTForegroundColorFromContextAttributeName: @YES };
     NSAttributedString *text = [[NSAttributedString alloc] initWithString:s attributes:attributes];
     CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)text);
-    if (right) x -= CTLineGetTypographicBounds(line, NULL, NULL, NULL);
-    CGContextSetRGBFillColor(ctx, (rgb >> 16) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255., 1);
-    CGContextSetTextPosition(ctx, x, -baseline);
-    CTLineDraw(line, ctx);
+    const double width = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+    if (ctx) {
+        x -= align < 0 ? 0 : align ? width : width / 2;
+        CGContextSetRGBFillColor(ctx, (rgb >> 16) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255., 1);
+        CGContextSetTextPosition(ctx, x, -baseline);
+        CTLineDraw(line, ctx);
+    }
     CFRelease(line);
-    CFRelease(font);
+    return width;
 }
-static id<MTLTexture> mod_panel(u64 state, BOOL effects, BOOL wide)
+
+// The Rust control order is also checked by tests/mod-menu-layout.sh.
+// The holes carry no value. Drive setup can show a fifth, derived "Custom" state.
+static const uint8_t mod_start[] = {0, 5, 12, 18, 23, 28};
+static const uint8_t mod_shift[] = {
+    47,49,51,0,0, 35,41,30,37,43,32,39, 22,54,24,45,55,27, 34,28,29,12,16, 0,4,8,20,0
+};
+static const uint8_t mod_count[] = {
+    4,3,5,0,0, 4,4,4,4,4,4,4, 2,2,5,4,2,2, 2,2,2,4,4, 9,6,5,3,0
+};
+static unsigned mod_value(u64 state, unsigned index)
 {
-    NSString *const labels[] = { @"Color", @"Lens", @"Zoom", @"Aim marker", @"Framing", @"FPS counter",
-        @"Camera speed", @"Invert vertical look", @"Sprint forward", @"Repeat jump", @"Steering", @"Throttle limit",
-        @"Swap sticks", @"Reset all mods" };
-    NSArray *toggle = @[@"Off", @"On"];
+    const unsigned n = mod_count[index];
+    if (!n) return 0;
+    const unsigned mask = n > 8 ? 15 : n > 4 ? 7 : n > 2 ? 3 : 1;
+    const unsigned value = (unsigned)(state >> mod_shift[index]) & mask;
+    return value < n ? value : 0;
+}
+
+// What the menu says beyond its choices (the last shared word): bits 0 to 2 what was just done, 3 and 4 whose key
+// signs to show (0 the keyboard's, 1 Xbox, 2 PlayStation), 5 that the title has not taken first person up yet.
+enum { MOD_VIEW_ON = 4, MOD_VIEW_OFF = 5, MOD_VIEW_PENDING = 6 };
+// Lap marks and pad readings of the player's own, never a speed or a place read from the game.
+struct mod_race { u64 clock, stats, inputs; };
+struct mod_laps { unsigned now, last, best, mode, done; BOOL gap, recent; int delta; };
+static struct mod_laps mod_laps(struct mod_race r)
+{
+    return (struct mod_laps){ r.clock & 0xfffff, (r.clock >> 20) & 0xfffff, (r.clock >> 40) & 0xfffff, (r.clock >> 60) & 3,
+        r.stats & 4095, (r.stats >> 45) & 1, ((r.stats >> 12) & 4095) != 0, (int)((r.stats >> 24) & 0x1fffff) - (1 << 20) };
+}
+static NSString *mod_duration(unsigned cs, BOOL empty)
+{
+    if (!cs && empty) return @"—";
+    return [NSString stringWithFormat:@"%u:%02u.%02u", cs/6000, (cs/100)%60, cs%100];
+}
+// Against the best lap before this one. Less is faster, and always carries its sign.
+static NSString *mod_gap(struct mod_laps t)
+{
+    if (!t.gap) return @"—";
+    return [NSString stringWithFormat:@"%@%u.%02u", t.delta < 0 ? @"−" : t.delta ? @"+" : @"",
+        (unsigned)abs(t.delta) / 100, (unsigned)abs(t.delta) % 100];
+}
+static unsigned mod_gap_tone(struct mod_laps t, unsigned none)
+{
+    return !t.gap ? none : t.delta < 0 ? MOD_ACCENT : t.delta ? MOD_WARN : MOD_INK;
+}
+
+// A small chequered flag, drawn on the same pixel grid at both sizes.
+static void mod_flag(CGContextRef ctx, double x, double y, double unit, unsigned tone)
+{
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx,x,-y);
+    CGContextConcatCTM(ctx,CGAffineTransformMake(1,0,0.28,1,0,0));
+    for (int j=0; j<3; j++) for (int i=0; i<5; i++) {
+        if (!((i+j)&1)) mod_box(ctx,unit*i,unit*j,unit,unit,0,tone,1);
+    }
+    CGContextRestoreGState(ctx);
+}
+// The sign on a key. Drawn, so that it looks the same whatever fonts a system has.
+enum { MOD_KEY_UPDOWN, MOD_KEY_LEFTRIGHT, MOD_KEY_TAB, MOD_KEY_DELETE, MOD_KEY_R, MOD_KEY_ESC,
+       MOD_KEY_PAD, MOD_KEY_L1, MOD_KEY_R1, MOD_KEY_A, MOD_KEY_X, MOD_KEY_B };
+static const uint8_t mod_key_width[] = {26, 33, 30, 26, 21, 30, 24, 26, 26, 21, 21, 21};
+static void mod_return(CGContextRef ctx, double x, double y, unsigned tone)
+{
+    MOD_DRAW(ctx, 1.6, tone, x+5,y-4, x+5,y+1, x-4,y+1);
+    MOD_DRAW(ctx, 1.6, tone, x-1,y-2, x-4,y+1, x-1,y+4);
+}
+static void mod_key(CGContextRef ctx, unsigned key, BOOL playstation, double x, double y)
+{
+    const double w = mod_key_width[key], mid = x+w/2, m = y+10.5;
+    mod_box(ctx,x,y,w,21,key >= MOD_KEY_A ? 10.5 : 5,MOD_CAP,1);
+    switch (key) {
+    case MOD_KEY_UPDOWN: for (int d = -1; d <= 1; d += 2) {
+        const double c = mid+5*d;
+        MOD_DRAW(ctx, 1.5, MOD_INK, c,m-5, c,m+5);
+        MOD_DRAW(ctx, 1.5, MOD_INK, c-3,m+2*d, c,m+5*d, c+3,m+2*d);
+    } break;
+    case MOD_KEY_LEFTRIGHT: for (int d = -1; d <= 1; d += 2) {
+        const double c = mid+7.5*d;
+        MOD_DRAW(ctx, 1.5, MOD_INK, c-5,m, c+5,m);
+        MOD_DRAW(ctx, 1.5, MOD_INK, c+2*d,m-3, c+5*d,m, c+2*d,m+3);
+    } break;
+    case MOD_KEY_DELETE:
+        MOD_DRAW(ctx, 1.4, MOD_INK, mid-8,m, mid-3.5,m-5, mid+7,m-5, mid+7,m+5, mid-3.5,m+5, mid-8,m);
+        MOD_DRAW(ctx, 1.4, MOD_INK, mid-.7,m-2.2, mid+3.7,m+2.2);
+        MOD_DRAW(ctx, 1.4, MOD_INK, mid+3.7,m-2.2, mid-.7,m+2.2);
+        break;
+    case MOD_KEY_PAD:
+        mod_box(ctx,mid-7,m-2.5,14,5,1.2,MOD_INK,1);
+        mod_box(ctx,mid-2.5,m-7,5,14,1.2,MOD_INK,1);
+        break;
+    default:
+        if (playstation && key == MOD_KEY_A) {
+            MOD_DRAW(ctx, 1.6, MOD_INK, mid-4,m-4, mid+4,m+4);
+            MOD_DRAW(ctx, 1.6, MOD_INK, mid+4,m-4, mid-4,m+4);
+        } else if (playstation && key == MOD_KEY_B) mod_ring(ctx,mid-5,m-5,10,10,5,1.6,MOD_INK);
+        else if (playstation && key == MOD_KEY_X) mod_ring(ctx,mid-4.5,m-4.5,9,9,0,1.6,MOD_INK);
+        else {
+            NSString *const words[] = { @"", @"", @"Tab", @"", @"R", @"Esc", @"", playstation ? @"L1" : @"LB",
+                playstation ? @"R1" : @"RB", @"A", @"X", @"B" };
+            mod_text(ctx,words[key],mid,m+4.5,12.5,YES,0,MOD_INK);
+        }
+    }
+}
+// Every shortcut on one line from edge to edge, with even gaps. Returns the gap.
+static double mod_keys(CGContextRef ctx, double left, double right, double y, unsigned signs)
+{
+    static const struct { uint8_t first, second; } board[] = {
+        {MOD_KEY_UPDOWN, MOD_KEY_LEFTRIGHT}, {MOD_KEY_TAB, MOD_KEY_TAB}, {MOD_KEY_DELETE, MOD_KEY_DELETE},
+        {MOD_KEY_R, MOD_KEY_R}, {MOD_KEY_ESC, MOD_KEY_ESC},
+    }, pad[] = {
+        {MOD_KEY_PAD, MOD_KEY_PAD}, {MOD_KEY_L1, MOD_KEY_R1}, {MOD_KEY_A, MOD_KEY_A}, {MOD_KEY_X, MOD_KEY_X}, {MOD_KEY_B, MOD_KEY_B},
+    };
+    NSString *const words[2][5] = {{ @"Choose", @"Page", @"Default", @"Reset all", @"Close" },
+                                   { @"Choose", @"Page", @"Change", @"Default", @"Close" }};
+    double room = right-left;
+    for (int k=0;k<5;k++) {
+        const uint8_t a = signs ? pad[k].first : board[k].first, b = signs ? pad[k].second : board[k].second;
+        room -= mod_key_width[a] + (a == b ? 0 : 3+mod_key_width[b]) + 5 + mod_text(NULL,words[signs != 0][k],0,0,13,NO,-1,0);
+    }
+    const double gap = fmin(24,room/4);
+    double x = left;
+    for (int k=0;k<5;k++) {
+        const uint8_t a = signs ? pad[k].first : board[k].first, b = signs ? pad[k].second : board[k].second;
+        mod_key(ctx,a,signs == 2,x,y);
+        x += mod_key_width[a];
+        if (a != b) { mod_key(ctx,b,signs == 2,x+3,y); x += 3+mod_key_width[b]; }
+        x += 5;
+        x += mod_text(ctx,words[signs != 0][k],x,y+15,13,NO,-1,MOD_MUTED) + gap;
+    }
+    return gap;
+}
+// The end of a row, always the same width: a switch, or the place among the choices.
+static void mod_control(CGContextRef ctx, unsigned index, unsigned value, double x, double mid)
+{
+    const unsigned n = index == 2 ? 4 : mod_count[index]; // no place for Custom, which no key can choose
+    if (n == 2) {
+        if (value) mod_box(ctx,x-15,mid-9,30,18,9,MOD_ACCENT,1);
+        else mod_ring(ctx,x-15,mid-9,30,18,9,1.6,0x7d8898);
+        mod_dot(ctx,value ? x+6 : x-6,mid,value ? 6.5 : 5,value ? MOD_BASE : 0x9aa5b4);
+        return;
+    }
+    const double gap = n < 7 ? 2 : 1.5, w = (32-gap*(n-1))/n;
+    for (unsigned k=0;k<n;k++) {
+        const double left = x-16+k*(w+gap);
+        if (k == value) mod_box(ctx,left,mid-5,w,10,1.6,value ? MOD_ACCENT : 0xaab4c2,1);
+        else mod_box(ctx,left,mid-2,w,4,1.2,0x55606f,1);
+    }
+}
+
+static void mod_paint(CGContextRef ctx, u64 state, u64 extra, struct mod_race race, BOOL effects, BOOL wide)
+{
+    NSString *const sections[] = { @"Race", @"Drive", @"View", @"Tools", @"Image" };
+    NSString *const labels[] = {
+        @"Race display", @"Display position", @"Driving setup", @"Clear lap times", @"Reset handling",
+        @"Steering curve", @"Steering rise", @"Steering gain", @"Throttle curve", @"Throttle rise", @"Throttle limit", @"Brake curve",
+        @"First person", @"Native view keys", @"Look speed", @"Driving pitch", @"Invert driving pan", @"Invert vertical look",
+        @"Swap sticks", @"Sprint forward", @"Repeat jump", @"Aim marker", @"Framing",
+        @"Color", @"Lens", @"Zoom", @"FPS counter", @"Reset all mods"
+    };
+    NSArray *toggle = @[@"Off", @"On"], *curve = @[@"Linear", @"Gentle", @"Precision", @"Quick"], *action = @[];
     NSArray *const options[] = {
+        @[@"Off", @"Laps + inputs", @"Laps only", @"Inputs only"],
+        @[@"Top right", @"Bottom right", @"Bottom center"],
+        @[@"Stock", @"Circuit", @"Keyboard", @"Wet practice", @"Custom"], action, action,
+        curve, @[@"Instant", @"80 ms", @"160 ms", @"280 ms"],
+        @[@"Normal", @"Fine  0.5×", @"Quick  1.5×", @"Reversed"],
+        curve, @[@"Instant", @"120 ms", @"260 ms", @"500 ms"],
+        @[@"Off", @"35%", @"60%", @"85%"], curve,
+        toggle, toggle, @[@"Normal", @"0.4×", @"0.7×", @"1.5×", @"2×"], @[@"Normal", @"60%", @"25%", @"Horizontal only"], toggle, toggle,
+        toggle, toggle, toggle, @[@"Off", @"Dot", @"Cross", @"Ring"], @[@"Full", @"Thirds", @"Cinema", @"4:3"],
         @[@"Original", @"Sunset", @"Noir", @"Night vision", @"Heat map", @"Neon edges", @"Poster", @"Cyanotype", @"Negative"],
         @[@"Normal", @"Mirror", @"Fisheye", @"Kaleidoscope", @"Vortex", @"Pixel art"],
-        @[@"1×", @"1.25×", @"1.5×", @"2×", @"3×"], @[@"Off", @"Dot", @"Cross", @"Ring"],
-        @[@"Full", @"Thirds", @"Cinema", @"4:3"], @[@"Profile", @"Show", @"Hide"],
-        @[@"Normal", @"0.4×", @"0.7×", @"1.5×", @"2×"], toggle, toggle, toggle,
-        @[@"Normal", @"Fine", @"Quick", @"Reverse"], @[@"Off", @"35%", @"60%", @"85%"], toggle, @[@"Enter"]
+        @[@"1×", @"1.25×", @"1.5×", @"2×", @"3×"], @[@"Profile", @"Show", @"Hide"], action
     };
-    NSString *const hints[] = {
-        @"Heat map colors show picture brightness.", @"Distort the picture. A separate HUD stays in place.",
-        @"Zoom in around the center of the picture.", @"Add a fixed marker at the center of the picture.",
-        @"Show thirds or add black bars.", @"Override the profile’s FPS counter for this session.",
-        @"Adjust look speed after any stick swap.", @"Reverse vertical camera movement.",
-        @"On foot, push forward at least 80% to sprint.", @"On foot, hold jump for repeated presses.",
-        @"Driving only. Fine halves steering. Quick adds 50%.", @"Cap accelerator input while driving.",
-        @"Swap the two sticks before applying other changes.", @"Reset all mods and restore the profile FPS setting."
+    // What the chosen value does, not what the row is for. The last one stands for the values after it, %@ for its name.
+    NSArray *const hints[] = {
+        @[@"The lap timer and the pedal readout are hidden.", @"Close the menu, then 7 starts the clock.",
+          @"Close the menu, then 7 starts the clock.", @"Steering, gas and brake only. The lap keys are off."],
+        @[@"Where the readout sits while you drive."],
+        @[@"All seven Drive controls as the game has them.", @"For a pad. Softer around center and at the pedals.",
+          @"For keys. Steering and gas build up while held.", @"Fine steering and pedals, gas up to 85%. Not the weather.",
+          @"Your own mix, set on the Drive page."],
+        @[@"Erases the clock, last lap, best and gap."], @[@"Puts all seven Drive controls back to stock."],
+        @[@"The stick goes to the car unchanged.", @"Calmer around center. Full lock stays full lock.",
+          @"Much calmer around center. Full lock stays full lock.", @"Turns in sooner. Full lock stays full lock."],
+        @[@"A and D go to full lock at once.", @"Full lock comes %@ after you press. Letting go is instant."],
+        @[@"Steering at its normal strength.", @"Half the steering. A full stick gives half lock.",
+          @"Half as much again. Full lock comes sooner.", @"Left and right are swapped. The camera is not."],
+        @[@"The trigger goes to the car unchanged.", @"Softer at first. A full pull is still full gas.",
+          @"Much softer at first. A full pull is still full gas.", @"More gas early. A full pull is still full gas."],
+        @[@"W gives full gas at once.", @"Full gas comes %@ after you press. Letting go is instant."],
+        @[@"Gas can go all the way.", @"Gas stops at %@. It limits the pedal, not the speed."],
+        @[@"The trigger goes to the car unchanged.", @"Softer at first. A full squeeze still brakes fully.",
+          @"Much softer at first. A full squeeze still brakes fully.", @"Bites sooner. A full squeeze still brakes fully."],
+        @[@"The driver’s own view, and on foot. F6 switches it too.", @"You see from the seat, and on foot. F6 switches it too."],
+        @[@"U, O, N, G and T become view buttons while you play.", @"U phone   O back   N map   G view   T look behind"],
+        @[@"The camera turns at the game’s own speed.", @"The camera turns at %@, by mouse and stick."],
+        @[@"Up and down look works as usual while driving.", @"Up and down look at %@ while driving.",
+          @"Up and down look at %@ while driving.", @"While driving the camera only turns sideways."],
+        @[@"Left looks left while driving.", @"Left looks right while driving. Steering stays."],
+        @[@"Up looks up, on foot and in cars.", @"Up looks down, on foot and in cars."],
+        @[@"Left stick moves, right stick looks.", @"Right stick moves, left stick looks."],
+        @[@"Sprint with its own button.", @"On foot, a stick pushed 80% forward sprints."],
+        @[@"One jump for each press.", @"On foot, a held jump repeats four times a second."],
+        @[@"No mark from the menu at screen center.", @"A fixed mark at screen center. It does not aim."],
+        @[@"The whole picture.", @"Thin lines at the thirds.", @"Black bars, as in cinema at 2.39:1.", @"Black bars at the sides, as on a 4:3 screen."],
+        @[@"The game’s own colors.", @"Warmer light. The HUD keeps its colors.", @"Black and white. The HUD keeps its colors.",
+          @"Brightens the dark. It sees through nothing.", @"By brightness, not by warmth. The HUD keeps its colors.",
+          @"Colors the scene. The HUD keeps its own."],
+        @[@"The picture as it is.", @"Left and right swap in the scene, not in the controls.", @"Bends the scene. HUD and controls stay."],
+        @[@"The whole picture.", @"The center at %@. What is near the edges is cut off."],
+        @[@"As the launcher has it.", @"Always shown.", @"Always hidden."],
+        @[@"Clears every choice and the lap times. Saves stay untouched."]
     };
-    _Static_assert(sizeof(labels) / sizeof(*labels) == MOD_ROWS && sizeof(options) / sizeof(*options) == MOD_ROWS &&
-                   sizeof(hints) / sizeof(*hints) == MOD_ROWS, "mod menu items");
-    const unsigned row = (unsigned)(state >> 56) & 15u;
-    const unsigned pw = wide ? MOD_WIDE_W : MOD_W, ph = wide ? MOD_WIDE_H : MOD_H;
+#define MOD_N(a) (sizeof(a) / sizeof((a)[0]))
+    _Static_assert(MOD_N(labels) == MOD_ROWS && MOD_N(hints) == MOD_ROWS && MOD_N(options) == MOD_ROWS &&
+        MOD_N(mod_count) == MOD_ROWS && MOD_N(mod_shift) == MOD_ROWS &&
+        MOD_N(sections) + 1 == MOD_N(mod_start), "mod menu rows");
+#undef MOD_N
+    const unsigned selected = (state >> 56) & 31, row = selected < MOD_ROWS ? selected : 0;
+    const unsigned notice = extra & 7, signs = (extra >> 3) & 3;
+    const BOOL noCamera = (state >> 23) & 1, waiting = (extra >> 5) & 1, pending = (extra >> 6) & 1;
+    const struct mod_laps laps = mod_laps(race);
+    const BOOL timed = laps.mode || laps.now || laps.done;
+    unsigned page = 0, changes[5] = {0}, all = 0;
+    while (mod_start[page+1] <= row) ++page;
+    // Driving setup only names a mix of the seven controls, so it does not count again.
+    for (unsigned p=0;p<5;p++) for (unsigned i=mod_start[p];i<mod_start[p+1];i++)
+        if (i != 2 && mod_value(state,i)) ++changes[p], ++all;
+
+    const int pw = wide ? MOD_WIDE_W : MOD_W, ph = wide ? MOD_WIDE_H : MOD_H;
+    const double inset = wide ? 16 : 18, right = pw-inset, left = wide ? 134 : inset;
+    mod_box(ctx,0,0,pw,ph,14,0x495460,1);
+    mod_box(ctx,1,1,pw-2,ph-2,13,MOD_BASE,1);
+    mod_flag(ctx,inset+4.5,18,5.4,MOD_ACCENT);
+    mod_text(ctx,@"Victory-SebMac Mod Menu",inset+41,32.5,18,YES,-1,MOD_INK);
+    const double live = mod_text(NULL,@"Game live",0,0,13,YES,1,0)+32;
+    mod_box(ctx,right-live,15,live,24,12,0x3a2c1f,1);
+    mod_dot(ctx,right-live+13,27,3,MOD_AMBER);
+    mod_text(ctx,@"Game live",right-11,31.5,13,YES,1,MOD_AMBER);
+
+    // In short windows the tabs become a side rail, to keep full-sized rows.
+    const double tab = wide ? 104 : (right-inset)/5, tall = 34;
+    mod_box(ctx,inset,52,wide ? tab : right-inset,wide ? 5*tall+4 : tall,9,0x1a212b,1);
+    for (unsigned p=0;p<5;p++) {
+        const BOOL here = p == page;
+        const double x = wide ? inset : inset+p*tab, y = 52+(wide ? p*tall+2 : 0);
+        if (here) {
+            mod_box(ctx,x+2,y+2,tab-4,tall-4,7,0x74904a,1);
+            mod_box(ctx,x+3.2,y+3.2,tab-6.4,tall-6.4,5.8,0x2f3b2b,1);
+        }
+        const double words = 14+mod_text(NULL,sections[p],0,0,15,here,-1,0), at = x+(wide ? 14 : (tab-words)/2);
+        mod_text(ctx,[NSString stringWithFormat:@"%u",p+1],at,y+22,12,YES,-1,here ? MOD_ACCENT : 0x8f9bad);
+        mod_text(ctx,sections[p],at+14,y+22.5,15,here,-1,here ? MOD_INK : MOD_SOFT);
+        if (changes[p]) mod_dot(ctx,x+tab-(wide ? 13 : 10),y+(wide ? tall/2 : 10),2.5,MOD_ACCENT);
+    }
+
+    const double startY = wide ? 52 : 96, pitch = wide ? 28 : 35, slot = right-38, edge = right-74;
+    BOOL idle = NO;
+    for (unsigned i=mod_start[page];i<mod_start[page+1];i++) {
+        const BOOL focus = i == row, act = !mod_count[i];
+        const BOOL off = (!effects && i >= 21 && i <= 25) || (i == 12 && noCamera);
+        const unsigned value = mod_value(state,i);
+        const double top = startY+(i-mod_start[page])*pitch, h = pitch-(wide ? 2 : 3), mid = top+h/2, base = mid+(wide ? 5.5 : 6);
+        if (focus) {
+            mod_box(ctx,left,top,right-left,h,7,0x4d6135,1);
+            mod_box(ctx,left+1,top+1,right-left-2,h-2,6,0x26312a,1);
+            mod_box(ctx,left,top+5,3.5,h-10,1.7,MOD_ACCENT,1);
+        }
+        mod_text(ctx,labels[i],left+14,base,wide ? 16 : 17,focus,-1,off ? MOD_MUTED : MOD_INK);
+        const double size = wide ? 15 : 16;
+        if (off) {
+            mod_text(ctx,@"Unavailable",edge,base,size-1,YES,1,MOD_AMBER);
+            mod_box(ctx,slot-7,mid-1,14,2,1,MOD_DIM,1);
+        } else if (act) {
+            // Say what there is to clear. With nothing to do the key goes, not the row.
+            const unsigned count = i == 3 ? laps.done : i == 4 ? changes[1] : all;
+            const BOOL rest = i == 4 ? !count : i == 3 ? !timed : !count && !timed;
+            NSString *word = i == 3 ? (rest ? @"No times yet" : !count ? @"No full lap" : [NSString stringWithFormat:@"%u lap%@",count,count == 1 ? @"" : @"s"])
+                : rest ? (i == 4 ? @"Already stock" : @"Nothing changed")
+                : count ? [NSString stringWithFormat:@"%u changed",count] : @"Lap times";
+            mod_text(ctx,word,edge,base,size-1,NO,1,rest ? MOD_MUTED : MOD_SOFT);
+            if (rest) mod_box(ctx,slot-5,mid-1,10,2,1,MOD_DIM,1);
+            else {
+                mod_box(ctx,slot-14,mid-10,28,20,5,focus ? MOD_ACCENT : MOD_CAP,1);
+                mod_return(ctx,slot,mid-.5,focus ? MOD_BASE : MOD_SOFT);
+            }
+            if (focus) idle = rest;
+        } else {
+            NSString *word = i == 12 && value && (waiting || pending) ? (waiting ? @"Waiting" : @"Pending") : options[i][value];
+            mod_text(ctx,word,edge,base,size,value != 0,1,i == 12 && value && (waiting || pending) ? MOD_AMBER : value ? MOD_INK : MOD_MUTED);
+            mod_control(ctx,i,value,slot,mid);
+            if (focus) for (int d = -1; d <= 1; d += 2)
+                MOD_DRAW(ctx, 1.8, MOD_ACCENT, slot+25*d-2*d,mid-4, slot+25*d+2*d,mid, slot+25*d-2*d,mid+4);
+        }
+    }
+    // The readout itself hides behind the open panel, so its laps are here.
+    if (!page) {
+        const double y = startY+5*pitch+(wide ? 7 : 6);
+        const double edges[] = {left+94, left+192, left+290, right-14};
+        NSString *const heads[] = { @"THIS LAP", @"LAST", @"BEST", @"Δ PRIOR BEST" };
+        NSString *const times[] = { mod_duration(laps.now,!timed), mod_duration(laps.last,YES), mod_duration(laps.best,YES), mod_gap(laps) };
+        const unsigned tones[] = { timed ? MOD_INK : MOD_MUTED, laps.last ? MOD_INK : MOD_MUTED, laps.best ? MOD_ACCENT : MOD_MUTED, mod_gap_tone(laps,MOD_MUTED) };
+        mod_box(ctx,left,y,right-left,50,8,0x171e27,1);
+        for (int k=0;k<4;k++) {
+            mod_text(ctx,heads[k],edges[k],y+19,11,YES,1,0x98a4b4);
+            mod_text(ctx,times[k],edges[k],y+39,16,YES,1,tones[k]);
+        }
+    }
+
+    NSArray *lines = hints[row];
+    const unsigned value = mod_value(state,row);
+    NSString *hint = [lines[MIN((NSUInteger)value,lines.count-1)] stringByReplacingOccurrencesOfString:@"%@"
+        withString:options[row].count ? options[row][value] : @""];
+    if (notice) hint = (@[@"", @"Lap times cleared.", @"Handling is back to stock.", @"Everything is back to normal.",
+        @"First person on.", @"First person off.", @"First person requested.", @""])[notice];
+    else if (row == 0 && timed && (value == 1 || value == 2)) hint = @"Paused. Close the menu, then 7 or 8 resumes.";
+    else if (row == 12 && noCamera) hint = @"The menu cannot switch the camera in this session.";
+    else if (row == 12 && value && (waiting || pending)) hint = @"Asked for. The game has not switched its camera yet.";
+    else if (!effects && row >= 21 && row <= 25) hint = @"The picture effects did not load. The rest works.";
+    else if (idle) hint = row == 3 ? @"Nothing is on the clock." : row == 4 ? @"All seven Drive controls are stock." : @"Everything is as the game has it.";
+    const double help = wide ? 257 : 345, room = right-inset-2;
+    double size = wide ? 14 : 15;
+    const double width = mod_text(NULL,hint,0,0,size,notice != 0,-1,0);
+    if (width > room) size *= room/width; // another system's font may run wider: smaller, never cut off
+    mod_box(ctx,inset,help,right-inset,1,0,0x2b343f,1);
+    mod_text(ctx,hint,inset+1,help+(wide ? 22 : 24),size,notice != 0,-1,notice ? MOD_ACCENT : MOD_SOFT);
+    mod_keys(ctx,inset,right,help+(wide ? 34 : 38),signs);
+}
+
+
+static CGContextRef mod_canvas(unsigned pw, unsigned ph)
+{
     const unsigned width = pw * MOD_SCALE, height = ph * MOD_SCALE;
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(NULL, width, height, 8, width * 4, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
     CGColorSpaceRelease(cs);
-    if (!ctx) return nil;
+    if (!ctx) return NULL;
     CGContextClearRect(ctx, CGRectMake(0, 0, width, height));
     CGContextScaleCTM(ctx, MOD_SCALE, MOD_SCALE);
     // Anchor both layouts at the top without flipping Core Text glyphs.
     CGContextTranslateCTM(ctx, 0, ph);
     CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
-    // Opaque behind text. Only antialiased corners need straight-alpha conversion.
-    mod_box(ctx, 0, 0, pw, ph, wide ? 16 : 22, 0x0b1523, 1);
-    if (!wide) {
-        mod_box(ctx, 22, 22, 42, 5, 2.5, 0x5ee2c2, 1);
-        mod_box(ctx, 68, 22, 13, 5, 2.5, 0xffba73, 1);
-    }
-    mod_label(ctx, @"Victory-SebMac Mod Menu", wide ? 18 : 22, wide ? 28 : 60, wide ? 21 : 26, YES, NO, 0xf5fafc);
-    mod_label(ctx, @"Session only   ·   The game keeps running", wide ? pw - 18 : 23, wide ? 27 : 84, 15, NO, wide, 0xffcd93);
-    const double col = wide ? pw / 2 : pw;
-    const double inset = wide ? 18 : 24;
-    for (unsigned i = 0; i < MOD_ROWS; i++) {
-        const BOOL controls = i >= 6;
-        const double left = wide && controls ? col : 0;
-        if (i == 0 || i == 6) {
-            const double y = wide ? 52 : (controls ? 325 : 111);
-            mod_label(ctx, controls ? @"CONTROLS" : @"PICTURE", left + inset, y, 14, YES, NO, 0x98bace);
-            mod_box(ctx, left + inset + 98, y - 5, col - 2 * inset - 98, 1, 0, 0x30485c, 1);
+    return ctx;
+}
+
+// CPU-only HUD layout, shared with the offscreen layout checks. These are
+// user lap marks and pad readings, never inferred vehicle speed or position.
+enum { RACE_W = 308 };
+static unsigned mod_race_h(u64 state)
+{
+    return mod_value(state, 0) == 3 ? 50 : mod_value(state, 0) == 2 ? 82 : 126;
+}
+static struct mod_layout mod_race_fit(double width, double height, double density, u64 state)
+{
+    const unsigned corner = mod_value(state, 1);
+    const double h = mod_race_h(state);
+    const double scale = fmin(density, fmin(width/(RACE_W+32), (height*0.48)/(h+32)));
+    const double pad = floor(16*scale), w = floor(RACE_W*scale), hh = floor(h*scale);
+    // The upper left is already occupied by the optional game FPS badge.
+    const double unit = (height >= 1200*density ? 4 : height >= 800*density ? 3 : 2)*density;
+    const double x = corner == 2 ? floor((width-w)*0.5) : width-w-pad;
+    const double top = x < 159*unit && mod_value(state,26) != 2 ? fmin(19*unit+pad, floor(height/3)) : pad;
+    return (struct mod_layout){NO, x, corner ? height-hh-pad : top, w, hh};
+}
+
+static void mod_paint_race(CGContextRef ctx, u64 state, struct mod_race r)
+{
+    const unsigned kind = mod_value(state,0), height = mod_race_h(state), caption = 0xbac5d1;
+    const double pad = 13, right = RACE_W-pad;
+    mod_box(ctx,0,0,RACE_W,height,10,0x0b1017,0.94);
+    if (kind != 3) {
+        const struct mod_laps t = mod_laps(r);
+        const unsigned tone = t.mode == 2 ? MOD_WARN : t.mode ? MOD_ACCENT : caption;
+        // A flag while it runs, two bars when paused, a ring before the start: color is never the only sign.
+        if (t.mode == 1) {
+            mod_box(ctx,pad+1,11,1.8,13,0.9,tone,1);
+            MOD_DRAW(ctx, 0, tone, pad+2,11, pad+12.5,15, pad+2,19);
+        } else if (t.mode == 2) {
+            mod_box(ctx,pad+1,11,3.6,12,1,tone,1);
+            mod_box(ctx,pad+7.4,11,3.6,12,1,tone,1);
+        } else mod_ring(ctx,pad+1,12,11,11,5.5,1.8,tone);
+        mod_text(ctx,t.mode == 2 ? @"PAUSED" : t.mode ? [NSString stringWithFormat:@"LAP %u",t.done+1] : @"LAP TIMER",pad+18,22,14,YES,-1,tone);
+        // The key that comes next, until the first lap shows that it is known.
+        NSString *key = t.mode == 2 ? @"8 resumes" : !t.mode ? @"7 starts it" : !t.done ? @"7 marks a lap" : nil;
+        if (key) mod_text(ctx,key,pad+18,37,12,NO,-1,caption);
+        mod_text(ctx,mod_duration(t.now,NO),right,33,29,YES,1,t.mode ? MOD_INK : caption);
+        // Each column has room for the longest lap the clock can show, so nothing ever moves a neighbor.
+        const double edges[] = {pad+84, pad+182, right};
+        NSString *const heads[] = { @"LAST", t.recent && t.gap && t.delta < 0 ? @"NEW BEST" : @"BEST", @"Δ PRIOR BEST" };
+        NSString *const times[] = { mod_duration(t.last,YES), mod_duration(t.best,YES), mod_gap(t) };
+        const unsigned tones[] = { t.last ? MOD_INK : caption, t.best ? MOD_ACCENT : caption, mod_gap_tone(t,caption) };
+        for (int k=0;k<3;k++) {
+            mod_text(ctx,heads[k],edges[k],53,11,YES,1,caption);
+            mod_text(ctx,times[k],edges[k],71.5,16,YES,1,tones[k]);
         }
-        const double top = wide ? (controls ? 60 + (i - 6) * 26 : 61 + i * 36)
-                                : 118 + i * 30 + (controls ? 34 : 0);
-        const double baseline = top + (wide ? 19 : 21);
-        BOOL focus = i == row;
-        unsigned value = (state >> (4*i)) & 15;
-        if (value >= options[i].count) value = 0;
-        if (focus) mod_box(ctx, left + inset - 10, top, col - 2 * inset + 20, wide ? 26 : 30, 8, 0x5ee2c2, 1);
-        const BOOL missing = !effects && i < 5;
-        unsigned ink = focus ? 0x071c22 : missing ? 0xffcd93 : value ? 0x65e7c7 : 0xc2d5e0;
-        mod_label(ctx, labels[i], left + inset, baseline, 16, focus || i == 13, NO, focus ? 0x071c22 : 0xf2f6fa);
-        NSString *choice = options[i][value];
-        if (missing) choice = @"Unavailable";
-        else if (focus && i != 13) choice = [NSString stringWithFormat:@"‹    %@    ›", choice];
-        mod_label(ctx, choice, left + col - inset, baseline, 16, focus || value, YES, ink);
     }
-    const BOOL unavailable = !effects && row < 5;
-    NSString *hint = unavailable ? @"Picture effects are unavailable this session." : hints[row < MOD_ROWS ? row : 0];
-    mod_label(ctx, hint, inset, wide ? 295 : 600, 15, NO, NO, unavailable ? 0xffcd93 : 0xc2d5e0);
-    mod_box(ctx, 0, wide ? 310 : 618, pw, 1, 0, 0x30485c, 1);
-    NSString *keys = @"↑ ↓  Select     ← →  Change     Enter  Next value";
-    if (row == 13) keys = @"↑ ↓  Select     Enter  Reset all";
-    if (unavailable) keys = @"↑ ↓  Select";
-    mod_label(ctx, keys, inset, wide ? 335 : 643, 15, YES, NO, 0xe1ecf2);
-    mod_label(ctx, @"R  Reset all     Esc or F7  Close", wide ? pw - inset : inset, wide ? 335 : 666, 15, YES, wide, 0xe1ecf2);
+    if (kind == 2) return;
+    const double top = kind == 3 ? 0 : 78, y = top+21, bar = y+7;
+    if (kind != 3) mod_box(ctx,pad,top+2,right-pad,1,0,0xffffff,0.14);
+    const BOOL driving = (r.inputs>>24) & 1, sampled = (r.inputs>>25) & 1;
+    if (!sampled || !driving) {
+        mod_text(ctx,@"DRIVING INPUTS",pad,y,11,YES,-1,caption);
+        mod_text(ctx,sampled ? @"V switches to driving controls" : @"Waiting for the controls",pad,y+17,14,NO,-1,MOD_INK);
+        return;
+    }
+    // Where they are on the pad: brake left, steering between, gas right. Inputs as sent to the game, no tire angle.
+    for (int gas=0;gas<2;gas++) {
+        const double x = gas ? right-84 : pad;
+        const unsigned n = (unsigned)fmin(100,(r.inputs>>(gas ? 0 : 8))&255);
+        mod_text(ctx,gas ? @"GAS" : @"BRAKE",x,y,11,YES,-1,caption);
+        mod_text(ctx,[NSString stringWithFormat:@"%u%%",n],x+84,y,13,YES,1,MOD_INK);
+        mod_box(ctx,x,bar,84,9,2.5,0x3b4753,1);
+        if (n) mod_box(ctx,x,bar,fmax(4,0.84*n),9,2,gas ? MOD_ACCENT : MOD_WARN,1);
+    }
+    const int steer = (int)fmin(200,(r.inputs>>16)&255)-100;
+    const double from = pad+93, to = right-93, mid = RACE_W/2., at = mid+steer*(to-from)/200;
+    mod_text(ctx,@"STEER",from,y,11,YES,-1,caption);
+    mod_text(ctx,steer ? [NSString stringWithFormat:@"%@ %d%%",steer < 0 ? @"L" : @"R",abs(steer)] : @"0%",to,y,13,YES,1,MOD_INK);
+    mod_box(ctx,from,bar+2,to-from,5,2,0x3b4753,1);
+    if (steer) mod_box(ctx,fmin(mid,at),bar+2,fabs(at-mid),5,0,MOD_INK,1);
+    mod_box(ctx,mid-0.75,bar-1,1.5,11,0,caption,1);
+    mod_box(ctx,fmin(fmax(at-2.5,from),to-5),bar-2,5,13,1.5,0xffffff,1);
+}
+
+// F6 with the panel closed: a word on the picture for a moment, as the camera itself may take one to follow.
+enum { NOTE_W = 220, NOTE_H = 32 };
+static struct mod_layout mod_note_fit(double width, double height, double density)
+{
+    const double scale = fmin(density, fmin(width/1000, height*0.1/NOTE_H)); // clear of a readout at the top right
+    const double w = floor(NOTE_W*scale);
+    return (struct mod_layout){NO, floor((width-w)*0.5), floor(16*scale), w, floor(NOTE_H*scale)};
+}
+static void mod_paint_note(CGContextRef ctx, unsigned code)
+{
+    const BOOL on = code == MOD_VIEW_ON;
+    NSString *word = code == MOD_VIEW_PENDING ? @"First person pending" : on ? @"First person on" : @"First person off";
+    const double w = mod_text(NULL,word,0,0,15,YES,-1,0)+60, x = (NOTE_W-w)/2;
+    mod_box(ctx,x,0,w,NOTE_H,NOTE_H/2,0x0b1017,0.94);
+    if (code == MOD_VIEW_PENDING)
+        mod_box(ctx,x+23,NOTE_H/2-4,8,8,4,MOD_AMBER,1);
+    else
+        mod_control(ctx,12,on,x+27,NOTE_H/2);
+    mod_text(ctx,word,x+48,21,15,YES,-1,MOD_INK);
+}
+
+
+// END_MOD_CANVAS
+static id<MTLTexture> mod_texture(CGContextRef ctx)
+{
+    const size_t width = CGBitmapContextGetWidth(ctx), height = CGBitmapContextGetHeight(ctx);
     uint8_t *pixel = CGBitmapContextGetData(ctx);
     // The existing overlay pipeline takes straight alpha.
     for (size_t i = 0; i < width * height; i++, pixel += 4)
@@ -2258,6 +2813,105 @@ static id<MTLTexture> mod_panel(u64 state, BOOL effects, BOOL wide)
     CGContextRelease(ctx);
     return panel;
 }
+static id<MTLTexture> mod_panel(u64 state, u64 extra, struct mod_race race, BOOL effects, BOOL wide)
+{
+    CGContextRef ctx = mod_canvas(wide ? MOD_WIDE_W : MOD_W, wide ? MOD_WIDE_H : MOD_H);
+    if (!ctx) return nil;
+    mod_paint(ctx, state, extra, race, effects, wide);
+    return mod_texture(ctx);
+}
+// The first F7 would otherwise compile the effects and load the fonts on the thread that shows the pictures.
+static void mod_warm(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool { (void)mod_panel(1ull << 63, 0, (struct mod_race){0}, mod_pipeline() != nil, NO); }
+        });
+    });
+}
+static BOOL mod_put(id<MTLRenderCommandEncoder> e, id<MTLTexture> layer_, struct mod_layout at)
+{
+    if (!layer_ || at.w < 1 || at.h < 1) return NO;
+    [e setViewport:(MTLViewport){at.x, at.y, at.w, at.h, 0.0, 1.0}];
+    [e setRenderPipelineState:overlay_pipeline];
+    [e setFragmentTexture:layer_ atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    return YES;
+}
+
+// A short, independent read transaction. Never spin on GameInput, and never
+// combine a new lap time with the previous lap's marks during a publication.
+static BOOL mod_race_sample(struct mod_race *out)
+{
+    if (!mod_menu_word) return NO;
+    const u64 serial = atomic_load(&mod_menu_word[2]);
+    if (serial & 1) return NO;
+    struct mod_race r = {atomic_load(&mod_menu_word[3]), atomic_load(&mod_menu_word[4]), atomic_load(&mod_menu_word[5])};
+    if (serial != atomic_load(&mod_menu_word[2])) return NO;
+    *out = r;
+    return YES;
+}
+static BOOL mod_draw_race(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, u64 state)
+{
+    struct mod_race r = {0};
+    const BOOL whole = mod_race_sample(&r);
+    const unsigned kind = mod_value(state,0);
+    if (kind == 2) r.inputs = 0;
+    if (kind == 3) r.clock = r.stats = 0;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static unsigned oldKind;
+    static struct mod_race old;
+    static u64 refreshed;
+    static id<MTLTexture> cached;
+    const u64 ns = now_ns();
+    // Time is captured at key press. Reuse the small immutable texture
+    // between readout updates. Refresh a lap mark or pause immediately.
+    os_unfair_lock_lock(&lock);
+    // Words caught half written are not used: the last whole readout stays up.
+    BOOL unchanged = !whole || (old.clock == r.clock && old.stats == r.stats && old.inputs == r.inputs);
+    BOOL immediate = (old.clock >> 20) != (r.clock >> 20) || ((old.stats ^ r.stats) & 4095)
+        || ((old.inputs ^ r.inputs) >> 24);
+    id<MTLTexture> tex = oldKind == kind && (unchanged || (!immediate && ns - refreshed < 66000000)) ? cached : nil;
+    os_unfair_lock_unlock(&lock);
+    if (!tex) {
+        if (!whole) return YES;
+        CGContextRef ctx = mod_canvas(RACE_W, mod_race_h(state));
+        if (!ctx) return NO;
+        mod_paint_race(ctx,state,r);
+        tex = mod_texture(ctx);
+        if (!tex) return NO;
+        os_unfair_lock_lock(&lock);
+        oldKind = kind;
+        old = r;
+        refreshed = ns;
+        cached = tex;
+        os_unfair_lock_unlock(&lock);
+    }
+    return mod_put(e, tex, mod_race_fit(target.width,target.height,atomic_load(&layer_scale),state));
+}
+static BOOL mod_draw_note(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, unsigned code)
+{
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static id<MTLTexture> kept[3];
+    if (code < MOD_VIEW_ON || code > MOD_VIEW_PENDING) return NO;
+    const unsigned index = code - MOD_VIEW_ON;
+    os_unfair_lock_lock(&lock);
+    id<MTLTexture> note = kept[index];
+    os_unfair_lock_unlock(&lock);
+    if (!note) {
+        CGContextRef ctx = mod_canvas(NOTE_W, NOTE_H);
+        if (!ctx) return NO;
+        mod_paint_note(ctx, code);
+        note = mod_texture(ctx);
+        os_unfair_lock_lock(&lock);
+        kept[index] = note;
+        os_unfair_lock_unlock(&lock);
+    }
+    return mod_put(e, note, mod_note_fit(target.width, target.height, atomic_load(&layer_scale)));
+}
+
+
 
 // PRESENT_PLANES_BEGIN
 static BOOL same_plane(id<MTLTexture> a, id<MTLTexture> b)
@@ -2303,7 +2957,13 @@ static u64 mod_draw_planes(id<MTLRenderCommandEncoder> e, id<MTLTexture> target,
                            id<MTLTexture> blend, id<MTLTexture> overlay, BOOL bars, MTLViewport view)
 {
     const u64 state = mod_snapshot();
-    const BOOL qhd = qhd_requested() && picture && !blend && qhd_fit(picture.width, picture.height, view);
+    BOOL qhd = qhd_requested() && picture && qhd_fit(picture.width, picture.height, view);
+    if (qhd && blend) {
+        // A Frame Blend midpoint must have the same spatial filter on
+        // both inputs as the two real frames. Keep other mixes unchanged.
+        const char *mode = getenv("VICTORY_FRAMEGEN");
+        qhd = mode && !strcmp(mode, "1") && same_plane(picture, blend);
+    }
     if (picture && (qhd || (state & 0xfffffu))) {
         if (bars) [e setViewport:view];
         if (mod_effects(e, picture, blend, view, state, qhd)) picture = nil;
@@ -2314,33 +2974,41 @@ static u64 mod_draw_planes(id<MTLRenderCommandEncoder> e, id<MTLTexture> target,
 
 // The command buffers used for presentation retain the textures they read.
 // Publish a new one whenever text changes. Never rewrite an in-flight texture.
-static BOOL mod_draw_panel(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, u64 state)
+static unsigned mod_draw_panel(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, u64 state)
 {
-    if (!e || !target || !overlay_pipeline) return NO;
-    if (!(state >> 63)) return YES;
+    if (!e || !target) return MOD_LOST;
+    if (!overlay_pipeline) return MOD_BARE;
+    const u64 extra = mod_extra();
+    if (!(state >> 63)) {
+        const unsigned note = extra & 7;
+        const BOOL race = !mod_value(state, 0) || mod_draw_race(e, target, state);
+        const BOOL told = note < MOD_VIEW_ON || note > MOD_VIEW_PENDING || mod_draw_note(e, target, note);
+        return race && told ? MOD_SEEN : MOD_BARE;
+    }
+    // The laps stand still while the panel is open. A half-written set waits for the next picture.
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
-    const struct mod_layout fit = mod_fit(target.width, target.height, atomic_load(&layer_scale));
-    static BOOL cachedWide;
-    static u64 key;
+    static struct { u64 state, extra; struct mod_race race; BOOL wide; } key;
     static id<MTLTexture> cached;
+    const struct mod_layout fit = mod_fit(target.width, target.height, atomic_load(&layer_scale));
+    struct mod_race laps = {0};
+    const BOOL whole = mod_race_sample(&laps);
     os_unfair_lock_lock(&lock);
-    id<MTLTexture> panel = key == state && cachedWide == fit.wide ? cached : nil;
+    if (!whole) laps = key.race;
+    id<MTLTexture> panel = key.state == state && key.extra == extra && key.wide == fit.wide
+        && key.race.clock == laps.clock && key.race.stats == laps.stats ? cached : nil;
     os_unfair_lock_unlock(&lock);
     if (!panel) {
-        panel = mod_panel(state, mod_pipeline() != nil, fit.wide);
-        if (!panel) return NO;
+        panel = mod_panel(state, extra, laps, mod_pipeline() != nil, fit.wide);
+        if (!panel) return MOD_BARE;
         os_unfair_lock_lock(&lock);
-        key = state;
-        cachedWide = fit.wide;
+        key.state = state;
+        key.extra = extra;
+        key.race = laps;
+        key.wide = fit.wide;
         cached = panel;
         os_unfair_lock_unlock(&lock);
     }
-    if (fit.w < 1.0 || fit.h < 1.0) return NO;
-    [e setViewport:(MTLViewport){fit.x, fit.y, fit.w, fit.h, 0.0, 1.0}];
-    [e setRenderPipelineState:overlay_pipeline];
-    [e setFragmentTexture:panel atIndex:0];
-    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    return YES;
+    return mod_put(e, panel, fit) ? MOD_SEEN : MOD_BARE;
 }
 // MOD_MENU_END
 
@@ -2503,6 +3171,34 @@ static int fg_write_slot(int latest, int previous, const _Atomic int *reading)
     return -1;
 }
 // FG_SLOT_END
+// FG_WAIT_BEGIN
+// The frames told of that the display thread has not begun, oldest first. Under fg_mu.
+// That thread took the newest one, and hurried a title's frame once two newer ones had been told of. But a title that waits
+// for the GPU tells of a frame up to two frame times and more before its pictures are there. Nothing is late then, yet the
+// title's frame followed its generated one within a step or two of the display and stood for the rest of the pair: 13 % of
+// the pairs in one hour of play, 74 % in the worst minutes of another. To leave out the hurry alone would skip a frame now
+// and then instead. VICTORY_FRAMEGEN_ORDER=1: two may wait (`limit`) and are shown in their order. A third means that the
+// display is what is behind, and the oldest is given up. A `limit` of 1 is the newest alone, as before; so are frames
+// without a generated one (menus, cuts), which would only be shown later for it.
+struct fg_frame { u64 seq; int slot, previous, generated, order; double dt, middle, put; };
+enum { FG_WAITING = 2 };
+static struct fg_frame fg_waiting[FG_WAITING];
+static int fg_waiting_n;
+static struct fg_frame fg_wait_take(void) // the caller has seen that one waits
+{
+    const struct fg_frame first = fg_waiting[0];
+    fg_waiting_n--;
+    for (int i = 0; i < fg_waiting_n; i++) fg_waiting[i] = fg_waiting[i + 1];
+    return first;
+}
+// The slot has a reader from here on, so that it is not written while the frame waits. The display thread takes that over.
+static void fg_wait_put(struct fg_frame frame, int limit, _Atomic int *reading)
+{
+    while (fg_waiting_n >= limit) atomic_fetch_sub(&reading[fg_wait_take().slot], 1);
+    atomic_fetch_add(&reading[frame.slot], 1);
+    fg_waiting[fg_waiting_n++] = frame;
+}
+// FG_WAIT_END
 static int fg_own_queue(void)
 {
     static int on = -1;
@@ -2567,7 +3263,6 @@ static u64 fg_signal(id<MTLCommandBuffer> commands)
     return at;
 }
 static u64 fg_seq;
-static double fg_put_at; // when the newest frame was told of (under fg_mu)
 static pthread_mutex_t fg_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t fg_cv = PTHREAD_COND_INITIALIZER;
 static u64 fg_last;
@@ -2606,6 +3301,7 @@ static u64 fg_off_n;
 // Count completed displays, not just generated work. Some drawables
 // never reach the display (presentedTime == 0).
 static u64 fg_delivered[2], fg_unshown, fg_gap90;
+static u64 fg_missed[3]; // unpaired title, paired title, generated
 static double fg_previous_time;
 static void fg_delivery_report(void)
 {
@@ -2617,20 +3313,28 @@ static void fg_delivery_report(void)
     last = now;
     os_unfair_lock_lock(&fg_pace_lock);
     u64 real = fg_delivered[0], gen = fg_delivered[1], zero = fg_unshown, gaps = fg_gap90;
+    const u64 single = fg_missed[0], paired = fg_missed[1], midpoint = fg_missed[2];
+    fg_missed[0] = fg_missed[1] = fg_missed[2] = 0;
     fg_delivered[0] = fg_delivered[1] = fg_unshown = fg_gap90 = 0;
     os_unfair_lock_unlock(&fg_pace_lock);
     fprintf(stderr, "victory_metal: delivery %.3f s: real %llu generated %llu unshown %llu gaps90 %llu visible_fps %.2f\n",
             seconds, real, gen, zero, gaps, (real + gen)/seconds);
+    if (zero) fprintf(stderr,"victory_metal: zero display timestamps unpaired %llu paired %llu generated %llu\n",single,paired,midpoint);
 }
 // VICTORY_FRAMEGEN_TIMES=1 (a diagnostic, off by default): a line for every picture: when it was handed over, when the
 // GPU ran it (start and end) and when it reached the display, in seconds of one clock; and what came before: when the
 // title's present had told of the frame, when the display thread began with it, had a drawable, and was past the submit
 // lock (`side`: the half of VICTORY_METAL_AB).
 static int fg_times(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_FRAMEGEN_TIMES"); on = v && strcmp(v, "1") == 0; } return on; }
-static void fg_presented(int generated, double at)
+static void fg_presented(int generated, int paired, double at)
 {
     os_unfair_lock_lock(&fg_pace_lock);
-    if (!isfinite(at) || at <= 0.0) { fg_unshown++; os_unfair_lock_unlock(&fg_pace_lock); return; }
+    if (!isfinite(at) || at <= 0.0) {
+        fg_unshown++;
+        fg_missed[generated ? 2 : !!paired]++;
+        os_unfair_lock_unlock(&fg_pace_lock);
+        return;
+    }
     fg_delivered[!!generated]++;
     // Count delayed callbacks but never rewind the display-phase estimator.
     if (at <= fg_previous_time) { os_unfair_lock_unlock(&fg_pace_lock); return; }
@@ -2676,7 +3380,7 @@ static int fg_rhythm(u64 frame)
 // pictures have been coming, on average, and is asked for less. One title's frame waits at a time.
 // FG_TURN_BEGIN
 static os_unfair_lock fg_turn_lock = OS_UNFAIR_LOCK_INIT;
-static struct { id<CAMetalDrawable> drawable; double half; u64 pair, frame; } fg_turn; // its drawing is already scheduled
+static struct { id<CAMetalDrawable> drawable; double half; u64 pair, frame; int order; } fg_turn; // its drawing is already scheduled
 static _Atomic int fg_turn_going; // it is being handed over
 static u64 fg_seen_pair, fg_pair;           // the newest pair whose generated picture was on the screen; the pair being shown
 static double fg_seen_at, fg_lead;          // when (0: the display dropped it)
@@ -2700,6 +3404,7 @@ static double fg_made_when, fg_made_hold;  // when the generated picture of `fg_
 static double fg_lags[FG_LAGS];            // how long after its time each of the last ones was heard of
 static u64 fg_made_pair, fg_lag_n;
 static double fg_clock(void);
+static int fg_finished(u64 frame); // the GPU has: that frame of the title's, and the one generated to it
 // The one that waits goes to the display if all it waits for is there, or (`now`) as it is.
 static void fg_turn_go(int now)
 {
@@ -2717,7 +3422,10 @@ static void fg_turn_go(int now)
     if (!d || !(seen || now || late)) { os_unfair_lock_unlock(&fg_turn_lock); return; }
     if (!seen) atomic_fetch_add(&fg_n_hurried, 1);
     // Two newer frames are here already: with a third the display thread would skip one. This one goes at once.
-    if (at > 0.0 && atomic_load(&fg_newest) >= fg_turn.frame + 2) { at = 0.0; atomic_fetch_add(&fg_n_early, 1); }
+    // With VICTORY_FRAMEGEN_ORDER=1 they wait their turn. This one is hurried only if the pictures of the next are finished:
+    // then the display is behind (it stood still for a moment) and catches up.
+    const int behind = fg_turn.order ? fg_finished(fg_turn.frame + 1) : atomic_load(&fg_newest) >= fg_turn.frame + 2;
+    if (at > 0.0 && behind) { at = 0.0; atomic_fetch_add(&fg_n_early, 1); }
     fg_turn.drawable = nil;
     if (at > 0.0) fg_timed_pair = fg_turn.pair;
     fg_gone_pair = fg_turn.pair;
@@ -2776,17 +3484,21 @@ static double fg_made_due(double hold, double now)
 // How long past its time a generated picture is waited for: twice what the middle one of the last 15 took to be heard of, so
 // that none is given up on that is only on its way to a display with longer steps (60 Hz; a ProMotion display in Low Power
 // Mode). 14 ms at least, which is what it comes to at 120 Hz (the usual there is 6 ms), and 35 ms at most. Under fg_turn_lock.
+// VICTORY_METAL_AB=watch18 compares the normal 14 ms rescue floor with
+// one 60 Hz step plus callback slack. Choose once per generated picture
+// under fg_turn_lock, including any later correction of that pair's due time.
+static double fg_watch_min = 0.014;
 static double fg_seen_wait(void)
 {
     double v[FG_LAGS];
-    if (fg_lag_n < FG_LAGS) return 0.014;
+    if (fg_lag_n < FG_LAGS) return fg_watch_min;
     memcpy(v, fg_lags, sizeof v);
     for (int i = 1; i < FG_LAGS; i++) for (int k = i; k > 0 && v[k] < v[k - 1]; k--) { const double t = v[k]; v[k] = v[k - 1]; v[k - 1] = t; }
-    return fmin(fmax(2.0 * v[FG_LAGS / 2], 0.014), 0.035);
+    return fmin(fmax(2.0 * v[FG_LAGS / 2], fg_watch_min), 0.035);
 }
 // The GPU has finished the generated picture of `pair`, which is to be shown `hold` after the title's frame before it (one that
 // ended in an error is waited for as long). In how many seconds fg_made_late is to look for it.
-static double fg_made_done(u64 pair, double hold)
+static double fg_made_done(u64 pair, double hold, int longer)
 {
     os_unfair_lock_lock(&fg_turn_lock);
     // Completion notifications can race with presentation or arrive after a newer pair.
@@ -2796,6 +3508,7 @@ static double fg_made_done(u64 pair, double hold)
     }
     const double now = fg_clock();
     fg_made_pair = pair; fg_made_hold = hold;
+    fg_watch_min = longer ? 0.018 : 0.014;
     fg_made_when = fmax(fg_made_due(hold, now), now);
     const double wait = fg_made_when - now + fg_seen_wait();
     os_unfair_lock_unlock(&fg_turn_lock);
@@ -2823,6 +3536,21 @@ static double fg_made_late(u64 pair)
 }
 // FG_TURN_END
 static double fg_clock(void) { return (double)now_ns() * 1e-9; }
+static _Atomic u64 fg_ready_at[8]; // what fg_event says once the pictures of frame n (at n % 8) are there
+static int fg_finished(u64 frame) { return atomic_load(&fg_newest) >= frame && fg_event.signaledValue >= atomic_load(&fg_ready_at[frame % 8]); }
+// VICTORY_FRAMEGEN_ORDER=1 (with _PAIR=1, _QUEUE=1 and _PACE=seen): see FG_WAIT. VICTORY_METAL_AB=order: in alternating
+// blocks of AB_FRAMES presents. Asked once a frame, by the thread that tells of it.
+static int fg_order(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_FRAMEGEN_ORDER"), *pair = getenv("VICTORY_FRAMEGEN_PAIR"), *pace = getenv("VICTORY_FRAMEGEN_PACE");
+        on = v && !strcmp(v, "1") && pair && !strcmp(pair, "1") && pace && !strcmp(pace, "seen") && fg_own_queue();
+        if (on) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_ORDER=1: up to %d frames wait their turn for the display; a title's frame is hurried only if the GPU has finished the next one\n", FG_WAITING);
+    }
+    return on && ab_for("order");
+}
+static int fg_order_now; // for the frame at work (the display thread's alone)
 static void fg_watch(u64 pair, double wait) // looks for the generated picture of `pair` in `wait` seconds
 {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * 1e9)), fg_hand_queue, ^{
@@ -2830,6 +3558,7 @@ static void fg_watch(u64 pair, double wait) // looks for the generated picture o
         if (more > 0.0) fg_watch(pair, more);
     });
 }
+static int fg_watch_trial;
 static int fg_hand_now; // for the frame at work (the display thread's alone)
 static int fg_hand(void)
 {
@@ -2838,6 +3567,9 @@ static int fg_hand(void)
         const char *v = getenv("VICTORY_FRAMEGEN_HAND");
         on = v && !strcmp(v, "1") && fg_own_queue();
         if (on) {
+            const char *trial = getenv("VICTORY_METAL_AB");
+            fg_watch_trial = trial && !strcmp(trial, "watch18");
+            if (fg_watch_trial) fprintf(stderr, "victory_metal: watch18 trial B uses an 18 ms rescue floor\n");
             fg_hand_queue = dispatch_queue_create("victory hand over", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
             fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_HAND=1: a title's frame waits 14 ms for a generated picture that is due, or twice the display's usual delay, up to 35 ms\n");
         }
@@ -2917,11 +3649,11 @@ static int fg_too_fast(double dt)
 // for comparing (nogap, noedge, noshade, nocore, noboth, nofringe; mvflip: the vectors point the other way), and
 // nogen takes the copies and generates nothing.
 struct fg_k { uint32_t rsz[2], rsz_a[2], osz[2]; float vscale[2], vscale_a[2], t; uint32_t level, flags; float nearp, farp; uint32_t pad; };
-struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2], planes[2], jitter[2], fov; };
+struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2], planes[2], jitter[2], fov; u64 meter; };
 static id<MTLTexture> fg_depth[FG_SLOTS], fg_motion[FG_SLOTS], fg_gen[FG_SLOTS], fg_pdepth, fg_pmotion, fg_dil, fg_lvl;
 static id<MTLBuffer> fg_pbuf, fg_keys;
 static struct fg_inputs fg_in[FG_SLOTS], fg_pin;
-static int fg_latest_gen;
+static u64 bm_number; // VICTORY_METAL_BLINK_METER: the number of the last upscaling
 static u64 fg_context = ~0ull;
 static _Atomic u64 fg_n_real, fg_n_gen, fg_n_reset, fg_n_noin, fg_n_fast, fg_n_wait, fg_n_skipped, fg_gpu_ns, fg_gpu_n;
 
@@ -2963,6 +3695,26 @@ static int fg_camera(void)
 {
     const char *s = getenv("VICTORY_FRAMEGEN_CAMERA");
     return s && strcmp(s, "1") == 0 && fg_fill() && fg_stable();
+}
+// VICTORY_FRAMEGEN_CABIN=1 (off by default; with VICTORY_FRAMEGEN_CAMERA=1): the camera's step is found from what goes past it. Its
+// own car, and from the driver's seat the car's cabin half a metre away, stands still on the screen and is so near that it
+// outweighed the whole road: the answer was a camera that stands still, or none, and all that is built on the step was off.
+static int fg_cabin(void)
+{
+    const char *s = getenv("VICTORY_FRAMEGEN_CABIN");
+    return s && strcmp(s, "1") == 0 && fg_camera();
+}
+// VICTORY_FRAMEGEN_GLASS=0 isolates windshield tracking from the camera estimator.
+static int fg_glass(void)
+{
+    const char *s = getenv("VICTORY_FRAMEGEN_GLASS");
+    return fg_cabin() && (!s || strcmp(s, "0") != 0);
+}
+// VICTORY_FRAMEGEN_MIRROR=0 disables only the near-field reflection pass.
+static int fg_mirror(void)
+{
+    const char *s = getenv("VICTORY_FRAMEGEN_MIRROR");
+    return fg_glass() && (!s || strcmp(s, "0") != 0);
 }
 // VICTORY_FRAMEGEN_PLANE=1 (off by default): where the title gave its HUD as a plane of its own with both frames, no text
 // stands still in them, and the rules for parts that stand still are left to the shadow of the camera's own car. In a
@@ -3031,32 +3783,49 @@ static int fg_detail(void)
     const char *s = getenv("VICTORY_FRAMEGEN_DETAIL");
     return s && strcmp(s, "1") == 0 && fg_road();
 }
-// VICTORY_FRAMEGEN_SHADE=1 (off by default; with VICTORY_FRAMEGEN_ROAD=1): road in the spotted shade of trees keeps its spots as the title
-// drew them. They were taken for a change of the car's own shadow and left marbled patches behind the car in every generated frame.
+// VICTORY_FRAMEGEN_SHADE=1 or 2 (off by default; with VICTORY_FRAMEGEN_ROAD=1): road in the spotted shade of trees keeps its spots as the
+// title drew them. They were taken for a change of the car's own shadow and left marbled patches behind the car in every generated frame.
+// With 1 all road that is darker than the brightest beside the car counts as that shadow, and stays where the newer frame has it: between
+// street lamps, and by day beside white lines, that is nearly all of it. 2 keeps only what has the shadow's edge there in both frames.
 static int fg_shade(void)
 {
     const char *s = getenv("VICTORY_FRAMEGEN_SHADE");
-    return s && strcmp(s, "1") == 0 && fg_road();
+    return s && fg_road() ? (strcmp(s, "2") == 0 ? 2 : strcmp(s, "1") == 0) : 0;
 }
-// VICTORY_FRAMEGEN_LAMP=1 (off by default; with VICTORY_FRAMEGEN_ROAD=1): light that stands still on the screen, a pool of it the
+// VICTORY_FRAMEGEN_TRAFFIC=1 or 2 (off by default; with VICTORY_FRAMEGEN_CAMERA=1): a thing that comes closer or goes away by itself, the
+// other cars above all, is generated where it was at that time and not in the middle of its way over the screen: it covers the longer part
+// of that way while it is nearer. How much closer it came is measured from how its motion changes over it. With 2, what moves over the
+// screen like the world behind it and comes no closer, a car ahead in a bend, is no longer taken for that world either, and a part of a
+// moving car that something nearer hides in the newer frame, a headlight behind a window pillar, comes from the older one.
+static int fg_traffic(void)
+{
+    const char *s = getenv("VICTORY_FRAMEGEN_TRAFFIC");
+    return s && fg_camera() ? (strcmp(s, "2") == 0 ? 2 : strcmp(s, "1") == 0) : 0;
+}
+// VICTORY_FRAMEGEN_LAMP=1 or 2 (off by default; with VICTORY_FRAMEGEN_ROAD=1): light that stands still on the screen, a pool of it the
 // camera's own car drives in at night, stays where it is. Road that came out of the dark into it was drawn as dark as it was
-// remembered, a black strip behind and beside the car in every generated frame (lamp_at).
+// remembered, a black strip behind and beside the car in every generated frame (lamp_at). With 2 the road right behind the car is made of
+// what both frames show there (road_behind): the car's shadow, which swings round it under a street lamp, and the red of its tail lamps
+// ran away with the road in every generated frame, a trail that blinked. The shadows and the light of other cars go along with those
+// (goes_along; with VICTORY_FRAMEGEN_TRAFFIC=2).
 static int fg_lamp(void)
 {
     const char *s = getenv("VICTORY_FRAMEGEN_LAMP");
-    return s && strcmp(s, "1") == 0 && fg_road();
+    return s && fg_road() ? (strcmp(s, "2") == 0 ? 2 : strcmp(s, "1") == 0) : 0;
 }
-#define FG_ROAD_BYTES (4u * (1024u + 768u * 480u + 240u * 81u * 7u)) // MVFG_SOURCE: MEM_HEAD, the road, LIT, LIE, RAW, NEAR
+#define FG_ROAD_BYTES (4u * (1024u + 768u * 480u + 240u * 81u * 12u)) // MVFG_SOURCE: MEM_HEAD, the road, LIT, LIE, RAW, NEAR, TINT, CAR, LEVELS
 static id<MTLBuffer> fg_road_mem[2]; // of the pair before and of this one, in turn
 static int fg_road_now, fg_road_slot = -1; // the one written last; the slot of the frame it is of (-1: none)
 // With VICTORY_FRAMEGEN_FILL=1, a cut the title does not mark as one (its camera jumping behind a pillar): too few of the newer frame's
 // points are in the older one where their motion says, so the frame shown between is the newer one, not a mix of
 // two views. FG_CUT_PCT: the share of points (of all, every 8th each way) whose depth must agree.
-// VICTORY_FRAMEGEN_CUT_LOG=1 names every cut, =2 every generated frame: points, in the older frame, depth agrees, colour too.
+// VICTORY_FRAMEGEN_CUT_LOG=1 names every cut, =2 every generated frame: points, in the older frame, depth agrees, colour too;
+// then the camera's own step as it was found (mvfg_steps) and whether the road's plane was. The summary counts both.
 // The most aggressive two-frame pan control still agrees at 33.26%.
 // Reserve the substitution for larger depth discontinuities.
 #define FG_CUT_PCT 30
 static _Atomic u64 fg_n_cut;
+static _Atomic u64 fg_n_step[4]; // with the log: pairs, of them with the camera's step known, with it driving, with the ground known
 static u64 fg_frame;
 static int fg_cut_log(void) { static int n = -1; if (n < 0) { const char *v = getenv("VICTORY_FRAMEGEN_CUT_LOG"); n = v ? atoi(v) : 0; } return n; }
 static const char *MVFG_SOURCE =
@@ -3105,6 +3874,21 @@ static const char *MVFG_SOURCE =
     "#endif\n"
     "#ifndef CAMERA_FG\n"
     "#define CAMERA_FG 0\n"
+    "#endif\n"
+    "#ifndef MIRROR_FG\n"
+    "#define MIRROR_FG GLASS_FG\n"
+    "#endif\n"
+    "#ifndef GLASS_FG\n"
+    "#define GLASS_FG CABIN_FG\n"
+    "#endif\n"
+    "#ifndef CABIN_FG\n"
+    "#define CABIN_FG CAMERA_FG\n"
+    "#endif\n"
+    "#ifndef TRAFFIC_FG\n"
+    "#define TRAFFIC_FG CAMERA_FG\n"
+    "#endif\n"
+    "#ifndef GOES_FG\n"
+    "#define GOES_FG (TRAFFIC_FG > 1 && LEFT_FG)\n"
     "#endif\n"
     "#ifndef PLANE_FG\n"
     "#define PLANE_FG 0\n"
@@ -3204,6 +3988,7 @@ static const char *MVFG_SOURCE =
     "#define CAM_BOTH 38u // 1 where the one from A to the frame before is\n"
     "#define CAMERA_OF(k, keys) ((keys)[CAM_AT(k) + CAM_GOOD] | ((keys)[CAM_AT(k) + CAM_GOOD] >> 1 & (keys)[CAM_AT(k) + CAM_BOTH])) // 0, 2, or 3: both\n"
     "#define CAM_TURN 37u\n"
+    "#define CAM_CABIN 39u // Two independently written 16-bit motion estimates. Each has a validity tag.\n"
     "#define CAM_B_HALF 40u\n"
     "#define CAM_A_HALF 52u\n"
     "// Eight words for each 8 x 8 texels of the render size, behind all else (see SLOPE_AT, MADE_AT): 0, 1: whether anything there in B\n"
@@ -3227,25 +4012,41 @@ static const char *MVFG_SOURCE =
     "}\n"
     "// A turn or a step forward carries what stands still over the picture in a bend. How far from the middle of the\n"
     "// straight line it is at half time: at: its place in B, v: its motion from B to A. What moves by itself takes\n"
-    "// part as far as it moves with the picture; the camera's own car does not.\n"
-    "static inline float2 bend(const K k, const device uint *keys, float2 at, float rz, float2 v, thread float &then)\n"
+    "// part as far as it moves with the picture; the camera's own car does not. (v: that motion, its depth in B, and how many\n"
+    "// times as far away it was in A if it moves by itself: what comes closer goes the longer part of its way over the picture\n"
+    "// in the second half of the time.)\n"
+    "static inline float2 bend(const K k, const device uint *keys, float2 at, float4 v, thread float &then)\n"
     "{\n"
-    "    then = rz;\n"
+    "    const float rz = v.z;\n"
+    "#if TRAFFIC_FG\n"
+    "    const float times = v.w > 4.0f ? v.w - 4.0f : 1.0f; // (4 more where that is measured)\n"
+    "    const float2 alone = v.xy * (0.5f * (times - 1.0f) / (times + 1.0f) * (4.0f * k.t * (1.0f - k.t)));\n"
+    "    const float apart = 0.5f + 0.5f * times;\n"
+    "#else\n"
+    "    const float2 alone = float2(0.0f);\n"
+    "    const float apart = 1.0f;\n"
+    "#endif\n"
+    "    then = rz / apart;\n"
     "    if ((keys[CAM_AT(k) + CAM_GOOD] & 2u) == 0u)\n"
-    "        return float2(0.0f);\n"
+    "        return alone;\n"
     "    const float2 s = float2(k.rsz);\n"
     "    const float4 q = float4(to_unit(at, s), 1.0f, 1.0f / meters(k, rz));\n"
     "    const float3 a = carried(cam_of(k, keys, CAM_B_A), q), h = carried(cam_of(k, keys, CAM_B_HALF), q);\n"
     "    if (a.z < 0.1f || h.z < 0.1f)\n"
-    "        return float2(0.0f);\n"
+    "        return alone;\n"
     "    const float2 pa = to_pixel(a.xy / a.z, s), step = pa - at;\n"
-    "    const float with = saturate(1.5f - 2.0f * length(v - step) / max(length(step), 1.0f));\n"
+    "    float with = saturate(1.5f - 2.0f * length(v.xy - step) / max(length(step), 1.0f));\n"
+    "#if TRAFFIC_FG > 1\n"
+    "    // (A car ahead moves over the picture as the world far behind it does in a turn, and yet comes no closer.)\n"
+    "    if (v.w > 4.0f)\n"
+    "        with *= 1.0f - smoothstep(0.3f, 0.7f, abs(times - a.z) / max(abs(a.z - 1.0f), 0.04f));\n"
+    "#endif\n"
     "    // (Its depth at the time made: what stands still in the world was farther away than it is in B, or nearer. Beside\n"
     "    // the camera's own car that decides which of the two is in front.)\n"
-    "    then = rz / mix(1.0f, h.z, with);\n"
-    "    return (to_pixel(h.xy / h.z, s) - 0.5f * (at + pa)) * (with * 4.0f * k.t * (1.0f - k.t));\n"
+    "    then = rz / mix(apart, h.z, with);\n"
+    "    return (to_pixel(h.xy / h.z, s) - 0.5f * (at + pa)) * (with * 4.0f * k.t * (1.0f - k.t)) + alone * (1.0f - with);\n"
     "}\n"
-    "static inline float2 bend(const K k, const device uint *keys, float2 at, float rz, float2 v) { float then; return bend(k, keys, at, rz, v, then); }\n"
+    "static inline float2 bend(const K k, const device uint *keys, float2 at, float4 v) { float then; return bend(k, keys, at, v, then); }\n"
     "// Where a texel of A stands at the time made, if it stands still in the world: what it moved into A is what the\n"
     "// camera's step into A gives its place and depth. v: its motion as B's points have it (from B to A), and B's\n"
     "// depth; off: its bend.\n"
@@ -3261,8 +4062,10 @@ static const char *MVFG_SOURCE =
     "    left = false;\n"
     "    if (!measured || before.z <= 0.0f || half_.z < 0.1f || (now.z < 0.1f && !LEFT_FG))\n"
     "        return false;\n"
-    "    if (length(to_pixel(before.xy / before.z, sA) - at - own) > max(3.0f, 0.04f * length(own)))\n"
+    "    if (length(to_pixel(before.xy / before.z, sA) - at - own) > max(3.0f, 0.04f * length(own))) {\n"
+    "        left = true; // (moves by itself: see goes_on)\n"
     "        return false;\n"
+    "    }\n"
     "    then = max(rz, 0.0f) / half_.z;\n"
     "    const float2 pa = at * sB / sA;\n"
     "#if LEFT_FG\n"
@@ -3282,11 +4085,50 @@ static const char *MVFG_SOURCE =
     "    left = any(pb < 0.0f) || any(pb >= sB);\n"
     "    return true;\n"
     "}\n"
-    "static inline bool still_in_a(const K k, const device uint *keys, T depthA, T mvA, int2 o, thread float4 &v, thread float2 &pos, thread float2 &off)\n"
+    "#if GOES_FG\n"
+    "// A point of A that moves by itself and that B does not show, because something nearer hides it there or it has left the picture:\n"
+    "// the half of a car that a pillar of the windscreen takes in. The rest of the same car, as B still shows it, tells where this\n"
+    "// point is by then: what keeps its shape only grows as it comes closer. Without such a rest it goes on as it came.\n"
+    "// (left: whether B hides it. If B shows it too, it may only fill a gap: at an edge of what hides the car B's own point there is lost.)\n"
+    "static inline bool goes_on(const K k, const device uint *keys, T depthB, T depthA, T mvA, T dil, int2 o, thread float4 &v, thread float2 &pos, thread float2 &off, thread float &then, thread bool &left)\n"
     "{\n"
-    "    float then; bool left;\n"
-    "    return still_in_a(k, keys, depthA, mvA, o, v, pos, off, then, left);\n"
+    "    bool measured;\n"
+    "    const float2 sB = float2(k.rsz), size = sB / float2(k.rszA), own = older_motion(k, mvA, o, measured) * size, pa = (float2(o) + 0.5f) * size;\n"
+    "    if (!measured || dot(own, own) < 9.0f)\n"
+    "        return false;\n"
+    "    const float rz = max(rzA(o), 1e-9f);\n"
+    "    float2 pb = pa - own;\n"
+    "    float times = 1.0f;\n"
+    "    for (int i = 0; i < 10; ++i) {\n"
+    "        const int far = int(i < 8 ? 12u << uint(i >> 1) : 144u) * max(int(k.rsz.y + 360u) / 720, 1);\n"
+    "        const float2 c = floor(pa - own + float2((i & 1) != 0 ? -far : far, 0)) + 0.5f;\n"
+    "        if (any(c < 0.0f) || any(c >= sB))\n"
+    "            continue;\n"
+    "        const float4 n = dil.read(uint2(c));\n"
+    "        // A ratio clamped to one half gives zero prior depth and a zero divisor below.\n"
+    "        if (n.w <= 4.5f || abs(n.z / (n.w - 4.0f) - rz) > 0.12f * rz)\n"
+    "            continue;\n"
+    "        // (Going on as fast in the world, it goes over the picture faster the closer it is: by twice that growth less one.)\n"
+    "        const float2 to = c + (pa - c - n.xy) * (n.w - 4.0f);\n"
+    "        if (length((pa - to) / (2.0f * (n.w - 4.0f) - 1.0f) - own) > 0.25f * length(own) + 3.0f)\n"
+    "            continue;\n"
+    "        times = n.w - 4.0f;\n"
+    "        pb = to;\n"
+    "        break;\n"
+    "    }\n"
+    "    v = float4(pa - pb, rz * times, 4.0f + times);\n"
+    "    if (all(pb >= 0.0f) && all(pb < sB)) {\n"
+    "        const float there = rzB(int2(pb));\n"
+    "        left = there >= 1.25f * v.z;\n"
+    "        if (!left && (v.w == 5.0f || abs(there - v.z) > 0.15f * v.z))\n"
+    "            return false;\n"
+    "    }\n"
+    "    off = bend(k, keys, pb, v, then);\n"
+    "    pos = pb + (1.0f - k.t) * v.xy + off - 0.5f;\n"
+    "    v.w = 1.0f;\n"
+    "    return true;\n"
     "}\n"
+    "#endif\n"
     "#endif\n"
     "kernel void mvfg_prep(uint3 id [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]], uint gang [[simdgroup_index_in_threadgroup]],\n"
     "                      constant K &kc [[buffer(0)]], device uint *keys [[buffer(1)]],\n"
@@ -3339,9 +4181,11 @@ static const char *MVFG_SOURCE =
     "    // supplied a sentinel here, retain the nearest neighbor as the fallback.\n"
     "    float2 bm = float2(0.0f);\n"
     "    bool measured = false;\n"
+    "    int2 from = nearest; // (the texel that motion is of)\n"
     "    if (bd > -1.0f) {\n"
     "        const bool own = bd > 0.0f && prepDepth(o) == bd;\n"
     "        bm = mT(k, mvB, own ? o : nearest, k.rsz, k.vscale, measured);\n"
+    "        if (own && measured) from = o;\n"
     "        if (own && !measured && any(nearest != o)) bm = mT(k, mvB, nearest, k.rsz, k.vscale, measured);\n"
     "    }\n"
     "    bool edge = false;\n"
@@ -3373,6 +4217,7 @@ static const char *MVFG_SOURCE =
     "                    if (e > best) {\n"
     "                        best = e;\n"
     "                        bm = candidate;\n"
+    "                        from = q;\n"
     "                        // Keep distinct motion on the front surface. When a nearer limb crosses\n"
     "                        // this point, still search for its motion to match the dilated depth.\n"
     "                        // A valid zero is distinct when the camera follows a subject over a moving backdrop.\n"
@@ -3407,7 +4252,32 @@ static const char *MVFG_SOURCE =
     "        }\n"
     "#endif\n"
     "    }\n"
-    "    dil.write(float4(bm, max(bd, 0.0f), 1.0f), uint2(o));\n"
+    "    float apart = 1.0f;\n"
+    "#if TRAFFIC_FG\n"
+    "    // How many times as far away it was in A. A thing that keeps its shape tells: its motion times its distance changes over\n"
+    "    // it as its place in A does, by just as many metres as it has come closer. (What turns or swings does not fit that.)\n"
+    "    if (bd > 0.0f && dot(bm, bm) > 9.0f) {\n"
+    "        const float z = meters(k, prepDepth(from));\n"
+    "        float3 sum = float3(0.0f);\n"
+    "        for (int i = 0; i < 8; ++i) {\n"
+    "            const int far = (i < 4 ? 3 : 8) * max(int(k.rsz.y + 360u) / 720, 1), way = (i & 2) != 0 ? -far : far;\n"
+    "            const int2 d = (i & 1) != 0 ? int2(0, way) : int2(way, 0), q = from + d;\n"
+    "            if (any(q < 0) || any(q >= int2(k.rsz))) continue;\n"
+    "            bool valid;\n"
+    "            const float2 n = mT(k, mvB, q, k.rsz, k.vscale, valid);\n"
+    "            const float zq = meters(k, rzB(q));\n"
+    "            if (!valid || abs(zq - z) > 0.25f * z || length(n - bm) > 0.75f * float(far) + 1.0f) continue;\n"
+    "            const float2 u = n * zq - bm * z, e = float2(d) + n - bm;\n"
+    "            sum += float3(dot(u, e), dot(e, e), dot(u, u));\n"
+    "        }\n"
+    "        if (sum.y > 16.0f) {\n"
+    "            const float gone = -sum.x / sum.y, left = max(sum.z - gone * gone * sum.y, 0.0f);\n"
+    "            const float fits = 1.0f - smoothstep(0.1f, 0.5f, left / max(sum.z, 0.01f * z * z));\n"
+    "            if (fits > 0.0f) apart = 4.0f + clamp(1.0f + fits * gone / z, 0.5f, 2.0f);\n"
+    "        }\n"
+    "    }\n"
+    "#endif\n"
+    "    dil.write(float4(bm, max(bd, 0.0f), apart), uint2(o));\n"
     "#if CAMERA_FG\n"
     "    const bool any_ = simd_any(edge);\n"
     "    if (simd_is_first())\n"
@@ -3498,7 +4368,7 @@ static const char *MVFG_SOURCE =
     "    float2 pos = float2(o) + (1.0f - k.t) * v.xy;\n"
     "    float then = v.z;\n"
     "#if CAMERA_FG\n"
-    "    pos += bend(k, (const device uint *)keys, float2(o) + 0.5f, v.z, v.xy, then);\n"
+    "    pos += bend(k, (const device uint *)keys, float2(o) + 0.5f, v, then);\n"
     "#endif\n"
     "#if !LIGHT_FG\n"
     "    then = v.z;\n"
@@ -3557,7 +4427,7 @@ static const char *MVFG_SOURCE =
     "    float2 pos = float2(o) + (1.0f - k.t) * v.xy;\n"
     "    float then = v.z;\n"
     "#if CAMERA_FG\n"
-    "    pos += bend(k, (const device uint *)keys, float2(o) + 0.5f, v.z, v.xy, then);\n"
+    "    pos += bend(k, (const device uint *)keys, float2(o) + 0.5f, v, then);\n"
     "#endif\n"
     "#if !LIGHT_FG\n"
     "    then = v.z;\n"
@@ -3608,6 +4478,14 @@ static const char *MVFG_SOURCE =
     "#define CAM_THREADS 256u\n"
     "#define CAM_POINTS 1800u\n"
     "#define CAM_LAST 5u\n"
+    "// What goes along with the camera stands still on the screen: its own car, and from the driver's seat the cabin half a metre\n"
+    "// away. Near things say most about a step ahead, so together they said that there was none, louder than all of the road. The\n"
+    "// first rounds go by what is farther away than that car, as far as there is enough of it. The last ones take the near road in\n"
+    "// again, and of all that is near only what goes with the world rather than with the camera.\n"
+    "#define CAM_FAR (1.0f / 12.0f)\n"
+    "#define CAM_NEAR (1.0f / 3.0f)\n"
+    "#define CAM_ENOUGH 150.0f\n"
+    "#define CAM_OPEN 3u\n"
     "kernel void mvfg_steps(uint which [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]], uint gang [[simdgroup_index_in_threadgroup]], uint gangs [[simdgroups_per_threadgroup]],\n"
     "                        constant K &kc [[buffer(0)]], device uint *keys [[buffer(1)]],\n"
     "                        T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]])\n"
@@ -3621,6 +4499,9 @@ static const char *MVFG_SOURCE =
     "    {\n"
     "        const uint2 size = which == 0u ? k.rsz : k.rszA;\n"
     "        const float2 s = float2(size);\n"
+    "#if GLASS_FG && TRACK_FG && HALO_FG && CAMERA_FG && CABIN_FG\n"
+    "        float4 glass = float4(0.0f);\n"
+    "#endif\n"
     "        // A chessboard of 60 x 30 points over the frame, whatever its size.\n"
     "#define CAM_PLACE(i) int2((float2(float((i) % 60u) + (((i) / 60u) % 2u == 0u ? 0.25f : 0.75f), float((i) / 60u) + 0.5f) / float2(60.0f, 30.0f)) * s)\n"
     "        for (uint i = lane; i < CAM_POINTS; i += CAM_THREADS) {\n"
@@ -3628,9 +4509,45 @@ static const char *MVFG_SOURCE =
     "            bool measured;\n"
     "            const float2 m = which == 0u ? mT(k, mvB, o, k.rsz, k.vscale, measured) : older_motion(k, mvA, o, measured);\n"
     "            point[i] = measured ? float3(to_unit(float2(o) + 0.5f + m, s), 1.0f / meters(k, which == 0u ? rzB(o) : rzA(o))) : float3(0.0f, 0.0f, -1.0f);\n"
+    "#if GLASS_FG && TRACK_FG && HALO_FG && CAMERA_FG && CABIN_FG\n"
+    "            // Near points on the roof and pillars agree in screen space.\n"
+    "            // Ignore the wheel and moving objects in the lower center.\n"
+    "            if (point[i][2] > 1.0f / 1.5f && (i / 60u < 18u || i % 60u < 8u || i % 60u >= 52u)) {\n"
+    "                const float2 d = m * (float2(k.osz) / s);\n"
+    "                if (dot(d,d) < 16.0f) glass += float4(d,dot(d,d),1.0f);\n"
+    "            }\n"
+    "#endif\n"
     "        }\n"
     "        if (lane == 0u) cam = Cam{ float4(1, 0, 0, 0), float4(0, 1, 0, 0), float4(0, 0, 1, 0) };\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "#if CABIN_FG\n"
+    "        float4 beyond = float4(0.0f); // (without the sky, which tells nothing of a step ahead)\n"
+    "        for (uint i = lane; i < CAM_POINTS; i += CAM_THREADS) {\n"
+    "            const float iz = point[i][2];\n"
+    "            beyond += float4(iz > 1e-3f && iz < CAM_FAR, iz > 1e-3f && iz < CAM_NEAR, 0.0f, 0.0f);\n"
+    "        }\n"
+    "#if GLASS_FG && TRACK_FG && HALO_FG && CAMERA_FG && CABIN_FG\n"
+    "        glass = simd_sum(glass);\n"
+    "        if (simd_is_first()) part[gang][1] = glass;\n"
+    "#endif\n"
+    "        beyond = simd_sum(beyond);\n"
+    "        if (simd_is_first()) part[gang][0] = beyond;\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "#if GLASS_FG && TRACK_FG && HALO_FG && CAMERA_FG && CABIN_FG\n"
+    "        if (lane == 0u) {\n"
+    "            glass = part[0][1];\n"
+    "            for (uint g = 1u; g < gangs; ++g) glass += part[g][1];\n"
+    "            const float2 d = glass.xy / max(glass.w,1.0f);\n"
+    "            const bool steady = glass.w >= 96.0f && glass.z / max(glass.w,1.0f) - dot(d,d) < 0.16f;\n"
+    "            const uint2 q = uint2(clamp(round(16.0f*d)+64.0f,0.0f,127.0f));\n"
+    "            ((device ushort *)(keys+CAM_AT(k)+CAM_CABIN))[which] = steady ? ushort(0x4000u | q.x | (q.y << 7u)) : ushort(0);\n"
+    "        }\n"
+    "#endif\n"
+    "        beyond = part[0][0];\n"
+    "        for (uint g = 1u; g < gangs; ++g) beyond += part[g][0];\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        const float reach = beyond.x >= CAM_ENOUGH ? CAM_FAR : beyond.y >= CAM_ENOUGH ? CAM_NEAR : 1e9f;\n"
+    "#endif\n"
     "        for (uint it = 0u; it <= CAM_LAST; ++it) {\n"
     "            const Cam now = cam;\n"
     "            float4 a[CAM_SUMS];\n"
@@ -3638,6 +4555,10 @@ static const char *MVFG_SOURCE =
     "            for (uint i = lane; i < CAM_POINTS; i += CAM_THREADS) {\n"
     "                const float3 to = point[i];\n"
     "                if (to.z < 0.0f) continue;\n"
+    "#if CABIN_FG\n"
+    "                // (Nor does it count in the answer: from the driver's seat it is half of the picture.)\n"
+    "                if (to.z >= (it < CAM_OPEN ? reach : it == CAM_LAST && reach < 1.0f ? CAM_NEAR : 1e9f)) continue;\n"
+    "#endif\n"
     "                const float2 x = to_unit(float2(CAM_PLACE(i)) + 0.5f, s), X = to.xy, d = X - x;\n"
     "                const float iz = to.z;\n"
     "                const float4 q = float4(x, 1.0f, iz);\n"
@@ -3645,6 +4566,9 @@ static const char *MVFG_SOURCE =
     "                if (it > 0u) {\n"
     "                    const float3 h = carried(now, q);\n"
     "                    const float r = h.z > 0.0f ? length(h.xy / h.z - X) * 0.5f * s.x : 1e6f;\n"
+    "#if CABIN_FG\n"
+    "                    if (it < CAM_LAST && iz >= reach && r >= 0.25f * s.x * length(d)) continue; // (half of what it moved on the screen)\n"
+    "#endif\n"
     "                    if (it == CAM_LAST) { // the answer: how much of what is farther than 4 m it explains\n"
     "                        a[0] += float4(1.0f, r < 1.5f, iz < 0.25f, iz < 0.25f && r < 1.5f);\n"
     "                        continue;\n"
@@ -3735,22 +4659,30 @@ static const char *MVFG_SOURCE =
     "// A's still points carried to the places no point of B reaches: the nearest wins, then the closest. With LEFT_FG also to\n"
     "// those where a farther point of B lands, if B cannot show this one: a post that has left the picture by then, or that\n"
     "// something hides there, still stood in front of the wall behind it half way.\n"
-    "static inline bool carry_a(uint2 id, const K k, device atomic_uint *keys, T depthB, T depthA, T mvA, bool second)\n"
+    "static inline bool carry_a(uint2 id, const K k, device atomic_uint *keys, T depthB, T depthA, T mvA, T dil, bool second)\n"
     "{\n"
     "    const int2 o = int2(id);\n"
     "    const device uint *plain = (const device uint *)keys;\n"
     "    if (o.x >= int(k.rszA.x) || o.y >= int(k.rszA.y) || (CAMERA_OF(k, plain) & 1u) == 0u)\n"
     "        return false;\n"
     "    float4 v; float2 pos, off; float then; bool left;\n"
-    "    if (!still_in_a(k, plain, depthA, mvA, o, v, pos, off, then, left))\n"
+    "    bool alone = false;\n"
+    "    if (!still_in_a(k, plain, depthA, mvA, o, v, pos, off, then, left)) {\n"
+    "#if GOES_FG\n"
+    "        if (!left || !goes_on(k, plain, depthB, depthA, mvA, dil, o, v, pos, off, then, left))\n"
+    "            return false;\n"
+    "        alone = true;\n"
+    "#else\n"
     "        return false;\n"
+    "#endif\n"
+    "    }\n"
     "    const uint key = scatter_key(v), all_ = k.rsz.x * k.rsz.y;\n"
     "#if LEFT_FG\n"
     "    if (!left) {\n"
     "        const float d = rzB(int2(pos + 0.5f - off - (1.0f - k.t) * v.xy));\n"
     "        left = d > 1.25f * v.z;\n"
     "    }\n"
-    "    const uint front = KEY_DEPTH(scatter_key(float4(v.xy, then, 1.0f)));\n"
+    "    const uint own_ = scatter_key(float4(v.xy, then, 1.0f)), front = KEY_DEPTH(own_);\n"
     "#endif\n"
     "    const int2 f = int2(floor(pos));\n"
     "    bool wrote = false;\n"
@@ -3761,7 +4693,7 @@ static const char *MVFG_SOURCE =
     "        const uint dst = uint(q.y) * k.rsz.x + uint(q.x);\n"
     "        const uint there = KEY_OF(atomic_load_explicit(keys + dst, memory_order_relaxed));\n"
     "#if LEFT_FG\n"
-    "        if (there != 0u && (!left || front < (KEY_DEPTH(there)) + 2u))\n"
+    "        if (there != 0u && (!left || (alone ? (own_ >> 8) < (there >> 8) + 2u : front < (KEY_DEPTH(there)) + 2u)))\n"
     "            continue;\n"
     "#else\n"
     "        if (there != 0u)\n"
@@ -3862,7 +4794,7 @@ static const char *MVFG_SOURCE =
     "            }\n"
     "            if (HALO_FG > 1 && newer != 0 && speed > 14.0f && apart > 6.0f) {\n"
     "                float then;\n"
-    "                const float2 pos = seat + (1.0f - k.t) * m + bend(k, plain, seat, rz, m, then);\n"
+    "                const float2 pos = seat + (1.0f - k.t) * m + bend(k, plain, seat, float4(m, rz, 1.0f), then);\n"
     "                const uint own = KEY_DEPTH(scatter_key(float4(m, then, 1.0f)));\n"
     "                for (int i = 1; i <= HALO_FAR && float(i) < reach + 1.5f; ++i) {\n"
     "                    const int2 c = int2(floor(pos + step * float(i)));\n"
@@ -3878,9 +4810,9 @@ static const char *MVFG_SOURCE =
     "}\n"
     "#endif\n"
     "kernel void mvfg_keys_a(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]], device atomic_uint *keys [[buffer(1)]],\n"
-    "                        T depthB [[texture(2)]], T depthA [[texture(4)]], T mvA [[texture(5)]], uint gang [[simdgroup_index_in_threadgroup]])\n"
+    "                        T depthB [[texture(2)]], T depthA [[texture(4)]], T mvA [[texture(5)]], T dil [[texture(6)]], uint gang [[simdgroup_index_in_threadgroup]])\n"
     "{\n"
-    "    const bool any_ = simd_any(carry_a(id.xy, kc, keys, depthB, depthA, mvA, false));\n"
+    "    const bool any_ = simd_any(carry_a(id.xy, kc, keys, depthB, depthA, mvA, dil, false));\n"
     "    // Tile notes are sized for B. A's groups can extend past the end or overlap another row.\n"
     "    if (all(kc.rszA == kc.rsz) && simd_is_first())\n"
     "        atomic_store_explicit(keys + TILE_OF(kc, id) + 4u + (gang & 1u), any_ ? 1u : 0u, memory_order_relaxed);\n"
@@ -3905,12 +4837,12 @@ static const char *MVFG_SOURCE =
     "#if HALO_FG\n"
     "                           T mvB [[texture(3)]],\n"
     "#endif\n"
-    "                           T depthA [[texture(4)]], T mvA [[texture(5)]], uint gang [[simdgroup_index_in_threadgroup]])\n"
+    "                           T depthA [[texture(4)]], T mvA [[texture(5)]], T dil [[texture(6)]], uint gang [[simdgroup_index_in_threadgroup]])\n"
     "{\n"
     "    const bool other = any(kc.rszA != kc.rsz); // (tiles of another size: nothing is known of them)\n"
     "    const device uint *note = (const device uint *)keys + (other ? 0u : TILE_OF(kc, id));\n"
     "    if (other || note[4u + (gang & 1u)] != 0u)\n"
-    "        carry_a(id.xy, kc, keys, depthB, depthA, mvA, true);\n"
+    "        carry_a(id.xy, kc, keys, depthB, depthA, mvA, dil, true);\n"
     "#if HALO_FG\n"
     "    halo_out(id.xy, kc, keys, depthB, mvB, depthA, mvA, other || note[2] != 0u, other || note[gang & 1u] != 0u);\n"
     "#endif\n"
@@ -4120,20 +5052,27 @@ static const char *MVFG_SOURCE =
     "    }\n"
     "    return true;\n"
     "}\n"
+    "// How many rows a place lies below the horizon. That is the middle of the picture only for a camera that looks straight ahead;\n"
+    "// one behind a car looks down on it, and the road's own plane tells where the horizon is then (0, 0, 0: no plane is known).\n"
+    "static inline float rows_under(float3 plane, uint2 size, int2 q)\n"
+    "{\n"
+    "    const float2 s = float2(size), p = float2(q) + 0.5f;\n"
+    "    return plane.y > 1e-6f ? max(dot(plane, float3(to_unit(p, s), 1.0f)), 0.0f) / plane.y * 0.5f * s.x : p.y - 0.5f * s.y;\n"
+    "}\n"
     "// Whether a frame shows a floor at a place, not a wall, a post or a leaf: its depth falls away towards the horizon. One\n"
     "// side is enough, the other may be what stands on it.\n"
-    "static inline bool floor_at(const K k, T depth, uint2 size, int2 q, float rz)\n"
+    "static inline bool floor_at(const K k, T depth, uint2 size, int2 q, float rz, float under)\n"
     "{\n"
     "    const int n = max(int(size.y) / 72, 4);\n"
-    "    const float below = (float(q.y) + 0.5f - 0.5f * float(size.y)) / (float(n) * max(rz, 1e-9f));\n"
+    "    const float below = under / (float(n) * max(rz, 1e-9f));\n"
     "    const float up = (rz - rzT(k, depth, q - int2(0, n), size)) * below, down = (rzT(k, depth, q + int2(0, n), size) - rz) * below;\n"
     "    return (up > 0.6f && up < 1.5f) || (down > 0.6f && down < 1.5f);\n"
     "}\n"
     "// Whether it shows something upright there: as far above as below. (Grass is neither this nor a floor in every texel.)\n"
-    "static inline bool upright_at(const K k, T depth, uint2 size, int2 q, float rz)\n"
+    "static inline bool upright_at(const K k, T depth, uint2 size, int2 q, float rz, float under)\n"
     "{\n"
     "    const int n = max(int(size.y) / 72, 4);\n"
-    "    const float below = (float(q.y) + 0.5f - 0.5f * float(size.y)) / (float(n) * max(rz, 1e-9f));\n"
+    "    const float below = under / (float(n) * max(rz, 1e-9f));\n"
     "    return abs(rz - rzT(k, depth, q - int2(0, n), size)) * below < 0.35f && abs(rzT(k, depth, q + int2(0, n), size) - rz) * below < 0.35f;\n"
     "}\n"
     "// The colour of plain ground at a place: the second to the fourth darkest of seven across the way it moves, so that a\n"
@@ -4193,7 +5132,7 @@ static const char *MVFG_SOURCE =
     "    const float4 v = chosen(keys, dil, r, k.rsz);\n"
     "    float sum[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };\n"
     "    if ((keys[CAM_AT(k) + CAM_GOOD] & 2u) != 0u && (k.flags & F_HDR) == 0u && v.w >= 0.5f && KEY_OF(keys[r.y * k.rsz.x + r.x]) != 0u && dot(v.xy, v.xy) > 16.0f) {\n"
-    "        const float2 mid = float2(r) + 0.5f, off = bend(k, keys, mid - (1.0f - k.t) * v.xy, v.z, v.xy);\n"
+    "        const float2 mid = float2(r) + 0.5f, off = bend(k, keys, mid - (1.0f - k.t) * v.xy, v);\n"
     "        const float2 pb = mid - (1.0f - k.t) * v.xy - off, qb = pb * sc;\n"
     "        const float3 a = carried(cam_of(k, keys, CAM_B_A), float4(to_unit(pb, s), 1.0f, 1.0f / meters(k, max(v.z, 1e-9f))));\n"
     "        if (a.z > 0.1f) {\n"
@@ -4283,8 +5222,130 @@ static const char *MVFG_SOURCE =
     "static inline float lit_by(const K k, float2 slope, float2 p, float2 q) { return clamp(dot(slope, p - q) * (10.8f / float(k.osz.y)), -0.6f, 0.6f); } // (its logarithm)\n"
     "static inline float lit_for(const K k, float2 slope, float2 p, float2 q) { return exp(lit_by(k, slope, p, q)); }\n"
     "#endif\n"
+    "#if GLASS_FG && TRACK_FG && HALO_FG && CAMERA_FG && CABIN_FG\n"
+    "#if MIRROR_FG\n"
+    "// The real depth of a mirror describes its housing. Look for translated\n"
+    "// bright islands with matching width, energy and two clean endpoints.\n"
+    "static inline bool mirror_run(const K k, T image, float2 loc, float seed, float cut,\n"
+    "                              thread float2 &run, thread float3 &peak, thread uint &support) {\n"
+    "    const float3 Y = float3(0.25f,0.5f,0.25f);\n"
+    "    float2 edges = float2(0.0f);\n"
+    "    for (uint j=0u; j<2u; j++) {\n"
+    "        float old = seed;\n"
+    "        const float step = j ? 2.0f : -2.0f;\n"
+    "        for (uint r=1; r<=7; r++) {\n"
+    "            const float y = dot(bilinear(k,image,loc+float2(step*float(r),0)).rgb,Y);\n"
+    "            if (y < cut) {\n"
+    "                edges[j] = step * (float(r) - (cut-y)/max(old-y,0.01f));\n"
+    "                break;\n"
+    "            }\n"
+    "            old=y;\n"
+    "        }\n"
+    "    }\n"
+    "    const float span = edges.y-edges.x;\n"
+    "    if (edges.x >= 0.0f || edges.y <= 0.0f || span < 5.0f || span > 14.0f) return false;\n"
+    "    const float center = (edges.x+edges.y)*0.5f;\n"
+    "    run = float2(center,span);\n"
+    "    const float2 p = loc+float2(center,0);\n"
+    "    peak = bilinear(k,image,p).rgb;\n"
+    "    if (min(peak.r,peak.g) < 128.0f) return false;\n"
+    "    support = (dot(Y,bilinear(k,image,p+float2(0,2)).rgb)>cut ? 1u : 0u)\n"
+    "            | (dot(Y,bilinear(k,image,p-float2(0,2)).rgb)>cut ? 2u : 0u);\n"
+    "    return support != 0u && dot(Y,peak) > cut+24.0f;\n"
+    "}\n"
+    "static inline bool mirror_shift(const K k, T src, T dst, float2 qs, float2 qt, float ys,\n"
+    "                                float cut, thread float &shift, thread float &center, thread float &companion) {\n"
+    "    const float3 Y = float3(0.25f,0.5f,0.25f);\n"
+    "    float2 a, b;\n"
+    "    float3 u, v;\n"
+    "    uint supportA, supportB;\n"
+    "    if (!mirror_run(k,src,qs,ys,cut,a,u,supportA)) return false;\n"
+    "    const float2 middle = qt+float2(a.x,0);\n"
+    "    const float2 jump = float2(6,0);\n"
+    "    const float2 pair = float2(dot(Y,bilinear(k,dst,middle-jump).rgb),dot(Y,bilinear(k,dst,middle+jump).rgb));\n"
+    "    if (min(pair.x,pair.y)>cut) return false;\n"
+    "    float amount = pair.x>pair.y ? -6.0f : 6.0f;\n"
+    "    float seed = max(pair.x,pair.y);\n"
+    "    if (seed<=cut) {\n"
+    "        const float2 farther = float2(10,0);\n"
+    "        const float2 alt = float2(dot(Y,bilinear(k,dst,middle-farther).rgb),dot(Y,bilinear(k,dst,middle+farther).rgb));\n"
+    "        if ((alt.x>cut)==(alt.y>cut)) return false;\n"
+    "        amount = alt.x>cut ? -10.0f : 10.0f;\n"
+    "        seed = max(alt.x,alt.y);\n"
+    "    }\n"
+    "    if (dot(Y,bilinear(k,dst,middle-float2(copysign(10.0f,amount),0)).rgb)>cut ||\n"
+    "        !mirror_run(k,dst,middle+float2(amount,0),seed,cut,b,v,supportB) || !(supportA & supportB)) return false;\n"
+    "    shift = -amount-b.x;\n"
+    "    if (abs(shift)<3.0f || abs(shift)>12.0f || abs(a.y-b.y)>=2.5f || any(abs(u-v)>32.0f)) return false;\n"
+    "    // A single alternating pair of indicators also looks like a moving\n"
+    "    // island. Require another light to travel with it across the reflection.\n"
+    "    center = a.x;\n"
+    "    const float2 old = qs+float2(center,0), now = middle-float2(shift,0);\n"
+    "    for (int side=-1; side<=1; side+=2) {\n"
+    "        for (int j=-1; j<=1; ++j) {\n"
+    "            const float2 h = float2(float(side)*(clamp(1.35f*(a.y+b.y),20.0f,33.0f)+float(j)*4.0f),0);\n"
+    "            if (abs(h.x)<=max(1.6f*a.y,abs(shift)+0.6f*a.y)) continue;\n"
+    "            const float3 x = bilinear(k,src,old+h).rgb;\n"
+    "            if (dot(Y,x) <= max(cut,145.0f)) continue;\n"
+    "            const float3 y = bilinear(k,dst,now+h).rgb;\n"
+    "            if (dot(Y,y) <= max(cut,145.0f) || any(abs(x-y)>32.0f)) continue;\n"
+    "            if (dot(Y,bilinear(k,dst,middle+h).rgb) < min(cut,dot(Y,y)-40.0f) &&\n"
+    "                dot(Y,bilinear(k,src,old+h-float2(shift,0)).rgb) < min(cut,dot(Y,x)-40.0f)) { companion=h.x; return true; }\n"
+    "        }\n"
+    "    }\n"
+    "    return false;\n"
+    "}\n"
+    "#endif\n"
+    "// Windshield streaks pick up the motion of the world through the glass.\n"
+    "// A ridge has the same contrast to *both* sides in both frames. Exclude\n"
+    "// repeating scenery which also lines up along the measured world motion.\n"
+    "static inline bool pane_ridge(const K k, T a, T b, float2 x, float2 y, float2 axis, float2 m,\n"
+    "                              float3 base, float threshold, thread float3 &color)\n"
+    "{\n"
+    "    const float3 u = bilinear(k, a, x).rgb, v = bilinear(k, b, y).rgb;\n"
+    "    const float3 lum = float3(0.25f, 0.5f, 0.25f);\n"
+    "    const float s = dot(u - base, lum), t = dot(v - base, lum);\n"
+    "    if (min(abs(s),abs(t)) < threshold || s*t <= 0.0f || abs(s-t) > 44.0f)\n"
+    "        return false;\n"
+    "    const float3 w = lum * sign(s);\n"
+    "    const float2 jump = axis * 4.0f;\n"
+    "    // A clamped edge cannot reject a moving world feature.\n"
+    "    if (any(min(min(x,y)-jump,min(y+m,x-m)) < float2(0.5f)) ||\n"
+    "        any(max(max(x,y)+jump,max(y+m,x-m)) > float2(k.osz)-0.5f))\n"
+    "        return false;\n"
+    "    const float3 left = bilinear(k,a,x-jump).rgb, right = bilinear(k,a,x+jump).rgb;\n"
+    "    const float3 left2 = bilinear(k,b,y-jump).rgb, right2 = bilinear(k,b,y+jump).rgb;\n"
+    "    if (min(min(dot(u-left,w),dot(u-right,w)),min(dot(v-left2,w),dot(v-right2,w))) < 13.0f ||\n"
+    "        any(max(abs(left-left2),abs(right-right2))>28.0f) || any(abs(u-v)>48.0f) ||\n"
+    "        any(abs((left+right)-(left2+right2))>28.0f))\n"
+    "        return false;\n"
+    "    const float2 next = axis.yx;\n"
+    "    if (max(min(dot(bilinear(k,a,x+next).rgb-base,w),dot(bilinear(k,b,y+next).rgb-base,w)),\n"
+    "            min(dot(bilinear(k,a,x-next).rgb-base,w),dot(bilinear(k,b,y-next).rgb-base,w))) < 9.0f)\n"
+    "        return false;\n"
+    "    if (max(dot(bilinear(k,a,y+m).rgb-base,w),dot(bilinear(k,b,x-m).rgb-base,w)) > 0.5f*min(abs(s),abs(t)))\n"
+    "        return false;\n"
+    "    color = mix(u, v, k.t);\n"
+    "    // A changing background can have identical brightness but a very\n"
+    "    // different hue. Preserve transmitted color through a faint streak.\n"
+    "    const float3 bg = 0.25f*(left+right+left2+right2), delta = base-bg;\n"
+    "    if (any(delta>48.0f) && any(delta< -48.0f)) {\n"
+    "        if (any(max(abs(left-right),abs(left2-right2))>16.0f)) return false;\n"
+    "        // For C = a*F + (1-a)*B and F in [0,255], every channel\n"
+    "        // bounds a from below. Carry the largest possible fraction\n"
+    "        // of the world change consistent with all three bounds.\n"
+    "        const float3 diff = color-bg;\n"
+    "        const float3 room = select(bg,255.0f-bg,diff>0.0f);\n"
+    "        const float3 bound = abs(diff)/select(room,float3(1.0f),room<=0.0f);\n"
+    "        const float alpha = max(bound.x,max(bound.y,bound.z));\n"
+    "        if (alpha>0.5f || any(diff*sign(s)< -3.0f)) return false;\n"
+    "        color = clamp(color+(1.0f-alpha)*delta,0.0f,255.0f);\n"
+    "    }\n"
+    "    return true;\n"
+    "}\n"
+    "#endif\n"
     "static inline void resolve_body(const K k, uint2 gid, const device uint *keys, T frameA, T frameB, T depthB, T mvB,\n"
-    "                                T depthA, T mvA, T lvl0, texture2d<float, access::write> outImg)\n"
+    "                                T depthA, T mvA, T dil, T lvl0, texture2d<float, access::write> outImg, T priorImg, uint priorState)\n"
     "{\n"
     "    const float t = k.t;\n"
     "    const int2 p = int2(gid);\n"
@@ -4332,8 +5393,12 @@ static const char *MVFG_SOURCE =
     "        if (keys[at] != 0u) {\n"
     "            const uint src = keys[at + k.rsz.x * k.rsz.y] & 0x0fffffffu;\n"
     "            const int2 o = int2(src % k.rszA.x, src / k.rszA.x);\n"
-    "            float4 va; float2 pos, bent;\n"
-    "            if (still_in_a(k, keys, depthA, mvA, o, va, pos, bent)) {\n"
+    "            float4 va; float2 pos, bent; float then_; bool left_;\n"
+    "            bool there_ = still_in_a(k, keys, depthA, mvA, o, va, pos, bent, then_, left_);\n"
+    "#if GOES_FG\n"
+    "            there_ = there_ || (left_ && goes_on(k, keys, depthB, depthA, mvA, dil, o, va, pos, bent, then_, left_));\n"
+    "#endif\n"
+    "            if (there_) {\n"
     "                v = va;\n"
     "                off = bent;\n"
     "                stood = true;\n"
@@ -4341,9 +5406,9 @@ static const char *MVFG_SOURCE =
     "        }\n"
     "    } else {\n"
     "        const float2 at = (float2(p) + 0.5f) / sc - (1.0f - t) * v.xy;\n"
-    "        off = bend(k, keys, at, v.z, v.xy);\n"
+    "        off = bend(k, keys, at, v);\n"
     "        if (dot(off, off) > 4.0f)\n"
-    "            off = bend(k, keys, at - off, v.z, v.xy);\n"
+    "            off = bend(k, keys, at - off, v);\n"
     "    }\n"
     "#endif\n"
     "    if (hole && !stood && (k.flags & F_NOCORE) == 0u) {\n"
@@ -4451,6 +5516,9 @@ static const char *MVFG_SOURCE =
     "            softA = 1.0f - saturate((length(mA_land - v.xy) - lim_m) / (0.5f * lim_m));\n"
     "        }\n"
     "    }\n"
+    "#if GLASS_FG && TRACK_FG && HALO_FG && CAMERA_FG && CABIN_FG\n"
+    "    bool clearPair = false;\n"
+    "#endif\n"
     "    bool visB = visB0, silhouette = false, pair_depth = false, rejected_flank = false;\n"
     "    if (visA && visB && (k.flags & F_NOFRINGE) == 0u) {\n"
     "        const float zE = meters(k, v.z);\n"
@@ -4458,6 +5526,9 @@ static const char *MVFG_SOURCE =
     "        const float zN = zE * 0.8f - 0.1f, limit = zN > 0.0f ? rz_at(k, zN) : 1e30f;\n"
     "        float4 neighbors;\n"
     "        const float2 crossB = cross_of(k, depthB, k.rsz, int2(qB / sc), neighbors);\n"
+    "#if GLASS_FG && TRACK_FG && CAMERA_FG && CABIN_FG\n"
+    "        clearPair = v.z == 0.0f && all(crossA == 0.0f) && all(crossB == 0.0f);\n"
+    "#endif\n"
     "        const bool eA = crossA.y > limit;\n"
     "        pair_depth = !eA && crossB.y <= limit && max(abs(crossA.x - v.z), abs(crossB.x - v.z)) < 0.1f * v.z;\n"
     "        // Dilation can carry a moving silhouette one texel into the background. Use A alone\n"
@@ -4466,8 +5537,8 @@ static const char *MVFG_SOURCE =
     "        silhouette = !eA && validA && crossB.x < 0.65f * v.z && crossB.y > 0.9f * v.z && crossB.y <= limit &&\n"
     "            abs(crossA.x - v.z) < 0.1f * v.z && softA > 0.75f && zE < 12.0f && dot(v.xy, v.xy) > 4.0f &&\n"
     "            dot(mA_land, v.xy) > 0.25f * dot(v.xy, v.xy) && any(abs(cA.rgb - cB.rgb) > 24.0f);\n"
-    "        // Motion dilation searches two texels away. A lone nearer neighbor may be\n"
-    "        // a different limb crossing in the opposite direction. It cannot confirm A.\n"
+    "        // Motion dilation searches two texels away. A corner can have more than\n"
+    "        // one nearer neighbor. At least one must move with A to confirm that edge.\n"
     "        if (silhouette) {\n"
     "            const float nearZ = 0.9f * v.z;\n"
     "            const int dx = int(neighbors.z > nearZ) - int(neighbors.x > nearZ);\n"
@@ -4477,8 +5548,15 @@ static const char *MVFG_SOURCE =
     "            if (n == 1u) {\n"
     "                const float2 adjacent = mB((int2(qB / sc) + int2(dx, dy)));\n"
     "                silhouette = dot(adjacent, v.xy) > 0.25f * dot(v.xy, v.xy);\n"
-    "                rejected_flank = !silhouette && (k.flags & F_PLANE) == 0u;\n"
+    "            } else {\n"
+    "                const int2 at = clamp(int2(qB / sc), int2(0), int2(k.rsz) - 1);\n"
+    "                const float threshold = 0.25f * dot(v.xy, v.xy);\n"
+    "                silhouette = (neighbors.x > nearZ && dot(mB((at + int2(-1, 0))), v.xy) > threshold) ||\n"
+    "                             (neighbors.y > nearZ && dot(mB((at + int2(0, -1))), v.xy) > threshold) ||\n"
+    "                             (neighbors.z > nearZ && dot(mB((at + int2(1, 0))), v.xy) > threshold) ||\n"
+    "                             (neighbors.w > nearZ && dot(mB((at + int2(0, 1))), v.xy) > threshold);\n"
     "            }\n"
+    "            rejected_flank = !silhouette && (k.flags & F_PLANE) == 0u;\n"
     "        }\n"
     "        const bool eB = crossB.y > limit || silhouette;\n"
     "#else\n"
@@ -4511,7 +5589,7 @@ static const char *MVFG_SOURCE =
     "                if (n.w < 0.5f || zn <= bz)\n"
     "                    continue;\n"
     "#if CAMERA_FG\n"
-    "                const float2 no = bend(k, keys, (float2(p) + 0.5f) / sc - (1.0f - t) * n.xy, n.z, n.xy) * sc;\n"
+    "                const float2 no = bend(k, keys, (float2(p) + 0.5f) / sc - (1.0f - t) * n.xy, n) * sc;\n"
     "#else\n"
     "                const float2 no = float2(0.0f);\n"
     "#endif\n"
@@ -4624,7 +5702,7 @@ static const char *MVFG_SOURCE =
     "#endif\n"
     "            if (within) {\n"
     "                const float4 back = meters(k, l.z) > meters(k, h.z) ? l : h;\n"
-    "                const float2 way = stood ? off : bend(k, keys, (float2(p) + 0.5f) / sc - (1.0f - t) * back.xy, back.z, back.xy);\n"
+    "                const float2 way = stood ? off : bend(k, keys, (float2(p) + 0.5f) / sc - (1.0f - t) * back.xy, back);\n"
     "                float3 lo = float3(1e6f), hi = float3(-1e6f);\n"
     "                for (int i = 0; i < 4; ++i) {\n"
     "                    const int2 q = clamp(r + along * (i < 2 ? -(sides[0] + 2 * i) : sides[1] + 2 * i - 4), int2(0), last);\n"
@@ -4666,7 +5744,7 @@ static const char *MVFG_SOURCE =
     "            }\n"
     "        }\n"
     "        if (much > 0.0f) {\n"
-    "            const float2 no = bend(k, keys, at - (1.0f - t) * thing.xy, thing.z, thing.xy) * sc, tm = thing.xy * sc;\n"
+    "            const float2 no = bend(k, keys, at - (1.0f - t) * thing.xy, thing) * sc, tm = thing.xy * sc;\n"
     "            const float2 eA = c + t * tm - no, eB = c - (1.0f - t) * tm - no;\n"
     "            const float zt = meters(k, thing.z) * 0.95f - 0.05f;\n"
     "            float gA = saturate(min(min(eA.x, lim.x - eA.x), min(eA.y, lim.y - eA.y)) / few), gB = saturate(min(min(eB.x, lim.x - eB.x), min(eB.y, lim.y - eB.y)) / few);\n"
@@ -4730,6 +5808,99 @@ static const char *MVFG_SOURCE =
     "    if ((k.flags & F_PLANE) != 0u && r.y < int(k.rsz.y / 2u) && !offB) {\n"
     "#if STABLE_FG\n"
     "        if (!inA && !inB && !filled) o = b0;\n"
+    "#endif\n"
+    "#if GLASS_FG && TRACK_FG && HALO_FG && CAMERA_FG && CABIN_FG\n"
+    "        const uint pane = keys[CAM_AT(k) + CAM_CABIN];\n"
+    "#if MIRROR_FG\n"
+    "        if ((pane & 0xc000c000u) == 0x40004000u && CAMERA_OF(k,keys) == 3u &&\n"
+    "            (k.flags & (F_RESET_A|F_HDR)) == 0u && all(k.rszA==k.rsz) &&\n"
+    "            visA && visB && validA && pair_depth && !filled && !hole && softA>0.75f && !silhouette && edge<4096u &&\n"
+    "            meters(k,v.z)>0.30f && meters(k,v.z)<1.5f && all(min(qA,qB)>=float2(64.5f,4.5f)) && all(max(qA,qB)<=lim-float2(64.5f,4.5f))) {\n"
+    "            const float3 lum = float3(0.25f,0.5f,0.25f);\n"
+    "            const float ya = dot(cA.rgb,lum), yb = dot(cB.rgb,lum);\n"
+    "            const float2 d = (float2(uint2(pane,pane>>7u)&127u)-64.0f)/16.0f;\n"
+    "            if (k.pad0 == 1u && (priorState&5u)==1u && dot(m-d,m-d)<0.5f) {\n"
+    "                bool left = ya>yb;\n"
+    "                float xs=0.0f, high=max(ya,yb), low=min(ya,yb);\n"
+    "                // A fast, narrow light may cross the whole space between\n"
+    "                // the two real samples. Require opposite bright edges.\n"
+    "                const bool gap=high<104.0f;\n"
+    "                if (!gap && high<=145.0f && high-low>48.0f) {\n"
+    "                    // At an antialiased boundary, move the seed one pixel\n"
+    "                    // inward only if the other neighbor is dark.\n"
+    "                    const float2 q=left ? qA : qB;\n"
+    "                    const float2 hop=float2(1,0);\n"
+    "                    const float l=dot(bilinear(k,left ? frameA : frameB,q-hop).rgb,lum);\n"
+    "                    const float r=dot(bilinear(k,left ? frameA : frameB,q+hop).rgb,lum);\n"
+    "                    if (max(l,r)>145.0f && min(l,r)<104.0f) {\n"
+    "                        xs=l>r ? -1.0f : 1.0f;\n"
+    "                        high=max(l,r);\n"
+    "                    }\n"
+    "                }\n"
+    "                if (gap) {\n"
+    "                    const float2 step=float2(4.0f,0);\n"
+    "                    const float l=dot(bilinear(k,frameA,qA-step).rgb,lum);\n"
+    "                    const float r=dot(bilinear(k,frameA,qA+step).rgb,lum);\n"
+    "                    xs=l>r ? -4.0f : 4.0f;\n"
+    "                    left=true;\n"
+    "                    if (max(l,r)>145.0f && min(l,r)<104.0f &&\n"
+    "                        dot(bilinear(k,frameB,qB-float2(xs,0)).rgb,lum)>145.0f)\n"
+    "                        high=max(l,r);\n"
+    "                }\n"
+    "                if (high>145.0f && high-low>48.0f) {\n"
+    "                    const float cut=(high+low)*0.5f;\n"
+    "                    float dx=0, center=0, mate=0;\n"
+    "                    const float2 seed=float2(xs,0);\n"
+    "                    const bool fit=left ? mirror_shift(k,frameA,frameB,qA+seed,qB+seed,high,cut,dx,center,mate) :\n"
+    "                                          mirror_shift(k,frameB,frameA,qB+seed,qA+seed,high,cut,dx,center,mate);\n"
+    "                    if (fit) {\n"
+    "                        center+=xs;\n"
+    "                        const float2 dm=float2(left ? dx : -dx,0);\n"
+    "                        const float2 a=qA+t*dm, b=qB-(1.0f-t)*dm;\n"
+    "                        const float za=rzA(int2(a/scA)), zb=rzB(int2(b/sc));\n"
+    "                        const float2 ac=qA+float2(left ? center : center-dx,0);\n"
+    "                        const float2 bc=qB+float2(left ? center-dx : center,0);\n"
+    "                        const float ca=rzA(int2(ac/scA)), cb=rzB(int2(bc/sc));\n"
+    "                        const float la=rzA(int2((ac+float2(mate,0))/scA)), lb=rzB(int2((bc+float2(mate,0))/sc));\n"
+    "                        // Synchronized indicators alternating A-B-A have\n"
+    "                        // the same two-frame geometry as a moving reflection.\n"
+    "                        const float2 old=(float2(uint2(pane>>16u,pane>>23u)&127u)-64.0f)/16.0f;\n"
+    "                        const float2 reverse=ac+old-dm;\n"
+    "                        const bool reversal=dot(bilinear(k,priorImg,reverse).rgb,lum)>cut &&\n"
+    "                            dot(bilinear(k,priorImg,reverse+float2(mate,0)).rgb,lum)>cut;\n"
+    "                        const float3 u=bilinear(k,frameA,a).rgb, w=bilinear(k,frameB,b).rgb;\n"
+    "                        const bool supported=xs==0.0f || dot(bilinear(k,priorImg,ac+old+dm).rgb,lum)>cut;\n"
+    "                        if (supported && !reversal && max(abs(za-v.z),abs(zb-v.z))<0.05f*v.z && max(abs(ca-v.z),abs(cb-v.z))<0.05f*v.z &&\n"
+    "                            max(abs(la-v.z),abs(lb-v.z))<0.05f*v.z && all(abs(u-w)<=32.0f) &&\n"
+    "                            abs(dot(u-w,lum))<0.5f*(high-low) && (!gap || dot(u,lum)>cut))\n"
+    "                            o.rgb=mix(u,w,t);\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "#endif\n"
+    "        if ((pane & 0xc000u) == 0x4000u && (keys[CAM_AT(k) + CAM_GOOD] & 2u) &&\n"
+    "            !filled && !hole && visA && visB && validA && softA > 0.75f && !silhouette && edge < 4096u &&\n"
+    "            (clearPair || (pair_depth && meters(k,v.z) > 1.5f)) &&\n"
+    "            dot(m,m)>36.0f && (k.flags & (F_HDR | F_RESET_A))==0u && all(k.rszA == k.rsz)) {\n"
+    "            const float2 d = (float2(uint2(pane,pane>>7u)&127u)-64.0f) / 16.0f;\n"
+    "            const float2 old = (float2(uint2(pane>>16u,pane>>23u)&127u)-64.0f) / 16.0f;\n"
+    "            const bool prior = (pane >> 30u) == 1u && CAMERA_OF(k, keys) == 3u && !(k.flags & F_RESET_A);\n"
+    "            const float2 offset = prior ? clamp(0.5f*t*(1.0f-t)*(d-old),-0.35f,0.35f) : float2(0);\n"
+    "            const float2 axis = abs(m.x)>abs(m.y) ? float2(1,0) : float2(0,1);\n"
+    "            float3 ridge;\n"
+    "            const bool fixed = any(abs(o.rgb-b0.rgb)>13.0f) && all(abs(fetch(k,frameA,p).rgb-b0.rgb)<4.0f);\n"
+    "            if ((fixed && pane_ridge(k,frameA,frameB,c,c,axis,m,o.rgb,12.0f,ridge)) ||\n"
+    "                pane_ridge(k,frameA,frameB,c+t*d-offset,c-(1.0f-t)*d-offset,axis,m,o.rgb,28.0f,ridge))\n"
+    "                o.rgb = ridge;\n"
+    "            else if (differentTaps) {\n"
+    "                const bool a = any(abs(cA.rgb-b0.rgb)>18.0f) && all(abs(cB.rgb-b0.rgb)<10.0f);\n"
+    "                const bool b = any(abs(cB.rgb-b0.rgb)>18.0f) && all(abs(cA.rgb-b0.rgb)<10.0f);\n"
+    "                if ((a || b) && (pane_ridge(k,frameA,frameB,a ? qA : qB+d,a ? qA-d : qB,axis,m,b0.rgb,12.0f,ridge) ||\n"
+    "                                pane_ridge(k,frameA,frameB,a ? qA : qB,a ? qA : qB,axis,m,b0.rgb,12.0f,ridge)))\n"
+    "                    o.rgb = a ? cB.rgb : cA.rgb;\n"
+    "            }\n"
+    "        }\n"
     "#endif\n"
     "        outImg.write(out_of(k, o.rgb, b0.a), uint2(p));\n"
     "        return;\n"
@@ -5027,18 +6198,18 @@ static const char *MVFG_SOURCE =
     "kernel void mvfg_resolve(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
     "                         const device uint *keys [[buffer(1)]], constant uint &from [[buffer(4)]], T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
     "                         T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]],\n"
-    "                         T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]])\n"
+    "                         T dil [[texture(6)]], T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]], T priorImg [[texture(9)]], constant uint &priorState [[buffer(2)]])\n"
     "{\n"
-    "    resolve_body(kc, uint2(id.x, id.y + from), keys, frameA, frameB, depthB, mvB, depthA, mvA, lvl0, outImg);\n"
+    "    resolve_body(kc, uint2(id.x, id.y + from), keys, frameA, frameB, depthB, mvB, depthA, mvA, dil, lvl0, outImg, priorImg, priorState);\n"
     "}\n"
     "kernel void mvfg_resolve_sdr(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
     "                             const device uint *keys [[buffer(1)]], constant uint &from [[buffer(4)]], T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
     "                             T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]],\n"
-    "                             T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]])\n"
+    "                             T dil [[texture(6)]], T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]], T priorImg [[texture(9)]], constant uint &priorState [[buffer(2)]])\n"
     "{\n"
     "    K k = kc;\n"
     "    k.flags = F_DEPTH_INVERTED | (PLANE_FG ? F_PLANE : 0u);\n"
-    "    resolve_body(k, uint2(id.x, id.y + from), keys, frameA, frameB, depthB, mvB, depthA, mvA, lvl0, outImg);\n"
+    "    resolve_body(k, uint2(id.x, id.y + from), keys, frameA, frameB, depthB, mvB, depthA, mvA, dil, lvl0, outImg, priorImg, priorState);\n"
     "}\n"
     "#if LIGHT_FG\n"
     "// The shadow of the camera's own car stands still on the screen while the road runs under it, so a sample carried\n"
@@ -5102,6 +6273,12 @@ static const char *MVFG_SOURCE =
     "#define LIE_AT (LIT_AT + 2u * LIT_W * LIT_H)\n"
     "#define RAW_AT (LIE_AT + LIT_W * LIT_H)\n"
     "#define NEAR_AT (RAW_AT + 3u * LIT_W * LIT_H)\n"
+    "#define TINT_AT (NEAR_AT + LIT_W * LIT_H)\n"
+    "#define CAR_AT (TINT_AT + LIT_W * LIT_H) // (two words a cell: how the car closest to it goes over the road, see car_near)\n"
+    "#define LEVELS_AT (CAR_AT + 2u * LIT_W * LIT_H) // (two words a cell: the darkest and the brightest light around it, see levels_of)\n"
+    "#ifndef CARS_FG\n"
+    "#define CARS_FG (LAMP_FG > 1 && TRAFFIC_FG > 1)\n"
+    "#endif\n"
     "#define LUM3 float3(0.25f, 0.5f, 0.25f)\n"
     "#ifndef LONG_WAY\n"
     "#define LONG_WAY static inline\n"
@@ -5172,7 +6349,8 @@ static const char *MVFG_SOURCE =
     "    const float2 s = float2(k.rsz);\n"
     "    const Cam c = cam_of(k, keys, CAM_B_A);\n"
     "    // (From a slow roll on: on foot and at a stand nothing here is used, and nothing after this costs time.)\n"
-    "    const bool camera = (keys[CAM_AT(k) + CAM_GOOD] & 2u) != 0u && c.w.w > 0.12f;\n"
+    "    const bool camera = (keys[CAM_AT(k) + CAM_GOOD] & 2u) != 0u && c.w.w > 0.12f, linked = was[0] != 0u && !fresh_cut(k, keys);\n"
+    "    const float3 last_ = linked ? float3(as_type<float>(was[4]), as_type<float>(was[5]), as_type<float>(was[6])) : float3(0.0f);\n"
     "    for (uint i = lane; i < 4u * ROWS * TONES; i += GROUND_THREADS)\n"
     "        now[ROW_AT + i] = 0u;\n"
     "    for (uint i = lane; i < GROUND_N; i += GROUND_THREADS) {\n"
@@ -5180,7 +6358,8 @@ static const char *MVFG_SOURCE =
     "        const int2 o = int2(float2((float(x) + ((y & 1u) != 0u ? 0.75f : 0.25f)) / float(GROUND_X), 0.48f + 0.5f * (float(y) + 0.5f) / float(GROUND_Y)) * s);\n"
     "        const float rz = rzB(o), z = meters(k, rz);\n"
     "        const float2 at = float2(o) + 0.5f;\n"
-    "        const bool ok = camera && rz > 0.0f && z < 16.0f && floor_at(k, depthB, k.rsz, o, rz) && still_at(c, at, s, z, mB(o));\n"
+    "        const bool ok = camera && rz > 0.0f && z < 16.0f && (floor_at(k, depthB, k.rsz, o, rz, rows_under(float3(0.0f), k.rsz, o)) || (linked && floor_at(k, depthB, k.rsz, o, rz, rows_under(last_, k.rsz, o))))\n"
+    "                     && still_at(c, at, s, z, mB(o));\n"
     "        spot[i] = packed_float3(float3(to_unit(at, s), ok ? 1.0f / z : -1.0f));\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -5198,9 +6377,8 @@ static const char *MVFG_SOURCE =
     "    const float det = dot(q[0], u);\n"
     "    bool fine = abs(det) > 1e-5f && min(iz[0], min(iz[1], iz[2])) > 0.0f;\n"
     "    if (fine) P = (iz[0] * u + iz[1] * v + iz[2] * w_) / det;\n"
-    "    const bool linked = was[0] != 0u && !fresh_cut(k, keys);\n"
     "    if (lane == 0u && linked) { // (the last one's plane is as good a guess)\n"
-    "        P = float3(as_type<float>(was[4]), as_type<float>(was[5]), as_type<float>(was[6]));\n"
+    "        P = last_;\n"
     "        fine = true;\n"
     "    }\n"
     "    float n = 0.0f;\n"
@@ -5545,15 +6723,75 @@ static const char *MVFG_SOURCE =
     "}\n"
     "template <typename M, typename N> static inline float lamp_at(const M was, const N now, float2 old, float2 own, float2 from, float2 lim, float other)\n"
     "{\n"
-    "    if (!LAMP_FG)\n"
+    "    if (!LAMP_FG || min(old.y, own.y) < 0.5f)\n"
     "        return 0.0f;\n"
     "    const float2 a = plain_at(was, from, lim), b = plain_at(now, from, lim);\n"
     "    const float x = old.x - a.x, y = own.x - b.x, least = min(abs(x), abs(y));\n"
-    "    if (min(min(old.y, own.y), min(a.y, b.y)) < 0.5f || x * y <= 0.0f)\n"
+    "    if (min(a.y, b.y) < 0.5f || x * y <= 0.0f)\n"
     "        return 0.0f;\n"
     "    // (Where they nearly agree the mean of the two: the least alone is always a little too small.)\n"
     "    return (x < 0.0f ? -1.0f : 1.0f) * (least + 0.5f * min(abs(x - y), 0.3f)) * smoothstep(0.25f, 0.45f, least) * smoothstep(0.2f, 0.5f, other / max(least, 0.01f));\n"
     "}\n"
+    "#if LAMP_FG > 1\n"
+    "static inline float most_of(float3 v) { return max(v.x, max(v.y, v.z)); }\n"
+    "// A colour as one word, the logarithms of what is shown and three levels more: steps of half a hundredth. Zero is none.\n"
+    "static inline uint packed_log(float3 v) { const uint3 q = uint3(clamp((v - 1.0f) * (1023.0f / 4.8f) + 0.5f, 1.0f, 1023.0f)); return q.x | q.y << 10u | q.z << 20u; }\n"
+    "static inline float3 unpacked_log(uint q) { return float3(uint3(q, q >> 10u, q >> 20u) & 1023u) * (4.8f / 1023.0f) + 1.0f; }\n"
+    "static inline float3 like_of(const thread float3 *v, const thread float *l, int n, float level, float within) // the mean of those close to a level\n"
+    "{\n"
+    "    float4 sum = float4(0.0f);\n"
+    "    for (int i = 0; i < n; ++i) {\n"
+    "        const float d = (l[i] - level) / within, w = 1.0f / (1.0f + d * d * d * d);\n"
+    "        sum += w * float4(v[i], 1.0f);\n"
+    "    }\n"
+    "    return sum.rgb / sum.w;\n"
+    "}\n"
+    "// The light a cell of the road lies in, without what is small there: of 25 places around it, eight inches apart, those that show\n"
+    "// about what the middle one does. A line, a joint and the grain are too few to count. Where a shadow ends close by there are two\n"
+    "// such levels, and which of them a place of the picture lies in its own brightness tells: both are kept. Zero: nothing is known.\n"
+    "// (Only around the camera's own car, for road_behind.)\n"
+    "static inline uint2 levels_of(const device uint *m, int2 cell, float2 size)\n"
+    "{\n"
+    "    const float x0 = float(m[SIDE_AT + 2u * LIT_H]), x1 = float(m[SIDE_AT + 2u * LIT_H + 1u]), far = x1 - x0 + 8.0f;\n"
+    "    if (m[0] == 0u || x1 <= x0 || float(cell.x) < x0 - far || float(cell.x) > x1 + far || cell.y < int(m[SIDE_AT + 2u * LIT_H + 2u]) - 24)\n"
+    "        return uint2(0u);\n"
+    "    const float2 one = size * float2(1.0f, 1.0f - MEM_TOP) / float2(LIT_W, LIT_H), p = float2(0.0f, MEM_TOP * size.y) + (float2(cell) + 0.5f) * one;\n"
+    "    const float3 plane = plane_of(m);\n"
+    "    const float iz = dot(plane, float3(to_unit(p, size), 1.0f));\n"
+    "    if (iz <= 0.0f || abs(plane.y) < 1e-3f)\n"
+    "        return uint2(0u);\n"
+    "    const int2 e = int2(clamp(0.1f * size.x * float2(iz, iz * iz / abs(plane.y)) / one + 0.5f, 1.0f, 12.0f));\n"
+    "    float3 v[25];\n"
+    "    float l[25], s[25], least = 9.0f, most = 0.0f;\n"
+    "    int n = 0;\n"
+    "    for (int i = 0; i < 25; ++i) {\n"
+    "        const int2 c = cell + (int2(i % 5, i / 5) - 2) * e;\n"
+    "        const uint q = any(c < 0) || c.x >= int(LIT_W) || c.y >= int(LIT_H) ? 0u : m[TINT_AT + uint(c.y) * LIT_W + uint(c.x)];\n"
+    "        if (q == 0u)\n"
+    "            continue;\n"
+    "        v[n] = unpacked_log(q);\n"
+    "        l[n] = dot(v[n], LUM3);\n"
+    "        least = min(least, l[n]); most = max(most, l[n]);\n"
+    "        ++n;\n"
+    "    }\n"
+    "    if (n < 3)\n"
+    "        return uint2(0u);\n"
+    "    if (most - least < 0.1f) // (nothing but road in one light)\n"
+    "        return uint2(packed_log(like_of(v, l, n, 0.5f * (least + most), 0.15f)));\n"
+    "    for (int i = 0; i < n; ++i) { // (in order)\n"
+    "        int at = 0;\n"
+    "        for (int j = 0; j < n; ++j) at += l[j] < l[i] || (l[j] == l[i] && j < i) ? 1 : 0;\n"
+    "        s[at] = l[i];\n"
+    "    }\n"
+    "    const int few = n / 4;\n"
+    "    const float lo = s[few], hi = s[n - 1 - few];\n"
+    "    float jump = 0.0f;\n"
+    "    for (int i = few + 1; i < n - few; ++i) jump = max(jump, s[i] - s[i - 1]);\n"
+    "    if (hi - lo > 0.1f && jump > 0.25f * (hi - lo)) // (light that only fades has many steps, all of them small)\n"
+    "        return uint2(packed_log(like_of(v, l, n, lo, 0.2f * (hi - lo))), packed_log(like_of(v, l, n, hi, 0.2f * (hi - lo))));\n"
+    "    return uint2(packed_log(like_of(v, l, n, s[n / 2], 0.15f)));\n"
+    "}\n"
+    "#endif\n"
     "// Light is what a place shows against the bare road known there. Big letters and arrows were known from far away, drawn out\n"
     "// along the road, and the asphalt between them would pass for a shadow. So where paint is known, but road of just the\n"
     "// brightness this place has lies close to it, and the newer frame shows such road beside it that no shadow lay on, the light\n"
@@ -5583,16 +6821,66 @@ static const char *MVFG_SOURCE =
     "    }\n"
     "    return !shown ? e : lay < -0.1f ? then.rgb : float3(0.0f);\n"
     "}\n"
+    "#if CARS_FG\n"
+    "// How a car that moves by itself goes over the road close to a place of it, from the older frame to the newer one, in the newer\n"
+    "// camera's own directions (metres, across and down in half widths of the picture a metre away). Zero where there is none within\n"
+    "// four metres, or one that keeps up with the camera: its shadow stands still on the screen as the camera's own car's does.\n"
+    "static inline float4 car_near(const K k, const device uint *keys, T dil, float3 plane, float2 u)\n"
+    "{\n"
+    "    const float iz = dot(plane, float3(u, 1.0f)), up = 0.4f / dot(plane, plane);\n"
+    "    if (iz < 1.0f / 45.0f || (keys[CAM_AT(k) + CAM_GOOD] & 2u) == 0u || abs(plane.y) < 1e-3f)\n"
+    "        return float4(0.0f);\n"
+    "    const Cam to_a = cam_of(k, keys, CAM_B_A), to_b = cam_of(k, keys, CAM_A_B);\n"
+    "    const float2 s = float2(k.rsz);\n"
+    "    const float3 X = float3(u, 1.0f) / iz;\n"
+    "    float4 sum = float4(0.0f);\n"
+    "    for (int i = 0; i < 24 && sum.w < 4.0f; ++i) {\n"
+    "        const float turn = 0.7853982f * float(i & 7) + 0.39f * float((i >> 3) & 1), r = i < 8 ? 1.2f : i < 16 ? 2.4f : 4.0f;\n"
+    "        float3 Y = X + r * float3(cos(turn), 0.0f, sin(turn));\n"
+    "        Y.y = (1.0f - plane.x * Y.x - plane.z * Y.z) / plane.y;\n"
+    "        Y -= plane * up; // (at the height of a bumper)\n"
+    "        if (Y.z < 1.0f)\n"
+    "            continue;\n"
+    "        const float2 at = floor(to_pixel(Y.xy / Y.z, s)) + 0.5f;\n"
+    "        if (any(at < 0.0f) || any(at >= s))\n"
+    "            continue;\n"
+    "        const float4 v = dil.read(uint2(at));\n"
+    "        const float z = meters(k, v.z);\n"
+    "        const float3 P = float3(to_unit(at, s), 1.0f) * z;\n"
+    "        if (v.w < 4.0f || z > Y.z + 0.7f || z < Y.z - 4.5f || dot(plane, P) > 0.88f || still_at(to_a, at, s, z, v.xy))\n"
+    "            continue;\n"
+    "        const float3 a = carried(to_a, float4(P.xy / z, 1.0f, 1.0f / z));\n"
+    "        if (a.z < 0.1f || length(v.xy) < 0.12f * length(to_pixel(a.xy / a.z, s) - at) + 1.0f)\n"
+    "            continue;\n"
+    "        const float was_ = z * (v.w - 4.0f);\n"
+    "        float3 way = P - carried(to_b, float4(to_unit(at + v.xy, s), 1.0f, 1.0f / was_)) * was_;\n"
+    "        way.y = -(plane.x * way.x + plane.z * way.z) / plane.y;\n"
+    "        if (length(way.xz) < 0.3f || (sum.w > 0.0f && length(way.xz - sum.xz / sum.w) > 0.5f + 0.2f * length(way.xz)))\n"
+    "            continue;\n"
+    "        sum += float4(way, 1.0f);\n"
+    "    }\n"
+    "    return sum.w > 0.0f ? float4(sum.xyz / sum.w, 1.0f) : float4(0.0f);\n"
+    "}\n"
+    "#endif\n"
     "kernel void mvfg_lit(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]], const device uint *keys [[buffer(1)]],\n"
     "                     const device uint *was [[buffer(2)]], device uint *now [[buffer(3)]], T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
-    "                     T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]])\n"
+    "                     T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T dil [[texture(6)]])\n"
     "{\n"
     "    const K k = kc;\n"
     "    if (id.x >= LIT_W || id.y >= LIT_H)\n"
     "        return;\n"
+    "#if CARS_FG\n"
+    "    {\n"
+    "        const float2 lim = float2(k.osz);\n"
+    "        const float4 way = now[0] != 0u ? car_near(k, keys, dil, plane_of(now), to_unit(float2(0.0f, MEM_TOP * lim.y) + (float2(id.xy) + 0.5f) * lim * float2(1.0f, 1.0f - MEM_TOP) / float2(LIT_W, LIT_H), lim)) : float4(0.0f);\n"
+    "        device uint *car = now + CAR_AT + 2u * (id.y * LIT_W + id.x);\n"
+    "        car[0] = as_type<uint>(half2(way.xy)); car[1] = as_type<uint>(half2(way.zw));\n"
+    "    }\n"
+    "#endif\n"
     "    float4 sum = float4(0.0f);\n"
     "    float2 lie = float2(0.0f), plain = float2(0.0f);\n"
     "    float tone = 0.0f, shut = 0.0f, mine = 0.0f;\n"
+    "    float3 tint = float3(0.0f);\n"
     "    bool roofed = false;\n"
     "    if (now[0] != 0u) { // (Through the windows of a car the road is seen with what they mirror: the car is close above and close below, much nearer than the road.)\n"
     "        const float2 lim = float2(k.osz), p = float2(0.0f, MEM_TOP * lim.y) + (float2(id.xy) + 0.5f) * lim * float2(1.0f, 1.0f - MEM_TOP) / float2(LIT_W, LIT_H);\n"
@@ -5634,6 +6922,9 @@ static const char *MVFG_SOURCE =
     "            lie += float2(log(own / iz), 1.0f);\n"
     "            const float3 here = bilinear(k, frameB, p).rgb;\n"
     "            plain += float2(log(dot(here, LUM3) + 3.0f), 1.0f);\n"
+    "#if LAMP_FG > 1\n"
+    "            tint += log(here + 3.0f);\n"
+    "#endif\n"
     "            const float4 m = linked ? road_before(k, keys, was, frameA, depthA, p, u, own) : float4(0.0f);\n"
     "            if (m.w > 0.6f) {\n"
     "                const float bright = log(dot(here, LUM3) + 3.0f);\n"
@@ -5662,6 +6953,10 @@ static const char *MVFG_SOURCE =
     "    o[0] = as_type<uint>(half2(sum.xy)); o[1] = as_type<uint>(half2(float2(sum.z, sure)));\n"
     "    o[2] = as_type<uint>(half2(half(tone / max(sum.w, 1.0f)), half(plain.y > 5.0f ? plain.x / plain.y : 0.0f)));\n"
     "    now[LIE_AT + id.y * LIT_W + id.x] = as_type<uint>(half2(lie));\n"
+    "#if LAMP_FG > 1\n"
+    "    // (What it shows, a colour each.)\n"
+    "    now[TINT_AT + id.y * LIT_W + id.x] = plain.y > 5.0f ? packed_log(tint / plain.y) : 0u;\n"
+    "#endif\n"
     "}\n"
     "// What the car hides of a row is not known, but the road to its left and right is: how much brighter that is half way\n"
     "// between the two frames than the newer one shows it in this very row, and how bright. The shadow of a bridge that comes\n"
@@ -5712,11 +7007,13 @@ static const char *MVFG_SOURCE =
     "            }\n"
     "            if (m_ > 2) older[h] = middle_of(by_a, m_);\n"
     "        }\n"
-    "        // (and where that was)\n"
-    "        if (j == LIT_H - 1u) {\n"
-    "            now[SIDE_AT + 2u * LIT_H] = uint(clamp(side[0], 0, int(LIT_W))); now[SIDE_AT + 2u * LIT_H + 1u] = uint(clamp(side[1], 0, int(LIT_W)));\n"
-    "            now[SIDE_AT + 2u * LIT_H + 2u] = uint(low);\n"
-    "        }\n"
+    "    }\n"
+    "    // The destination is reused. Replace its bounds even when a cut or\n"
+    "    // a missing frame invalidates the old light samples.\n"
+    "    if (j == LIT_H - 1u) {\n"
+    "        now[SIDE_AT + 2u * LIT_H] = uint(clamp(side[0], 0, int(LIT_W)));\n"
+    "        now[SIDE_AT + 2u * LIT_H + 1u] = uint(clamp(side[1], 0, int(LIT_W)));\n"
+    "        now[SIDE_AT + 2u * LIT_H + 2u] = uint(low);\n"
     "    }\n"
     "    const float known = max(newer.x, newer.y) < 8.0f ? 1.0f - smoothstep(0.3f, 0.6f, mixed) : 0.0f, e = agreed(newer); // (not the spots of light under a tree)\n"
     "    now[SIDE_AT + 2u * j] = as_type<uint>(half2(e, abs(newer.x) < abs(newer.y) ? bright.x : bright.y));\n"
@@ -5775,12 +7072,20 @@ static const char *MVFG_SOURCE =
     "        // shade run by. Not on a highway: there it is a gantry or a bridge.)\n"
     "        float2 u = float2(0.0f);\n"
     "        float top = 0.0f;\n"
+    "#if SHADE_FG > 1\n"
+    "        float3 best = float3(0.0f); // (the third brightest of a row: white paint is no sunlit road, all the rest was dark against it)\n"
+    "#endif\n"
     "        if (now[0] != 0u && linked && lane >= LIT_H * 3u / 10u && cam_of(kc, keys, CAM_B_A).w.w < SPOT_WAY)\n"
     "            for (int x = max(side.x - 40, 0) + int(lane % 3u) * 2; x <= min(side.y + 40, int(LIT_W) - 1); x += 6) {\n"
     "                const uint c = RAW_AT + 3u * (lane * LIT_W + uint(x)) + 2u;\n"
     "                const float a = float(as_type<half2>(was[c]).y), b = float(as_type<half2>(now[c]).y);\n"
     "                if (min(a, b) > 0.0f) u += float2(min(abs(a - b), 0.5f), 1.0f);\n"
+    "#if SHADE_FG > 1\n"
+    "                best = b > best.x ? float3(b, best.xy) : b > best.y ? float3(best.x, b, best.y) : float3(best.xy, max(best.z, b));\n"
+    "                top = best.z;\n"
+    "#else\n"
     "                top = max(top, b);\n"
+    "#endif\n"
     "            }\n"
     "        spots[lane] = u; sunny[lane] = top;\n"
     "    }\n"
@@ -6004,6 +7309,10 @@ static const char *MVFG_SOURCE =
     "                const int2 d = int2(j % 9, j / 9) - 4, e = clamp(int2(id.xy) + d, int2(0), int2(LIT_W, LIT_H) - 1);\n"
     "                most = max(most, smoothstep(SPOT_LEAST, SPOT_SURE, float((was[RAW_AT + 3u * (uint(e.y) * LIT_W + uint(e.x))] >> 8) & 15u)) * saturate(1.0f + SPOT_EDGE - SPOT_EDGE * length(float2(d))));\n"
     "            }\n"
+    "#if LAMP_FG > 1\n"
+    "        const uint2 levels = levels_of(now, int2(id.xy), float2(k.osz));\n"
+    "        now[LEVELS_AT + 2u * c] = levels.x; now[LEVELS_AT + 2u * c + 1u] = levels.y;\n"
+    "#endif\n"
     "        now[RAW_AT + 3u * c] = plain_cell(now, int2(id.xy)) | (now[0] == 0u ? 0u : is <= 0.0f ? n : is < as_type<float>(now[SUNNY_AT]) - 0.5f ? min(n + 1u, 15u) : 0u) << 8 | uint(255.0f * most * about) << 12;\n"
     "    }\n"
     "    device uint *cell = now + MEM_AT + id.y * MEM_W + id.x;\n"
@@ -6061,10 +7370,11 @@ static const char *MVFG_SOURCE =
     "    bool known = seen;\n"
     "    if ((!seen || dark < -0.1f || sure < 1.0f) && had != 0u) {\n"
     "        // What is seen is kept as the light far from the car shows it. In a shadow of the car and close to one the\n"
-    "        // finer picture would keep the shadow's edge, so there the road carried so far stays where it is lighter.\n"
+    "        // finer picture would keep the shadow's edge, dark on one side and, taken out of the shadow of its cell, too bright on\n"
+    "        // the other: a scratch along the way the car went. So there the road carried so far stays where the two differ.\n"
     "        const float3 m = mem_cell(had).rgb, a = carried(cam_of(k, keys, CAM_B_A), float4(to_unit(p, lim), 1.0f, iz));\n"
     "        const float3 e = m * (a.z > 0.1f ? lit_for(k, slope_at(k, keys, p), p, to_pixel(a.xy / a.z, lim)) : 1.0f) * exp(changed(now, p, lim, m));\n"
-    "        c = !seen ? e : mix(n, e, max(1.0f - sure, max(smoothstep(0.1f, 0.25f, log((dot(e, LUM3) + 3.0f) / (dot(n, LUM3) + 3.0f))) * smoothstep(0.1f, 0.2f, -dark), smoothstep(0.2f, 0.4f, -own))));\n"
+    "        c = !seen ? e : mix(n, e, max(1.0f - sure, max(smoothstep(0.1f, 0.25f, abs(log((dot(e, LUM3) + 3.0f) / (dot(n, LUM3) + 3.0f)))) * smoothstep(0.1f, 0.2f, -dark), smoothstep(0.2f, 0.4f, -own))));\n"
     "        known = true;\n"
     "    }\n"
     "    const uint3 w = uint3(clamp(c * (1023.0f / 320.0f) + 0.5f, 0.0f, 1023.0f));\n"
@@ -6093,7 +7403,6 @@ static const char *MVFG_SOURCE =
     "    const bool only = any(to < 1.0f) || any(to >= lim - 1.0f);\n"
     "    // (Spots of light and shade under a tree lie on the road and run along with it. The car's own shadow does not: it is as\n"
     "    // dark at this place in both frames, and around it.)\n"
-    "    const float4 by = beside_at(now, c, lim); // (as the road to the left and right of the car changes, and no further than that is)\n"
     "    if (spotted(now)) {\n"
     "        float2 apart = float2(0.0f);\n"
     "        for (int i = 0; i < 9; ++i) {\n"
@@ -6119,8 +7428,10 @@ static const char *MVFG_SOURCE =
     "    const float d = (newer ? a.x - b.x : b.x - a.x) * smoothstep(0.2f, 0.8f, min(a.y, b.y));\n"
     "    // (Where it changed much an edge of another shadow has come by. That one is shown whole too, and not half as dark.)\n"
     "    float e = d * (1.0f - smoothstep(0.1f, 0.3f, abs(d))) * (newer ? 1.0f - k.t : k.t);\n"
-    "    if (newer && b.y > 0.3f)\n"
+    "    if (newer && b.y > 0.3f) {\n"
+    "        const float4 by = beside_at(now, c, lim);\n"
     "        e = mix(e, changing(a.y > 0.3f ? a.x : by.y, b.x, by), by.z * smoothstep(0.1f, 0.2f, abs(by.x)));\n"
+    "    }\n"
     "    o = (v.rgb + 3.0f) * exp(e) - 3.0f;\n"
     "    return true;\n"
     "}\n"
@@ -6153,19 +7464,120 @@ static const char *MVFG_SOURCE =
     "    const uint2 i = uint2(cell_at(p, size) + 0.5f);\n"
     "    return m[0] == 0u ? 0u : m[RAW_AT + 3u * (i.y * LIT_W + i.x)];\n"
     "}\n"
+    "#if LAMP_FG > 1\n"
+    "// How much a place is behind the camera's own car, half of its width to either side included: there the road has just come out\n"
+    "// from under it, in its shadow or in its lamps' light, and what is remembered of it was seen in another light, or not at all.\n"
+    "// Where both frames know the light, and the same bright light, nothing is wrong with it.\n"
+    "static inline float behind_car(constant uint *now, float2 c, float2 size, float4 la, float4 lb)\n"
+    "{\n"
+    "    constant uint *side = now + SIDE_AT + 2u * LIT_H; // (from cell to cell, and its lowest row)\n"
+    "    const float2 at = cell_at(c, size);\n"
+    "    const float x0 = float(side[0]), x1 = float(side[1]), low = float(side[2]);\n"
+    "    if (x1 <= x0 || at.y < low - 16.0f)\n"
+    "        return 0.0f;\n"
+    "    const float out = max(x0 - at.x, at.x - x1) / (x1 - x0), w = smoothstep(low - 16.0f, low - 4.0f, at.y);\n"
+    "    // (Not known: only in its own track, where the road was under it. Beside it that is a road seen for the first time.)\n"
+    "    return w * max(smoothstep(0.7f, 0.8f, 1.0f - min(la.w, lb.w)) * (1.0f - smoothstep(0.0f, 0.15f, out)),\n"
+    "                   max(smoothstep(0.04f, 0.1f, -min(dot(la.rgb, LUM3), dot(lb.rgb, LUM3))), smoothstep(0.05f, 0.12f, most_of(abs(la.rgb - lb.rgb)))) * (1.0f - smoothstep(0.3f, 0.8f, out)));\n"
+    "}\n"
+    "static inline float3 least_of(float3 x, float3 y) { return select(float3(0.0f), select(y, x, abs(x) < abs(y)), x * y > 0.0f); } // what two have in common: the less, if they go the same way\n"
+    "static inline float3 in_both(float3 x, float3 y) { return mix(0.5f * (x + y), least_of(x, y), smoothstep(0.08f, 0.25f, abs(x - y))); } // (or their mean, where they nearly agree)\n"
+    "// The light at a place of a picture, and what is on top of it. Each of the four cells around it says what it knows (levels_of):\n"
+    "// with one level, that one; where a shadow ends close by, whatever is between the two, so that its edge stays as sharp as it is.\n"
+    "struct Apart { float3 light, over; float sure, mid; bool ok; }; // (sure: how near the light is to one of the two levels, mid: what lies between them)\n"
+    "static inline Apart apart_at(constant uint *m, float3 shown, float2 p, float2 size)\n"
+    "{\n"
+    "    const float2 at = cell_at(p, size);\n"
+    "    const int2 i = int2(floor(at));\n"
+    "    const float2 f = at - float2(i);\n"
+    "    const float3 l = log(shown + 3.0f);\n"
+    "    float4 sum = float4(0.0f);\n"
+    "    float2 amid = float2(0.0f);\n"
+    "    for (int j = 0; j < 4; ++j) {\n"
+    "        const int2 c = clamp(i + int2(j & 1, j >> 1), int2(0), int2(LIT_W, LIT_H) - 1);\n"
+    "        const uint a = LEVELS_AT + 2u * (uint(c.y) * LIT_W + uint(c.x)), q = m[a];\n"
+    "        if (q == 0u)\n"
+    "            continue;\n"
+    "        const float3 x = unpacked_log(q), y = unpacked_log(m[a + 1u]);\n"
+    "        const float w = ((j & 1) != 0 ? f.x : 1.0f - f.x) * ((j >> 1) != 0 ? f.y : 1.0f - f.y), wide = dot(y - x, LUM3), r = wide > 0.05f ? saturate(dot(l - x, LUM3) / wide) : 0.0f;\n"
+    "        sum += w * float4(clamp(l, min(x, y), max(x, y)), 1.0f);\n"
+    "        amid += w * float2(4.0f * r * (1.0f - r), 0.5f * dot(x + y, LUM3));\n"
+    "    }\n"
+    "    Apart o;\n"
+    "    o.ok = sum.w > 0.3f;\n"
+    "    o.light = sum.rgb / max(sum.w, 0.3f); o.over = l - o.light;\n"
+    "    o.sure = 1.0f - amid.x / max(sum.w, 0.3f); o.mid = amid.y / max(sum.w, 0.3f);\n"
+    "    return o;\n"
+    "}\n"
+    "// Two things make up what the road shows there: light that stands still on the screen, the shadow of the camera's own car and\n"
+    "// what its lamps throw, and what lies on the road and runs along with it, grain, joints, paint, and a street lamp's pool of light.\n"
+    "// Of the first a place half way in time has what the two frames show right there, of the second what each shows where that ground\n"
+    "// was. Which of the two a change of the light belongs to is told by which of them the two frames agree on. As the car passes\n"
+    "// under a street lamp its shadow swings around it, and no light is known then: this needs none.\n"
+    "static inline bool road_behind(const K k, int2 p, constant uint *was, constant uint *now, T frameA, T frameB, float2 pa, float2 pb, bool okA, bool okB, thread float3 &out)\n"
+    "{\n"
+    "    const float2 lim = float2(k.osz), c = float2(p) + 0.5f;\n"
+    "    const float4 newer = fetch(k, frameB, p);\n"
+    "    const Apart a0 = apart_at(was, fetch(k, frameA, p).rgb, c, lim), b0 = apart_at(now, newer.rgb, c, lim);\n"
+    "    if (!a0.ok || !b0.ok)\n"
+    "        return false;\n"
+    "    float3 on[2] = { float3(0.0f), float3(0.0f) }, light[2] = { float3(0.0f), float3(0.0f) };\n"
+    "    float is[2] = { 0.0f, 0.0f };\n"
+    "    for (int i = 0; i < 2; ++i) {\n"
+    "        const float2 at = i == 0 ? pa : pb;\n"
+    "        if (!(i == 0 ? okA : okB))\n"
+    "            continue;\n"
+    "        const Apart a = apart_at(was, bilinear(k, frameA, at).rgb, at, lim), b = apart_at(now, bilinear(k, frameB, at).rgb, at, lim);\n"
+    "        if (!a.ok || !b.ok)\n"
+    "            continue;\n"
+    "        is[i] = clamp(min(min(at.x, lim.x - at.x), min(at.y, lim.y - at.y)) / 48.0f, 0.01f, 1.0f) * max(open_part(i == 0 ? lie_at(was, at, lim) : lie_at(now, at, lim)), 0.05f);\n"
+    "        light[i] = i == 0 ? a.light : b.light;\n"
+    "        on[i] = (i == 0 ? a.over : b.over) - least_of(a.over, b.over); // (what the other frame shows at that place of the picture too stands still)\n"
+    "    }\n"
+    "    const float both = is[0] * is[1];\n"
+    "    const float3 one = (on[0] * is[0] + on[1] * is[1]) / max(is[0] + is[1], 1e-4f), lies = mix(one, in_both(on[0], on[1]), both);\n"
+    "    const float runs = max(most_of(abs(light[0] - light[1])) - 0.04f, 0.0f), stands = max(most_of(abs(a0.light - b0.light)) - 0.06f, 0.0f);\n"
+    "    const float with = both * stands * stands / (stands * stands + runs * runs + 0.002f);\n"
+    "    // (Where both see the same light, but one of them something between its two levels, a joint of the road went by there.)\n"
+    "    const float same = 1.0f - smoothstep(0.03f, 0.1f, abs(a0.mid - b0.mid)), sa = mix(1.0f, a0.sure * a0.sure + 0.05f, same), sb = mix(1.0f, b0.sure * b0.sure + 0.05f, same);\n"
+    "    const float3 v = mix((a0.light * sa + b0.light * sb) / (sa + sb), 0.5f * (light[0] + light[1]), with) + least_of(a0.over, b0.over) + lies;\n"
+    "    out = exp(v) - 3.0f;\n"
+    "    return true;\n"
+    "}\n"
+    "#endif\n"
     "// What takes longer: beside the car, behind it, and where its shadow lies.\n"
     "LONG_WAY bool road_long(const K k, int2 p, constant uint *was, constant uint *now, T frameA, T frameB, T depthB, T depthA, T mvA,\n"
     "                        texture2d<float, access::write> outImg, float2 pa, float2 pb, float2 slope, float dG, float az, float bz, bool hereB)\n"
     "{\n"
     "    const float t = k.t;\n"
     "    const float2 sc = float2(k.osz) / float2(k.rsz), scA = float2(k.osz) / float2(k.rszA), lim = float2(k.osz), c = float2(p) + 0.5f, step = pa - pb;\n"
-    "    const float4 la = lit_near(was, c, lim), lb = lit_near(now, c, lim);\n"
     "    float3 sum = float3(0.0f), held = float3(0.0f), strip = float3(0.0f);\n"
     "    const float cross_ = strip_at(k, p, was, now, frameB, c, lim, strip);\n"
     "    if (cross_ > 0.99f) {\n"
     "        outImg.write(out_of(k, clamp(strip, 0.0f, 255.0f), fetch(k, frameB, p).a), uint2(p));\n"
     "        return true;\n"
     "    }\n"
+    "    const float4 la = lit_near(was, c, lim), lb = lit_near(now, c, lim);\n"
+    "#if LAMP_FG > 1\n"
+    "    float3 own = float3(0.0f);\n"
+    "    // (How much of road_behind counts, and what it says. Nothing where the road beside the car changes as well: a bridge's shadow, a flash.)\n"
+    "    const float4 by = beside_at(now, c, lim);\n"
+    "    float ours = was[0] == 0u ? 0.0f : (1.0f - max(cross_, spotted(now) ? 0.0f : by.z * smoothstep(0.1f, 0.25f, by.w))) * behind_car(now, c, lim, la, lb);\n"
+    "    if (ours > 0.0f) {\n"
+    "        const float2 at_a = pa * sc, at_b = pb * sc;\n"
+    "        const bool inA = all(at_a >= 1.0f) && all(at_a < lim - 1.0f), inB = all(at_b >= 1.0f) && all(at_b < lim - 1.0f);\n"
+    "        if (!road_behind(k, p, was, now, frameA, frameB, at_a, at_b, inA && (lie_at(was, at_a, lim).y > 1.99f || bare(k, depthA, k.rszA, int2(at_a / scA), dG / az)),\n"
+    "                         inB && (lie_at(now, at_b, lim).y > 1.99f || bare(k, depthB, k.rsz, int2(pb), dG / bz)), own))\n"
+    "            ours = 0.0f;\n"
+    "        if (ours > 0.99f) {\n"
+    "            outImg.write(out_of(k, clamp(own, 0.0f, 255.0f), fetch(k, frameB, p).a), uint2(p));\n"
+    "            return true;\n"
+    "        }\n"
+    "    }\n"
+    "#else\n"
+    "    const float3 own = float3(0.0f);\n"
+    "    const float ours = 0.0f;\n"
+    "#endif\n"
     "    const bool unlit = max(la.w, lb.w) < 0.08f; // (no light is known here: none of the samples counts)\n"
     "    // (The shadow of the car is there in both. What only one of them has is a joint or a patch of the road that was too fine\n"
     "    // to be known, and it was here only then.)\n"
@@ -6186,6 +7598,7 @@ static const char *MVFG_SOURCE =
     "        constant uint *m = i == 0 ? was : now;\n"
     "        const float2 lie = lie_at(m, at, lim);\n"
     "        const bool ok = lie.y > 1.99f || (i == 0 ? bare(k, depthA, k.rszA, int2(at / scA), dG / az) : bare(k, depthB, k.rsz, int2(pb), dG / bz));\n"
+    "        if (!ok && told <= 0.0f) continue;\n"
     "        // (Towards the edge of the picture the other one takes over by degrees.)\n"
     "        const float edge = ok ? clamp(min(min(at.x, lim.x - at.x), min(at.y, lim.y - at.y)) / 48.0f, 0.01f, 1.0f) : 1.0f;\n"
     "        const float4 l_ = ok ? lit_at(m, at, lim) : float4(0.0f);\n"
@@ -6199,7 +7612,7 @@ static const char *MVFG_SOURCE =
     "        const float3 to_here = shade(light - l.rgb);\n"
     "        const float stands = ok ? lamp_at(was, now, own_a, own_b, at, lim, relit_) : 0.0f, untold = stands - dot(to_here, LUM3), lamp = stands * untold > 0.0f ? untold : 0.0f;\n"
     "        const float dim = ok ? smoothstep(0.12f, 0.35f, max(lamp, dot(light, LUM3) - min(dot(l.rgb, LUM3), other.w < 0.08f ? deep_ : max(deep_, deep_at(i == 0 ? now : was, at, lim))))) : 0.0f;\n"
-    "        const float4 known = dim > 0.0f || open < 1.0f ? mem_sixteen(m, mem_cell_at(m, at, lim, lie.x)) : float4(0.0f);\n"
+    "        const float4 known = told > 0.0f && (dim > 0.0f || open < 1.0f) ? mem_sixteen(m, mem_cell_at(m, at, lim, lie.x)) : float4(0.0f);\n"
     "        const float3 seen = ok ? bilinear(k, i == 0 ? frameA : frameB, at).rgb : float3(0.0f);\n"
     "        // (What lies in a shadow there was seen before, without it. Beside what hides the road the one goes over into the other.)\n"
     "        const float kept = known.w <= 0.6f || told <= 0.0f ? 0.0f : !ok ? 1.0f : max(1.0f - open, dim * smoothstep(0.65f, 0.8f, dot(known.rgb, LUM3) / max(dot(seen, LUM3), 1.0f)));\n"
@@ -6228,10 +7641,10 @@ static const char *MVFG_SOURCE =
     "    // (Nothing to go by, or only a sample out of a deep shadow, which made lighter shows what else lay on the road there.)\n"
     "    const bool hold_ = rest > 0.0f && hold_at(k, p, was, now, frameA, frameB, depthA, mvA, hereB, pa * sc, pb * sc, dG / az, length(step), slope, held);\n"
     "    if (all_ + old < (guessed > 0.9f ? max(0.06f * full, 0.01f) : 0.01f)) {\n"
-    "        if (!hold_ && cross_ < 0.02f)\n"
+    "        if (!hold_ && cross_ < 0.02f && ours <= 0.0f)\n"
     "            return false;\n"
-    "        held = hold_ ? held : strip;\n"
-    "        outImg.write(out_of(k, clamp(mix(held, strip, cross_), 0.0f, 255.0f), fetch(k, frameB, p).a), uint2(p));\n"
+    "        held = hold_ ? held : cross_ < 0.02f ? own : strip;\n"
+    "        outImg.write(out_of(k, clamp(mix(mix(held, strip, cross_), own, ours), 0.0f, 255.0f), fetch(k, frameB, p).a), uint2(p));\n"
     "        return true;\n"
     "    }\n"
     "    sum = (sum + olds * need) / (all_ + old * need);\n"
@@ -6262,7 +7675,7 @@ static const char *MVFG_SOURCE =
     "        else if (under > 0.0f) // (and no darker: on ground that lay in the shade already that shadow takes nothing more away)\n"
     "            sum = (sum + 3.0f) * exp(under) - 3.0f;\n"
     "    }\n"
-    "    outImg.write(out_of(k, clamp(sum, 0.0f, 255.0f), fetch(k, frameB, p).a), uint2(p));\n"
+    "    outImg.write(out_of(k, clamp(mix(sum, own, ours), 0.0f, 255.0f), fetch(k, frameB, p).a), uint2(p));\n"
     "    return true;\n"
     "}\n"
     "// Road in the spotted shade of trees. The spots lie on the road and run along with it: what the two frames show of this ground is\n"
@@ -6279,6 +7692,14 @@ static const char *MVFG_SOURCE =
     "        sum += ((j & 1u) != 0u ? f.x : 1.0f - f.x) * (j > 1u ? f.y : 1.0f - f.y) * float((m[RAW_AT + 3u * ((i.y + (j >> 1)) * LIT_W + i.x + (j & 1u))] >> 12) & 255u);\n"
     "    return sum / 255.0f;\n"
     "}\n"
+    "// Whether ground carried here from another place of the screen lay there in the same shade of the car as it does here: how close\n"
+    "// both places are to that shadow, how bright the ground was there, how bright this place is in the brighter one of the two\n"
+    "// frames, and how bright the other frame shows that ground, 99 where it does not. (Logarithms.)\n"
+    "static inline float same_shade(float mine, float theirs, float is, float here, float other)\n"
+    "{\n"
+    "    const float into = smoothstep(0.2f, 0.45f, mine - theirs) * smoothstep(0.08f, 0.2f, is - min(here, other)), out = smoothstep(0.2f, 0.45f, theirs - mine) * smoothstep(0.08f, 0.2f, (other < 99.0f ? other : here) - is);\n"
+    "    return 1.0f - max(into, out);\n"
+    "}\n"
     "static inline uint spots_at(const K k, int2 p, constant uint *was, constant uint *now, T frameA, T frameB, T depthB, T depthA, texture2d<float, access::write> outImg,\n"
     "                            float2 qa, float2 qb, float2 slope, float ra, float rb)\n"
     "{\n"
@@ -6287,8 +7708,20 @@ static const char *MVFG_SOURCE =
     "    const float2 ea = min(qa, lim - qa), eb = min(qb, lim - qb);\n"
     "    if (!okA && !okB && min(min(ea.x, ea.y), min(eb.x, eb.y)) > 1.0f) // (hidden in both: what hides it is what shows here)\n"
     "        return 0u;\n"
-    "    const float wa = okA ? (1.0f - k.t) * clamp(min(ea.x, ea.y) / 48.0f, 0.0f, 1.0f) * (1.0f - own_at(was, qa, lim)) * open_part(lie_at(was, qa, lim)) : 0.0f, wb = okB ? k.t * clamp(min(eb.x, eb.y) / 48.0f, 0.0f, 1.0f) * (1.0f - own_at(now, qb, lim)) * open_part(lie_at(now, qb, lim)) : 0.0f;\n"
     "    const float4 y = fetch(k, frameB, p);\n"
+    "#if SHADE_FG > 1\n"
+    "    // (What stays dark is not always that shadow: road between two street lamps does, and road beside white paint is dark\n"
+    "    // against it. So nothing is held for being dark. A sample is left out where its place is in that shadow and this one is\n"
+    "    // not, or the other way round, and the brightness says so as well; one that is left is enough.)\n"
+    "    const float3 x = fetch(k, frameA, p).rgb, sa = okA ? bilinear(k, frameA, qa).rgb * lit_for(k, slope, c, qa) : y.rgb, sb = okB ? bilinear(k, frameB, qb).rgb * lit_for(k, slope, c, qb) : y.rgb;\n"
+    "    const float mine = own_at(now, c, lim), here = log(max(dot(x, LUM3), dot(y.rgb, LUM3)) + 3.0f), la = log(dot(sa, LUM3) + 3.0f), lb = log(dot(sb, LUM3) + 3.0f);\n"
+    "    const float good_a = okA ? open_part(lie_at(was, qa, lim)) * same_shade(mine, own_at(was, qa, lim), la, here, okB ? lb : 99.0f) : 0.0f, good_b = okB ? open_part(lie_at(now, qb, lim)) * same_shade(mine, own_at(now, qb, lim), lb, here, okA ? la : 99.0f) : 0.0f;\n"
+    "    const float wa = (1.0f - k.t) * good_a * clamp(min(ea.x, ea.y) / 48.0f, 0.02f, 1.0f), wb = k.t * good_b * clamp(min(eb.x, eb.y) / 48.0f, 0.02f, 1.0f), held = 1.0f - smoothstep(0.05f, 0.4f, max(good_a, good_b));\n"
+    "    float3 v = y.rgb;\n"
+    "    if (held < 1.0f)\n"
+    "        v = mix(clamp((sa * wa + sb * wb) / (wa + wb), min(min(x, y.rgb), min(sa, sb)) - 2.0f, max(max(x, y.rgb), max(sa, sb)) + 2.0f), v, held);\n"
+    "#else\n"
+    "    const float wa = okA ? (1.0f - k.t) * clamp(min(ea.x, ea.y) / 48.0f, 0.0f, 1.0f) * (1.0f - own_at(was, qa, lim)) * open_part(lie_at(was, qa, lim)) : 0.0f, wb = okB ? k.t * clamp(min(eb.x, eb.y) / 48.0f, 0.0f, 1.0f) * (1.0f - own_at(now, qb, lim)) * open_part(lie_at(now, qb, lim)) : 0.0f;\n"
     "    // (Both reasons count together, and a sample that counts for little counts for nothing: where the shadow ends just before the\n"
     "    // samples leave the picture there is no room to go over and back, and a level line came of it.)\n"
     "    const float held = 1.0f - (1.0f - smoothstep(0.2f, 0.9f, own_at(now, c, lim))) * smoothstep(0.01f, SPOT_FULL, wa + wb);\n"
@@ -6299,9 +7732,125 @@ static const char *MVFG_SOURCE =
     "        // (No brighter and no darker than the two frames have this place, or this ground.)\n"
     "        v = mix(clamp(sum / (wa + wb), min(min(x, y.rgb), min(sa, sb)) - 2.0f, max(max(x, y.rgb), max(sa, sb)) + 2.0f), v, held);\n"
     "    }\n"
+    "#endif\n"
     "    outImg.write(out_of(k, clamp(v, 0.0f, 255.0f), y.a), uint2(p));\n"
     "    return 1u;\n"
     "}\n"
+    "#if CARS_FG\n"
+    "// A car's shadow goes along with the car, and so does the light of its lamps. Where one frame shows this ground with it and the\n"
+    "// other without, its edge has come by in between, at the car's own speed. So half way it has come by if half a step back the two\n"
+    "// agree already, and has yet to come if they agree half a step ahead. Either frame then has this ground as it is, down to the\n"
+    "// last grain: nothing has to be made lighter or darker.\n"
+    "static inline float lum_at(const K k, T frame, float2 at) // (a logarithm, over a few pixels)\n"
+    "{\n"
+    "    float sum = 0.0f;\n"
+    "    for (int i = 0; i < 4; ++i)\n"
+    "        sum += 0.25f * log(dot(bilinear(k, frame, at + float2((i & 1) != 0 ? 1.5f : -1.5f, i > 1 ? 1.5f : -1.5f)).rgb, LUM3) + 3.0f);\n"
+    "    return sum;\n"
+    "}\n"
+    "static inline bool shows(const K k, constant uint *now, uint which, T depth, uint2 size, float3 X, thread float2 &q) // where a frame has a piece of the ground\n"
+    "{\n"
+    "    const float2 lim = float2(k.osz);\n"
+    "    if (X.z < 1.0f)\n"
+    "        return false;\n"
+    "    const float3 a = carried(way_of(now, which), float4(X.xy / X.z, 1.0f, 1.0f / X.z));\n"
+    "    if (a.z < 0.1f)\n"
+    "        return false;\n"
+    "    q = to_pixel(a.xy / a.z, lim);\n"
+    "    if (any(q < 3.0f) || any(q > lim - 3.0f))\n"
+    "        return false;\n"
+    "    const float rz = rz_at(k, X.z * a.z);\n"
+    "    return abs(rzT(k, depth, int2(q / lim * float2(size)), size) - rz) < 0.06f * rz; // (or something stands there)\n"
+    "}\n"
+    "#define IN_A(X, q) shows(k, now, WAY_B_HALF, depthA, k.rszA, X, q)\n"
+    "#define IN_B(X, q) shows(k, now, WAY_A_HALF, depthB, k.rsz, X, q)\n"
+    "// How much brighter a frame has the ground half a step on than here. The middle one of nine places tells it, so that no line along\n"
+    "// the road or across it does; and if the car itself stands there, the ground right in front of it.\n"
+    "static inline bool half_on(const K k, constant uint *now, uint which, T frame, T depth, uint2 size, float3 X, float3 on, thread float &r, thread float &is)\n"
+    "{\n"
+    "    const float3 plane = plane_of(now);\n"
+    "    float3 side = float3(-on.z, 0.0f, on.x) * (0.35f / max(length(on.xz), 0.01f));\n"
+    "    side.y = -(plane.x * side.x + plane.z * side.z) / plane.y;\n"
+    "    const float3 along = on * (0.35f / max(length(on.xz), 0.01f));\n"
+    "    float v[9], w[9];\n"
+    "    int n = 0;\n"
+    "    for (int j = 0; j < 9; ++j) {\n"
+    "        const float3 Y = X + side * float(j % 3 - 1) + along * float(j / 3 - 1);\n"
+    "        float2 q, there;\n"
+    "        if (!shows(k, now, which, depth, size, Y, q))\n"
+    "            continue;\n"
+    "        for (int i = 5; i > 1; --i)\n"
+    "            if (shows(k, now, which, depth, size, Y + on * (0.1f * float(i)), there)) {\n"
+    "                w[n] = lum_at(k, frame, there);\n"
+    "                v[n] = w[n] - lum_at(k, frame, q);\n"
+    "                ++n;\n"
+    "                break;\n"
+    "            }\n"
+    "    }\n"
+    "    if (n < 3)\n"
+    "        return false;\n"
+    "    r = middle_of(v, n); is = middle_of(w, n);\n"
+    "    return true;\n"
+    "}\n"
+    "// Whether something moves over this place of the picture: the two frames show no road there, or not in the same light. Where they do\n"
+    "// the light may be one that stands still on the screen, the camera's own car's, and the ways below know that one.\n"
+    "static inline bool passed_over(const K k, T frameA, T frameB, T depthA, T depthB, float2 c, float z)\n"
+    "{\n"
+    "    const float2 at = c / float2(k.osz);\n"
+    "    const float rz = rz_at(k, z);\n"
+    "    return abs(rzT(k, depthA, int2(at * float2(k.rszA)), k.rszA) - rz) > 0.06f * rz || abs(rzT(k, depthB, int2(at * float2(k.rsz)), k.rsz) - rz) > 0.06f * rz ||\n"
+    "        abs(lum_at(k, frameA, c) - lum_at(k, frameB, c)) > 0.15f;\n"
+    "}\n"
+    "static inline bool goes_along(const K k, constant uint *now, T frameA, T frameB, T depthA, T depthB, float2 c, float3 X, float3 way, thread float3 &out)\n"
+    "{\n"
+    "    float2 qa, qb, u, v;\n"
+    "    if (!passed_over(k, frameA, frameB, depthA, depthB, c, X.z))\n"
+    "        return false;\n"
+    "    const bool a = IN_A(X, qa), b = IN_B(X, qb);\n"
+    "    float back = 0.0f, fore = 0.0f, is_;\n"
+    "    if (!a || !b) {\n"
+    "        // (One of them alone shows this ground: it gets the light that the car brings along.)\n"
+    "        float r = 0.0f, is = 0.0f;\n"
+    "        if (a == b || !(a ? half_on(k, now, WAY_B_HALF, frameA, depthA, k.rszA, X, -way, r, is) : half_on(k, now, WAY_A_HALF, frameB, depthB, k.rsz, X, way, r, is)))\n"
+    "            return false;\n"
+    "        const float3 v_ = (a ? bilinear(k, frameA, qa) : bilinear(k, frameB, qb)).rgb;\n"
+    "        if (abs(r) < 0.3f) {\n"
+    "            out = v_;\n"
+    "            return true;\n"
+    "        }\n"
+    "        const float own = log(dot(v_, LUM3) + 3.0f); // (and no brighter or darker than the place that light comes from)\n"
+    "        out = (v_ + 3.0f) * exp(r > 0.0f ? clamp(is - own, 0.0f, r) : clamp(is - own, r, 0.0f)) - 3.0f;\n"
+    "        return true;\n"
+    "    }\n"
+    "    const float d = lum_at(k, frameA, qa) - lum_at(k, frameB, qb);\n"
+    "    if (abs(d) < 0.12f) {\n"
+    "        out = mix(bilinear(k, frameA, qa).rgb, bilinear(k, frameB, qb).rgb, k.t);\n"
+    "        return true;\n"
+    "    }\n"
+    "    if (abs(d) < 0.25f) // (no shadow's edge: the light of a lamp, which the ways below know better)\n"
+    "        return false;\n"
+    "    const float3 X_ = X - 0.5f * way, Y_ = X + 0.5f * way;\n"
+    "    bool has_back = IN_A(X_, u) && IN_B(X_, v);\n"
+    "    if (has_back)\n"
+    "        back = lum_at(k, frameA, u) - lum_at(k, frameB, v);\n"
+    "    bool has_fore = IN_A(Y_, u) && IN_B(Y_, v);\n"
+    "    if (has_fore)\n"
+    "        fore = lum_at(k, frameA, u) - lum_at(k, frameB, v);\n"
+    "    if (has_back || has_fore) {\n"
+    "        back = 1.0f - saturate(back / d); fore = 1.0f - saturate(fore / d); // (1: the two agree there)\n"
+    "    } else {\n"
+    "        has_back = half_on(k, now, WAY_B_HALF, frameA, depthA, k.rszA, X, -way, back, is_); has_fore = half_on(k, now, WAY_A_HALF, frameB, depthB, k.rsz, X, way, fore, is_);\n"
+    "        if (!has_back && !has_fore)\n"
+    "            return false;\n"
+    "        back = saturate(-back / d); fore = saturate(fore / d);\n"
+    "    }\n"
+    "    if (has_back && has_fore && (max(back, fore) < 0.35f || min(back, fore) > 0.65f)) // (no edge that comes by, or something too narrow)\n"
+    "        return false;\n"
+    "    const float come = has_back && has_fore ? back - fore : has_back ? 2.0f * back - 1.0f : 1.0f - 2.0f * fore;\n"
+    "    out = mix(bilinear(k, frameA, qa).rgb, bilinear(k, frameB, qb).rgb, smoothstep(-0.3f, 0.3f, come));\n"
+    "    return true;\n"
+    "}\n"
+    "#endif\n"
     "static inline uint road_at(const K k, int2 p, const device uint *keys, constant uint *was, constant uint *now, T frameA, T frameB, T depthB, T mvB,\n"
     "                           T depthA, T mvA, T lvl0, texture2d<float, access::write> outImg)\n"
     "{\n"
@@ -6325,8 +7874,8 @@ static const char *MVFG_SOURCE =
     "    if (!easy) {\n"
     "        stillB = dGb > 0.0f && still_at(way_of(now, WAY_B_A), float2(r) + 0.5f, s, meters(k, dGb), mB(r));\n"
     "        stillA = dGa > 0.0f && ((now[0] & 2u) != 0u ? still_at(Cam{ row_at(now, 8u, 0u), row_at(now, 8u, 1u), row_at(now, WAY_AT + 36u, 0u) }, float2(ia) + 0.5f, float2(k.rszA), meters(k, dGa), mA(ia)) : stillB);\n"
-    "        floorB = stillB && floor_at(k, depthB, k.rsz, r, dGb);\n"
-    "        floorA = stillA && floor_at(k, depthA, k.rszA, ia, dGa);\n"
+    "        floorB = stillB && floor_at(k, depthB, k.rsz, r, dGb, rows_under(plane_of(now), k.rsz, r));\n"
+    "        floorA = stillA && floor_at(k, depthA, k.rszA, ia, dGa, rows_under(plane_of(now), k.rszA, ia));\n"
     "    }\n"
     "    if (stillA && stillB && !one) // two surfaces: which of them is here between the two is not known\n"
     "        return 0u;\n"
@@ -6342,6 +7891,7 @@ static const char *MVFG_SOURCE =
     "    if (drive * saturate(0.25f * length(step * sc) - 1.0f) < 1.0f) // (slow ground: the pass after the next blends it in)\n"
     "        return 0u;\n"
     "    bool quick = false, faint = false;\n"
+    "\n"
     "    if (easy) {\n"
     "        const uint hA = plain_of_cell(was, c, lim), hB = plain_of_cell(now, c, lim), sA = plain_of_cell(was, pa * sc, lim), sB = plain_of_cell(now, pb * sc, lim);\n"
     "        if ((hB & CELL_STRIP) == 0u && !spots_known(was, now)) {\n"
@@ -6363,17 +7913,29 @@ static const char *MVFG_SOURCE =
     "        const float then = v.z / max(carried(way_of(now, WAY_B_HALF), float4(to_unit(from, s), 1.0f, 1.0f / meters(k, max(v.z, 1e-9f)))).z, 0.1f);\n"
     "        if (abs(then - dG) > 0.1f * dG || length(v.xy - step) >= 0.25f * length(step) + 1.5f)\n"
     "            return 0u;\n"
-    "        if ((plain_of_cell(now, (float2(o) + 0.5f) * sc, lim) & CELL_OPEN) == 0u && upright_at(k, depthB, k.rsz, o, rzB(o)))\n"
+    "        if ((plain_of_cell(now, (float2(o) + 0.5f) * sc, lim) & CELL_OPEN) == 0u && upright_at(k, depthB, k.rsz, o, rzB(o), rows_under(plane_of(now), k.rsz, o)))\n"
     "            return 0u;\n"
     "    } else if (keys[KEYS_A(k) + seat] != 0u) {\n"
     "        const uint src = keys[KEYS_A(k) + k.rsz.x * k.rsz.y + seat] & 0x0fffffffu;\n"
     "        const int2 o = int2(src % k.rszA.x, src / k.rszA.x);\n"
     "        const float za = rzA(o), then = za / max(carried(way_of(now, WAY_A_HALF), float4(to_unit(float2(o) + 0.5f, float2(k.rszA)), 1.0f, 1.0f / meters(k, max(za, 1e-9f)))).z, 0.1f);\n"
-    "        if (abs(then - dG) > 0.1f * dG || ((plain_of_cell(was, (float2(o) + 0.5f) * scA, lim) & CELL_OPEN) == 0u && upright_at(k, depthA, k.rszA, o, za)))\n"
+    "        if (abs(then - dG) > 0.1f * dG || ((plain_of_cell(was, (float2(o) + 0.5f) * scA, lim) & CELL_OPEN) == 0u && upright_at(k, depthA, k.rszA, o, za, rows_under(plane_of(now), k.rszA, o))))\n"
     "            return 0u;\n"
     "    } else if (!(floorA || floorB))\n"
     "        return 0u;\n"
     "    const float2 slope = slope_at(k, keys, c);\n"
+    "#if CARS_FG\n"
+    "    const uint2 cell_ = uint2(cell_at(c, lim) + 0.5f);\n"
+    "    const uint car = CAR_AT + 2u * (cell_.y * LIT_W + cell_.x);\n"
+    "    if (now[car + 1u] != 0u) {\n"
+    "        const float z = meters(k, max(dG, 1e-9f));\n"
+    "        float3 v;\n"
+    "        if (goes_along(k, now, frameA, frameB, depthA, depthB, c, float3(to_unit(c, lim), 1.0f) * z, float3(float2(as_type<half2>(now[car])), as_type<half2>(now[car + 1u]).x), v)) {\n"
+    "            outImg.write(out_of(k, clamp(v, 0.0f, 255.0f), fetch(k, frameB, p).a), uint2(p));\n"
+    "            return 1u;\n"
+    "        }\n"
+    "    }\n"
+    "#endif\n"
     "    if (spots_known(was, now)) // (the frame before knew already where the car's shadow lies)\n"
     "        return spots_at(k, p, was, now, frameA, frameB, depthB, depthA, outImg, pa * sc, pb * sc, slope, dG / a.z, dG / b.z);\n"
     "    // Open road here, and where each frame shows this ground: the two samples, in the light of this place, and nothing\n"
@@ -6458,7 +8020,7 @@ static const char *MVFG_SOURCE =
     "#endif\n"
     "// (Before the main pass, which then has nothing to do at the places it makes: true there.)\n"
     "static inline bool light_body(const K k, uint2 gid, const device uint *keys, T frameA, T frameB, T depthB, T mvB,\n"
-    "                              T depthA, T mvA, T lvl0, texture2d<float, access::write> outImg)\n"
+    "                              T depthA, T mvA, T lvl0, texture2d<float, access::write> outImg, float3 plane)\n"
     "{\n"
     "    const float t = k.t;\n"
     "    const int2 p = int2(gid) + int2(0, int(k.osz.y / 2u));\n"
@@ -6487,7 +8049,7 @@ static const char *MVFG_SOURCE =
     "    if (min(meters(k, max(dGa, 0.0f)), meters(k, max(dGb, 0.0f))) < 20.0f) {\n"
     "        bool hereB = dGb > 0.0f && still_at(cam_of(k, keys, CAM_B_A), float2(r) + 0.5f, s, meters(k, dGb), mB(r));\n"
     "        bool hereA = dGa > 0.0f && ((camera & 1u) != 0u ? still_at(cam_of(k, keys, CAM_A_BEFORE), float2(ia) + 0.5f, float2(k.rszA), meters(k, dGa), mA(ia)) : hereB);\n"
-    "        const bool floorB = hereB && floor_at(k, depthB, k.rsz, r, dGb), floorA = hereA && floor_at(k, depthA, k.rszA, ia, dGa);\n"
+    "        const bool floorB = hereB && floor_at(k, depthB, k.rsz, r, dGb, rows_under(plane, k.rsz, r)), floorA = hereA && floor_at(k, depthA, k.rszA, ia, dGa, rows_under(plane, k.rszA, ia));\n"
     "        // (One ground in both, though only one of them could be told to stand still: both colours count.)\n"
     "        const bool one = abs(dGa - dGb) < 0.05f * min(dGa, dGb);\n"
     "        if (hereA && hereB && !one) // two surfaces: which of them is here between the two is not known\n"
@@ -6510,13 +8072,13 @@ static const char *MVFG_SOURCE =
     "            const float2 from = (float2(p) + 0.5f) / sc - (1.0f - t) * v;\n"
     "            const int2 o = clamp(int2(from), int2(0), int2(k.rsz) - 1);\n"
     "            const float then = vb.z / max(carried(cam_of(k, keys, CAM_B_HALF), float4(to_unit(from, s), 1.0f, 1.0f / meters(k, max(vb.z, 1e-9f)))).z, 0.1f);\n"
-    "            if (abs(then - dG) > 0.1f * dG || upright_at(k, depthB, k.rsz, o, rzB(o)))\n"
+    "            if (abs(then - dG) > 0.1f * dG || upright_at(k, depthB, k.rsz, o, rzB(o), rows_under(plane, k.rsz, o)))\n"
     "                return false;\n"
     "        } else if (keys[KEYS_A(k) + seat_] != 0u) {\n"
     "            const uint src = keys[KEYS_A(k) + k.rsz.x * k.rsz.y + seat_] & 0x0fffffffu;\n"
     "            const int2 o = int2(src % k.rszA.x, src / k.rszA.x);\n"
     "            const float za = rzA(o), then = za / max(carried(cam_of(k, keys, CAM_A_HALF), float4(to_unit(float2(o) + 0.5f, float2(k.rszA)), 1.0f, 1.0f / meters(k, max(za, 1e-9f)))).z, 0.1f);\n"
-    "            if (abs(then - dG) > 0.1f * dG || upright_at(k, depthA, k.rszA, o, za))\n"
+    "            if (abs(then - dG) > 0.1f * dG || upright_at(k, depthA, k.rszA, o, za, rows_under(plane, k.rszA, o)))\n"
     "                return false;\n"
     "        } else if (!(hereA && hereB))\n"
     "            return false;\n"
@@ -6595,6 +8157,11 @@ static const char *MVFG_SOURCE =
     "    }\n"
     "    return false;\n"
     "}\n"
+    "#if ROAD_FG\n"
+    "#define ROAD_PLANE (now[0] != 0u ? plane_of(now) : float3(0.0f))\n"
+    "#else\n"
+    "#define ROAD_PLANE float3(0.0f)\n"
+    "#endif\n"
     "static inline void made_here(const K k, device uint *keys, uint2 at)\n"
     "{\n"
     "#if ROAD_FG\n"
@@ -6602,20 +8169,26 @@ static const char *MVFG_SOURCE =
     "#endif\n"
     "}\n"
     "kernel void mvfg_light(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]], device uint *keys [[buffer(1)]],\n"
+    "#if ROAD_FG\n"
+    "                      constant uint *now [[buffer(3)]],\n"
+    "#endif\n"
     "                      T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
     "                      T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]],\n"
     "                      T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]])\n"
     "{\n"
-    "    if (light_body(kc, id.xy, keys, frameA, frameB, depthB, mvB, depthA, mvA, lvl0, outImg)) made_here(kc, keys, id.xy);\n"
+    "    if (light_body(kc, id.xy, keys, frameA, frameB, depthB, mvB, depthA, mvA, lvl0, outImg, ROAD_PLANE)) made_here(kc, keys, id.xy);\n"
     "}\n"
     "kernel void mvfg_light_sdr(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]], device uint *keys [[buffer(1)]],\n"
+    "#if ROAD_FG\n"
+    "                      constant uint *now [[buffer(3)]],\n"
+    "#endif\n"
     "                      T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
     "                      T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]],\n"
     "                      T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]])\n"
     "{\n"
     "    K k = kc;\n"
     "    k.flags = F_DEPTH_INVERTED | (PLANE_FG ? F_PLANE : 0u);\n"
-    "    if (light_body(k, id.xy, keys, frameA, frameB, depthB, mvB, depthA, mvA, lvl0, outImg)) made_here(k, keys, id.xy);\n"
+    "    if (light_body(k, id.xy, keys, frameA, frameB, depthB, mvB, depthA, mvA, lvl0, outImg, ROAD_PLANE)) made_here(k, keys, id.xy);\n"
     "}\n"
     "#endif\n";
 
@@ -6638,12 +8211,13 @@ static BOOL fg_pipelines(void)
             MTLCompileOptions *opts = [MTLCompileOptions new];
             opts.preprocessorMacros = @{@"STABLE_FG": @(fg_stable()), @"FILL_FG": @(fg_fill()), @"CUT_PCT": @(FG_CUT_PCT),
                                         @"CUT_LOG_FG": @(cut_log), @"RIM_FG": @(fg_rim()), @"EDGE_FG": @(fg_edges()),
-                                        @"CAMERA_FG": @(fg_camera()), @"PLANE_FG": @(fg_plane()), @"LIGHT_FG": @(fg_light()),
+                                        @"CAMERA_FG": @(fg_camera()), @"CABIN_FG": @(fg_cabin()), @"GLASS_FG": @(fg_glass()), @"MIRROR_FG": @(fg_mirror()), @"TRAFFIC_FG": @(fg_traffic()), @"PLANE_FG": @(fg_plane()), @"LIGHT_FG": @(fg_light()),
                                         @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road),
                                         @"UNCOVER_FG": @(fg_uncover()),
                                         @"TRACK_FG": @(fg_track()), @"COALESCE_FG": @(fg_coalesce()),
                                         @"DETAIL_FG": @(fg_detail()), @"SHADE_FG": @(fg_shade()), @"LAMP_FG": @(fg_lamp())};
             if (fg_camera()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_CAMERA=1: what stands still in the world follows the camera's own step\n");
+            if (fg_cabin()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_CABIN=1: the camera's step is found from what is farther away than its own car\n");
             if (fg_plane()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_PLANE=1: with the HUD on its own plane no text is looked for in the frames\n");
             if (fg_light()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_LIGHT=1: the road under the camera's own car keeps the light of its place\n");
             if (road) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_ROAD=1: the road under the camera's own car is the one seen ahead of it before\n");
@@ -6651,8 +8225,9 @@ static BOOL fg_pipelines(void)
             if (fg_coalesce()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_COALESCE=1: combine overlapping motion keys on supported groups\n");
             if (fg_track()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_TRACK=1: keep matching moving detail out of the screen text mask\n");
             if (fg_detail()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_DETAIL=1: generated frames keep the fine detail of the title's\n");
-            if (fg_shade()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_SHADE=1: road under trees keeps its spots of light and shade\n");
-            if (fg_lamp()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_LAMP=1: light that stands still on the screen stays where it is at night\n");
+            if (fg_traffic()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_TRAFFIC=%d: what comes closer or goes away by itself is generated where it was at that time\n", fg_traffic());
+            if (fg_shade()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_SHADE=%d: road under trees keeps its spots of light and shade\n", fg_shade());
+            if (fg_lamp()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_LAMP=%d: light that stands still on the screen stays where it is at night\n", fg_lamp());
             if (fg_edges()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_EDGES=1: uncovered parts settle on the farther surface, still parts blend in\n");
             if (fg_rim()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_RIM=1: a shadow fixed to the camera holds its place at the bottom edge\n");
             if (fg_fill()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_FILL=1: gaps filled from surrounding background, cut fallback below %u%% depth agreement\n", (unsigned)FG_CUT_PCT);
@@ -6750,7 +8325,7 @@ static void fg_capture_note(const uint32_t *c, id<MTLTexture> depth, id<MTLTextu
     for (int i = 0; i < 20; i++) f[i].u = c[i];
     struct fg_inputs in = { .valid = 1, .reset = (c[8] & 8) != 0 || fg_context != c[11],
                             .rsz = { c[0], c[1] }, .inverted = (c[8] & 2) != 0, .vscale = { f[6].f, f[7].f }, .planes = { f[16].f, f[17].f },
-                            .jitter = { f[4].f, f[5].f }, .fov = f[18].f };
+                            .jitter = { f[4].f, f[5].f }, .fov = f[18].f, .meter = bm_number };
     fg_context = c[11];
     static u64 last[6]; static int said;
     u64 now[6] = { c[0], c[1], depth.pixelFormat, motion.pixelFormat, ((u64)c[6] << 32) | c[7], c[8] & 2 };
@@ -6762,6 +8337,308 @@ static void fg_capture_note(const uint32_t *c, id<MTLTexture> depth, id<MTLTextu
                 (double)f[6].f, (double)f[7].f, (double)f[16].f, (double)f[17].f, (double)f[18].f, (double)f[19].f);
     }
     fg_pin = in;
+}
+// VICTORY_METAL_BLINK_METER=1 (a diagnostic, off by default): at which step on its way to the screen the picture begins to blink or to
+// leave a trail. The picture is taken as 160 x 90 cells, at four steps: as the title hands it to the upscaler, as the upscaler returns it,
+// as it is shown with the title's last passes, and the one made between two. Followed along the title's motion over three frames, a cell
+// that lies off the middle of the frame before and the one after, which agree with each other, has blinked. Every 5 s a line of numbers; the cells of
+// the last frames are held for the comparison, and no picture is kept. With VICTORY_METAL_AB by frames, a line for each half, or for each stop of
+// VICTORY_METAL_TOUR. =2: also the camera's own car's lamps frame by frame ("blink series": stop:red as the title has it, as upscaled, as shown, as
+// made between this frame and the one before; then the whole picture's light the same four times), and where in the title's frame it begins: before each
+// render pass onto a picture of light in the title's size, what that holds so far is measured the same way ("blink stages", every 30 s: the pass's first
+// pipeline, which of those it is, frames, red and its jump in %, light and its jump in %; by stop). And where on the screen a trail stands while the
+// road runs by fast ("blink map", every 30 s: 32 x 11 blocks of the picture's lower part, row by row): how much brighter the made picture is than the two
+// beside it, how far off, its detail across and down in % of theirs, how much brighter the upscaler's is than the title's, and the shown picture's detail
+// across and down in thousandths (mean step between neighbours, log light).
+enum { BM_W = 160, BM_H = 90, BM_CELLS = BM_W * BM_H, BM_FRAMES = 8, BM_TITLE = 0, BM_SCALED, BM_REAL, BM_MADE, BM_WAY, BM_PARTS, BM_KINDS = 9, BM_AGES = 6 };
+static const char *BLINK_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct K { uint2 size; uint at, coded; float2 scale; uint inverted, pad; };\n"
+    "constant uint2 CELLS(160, 90);\n"
+    "constant float3 LUM(0.2126f, 0.7152f, 0.0722f);\n"
+    "static inline float3 light(texture2d<float> t, uint2 p, constant K &k) { float3 c = max(t.read(p).rgb, 0.0f); c = select(float3(0), c, isfinite(c)); return k.coded ? pow(c, 2.2f) : c; }\n"
+    "kernel void blink_light(texture2d<float> t [[texture(0)]], device float4 *out [[buffer(0)]], constant K &k [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    const uint2 a = p * k.size / CELLS, b = max((p + 1) * k.size / CELLS, a + 1); float3 sum = 0; const float n = float((b.x - a.x) * (b.y - a.y));\n"
+    "    for (uint y = a.y; y < b.y; ++y) for (uint x = a.x; x < b.x; ++x) sum += light(t, uint2(x, y), k);\n"
+    "    sum /= n; float2 fine = 0; const float e = 0.05f * dot(sum, LUM) + 1e-6f; // (fine: how far neighbours are apart, across and down, in log light)\n"
+    "    for (uint y = a.y; y < b.y; ++y) for (uint x = a.x; x < b.x; ++x) {\n"
+    "        const uint2 q(x, y); const float l = log(dot(light(t, q, k), LUM) + e);\n"
+    "        fine += abs(l - log(float2(dot(light(t, min(q + uint2(1, 0), k.size - 1), k), LUM), dot(light(t, min(q + uint2(0, 1), k.size - 1), k), LUM)) + e));\n"
+    "    }\n"
+    "    const float2 f = floor(clamp(fine / n * 1000.0f, 0.0f, 2047.0f));\n"
+    "    out[k.at + p.y * CELLS.x + p.x] = float4(sum, f.x * 2048.0f + f.y);\n"
+    "}\n"
+    "kernel void blink_way(texture2d<float> depth [[texture(0)]], texture2d<float> motion [[texture(1)]], device float4 *out [[buffer(0)]], constant K &k [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    const uint2 a = p * k.size / CELLS, b = max((p + 1) * k.size / CELLS, a + 1); float near = -1, sum = 0; uint2 at = a;\n"
+    "    for (uint y = a.y; y < b.y; ++y) for (uint x = a.x; x < b.x; ++x) { float d = depth.read(uint2(x, y)).r; if (!k.inverted) d = 1 - d; sum += d; if (d > near) { near = d; at = uint2(x, y); } }\n"
+    "    const float2 m = motion.read(at).xy * k.scale;\n"
+    "    out[k.at + p.y * CELLS.x + p.x] = float4(all(abs(m) < 4096.0f) ? m : float2(1e9f), sum / float((b.x - a.x) * (b.y - a.y)), near);\n"
+    "}\n"
+    "struct M { uint2 from; uint at, pad; };\n"
+    "static inline bool lamp(uint m) { return m == 4 || m == 23 || m == 24; }\n"
+    "// Count the same material bits, immediately after each actual writer.\n"
+    "vertex float4 lc_corner(uint i [[vertex_id]]) {\n"
+    "    return float4(float2((i<<1)&2,i&2)*2.0f-1.0f,0.5f,1.0f);\n"
+    "}\n"
+    "fragment void lc_mark(float4 p [[position]], float4 c [[color(0)]], device atomic_uint *n [[buffer(3)]]) {\n"
+    "    const float code = round(c.a*255.0f);\n"
+    "    const uint where = atomic_load_explicit(n+4,memory_order_relaxed);\n"
+    "    if (where && code >= 0.0f && code <= 255.0f)\n"
+    "        atomic_fetch_add_explicit(n+where+uint(code),1u,memory_order_relaxed);\n"
+    "    if ((uint(code)&31u)==4u)\n"
+    "        atomic_fetch_add_explicit(n+((uint(p.x)&1u)|((uint(p.y)&1u)<<1)),1u,memory_order_relaxed);\n"
+    "}\n"
+    "kernel void blink_surface(texture2d<float,access::read> surface [[texture(0)]],\n"
+    "                          device atomic_uint *out [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    const uint2 q = p + uint2(surface.get_width()*3u/10u, surface.get_height()*2u/5u);\n"
+    "    const uint m = uint(round(surface.read(q).a*255.0f)) & 31u;\n"
+    "    if (m == 4u) atomic_fetch_add_explicit(out,1u,memory_order_relaxed);\n"
+    "}\n"
+    "kernel void blink_marks(depth2d<float> tiles [[texture(0)]], texture2d<float> surface [[texture(1)]], texture2d<float> glow [[texture(2)]],\n"
+    "                        device atomic_uint *out [[buffer(0)]], constant M &k [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    const uint2 q = k.from + p; const uint i = uint(round(tiles.read(q) * 65535.0f)), m = uint(round(surface.read(q).a * 255.0f)) & 31;\n"
+    "    if (i < 120 && lamp(i % 30)) atomic_fetch_add_explicit(&out[k.at + i], 1, memory_order_relaxed);\n"
+    "    if (!lamp(m)) return;\n"
+    "    atomic_fetch_add_explicit(&out[k.at + 120 + m], 1, memory_order_relaxed);\n"
+    "    const uint4 b = uint4(round(glow.read(q) * 255.0f)); const uint v = b.r | b.g << 8 | b.b << 16 | b.a << 24;\n"
+    "    if (m == 4) atomic_fetch_add_explicit(&out[k.at + 156], uint(min(float(v & 511) * exp2(float(v >> 27) - 24.0f), 4096.0f) * 16.0f), memory_order_relaxed);\n"
+    "    if (m == 4) atomic_fetch_add_explicit(&out[k.at + 159], uint(min(float(v & 511) * exp2(float(v >> 27) - 12.0f), 4095.0f)), memory_order_relaxed);\n"
+    "    if (m == 4 && i % 30 != 4) atomic_fetch_add_explicit(&out[k.at + 157], 1, memory_order_relaxed);\n"
+    "    if (m == 4 && i % 30 != 4) atomic_store_explicit(&out[k.at + 158], i, memory_order_relaxed);\n"
+    "}\n";
+static int blink_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VICTORY_METAL_BLINK_METER"); on = v && strcmp(v, "1") == 0 ? 1 : v && strcmp(v, "2") == 0 ? 2 : 0; }
+    return on;
+}
+typedef float bm_cell[4];
+struct bm_frame { u64 number; __strong id<MTLBuffer> cells; int has, side; uint32_t w, h; uint8_t age[BM_CELLS]; };
+static struct bm_frame bm_frames[BM_FRAMES];
+static struct bm_sum { long frames; double light; struct { long n, over; double off; } kind[BM_KINDS][4]; struct { long n, beside_n; double way, off, turn, made, beside; } age[BM_AGES]; } bm_sums[TOUR_STOPS + 1]; // (the last: not counted)
+static struct bm_row { u64 number; int side, has; float v[8]; } bm_rows[256];
+static dispatch_queue_t bm_queue; static id<MTLComputePipelineState> bm_pipe[4]; static u64 bm_said, bm_told;
+static void bm_marks_say(u64 number); // (with the command stream's kinds, below)
+static int blink_ready(void)
+{
+    static int ready; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil; id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:BLINK_SOURCE] options:nil error:&e];
+        id<MTLFunction> f = [l newFunctionWithName:@"blink_light"], g = [l newFunctionWithName:@"blink_way"], m = [l newFunctionWithName:@"blink_marks"];
+        if (f && g) { bm_pipe[0] = [device newComputePipelineStateWithFunction:f error:&e]; bm_pipe[1] = [device newComputePipelineStateWithFunction:g error:&e]; }
+        if (m) bm_pipe[2] = [device newComputePipelineStateWithFunction:m error:&e];
+        id<MTLFunction> surf = [l newFunctionWithName:@"blink_surface"];
+        if (surf && getenv("VICTORY_LAMP_COVERAGE")) bm_pipe[3] = [device newComputePipelineStateWithFunction:surf error:&e];
+        for (int i = 0; i < BM_FRAMES; i++) bm_frames[i].cells = [device newBufferWithLength:BM_PARTS * BM_CELLS * sizeof(bm_cell) options:MTLResourceStorageModeShared];
+        bm_queue = dispatch_queue_create("victory.blink", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+        ready = bm_pipe[0] && bm_pipe[1] && bm_frames[BM_FRAMES - 1].cells && bm_queue;
+        fprintf(stderr, "victory_metal: VICTORY_METAL_BLINK_METER=1: %s\n", ready ? "the picture's steadiness is measured at four steps (numbers only)" : (e.localizedDescription.UTF8String ?: "?"));
+    });
+    return ready;
+}
+static inline float bm_light(const float *c) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; }
+// A step's cell at (x, y), between its four neighbours; NO off the picture.
+static BOOL bm_at(const struct bm_frame *f, int part, float x, float y, float o[4])
+{
+    const bm_cell *c = (const bm_cell *)f->cells.contents + part * BM_CELLS; if (!(x > -0.5f && y > -0.5f && x < BM_W - 0.5f && y < BM_H - 0.5f)) return NO;
+    x = fminf(fmaxf(x, 0), BM_W - 1.001f); y = fminf(fmaxf(y, 0), BM_H - 1.001f); const int i = (int)x, j = (int)y; const float u = x - i, v = y - j;
+    for (int k = 0; k < 4; k++) o[k] = (c[j * BM_W + i][k] * (1 - u) + c[j * BM_W + i + 1][k] * u) * (1 - v) + (c[(j + 1) * BM_W + i][k] * (1 - u) + c[(j + 1) * BM_W + i + 1][k] * u) * v;
+    return YES;
+}
+static float bm_mean(const struct bm_frame *f, int part) { const bm_cell *c = (const bm_cell *)f->cells.contents + part * BM_CELLS; double s = 0; for (int i = 0; i < BM_CELLS; i++) s += bm_light(c[i]); return (float)(s / BM_CELLS) + 1e-9f; }
+// What a cell is, by the title's own picture: 0 a red lamp, 1 another bright thing, 2 the rest; +0 still in the middle of the lower half (the
+// camera's own car), +3 still elsewhere, +6 moving.
+static int bm_kind(const float *c, float mean, float mx, float my, int x, int y)
+{
+    const float l = bm_light(c), other = MAX(c[1], c[2]); const int k = c[0] > 2.5f * other && c[0] > 2 * mean ? 0 : l > 5 * mean ? 1 : 2;
+    return k + (mx * mx + my * my > 0.5f ? 6 : x > BM_W * 3 / 10 && x < BM_W * 7 / 10 && y > BM_H * 2 / 5 && y < BM_H * 19 / 20 ? 0 : 3);
+}
+static void bm_count(struct bm_sum *s, int kind, int part, float before, float now, float after, float mean)
+{
+    const float e = 0.05f * mean, a = logf(before + e), b = logf(now + e), c = logf(after + e), off = fabsf(b - 0.5f * (a + c)), apart = fabsf(c - a);
+    if (apart > 0.5f * off && apart > 0.1f) return; // (it changes: no blinking)
+    s->kind[kind][part].n++; s->kind[kind][part].off += off; s->kind[kind][part].over += off > 0.2f;
+}
+// The red of the camera's own car's lamps in a step (what red has over half as much again of the other two), and the picture's light.
+static void bm_lamps(const struct bm_frame *f, int part, float *red, float *all)
+{
+    const bm_cell *c = (const bm_cell *)f->cells.contents + part * BM_CELLS; double r = 0; long n = 0;
+    for (int y = BM_H * 2 / 5; y < BM_H * 19 / 20; y++) for (int x = BM_W * 3 / 10; x < BM_W * 7 / 10; x++, n++) { const float *v = c[y * BM_W + x]; r += fmaxf(v[0] - 1.5f * MAX(v[1], v[2]), 0); }
+    *red = (float)(r / n); *all = bm_mean(f, part);
+}
+enum { BM_STAGES = 40, BM_KEYS = 128 };
+static struct bm_stage_frame { u64 number; int n; __strong id<MTLBuffer> cells; struct { u64 pipe; uint32_t format; } of[BM_STAGES]; } bm_stage_frames[BM_FRAMES];
+static struct bm_key { u64 pipe, at[2]; int nth; uint32_t format; float red[2], all[2]; struct { long n; double red, all, red_off, all_off; } by[TOUR_STOPS + 1]; } bm_keys[BM_KEYS];
+static int bm_key_n; static uint32_t bm_size[2]; // (of the title's picture, from its last upscaling)
+static int bm_stage_wanted(id<MTLTexture> t)
+{
+    return t && bm_size[0] && t.width == bm_size[0] && t.height == bm_size[1] && t.sampleCount == 1 &&
+        (t.pixelFormat == MTLPixelFormatRGBA16Float || t.pixelFormat == MTLPixelFormatRG11B10Float || t.pixelFormat == MTLPixelFormatRGB9E5Float);
+}
+// What `t` holds before the pass whose first pipeline is `pipe`, in the frame that is upscaled next.
+static void bm_stage_pass(id<MTLComputeCommandEncoder> c, id<MTLTexture> t, u64 pipe)
+{
+    const u64 number = bm_number + 1; struct bm_stage_frame *f = &bm_stage_frames[number % BM_FRAMES];
+    if (!f->cells) f->cells = [device newBufferWithLength:(NSUInteger)BM_STAGES * BM_CELLS * sizeof(bm_cell) options:MTLResourceStorageModeShared];
+    if (f->number != number) { f->number = number; f->n = 0; }
+    if (f->n >= BM_STAGES || !f->cells) return;
+    f->of[f->n].pipe = pipe; f->of[f->n].format = (uint32_t)t.pixelFormat;
+    const struct { uint32_t w, h, at, coded; float sx, sy; uint32_t inverted, pad; } k = { bm_size[0], bm_size[1], (uint32_t)f->n * BM_CELLS, 0, 1, 1, 0, 0 };
+    [c setComputePipelineState:bm_pipe[0]]; [c setBuffer:f->cells offset:0 atIndex:0]; [c setBytes:&k length:sizeof k atIndex:1]; [c setTexture:t atIndex:0];
+    [c dispatchThreads:MTLSizeMake(BM_W, BM_H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    f->n++;
+}
+static float bm_jump(float a, float b, float c, float e) { a = logf(a + e); b = logf(b + e); c = logf(c + e); return fabsf(b - 0.5f * (a + c)); }
+static void bm_stage(u64 number, int side, u64 pipe, int nth, uint32_t format, float red, float all)
+{
+    struct bm_key *k = bm_keys; while (k < bm_keys + bm_key_n && !(k->pipe == pipe && k->nth == nth && k->format == format)) k++;
+    if (k == bm_keys + bm_key_n) { if (bm_key_n == BM_KEYS) return; bm_key_n++; *k = (struct bm_key){ .pipe = pipe, .nth = nth, .format = format }; }
+    const int s = side < 0 ? TOUR_STOPS : side;
+    if (k->at[1] + 1 == number && k->at[0] + 2 == number) {
+        const float e = 0.05f * all + 1e-9f; k->by[s].n++; k->by[s].red += red; k->by[s].all += all; k->by[s].red_off += bm_jump(k->red[0], k->red[1], red, e); k->by[s].all_off += bm_jump(k->all[0], k->all[1], all, e);
+    }
+    k->at[0] = k->at[1]; k->red[0] = k->red[1]; k->all[0] = k->all[1]; k->at[1] = number; k->red[1] = red; k->all[1] = all;
+}
+// The stages of frame `n`, whose command buffers are all done.
+static void bm_stages(const struct bm_frame *n, float red, float all)
+{
+    const struct bm_stage_frame *f = &bm_stage_frames[n->number % BM_FRAMES];
+    if (f->number == n->number) for (int i = 0; i < f->n; i++) {
+        const bm_cell *c = (const bm_cell *)f->cells.contents + i * BM_CELLS; double r = 0, l = 0; long m = 0; int nth = 0;
+        for (int j = 0; j < i; j++) nth += f->of[j].pipe == f->of[i].pipe;
+        for (int q = 0; q < BM_CELLS; q++) l += bm_light(c[q]);
+        for (int y = BM_H * 2 / 5; y < BM_H * 19 / 20; y++) for (int x = BM_W * 3 / 10; x < BM_W * 7 / 10; x++, m++) { const float *v = c[y * BM_W + x]; r += fmaxf(v[0] - 1.5f * MAX(v[1], v[2]), 0); }
+        bm_stage(n->number, n->side, f->of[i].pipe, nth, f->of[i].format, (float)(r / m), (float)(l / BM_CELLS));
+    }
+    bm_stage(n->number, n->side, 1, 0, 0, red, all); // (what the upscaler is handed)
+    static u64 said; const u64 now = now_ns(); if (!said) said = now; if (now - said < 30000000000ull) return; said = now;
+    const int stops = MAX(tour_stops(), 2);
+    for (int i = 0; i < bm_key_n; i++) {
+        struct bm_key *k = &bm_keys[i]; char l[1200]; int at = snprintf(l, sizeof l, "victory_metal: blink stages: before %llx (%d, format %u)", k->pipe, k->nth, k->format), any = 0;
+        for (int h = 0; h < stops; h++) { const long c = k->by[h].n; if (!c) continue; any = 1;
+            at += snprintf(l + at, sizeof l - (size_t)at, "; %d %ld red %.3g/%.1f light %.3g/%.1f", h, c, k->by[h].red / c, 100 * k->by[h].red_off / c, k->by[h].all / c, 100 * k->by[h].all_off / c); }
+        if (any) fprintf(stderr, "%s\n", l);
+        memset(k->by, 0, sizeof k->by);
+    }
+}
+enum { BM_MW = 32, BM_MH = 18, BM_MTOP = 7, BM_MAPS = 7 };
+static struct { long frames; double at[BM_MAPS + 2][BM_MW * BM_MH]; long made[BM_MW * BM_MH], first[BM_MW * BM_MH]; } bm_map;
+static float bm_fine(const float *c, int down) { const uint32_t v = (uint32_t)c[3]; return (down ? v % 2048u : v / 2048u) / 1000.0f; }
+// The road runs by fast: a third of the cells of the lower two fifths moved by more than 16 pixels.
+static BOOL bm_fast(const bm_cell *way) { int n = 0; for (int i = BM_CELLS * 3 / 5; i < BM_CELLS; i++) n += way[i][0] < 1e8f && way[i][0] * way[i][0] + way[i][1] * way[i][1] > 256; return n > BM_CELLS * 2 / 15; }
+static void bm_map_add(const struct bm_frame *n, const struct bm_frame *m, int first, float mean0, float mean1)
+{
+    #define BM_PART(f, p) ((const bm_cell *)(f)->cells.contents + (p) * BM_CELLS)
+    const bm_cell *t = BM_PART(n, BM_TITLE), *u = BM_PART(n, BM_SCALED), *a = BM_PART(m, BM_REAL), *b = BM_PART(n, BM_REAL), *g = BM_PART(n, BM_MADE); bm_map.frames += !first;
+    for (int i = 0; i < BM_CELLS; i++) {
+        const int q = (i / BM_W) * BM_MH / BM_H * BM_MW + (i % BM_W) * BM_MW / BM_W;
+        if (first) { bm_map.at[4][q] += logf((bm_light(u[i]) + 0.05f * mean1) / (bm_light(t[i]) + 0.05f * mean0) * mean0 / mean1); bm_map.first[q]++; continue; }
+        const float e = 0.05f * mean0, r = logf(bm_light(g[i]) + e) - 0.5f * (logf(bm_light(a[i]) + e) + logf(bm_light(b[i]) + e)); bm_map.made[q]++; bm_map.at[0][q] += r; bm_map.at[1][q] += fabsf(r);
+        for (int d = 0; d < 2; d++) { bm_map.at[2 + d][q] += bm_fine(g[i], d); bm_map.at[5 + d][q] += 0.5f * (bm_fine(a[i], d) + bm_fine(b[i], d)); }
+    }
+}
+static void bm_map_say(void)
+{
+    static u64 said; const u64 now = now_ns(); if (!said) said = now; if (now - said < 30000000000ull) return; said = now; if (bm_map.frames < 60) return;
+    static const char *what[BM_MAPS] = { "made light", "made off", "made across", "made down", "scaled light", "shown across", "shown down" }; char l[4000];
+    for (int k = 0; k < BM_MAPS; k++) {
+        int at = snprintf(l, sizeof l, "victory_metal: blink map %s (%ld):", what[k], bm_map.frames);
+        for (int q = BM_MTOP * BM_MW; q < BM_MH * BM_MW; q++) {
+            const long n = k == 4 ? bm_map.first[q] : bm_map.made[q]; const double v = bm_map.at[k][q] / MAX(n, 1);
+            at += snprintf(l + at, sizeof l - (size_t)at, " %.0f", k == 2 || k == 3 ? 100 * bm_map.at[k][q] / MAX(bm_map.at[k + 3][q], 1e-9) : 1000 * v); }
+        fprintf(stderr, "%s\n", l);
+    }
+    memset(&bm_map, 0, sizeof bm_map);
+}
+static void bm_say(u64 number)
+{
+    const u64 now = now_ns(); if (!bm_said) bm_said = now; if (now - bm_said < 5000000000ull) return; bm_said = now;
+    const float *sky = ambient_cells ? (const float *)ambient_cells.contents + 4 * (2 * 2304 + 1) : NULL; const int stops = MAX(tour_stops(), 2);
+    if (blink_on() == 2) {
+        static char l[24000]; int n = snprintf(l, sizeof l, "victory_metal: blink series to %llu:", number - 3);
+        for (u64 i = MAX(bm_told + 1, number > 240 ? number - 240 : 1); i + 3 <= number && n < (int)sizeof l - 120; i++) {
+            const struct bm_row *r = &bm_rows[i % 256]; bm_told = i; if (r->number != i || !(r->has & 1)) continue;
+            n += snprintf(l + n, sizeof l - (size_t)n, " %d", r->side); for (int k = 0; k < 8; k++) n += snprintf(l + n, sizeof l - (size_t)n, "%c%.3g", k ? ',' : ':', r->v[k]);
+        }
+        fprintf(stderr, "%s\n", l);
+    }
+    for (int h = 0; h < stops; h++) {
+        struct bm_sum *s = &bm_sums[h]; if (!s->frames) continue;
+        char l[3000], who[32]; if (tour_stops()) snprintf(who, sizeof who, "%d:%s", h, tour_names[h]); else snprintf(who, sizeof who, "%s", h ? "B" : "A");
+        int n = snprintf(l, sizeof l, "victory_metal: blink meter %s (5 s, %ld frames, light %.5f)", who, s->frames, s->light / s->frames);
+        if (sky) n += snprintf(l + n, sizeof l - (size_t)n, "; sky %.4f/%.4f/%.4f/%.3f", sky[0], sky[1], sky[2], sky[3]);
+        static const char *const kinds[BM_KINDS] = { "own.red", "own.bright", "own.rest", "still.red", "still.bright", "still.rest", "moving.red", "moving.bright", "moving.rest" };
+        for (int k = 0; k < BM_KINDS; k++) { n += snprintf(l + n, sizeof l - n, "; %s", kinds[k]);
+            for (int p = 0; p < 4; p++) n += snprintf(l + n, sizeof l - n, " %ld/%.2f/%.2f", s->kind[k][p].n, s->kind[k][p].n ? 100 * s->kind[k][p].off / s->kind[k][p].n : 0, s->kind[k][p].n ? 100.0 * s->kind[k][p].over / s->kind[k][p].n : 0); }
+        for (int a = 0; a < BM_AGES; a++) { const long c = MAX(s->age[a].n, 1); n += snprintf(l + n, sizeof l - n, "; age%d %ld/%+.2f/%.2f/%+.2f/%+.2f/%+.2f", a, s->age[a].n, 100 * s->age[a].way / c, 100 * s->age[a].off / c, 100 * s->age[a].turn / c, 100 * s->age[a].made / c, s->age[a].beside_n ? 100 * s->age[a].beside / s->age[a].beside_n : 0); }
+        fprintf(stderr, "%s\n", l); memset(s, 0, sizeof *s);
+    }
+}
+// Frame `number` has another two of its steps: the title's and the upscaler's (first), or the shown one and the one made before it.
+static void bm_done(u64 number, int parts)
+{
+    struct bm_frame *n = &bm_frames[number % BM_FRAMES], *m = &bm_frames[(number - 1) % BM_FRAMES], *o = &bm_frames[(number - 2) % BM_FRAMES];
+    if (n->number != number) return;
+    n->has |= parts; const int first = parts & 1; struct bm_sum *s = &bm_sums[n->side < 0 ? TOUR_STOPS : n->side]; // (just after a stop of the tour began: not counted)
+    if (blink_on() == 2) {
+        struct bm_row *r = &bm_rows[number % 256]; if (r->number != number) *r = (struct bm_row){ .number = number, .side = n->side };
+        r->has |= parts; if (first) { bm_lamps(n, BM_TITLE, &r->v[0], &r->v[4]); bm_lamps(n, BM_SCALED, &r->v[1], &r->v[5]); bm_stages(n, r->v[0], r->v[4]); bm_marks_say(number); }
+        else { bm_lamps(n, BM_REAL, &r->v[2], &r->v[6]); if (parts & 8) bm_lamps(n, BM_MADE, &r->v[3], &r->v[7]); }
+    }
+    const bm_cell *way = (const bm_cell *)n->cells.contents + BM_WAY * BM_CELLS; const float sx = (float)BM_W / n->w, sy = (float)BM_H / n->h;
+    const BOOL two = number > 1 && m->number == number - 1 && m->side == n->side && (m->has & parts & 5), three = two && number > 2 && o->number == number - 2 && o->side == n->side && (o->has & parts & 5);
+    const bm_cell *title = (const bm_cell *)n->cells.contents; const float mean0 = bm_mean(n, BM_TITLE);
+    if (first) {
+        const float mean1 = bm_mean(n, BM_SCALED); s->frames++; s->light += mean0; static float turned[BM_CELLS]; // (one queue, one at a time)
+        for (int i = 0; i < BM_CELLS; i++) {
+            const int x = i % BM_W, y = i / BM_W; const float px = x + way[i][0] * sx, py = y + way[i][1] * sy; float w[4], c[4]; int age = BM_AGES - 1;
+            if (two && way[i][0] < 1e8f && bm_at(m, BM_WAY, px, py, w)) {
+                const int j = MIN(MAX((int)(py + 0.5f), 0), BM_H - 1) * BM_W + MIN(MAX((int)(px + 0.5f), 0), BM_W - 1);
+                float near = 0; for (int v = 0; v < 2; v++) for (int u = 0; u < 2; u++) near = MAX(near, ((const bm_cell *)m->cells.contents + BM_WAY * BM_CELLS)[MIN(MAX((int)py, 0) + v, BM_H - 1) * BM_W + MIN(MAX((int)px, 0) + u, BM_W - 1)][3]);
+                age = near > 1.25f * way[i][3] ? 0 : MIN(m->age[j] + 1, BM_AGES - 1);
+            }
+            n->age[i] = (uint8_t)age; turned[i] = NAN;
+            if (!two || y < BM_H / 3) continue; // (the sky says nothing of a trail)
+            const float r = logf((bm_light(((const bm_cell *)n->cells.contents + BM_SCALED * BM_CELLS)[i]) + 0.05f * mean1) / (bm_light(title[i]) + 0.05f * mean0) * mean0 / mean1);
+            s->age[age].n++; s->age[age].way += r; s->age[age].off += fabsf(r);
+            if (bm_at(m, BM_TITLE, px, py, c)) { turned[i] = logf((bm_light(title[i]) + 0.05f * mean0) / (bm_light(c) + 0.05f * mean0)); s->age[age].turn += turned[i]; }
+        }
+        // The same against what was not hidden in the same row, as far away: a trail of the title's own is what is left.
+        for (int y = BM_H / 3; two && y < BM_H; y++) {
+            double sum = 0; long rest = 0;
+            for (int i = y * BM_W; i < (y + 1) * BM_W; i++) if (n->age[i] == BM_AGES - 1 && !isnan(turned[i])) { sum += turned[i]; rest++; }
+            for (int i = y * BM_W; rest >= 16 && i < (y + 1) * BM_W; i++) if (n->age[i] < BM_AGES - 1 && !isnan(turned[i])) { s->age[n->age[i]].beside += turned[i] - sum / rest; s->age[n->age[i]].beside_n++; }
+        }
+    }
+    if (three) for (int part = first ? BM_TITLE : BM_REAL; part <= (first ? BM_SCALED : BM_REAL); part++) {
+        const float mean = bm_mean(m, part);
+        for (int i = 0; i < BM_CELLS; i++) {
+            const int x = i % BM_W, y = i / BM_W; float a[4], b[4], v[4], t[4]; if (way[i][0] > 1e8f) continue;
+            const float px = x + way[i][0] * sx, py = y + way[i][1] * sy; if (!bm_at(m, part, px, py, b) || !bm_at(m, BM_TITLE, px, py, t) || !bm_at(m, BM_WAY, px, py, v) || fabsf(v[0]) > 4096) continue;
+            if (!bm_at(o, part, px + v[0] * sx, py + v[1] * sy, a)) continue;
+            bm_count(s, bm_kind(t, mean0, way[i][0], way[i][1], x, y), part, bm_light(a), bm_light(b), bm_light(((const bm_cell *)n->cells.contents + part * BM_CELLS)[i]), mean);
+        }
+    }
+    if (two && !first && (n->has & 8)) { // the one between the two
+        const float mean = bm_mean(n, BM_REAL);
+        for (int i = 0; i < BM_CELLS; i++) {
+            const int x = i % BM_W, y = i / BM_W; float a[4], g[4]; if (way[i][0] > 1e8f) continue;
+            const float dx = way[i][0] * sx, dy = way[i][1] * sy, *b = ((const bm_cell *)n->cells.contents + BM_REAL * BM_CELLS)[i];
+            if (!bm_at(m, BM_REAL, x + dx, y + dy, a) || !bm_at(n, BM_MADE, x + 0.5f * dx, y + 0.5f * dy, g)) continue;
+            bm_count(s, bm_kind(title[i], mean0, way[i][0], way[i][1], x, y), BM_MADE, bm_light(a), bm_light(g), bm_light(b), mean);
+            if (y >= BM_H / 3) s->age[n->age[i]].made += logf((bm_light(g) + 0.05f * mean) / (bm_light(b) + 0.05f * mean)) - 0.5f * logf((bm_light(a) + 0.05f * mean) / (bm_light(b) + 0.05f * mean));
+        }
+    }
+    if (blink_on() == 2 && two && n->side >= 0 && (first || (n->has & 8)) && bm_fast(way)) bm_map_add(n, m, first, first ? mean0 : bm_mean(n, BM_REAL), first ? bm_mean(n, BM_SCALED) : 1);
+    if (blink_on() == 2) bm_map_say();
+    bm_say(number);
+}
+static void bm_light_pass(id<MTLComputeCommandEncoder> c, id<MTLTexture> t, id<MTLTexture> motion, struct bm_frame *f, int part, uint32_t w, uint32_t h, const float *scale, int inverted)
+{
+    const struct { uint32_t w, h, at, coded; float sx, sy; uint32_t inverted, pad; } k = { w, h, (uint32_t)part * BM_CELLS, part >= BM_REAL && t.pixelFormat != MTLPixelFormatRGBA16Float, scale ? scale[0] : 1, scale ? scale[1] : 1, (uint32_t)inverted, 0 };
+    [c setComputePipelineState:bm_pipe[part == BM_WAY]]; [c setBuffer:f->cells offset:0 atIndex:0]; [c setBytes:&k length:sizeof k atIndex:1]; [c setTexture:t atIndex:0]; if (motion) [c setTexture:motion atIndex:1];
+    [c dispatchThreads:MTLSizeMake(BM_W, BM_H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 }
 // The generation's command buffer is its own, so its GPU time is the generation's alone.
 static void fg_timed(id<MTLCommandBuffer> commands)
@@ -6780,7 +8657,7 @@ static void fg_timed(id<MTLCommandBuffer> commands)
 }
 static struct fg_k fg_last_k; // the constants of the last generation, for VICTORY_FRAMEGEN_DUMP
 // Records the frame half-way between slots a (the older) and b into fg_gen[b]; NO where it cannot be.
-static BOOL fg_generate(int a, int b)
+static BOOL fg_generate(int a, int b, int prev)
 {
     id<MTLTexture> pa = fg_ring[a], pb = fg_ring[b];
     const struct fg_inputs *ia = &fg_in[a], *ib = &fg_in[b];
@@ -6815,6 +8692,16 @@ static BOOL fg_generate(int a, int b)
         if (!(fg_road_mem[i] = fg_buf(fg_road_mem[i], FG_ROAD_BYTES))) return NO;
     struct fg_k k = { { ib->rsz[0], ib->rsz[1] }, { ia->rsz[0], ia->rsz[1] }, { (uint32_t)pb.width, (uint32_t)pb.height },
                       { ib->vscale[0], ib->vscale[1] }, { ia->vscale[0], ia->vscale[1] }, 0.5f, 0, flags, ib->planes[0], ib->planes[1], 0 };
+    // The previous real picture is protected from reuse by fg_write_slot.
+    // It can veto a reversal, never supply color to the new picture.
+    id<MTLTexture> prior = pa;
+    if (road && fg_road_slot == a && prev >= 0 && prev != a && prev != b &&
+        fg_in[prev].valid && !ia->reset && !ib->reset && fg_ohas[prev] && (flags & FG_PLANE_BIT) &&
+        fg_in[prev].rsz[0] == ia->rsz[0] && fg_in[prev].rsz[1] == ia->rsz[1] &&
+        fg_ring[prev].width == pa.width && fg_ring[prev].height == pa.height && fg_ring[prev].pixelFormat == pf) {
+        prior = fg_ring[prev];
+        k.pad = 1;
+    }
     id<MTLCommandBuffer> commands = [queue commandBuffer];
     if (!commands) return NO;
     if (road && fg_road_slot != a) { // what is kept is of another frame than the older one of this pair
@@ -6835,6 +8722,8 @@ static BOOL fg_generate(int a, int b)
     [c setTexture:fg_depth[b] atIndex:2]; [c setTexture:fg_motion[b] atIndex:3];
     [c setTexture:fg_depth[a] atIndex:4]; [c setTexture:fg_motion[a] atIndex:5];
     [c setTexture:fg_dil atIndex:6]; [c setTexture:fg_lvl atIndex:7]; [c setTexture:fg_gen[b] atIndex:8];
+    [c setTexture:prior atIndex:9];
+    if (!road) { const uint32_t none = 0; [c setBytes:&none length:sizeof none atIndex:2]; }
     MTLSize g8 = MTLSizeMake(8, 8, 1), rg = MTLSizeMake((k.rsz[0] + 7) / 8, (k.rsz[1] + 7) / 8, 1);
     MTLBarrierScope all = MTLBarrierScopeTextures | MTLBarrierScopeBuffers;
     if (road) {
@@ -6911,15 +8800,30 @@ static BOOL fg_generate(int a, int b)
         [c setComputePipelineState:fg_pipe[flags == usual ? 10 : 11]];
         [c dispatchThreadgroups:MTLSizeMake((k.osz[0] + 7) / 8, (k.osz[1] - k.osz[1] / 2 + 7) / 8, 1) threadsPerThreadgroup:g8];
     }
+    if (blink_on() && ib->meter && blink_ready()) {
+        const u64 number = ib->meter; struct bm_frame *f = &bm_frames[number % BM_FRAMES];
+        if (f->number == number) {
+            [c memoryBarrierWithScope:all];
+            bm_light_pass(c, pb, nil, f, BM_REAL, (uint32_t)pb.width, (uint32_t)pb.height, NULL, 0);
+            bm_light_pass(c, fg_gen[b], nil, f, BM_MADE, (uint32_t)pb.width, (uint32_t)pb.height, NULL, 0);
+            const int parts = 4 | (ia->meter + 1 == number && !ia->reset ? 8 : 0);
+            [commands addCompletedHandler:^(id<MTLCommandBuffer> done) { if (done.status == MTLCommandBufferStatusCompleted) dispatch_async(bm_queue, ^{ bm_done(number, parts); }); }];
+        }
+    }
     [c updateFence:fence];
     if (rr_frag_level() >= 3) [c updateFence:gfence];
     [c endEncoding];
     if (fg_fill() && fg_cut_log()) {
-        // The detector's counts, read back without waiting: the count of cuts and the trace are the CPU's only use.
-        id<MTLBuffer> seen = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        // The detector's counts, read back without waiting: the count of cuts and the trace are the CPU's only use. Behind them
+        // the camera's step into the older frame, whether it is known, and whether the ground is.
+        const int camera = fg_camera() && fg_stable();
+        id<MTLBuffer> seen = [device newBufferWithLength:16 + 64 * 4 + 16 options:MTLResourceStorageModeShared];
+        memset(seen.contents, 0, seen.length);
         id<MTLBlitCommandEncoder> back = [commands blitCommandEncoder];
         [back waitForFence:fence];
         [back copyFromBuffer:fg_keys sourceOffset:pixels * (fg_stable() ? 8 : 4) toBuffer:seen destinationOffset:0 size:16];
+        if (camera) [back copyFromBuffer:fg_keys sourceOffset:pixels * 16 + 16 toBuffer:seen destinationOffset:16 size:64 * 4]; // CAM_AT
+        if (road) [back copyFromBuffer:fg_road_mem[fg_road_now] sourceOffset:0 toBuffer:seen destinationOffset:16 + 64 * 4 size:16];
         [back updateFence:fence];
         [back endEncoding];
         u64 frame = fg_frame;
@@ -6928,8 +8832,15 @@ static BOOL fg_generate(int a, int b)
             const uint32_t *n = seen.contents;
             BOOL cut = n[2] * 100u < n[0] * (uint32_t)FG_CUT_PCT;
             if (cut) atomic_fetch_add(&fg_n_cut, 1);
+            const uint32_t *way = n + 4, *ground = way + 64;
+            const float ahead = ((const float *)way)[11], turn = ((const float *)way)[37];
+            atomic_fetch_add(&fg_n_step[0], 1);
+            if (way[36] & 2u) atomic_fetch_add(&fg_n_step[1], 1);
+            if ((way[36] & 2u) && fabsf(ahead) > 0.12f) atomic_fetch_add(&fg_n_step[2], 1);
+            if (ground[0]) atomic_fetch_add(&fg_n_step[3], 1);
             if (fg_cut_log() >= 2 || (cut && fg_cut_log()))
-                fprintf(stderr, "victory_metal: framegen: cut %d frame %llu points %u in %u depth %u colour %u\n", (int)cut, frame, n[0], n[1], n[2], n[3] & 0x7fffffffu);
+                fprintf(stderr, "victory_metal: framegen: cut %d frame %llu points %u in %u depth %u colour %u; camera %d ahead %.3f m turn %.2f deg ground %d\n", (int)cut, frame,
+                        n[0], n[1], n[2], n[3] & 0x7fffffffu, (way[36] & 2u) != 0, ahead, turn * 57.29578f, ground[0] != 0);
         }];
     }
     fg_timed(commands);
@@ -7019,14 +8930,15 @@ static void fg_report(void)
 {
     u64 real = atomic_load(&fg_n_real), n = atomic_load(&fg_gpu_n);
     if (!real || real % 300) return;
-    if (fg_fill() && fg_cut_log() && fg_mode() == 2) fprintf(stderr, "victory_metal: framegen: cuts found: %llu (the newer frame shown in place of a generated one)\n", atomic_load(&fg_n_cut));
+    if (fg_fill() && fg_cut_log() && fg_mode() == 2) fprintf(stderr, "victory_metal: framegen: cuts found: %llu (the newer frame shown in place of a generated one); of %llu pairs the camera's step was known in %llu, 0.12 m and more in %llu, the ground in %llu\n",
+                                                                             atomic_load(&fg_n_cut), atomic_load(&fg_n_step[0]), atomic_load(&fg_n_step[1]), atomic_load(&fg_n_step[2]), atomic_load(&fg_n_step[3]));
     fprintf(stderr, "victory_metal: framegen: %s, %llu frames of the title's, %llu generated to; none at %llu resets or first frames, %llu without "
-            "inputs, %llu shorter than 40 ms, %llu with the generator not there (being made, refused or off); %llu frames of the title's shown late "
+            "inputs, %llu too short for one, %llu with the generator not there (being made, refused or off); %llu frames of the title's shown late "
             "(the next came first); generation %.2f ms of GPU each\n",
             fg_mode() == 3 ? "metalfx" : "mvfg", real, atomic_load(&fg_n_gen), atomic_load(&fg_n_reset), atomic_load(&fg_n_noin), atomic_load(&fg_n_fast),
             atomic_load(&fg_n_wait), atomic_load(&fg_n_skipped),
             n ? (double)atomic_load(&fg_gpu_ns) * 1e-6 / (double)n : 0.0);
-    if (atomic_load(&fg_n_lost) || atomic_load(&fg_n_hurried) || atomic_load(&fg_n_early)) fprintf(stderr, "victory_metal: framegen: %llu frames of the title's were never shown (the display thread was behind), %llu went to the display before the generated one was seen, %llu at once (two newer were waiting)\n", atomic_load(&fg_n_lost), atomic_load(&fg_n_hurried), atomic_load(&fg_n_early));
+    if (atomic_load(&fg_n_lost) || atomic_load(&fg_n_hurried) || atomic_load(&fg_n_early)) fprintf(stderr, "victory_metal: framegen: %llu frames of the title's were never shown (the display thread was behind), %llu went to the display before the generated one was seen, %llu at once (newer ones were waiting)\n", atomic_load(&fg_n_lost), atomic_load(&fg_n_hurried), atomic_load(&fg_n_early));
     if (atomic_load(&fg_n_unseen)) {
         os_unfair_lock_lock(&fg_turn_lock);
         const double wait = fg_seen_wait();
@@ -7044,14 +8956,13 @@ static void fg_report(void)
 }
 // One picture to the window: the mix of slots `p` and `l` (p >= 0), the frame generated to slot `l` (p == -2) or slot
 // `l`, the UI and the pill over it.
-// A frame's timing is published under fg_mu with the slots. The
-// display thread must not read the producer's mutable fg_dt independently.
-static double fg_published_dt, fg_published_middle;
+// A frame's timing is published under fg_mu with its slot (struct fg_frame).
+// The display thread must not read the producer's mutable fg_dt independently.
 static double fg_work_put, fg_work_woke; // the frame at work: told of, and begun (the display thread's alone)
 // `half` > 0: the title's frame of a pair with VICTORY_FRAMEGEN_PACE=seen, to be shown so long after the generated one.
 static BOOL fg_unavailable(int slot)
 {
-    mod_encoded(NO);
+    mod_encoded(MOD_LOST);
     if (slot == -1) atomic_fetch_add(&fg_n_lost, 1);
     else atomic_fetch_add(&fg_n_skipped, 1);
     return NO;
@@ -7107,7 +9018,7 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
         const u64 mod_frame = mod_encoded(mod_draw_panel(e, target, mods));
         // Use this submission's ticket. Delayed errors cannot revoke a newer visible frame.
         if (mod_frame) [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            if (done.status == MTLCommandBufferStatusError) mod_feedback(mod_frame, NO);
+            if (done.status == MTLCommandBufferStatusError) mod_feedback(mod_frame, MOD_LOST);
         }];
         if (!own) [e updateFence:fence afterStages:MTLRenderStageFragment];
         [e endEncoding];
@@ -7123,22 +9034,23 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
             [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
                 double at = shown.presentedTime, told = (double)now_ns() * 1e-9;
                 if (rhythm == 2) { if (generated) fg_turn_seen(couple, at, hand); else fg_turn_shown(couple, at, half); }
-                fg_presented(generated, at);
-                if (at > 0.0) mod_feedback(mod_frame, YES);
+                fg_presented(generated, half > 0.0, at);
+                if (at > 0.0) mod_feedback(mod_frame, MOD_SEEN);
                 if (fg_times()) fprintf(stderr, "victory_metal: framegen times: %llu %s handed %.4f hold %.4f shown %.4f own %d pace %d told %.4f half %.4f put %.4f woke %.4f drawable %.4f through %.4f side %d\n",
                                         n, generated ? "made" : "title", handed, hold, at, own, rhythm, told, half, put, woke, drawable_at, through_at, side);
             }];
             if (fg_times()) [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 fprintf(stderr, "victory_metal: framegen times: %llu gpu %.4f to %.4f\n", n, done.GPUStartTime, done.GPUEndTime);
             }];
+            const int longer = hand && generated && fg_watch_trial && side;
             if (hand && generated) [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 (void)done;
-                const double wait = fg_made_done(couple, hold);
+                const double wait = fg_made_done(couple, hold, longer);
                 if (wait > 0.0) fg_watch(couple, wait);
             }];
         } else if (mod_frame) {
             [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-                if (shown.presentedTime > 0.0) mod_feedback(mod_frame, YES);
+                if (shown.presentedTime > 0.0) mod_feedback(mod_frame, MOD_SEEN);
             }];
         }
         if (half > 0.0) {} // below
@@ -7149,7 +9061,7 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
         if (half > 0.0) {
             [commands waitUntilScheduled]; // a drawable may be handed over from then on
             os_unfair_lock_lock(&fg_turn_lock);
-            fg_turn.drawable = drawable; fg_turn.half = half; fg_turn.pair = fg_pair; fg_turn.frame = fg_at_work;
+            fg_turn.drawable = drawable; fg_turn.half = half; fg_turn.pair = fg_pair; fg_turn.frame = fg_at_work; fg_turn.order = fg_order_now;
             os_unfair_lock_unlock(&fg_turn_lock);
             fg_turn_go(0);
         }
@@ -7168,17 +9080,18 @@ static void *fg_thread(void *unused)
     for (;;) {
         fg_rank();
         pthread_mutex_lock(&fg_mu);
-        while (fg_seq == seen) pthread_cond_wait(&fg_cv, &fg_mu);
-        fg_work_put = fg_put_at; fg_work_woke = (double)now_ns() * 1e-9;
+        while (!fg_waiting_n) pthread_cond_wait(&fg_cv, &fg_mu);
+        const struct fg_frame now = fg_wait_take();
+        fg_work_put = now.put; fg_work_woke = (double)now_ns() * 1e-9;
         if (held >= 0) atomic_fetch_sub(&fg_reading[held], 1);
         if (held_prev >= 0) atomic_fetch_sub(&fg_reading[held_prev], 1);
-        if (seen && fg_seq > seen + 1) atomic_fetch_add(&fg_n_lost, fg_seq - seen - 1);
-        seen = fg_seq; int l = fg_latest, p = fg_prevslot, g = fg_latest_gen; double dt = fg_published_dt, middle = fg_published_middle;
-        atomic_fetch_add(&fg_reading[held = l], 1);
+        if (seen && now.seq > seen + 1) atomic_fetch_add(&fg_n_lost, now.seq - seen - 1);
+        seen = now.seq; int l = now.slot, p = now.previous, g = now.generated; double dt = now.dt, middle = now.middle;
+        held = l; // its reader came with it (fg_wait_put)
         held_prev = !fg_mvfg() && dt > 0.04 ? p : -1;
         if (held_prev >= 0) atomic_fetch_add(&fg_reading[held_prev], 1);
         pthread_mutex_unlock(&fg_mu);
-        fg_at_work = seen;
+        fg_at_work = seen; fg_order_now = now.order;
         fg_show_own = fg_own_for(seen);
         fg_hand_now = fg_hand();
         double hold = dt * 0.5 * pace;
@@ -7408,7 +9321,7 @@ static void fg_submit(struct present_args *a)
     atomic_fetch_add(&pull_presents, 1);
     // Only the two published slots can acquire new readers here.
     pthread_mutex_lock(&fg_mu);
-    int l = fg_latest, w = fg_write_slot(l, fg_prevslot, fg_reading);
+    int l = fg_latest, prev = fg_prevslot, w = fg_write_slot(l, prev, fg_reading);
     pthread_mutex_unlock(&fg_mu);
     pthread_mutex_lock(&submit_lock);
     // The halves of VICTORY_METAL_AB turn by the title's presents, shown this way too: without it a run with frame
@@ -7474,7 +9387,7 @@ static void fg_submit(struct present_args *a)
             else { fg_mfx_last = w; if (reset) atomic_fetch_add(&fg_n_reset, 1); else { gen = 1; atomic_fetch_add(&fg_n_gen, 1); } }
         }
         else if (reset) atomic_fetch_add(&fg_n_reset, 1);
-        else if (fg_frame = a->frame, fg_generate(l, w)) { gen = 1; atomic_fetch_add(&fg_n_gen, 1); }
+        else if (fg_frame = a->frame, fg_generate(l, w, prev)) { gen = 1; atomic_fetch_add(&fg_n_gen, 1); }
         else atomic_fetch_add(&fg_n_wait, 1);
         fg_road_slot = gen && fg_mode() == 2 ? w : -1;
         fg_report();
@@ -7507,10 +9420,14 @@ static void fg_submit(struct present_args *a)
         for (int i = 0; i < nshots; i++) { shots[i].tex = nil; shots[i].buf = nil; }
         fprintf(stderr, "victory_metal: shot frame %llu: %d images of the frame generator in %s\n", a->frame, nshots, shot_dir());
     }
+    const int order = gen && fg_order();
     pthread_mutex_lock(&fg_mu);
-    fg_published_dt = fg_dt; fg_published_middle = fg_middle();
-    fg_prevslot = fresh ? -1 : l; fg_latest = w; fg_latest_gen = gen; fg_seq++; atomic_store(&fg_newest, fg_seq);
-    fg_put_at = (double)now_ns() * 1e-9;
+    fg_prevslot = fresh ? -1 : l; fg_latest = w; fg_seq++;
+    atomic_store(&fg_ready_at[fg_seq % 8], atomic_load(gen ? &fg_made_at[w] : &fg_title_at[w]));
+    atomic_store(&fg_newest, fg_seq);
+    const struct fg_frame told = { .seq = fg_seq, .slot = w, .previous = fg_prevslot, .generated = gen, .order = order,
+                                   .dt = fg_dt, .middle = fg_middle(), .put = (double)now_ns() * 1e-9 };
+    fg_wait_put(told, order ? FG_WAITING : 1, fg_reading);
     pthread_cond_signal(&fg_cv);
     pthread_mutex_unlock(&fg_mu);
     CGSize sz = layer.drawableSize;
@@ -7559,7 +9476,7 @@ static NTSTATUS present(void *p)
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
         if (!drawable) {
-            mod_encoded(NO);
+            mod_encoded(MOD_LOST);
             a->cpu_ns = now_ns() - start;
             return 0;
         }
@@ -7579,10 +9496,9 @@ static NTSTATUS present(void *p)
         atomic_fetch_add(&pull_presents, 1);
         atomic_fetch_add(&pa_presents, 1);
         present_half();
-        atomic_fetch_add(&bp_presents, 1);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         if (!commands) {
-            mod_encoded(NO);
+            mod_encoded(MOD_LOST);
             pthread_mutex_unlock(&submit_lock);
             a->cpu_ns = now_ns() - start;
             return 0;
@@ -7628,7 +9544,7 @@ static NTSTATUS present(void *p)
         }
         const u64 mod_frame = mod_encoded(mod_draw_panel(encoder, target, mods));
         if (mod_frame) [drawable addPresentedHandler:^(id<MTLDrawable> shownFrame) {
-            if (shownFrame.presentedTime > 0.0) mod_feedback(mod_frame, YES);
+            if (shownFrame.presentedTime > 0.0) mod_feedback(mod_frame, MOD_SEEN);
         }];
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
@@ -7641,7 +9557,7 @@ static NTSTATUS present(void *p)
             if (getenv("VICTORY_METAL_CPU_TIMES")) gap_note(done, 0, 0, present_at, present_shown, present_committed, 0);
             bp_cb_note(done);
             if (done.status == MTLCommandBufferStatusError) {
-                mod_feedback(mod_frame, NO);
+                mod_feedback(mod_frame, MOD_LOST);
                 note_revoked(done);
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
@@ -8261,8 +10177,8 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual, int nobound
         static const char probe[] = "msc coherent 0";
         CC_SHA256_Update(&ctx, probe, (CC_LONG)(sizeof probe - 1));
     }
-    // VICTORY_METAL_MSC_FLAGS: the mask in the key too; without them, nothing is added.
-    if (msc_flags_custom()) {
+    // Include explicit masks and the corrected Apple7 default in the key.
+    if (msc_mask_key()) {
         static const char probe[] = "msc flags ";
         uint64_t mask = msc_compat_flags();
         CC_SHA256_Update(&ctx, probe, (CC_LONG)(sizeof probe - 1));
@@ -8553,10 +10469,11 @@ static int split_pipe(u64 handle)
     os_unfair_lock_unlock(&conc_lock);
     return found;
 }
-// VICTORY_METAL_CULL_CUT=1. The translated meshlet visibility shader
-// (4fb416369fc50b6e) has this exact FNV in the R6 release. A different
-// translation stays on the normal path until checked. No per-dispatch
-// hash or pipeline-table lookup. This pipeline is shared by all lists.
+// VICTORY_METAL_CULL_CUT=1. The title's meshlet visibility shader
+// (4fb416369fc50b6e), told by victory-gpu when it is made (`make_pipeline`,
+// kind 0x600). No per-dispatch hash or pipeline-table lookup. This pipeline
+// is shared by all lists. With VICTORY_METAL_AB=cull, in every other
+// AB_FRAMES presents.
 static _Atomic(u64) cull_pipe;
 static _Atomic(u64) cull_cuts;
 static _Atomic(u64) direct_culls;
@@ -8665,6 +10582,351 @@ static NTSTATUS skip_test(void *p)
     a->n = (u64)atomic_load(&skip_n);
     return 0;
 }
+// VICTORY_LAMP_COVERAGE=1, with the blink meter. The occlusion
+// counter measures surviving samples, independently of G-buffer values.
+// Pipeline registration and retirement can be concurrent with submission.
+enum { LC_PIPES = 128, LC_RUNS = 512, LC_BINDS = 1536, LC_CODES = 32 };
+static os_unfair_lock lc_lock = OS_UNFAIR_LOCK_INIT;
+static u64 lc_pipes[LC_PIPES];
+static uint8_t lc_types[LC_PIPES];
+static _Atomic unsigned lc_n;
+static int lc_on(void)
+{
+    static int enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *s = getenv("VICTORY_LAMP_COVERAGE");
+        enabled = blink_on() == 2 && s && strcmp(s, "1") == 0;
+    });
+    return enabled;
+}
+static void lc_change(u64 handle, int add)
+{
+    if (!handle) return;
+    os_unfair_lock_lock(&lc_lock);
+    unsigned i = 0, n = atomic_load(&lc_n);
+    while (i < n && lc_pipes[i] != handle) ++i;
+    if (add && i == n) {
+        if (n == LC_PIPES) fprintf(stderr, "victory_metal: lamp coverage registry full\n");
+        else { lc_pipes[n] = handle; lc_types[n] = add; atomic_store(&lc_n, n + 1); }
+    } else if (!add && i < n) {
+        lc_pipes[i] = lc_pipes[n - 1];
+        lc_types[i] = lc_types[n - 1];
+        atomic_store(&lc_n, n - 1);
+    }
+    os_unfair_lock_unlock(&lc_lock);
+}
+static int lc_role(u64 handle)
+{
+    os_unfair_lock_lock(&lc_lock);
+    const unsigned n = atomic_load(&lc_n);
+    unsigned i = 0;
+    while (i < n && lc_pipes[i] != handle) ++i;
+    const int role = i<n ? lc_types[i] : 0;
+    os_unfair_lock_unlock(&lc_lock);
+    return role;
+}
+// Only role 1 has emissive draw records. A material writer participates
+// exclusively in the framebuffer observations on either side of a group.
+static int lc_has(u64 handle) { return lc_role(handle)==1; }
+struct lc_report {
+    u64 results[LC_BINDS];
+    u64 pipeline[LC_BINDS];
+    uint32_t count[2], ordinal, skipped, merged, n, target, usage, attachment;
+    uint8_t type[LC_BINDS];
+    uint32_t probes, through[LC_BINDS];
+    uint32_t used, overflow;
+    // First four counters are the exact parity totals. The fifth word
+    // points forward to a private histogram or is zero for ordinary binds.
+    _Alignas(16) uint32_t bins[LC_BINDS+1][8];
+    _Alignas(16) uint32_t codes[LC_CODES][256];
+};
+// Optional material checkpoints inside a single encoder. The before and
+// after texture reads are independent controls for the framebuffer fetch.
+// No color, stencil, depth, visibility or title argument writes.
+struct lc_probe {
+    __strong id<MTLRenderPipelineState> pipe;
+    MTLViewport vp[16]; MTLScissorRect sc[16];
+    unsigned nv, ns;
+};
+static id<MTLRenderPipelineState> lc_program(MTLRenderPassDescriptor *pass)
+{
+    const char *v = getenv("VICTORY_LAMP_WRITERS");
+    id<MTLTexture> a = pass.colorAttachments[0].texture;
+    if (!v || strcmp(v,"1") || !a || a.width!=1280 || a.height!=720 || a.sampleCount!=1 || pass.renderTargetArrayLength>1) return nil;
+    if (a.pixelFormat!=MTLPixelFormatRGBA8Unorm && a.pixelFormat!=MTLPixelFormatRGBA8Unorm_sRGB &&
+        a.pixelFormat!=MTLPixelFormatBGRA8Unorm && a.pixelFormat!=MTLPixelFormatBGRA8Unorm_sRGB &&
+        a.pixelFormat!=MTLPixelFormatRGBA16Float) return nil;
+    MTLPixelFormat fmt[10];
+    for (unsigned i=0;i<8;i++) fmt[i]=pass.colorAttachments[i].texture.pixelFormat;
+    fmt[8]=pass.depthAttachment.texture.pixelFormat;
+    fmt[9]=pass.stencilAttachment.texture.pixelFormat;
+    // The submission thread owns this small cache. Keep every state
+    // alive for command buffers using unretained references.
+    static MTLPixelFormat key[8][10];
+    static id<MTLRenderPipelineState> cache[8];
+    static unsigned used;
+    for (unsigned i=0;i<used;i++) if (!memcmp(key[i],fmt,sizeof fmt)) return cache[i];
+    if (used==8) return nil;
+    unsigned slot=used++;
+    memcpy(key[slot],fmt,sizeof fmt);
+    NSError *e=nil;
+    id<MTLLibrary> l=[device newLibraryWithSource:[NSString stringWithUTF8String:BLINK_SOURCE] options:nil error:&e];
+    MTLRenderPipelineDescriptor *d=[MTLRenderPipelineDescriptor new];
+    d.vertexFunction=[l newFunctionWithName:@"lc_corner"]; d.fragmentFunction=[l newFunctionWithName:@"lc_mark"];
+    for (unsigned i=0;i<8;i++) {
+        d.colorAttachments[i].pixelFormat=fmt[i];
+        d.colorAttachments[i].writeMask=MTLColorWriteMaskNone;
+    }
+    d.depthAttachmentPixelFormat=fmt[8]; d.stencilAttachmentPixelFormat=fmt[9];
+    if (d.vertexFunction && d.fragmentFunction) cache[slot]=[device newRenderPipelineStateWithDescriptor:d error:&e];
+    if (!cache[slot]) fprintf(stderr,"victory_metal: surface probe unavailable %s\n",e.localizedDescription.UTF8String ?: "?");
+    return cache[slot];
+}
+static int lc_checkpoint(id<MTLRenderCommandEncoder> enc, struct lc_probe *p, struct lc_report *r,
+                         id<MTLBuffer> storage, id<MTLDepthStencilState> depth, u64 incoming)
+{
+    if (!p->pipe || r->skipped || r->probes==LC_BINDS || !depth) return 0;
+    // If the first draw is a target, fetch its baseline separately.
+    // This is not a completed draw interval and does not consume a bind.
+    const int starts = incoming && lc_role(incoming)==2;
+    if (!r->n && (!starts || r->bins[LC_BINDS][4])) return 0;
+    const unsigned at=r->n ? r->probes++ : LC_BINDS;
+    if (r->n) r->through[at]=r->n;
+    const size_t offset = offsetof(struct lc_report,bins) + at*sizeof r->bins[0];
+    if (starts || (r->n && r->type[r->n-1]==2)) {
+        if (r->used < LC_CODES) {
+            const size_t target = offsetof(struct lc_report,codes) + r->used++*sizeof r->codes[0];
+            r->bins[at][4] = (uint32_t)((target-offset)/sizeof(uint32_t));
+        } else ++r->overflow;
+    }
+    [enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+    [enc setRenderPipelineState:p->pipe]; [enc setDepthStencilState:depth];
+    [enc setTriangleFillMode:MTLTriangleFillModeFill]; [enc setCullMode:MTLCullModeNone];
+    [enc setDepthBias:0 slopeScale:0 clamp:0];
+    [enc setViewport:(MTLViewport){0,0,1280,720,0,1}];
+    [enc setScissorRect:(MTLScissorRect){384,288,512,396}];
+    [enc setFragmentBuffer:storage offset:offset atIndex:3];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc setFragmentBuffer:nil offset:0 atIndex:3];
+    return 1;
+}
+static void lc_begin(id<MTLRenderCommandEncoder> render, struct lc_report *r, u64 pipeline)
+{
+    // A fresh counter for each bind, also for passes with no lamp shader.
+    const int role = lc_role(pipeline);
+    if (r->n == LC_BINDS) {
+        ++r->skipped;
+        [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+        return;
+    }
+    const unsigned at = r->n++;
+    r->type[at] = role;
+    r->pipeline[at] = pipeline;
+    [render setVisibilityResultMode:MTLVisibilityResultModeCounting offset:at * sizeof(u64)];
+}
+// Keep a private copy of the arguments actually consumed by pulled
+// draws. The submission scratch can be in use again by callback time.
+struct lc_draws {
+    u64 frame, off[LC_RUNS];
+    unsigned n, overflow;
+    uint8_t wide[LC_RUNS];
+    uint32_t record[LC_RUNS][16];
+};
+static void lc_finish(id<MTLBuffer> storage, id<MTLBuffer> scratch, id<MTLCommandBuffer> commands, id<MTLFence> fence)
+{
+    const struct lc_draws *list = storage.contents;
+    id<MTLBlitCommandEncoder> copy = [commands blitCommandEncoder];
+    if (!copy) { fprintf(stderr, "victory_metal: lamp draws copy failed\n"); return; }
+    [copy waitForFence:fence];
+    for (unsigned i=0; i<list->n; ++i) {
+        [copy copyFromBuffer:scratch sourceOffset:list->off[i] toBuffer:storage
+            destinationOffset:offsetof(struct lc_draws,record) + i*64u size:64];
+    }
+    [copy endEncoding];
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        const struct lc_draws *r = storage.contents;
+        if (done.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr,"victory_metal: lamp draws failed %llu\n",r->frame);
+            return;
+        }
+        unsigned empty = 0;
+        u64 groups = 0, slots = 0;
+        for (unsigned i=0; i<r->n; ++i) {
+            const uint32_t *a = r->record[i];
+            groups += a[4];
+            slots += r->wide[i] ? a[9] : a[8]/3;
+            empty += !a[4] || !a[8] || !a[9];
+        }
+        fprintf(stderr,"victory_metal: lamp draws %llu pulled %u empty %u groups %llu slots %llu overflow %u\n",
+                r->frame,r->n,empty,groups,slots,r->overflow);
+    }];
+}
+// Before/after counts are ordered by encoder creation on the submission
+// thread. No texture data leaves the GPU. An absent measurement is unknown.
+// One append per record. Multiple producers share the diagnostic log,
+// and a long stdio conversion can be split between two other writers.
+// A partial record must be rejected, never silently counted as complete.
+static int lc_line(int fd, char *line, size_t cap, int len)
+{
+    if (len <= 0 || (size_t)len >= cap) return 0;
+    line[len++] = '\n';
+    ssize_t wrote;
+    do { wrote = write(fd, line, (size_t)len); } while (wrote < 0 && errno == EINTR);
+    return wrote == len;
+}
+static void lc_sample(id<MTLCommandBuffer> commands, id<MTLFence> fence, id<MTLTexture> tex, id<MTLBuffer> dst, unsigned after)
+{
+    if (!tex || !dst || !bm_pipe[3]) return;
+    const MTLPixelFormat f = tex.pixelFormat;
+    struct lc_report *r = dst.contents;
+    r->target = (uint32_t)f; r->usage = (uint32_t)tex.usage;
+    if ((f != MTLPixelFormatRGBA16Float &&
+         f != MTLPixelFormatRGBA8Unorm && f != MTLPixelFormatRGBA8Unorm_sRGB &&
+         f != MTLPixelFormatBGRA8Unorm && f != MTLPixelFormatBGRA8Unorm_sRGB) ||
+        tex.textureType != MTLTextureType2D || tex.sampleCount != 1 ||
+        tex.storageMode == MTLStorageModeMemoryless ||
+        (tex.usage && !(tex.usage & MTLTextureUsageShaderRead))) return;
+    id<MTLComputeCommandEncoder> c = [commands computeCommandEncoder];
+    if (!c) return;
+    r->count[after] = 0;
+    [c waitForFence:fence];
+    [c setComputePipelineState:bm_pipe[3]];
+    [c setBuffer:dst offset:offsetof(struct lc_report,count) + after*4u atIndex:0];
+    [c setTexture:tex atIndex:0];
+    [c dispatchThreads:MTLSizeMake(tex.width*2/5,tex.height*11/20,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+    [c updateFence:fence];
+    [c endEncoding];
+}
+static const uint32_t *lc_histogram(const struct lc_report *r, unsigned j)
+{
+    if ((j>=r->probes && j!=LC_BINDS) || !r->bins[j][4]) return NULL;
+    const size_t offset=offsetof(struct lc_report,bins)+j*sizeof r->bins[0];
+    const size_t address=offset+(size_t)r->bins[j][4]*sizeof(uint32_t);
+    if (address<offsetof(struct lc_report,codes)) return NULL;
+    const size_t relative=address - offsetof(struct lc_report,codes);
+    const unsigned index=(unsigned)(relative/sizeof r->codes[0]);
+    if (relative%sizeof r->codes[0] || index>=LC_CODES || index>=r->used) return NULL;
+    const uint32_t *row=r->codes[index], *bins=r->bins[j];
+    u64 pixels=0, marked=0;
+    for (unsigned i=0;i<256;i++) {
+        pixels+=row[i];
+        if ((i&31u)==4u) marked+=row[i];
+    }
+    if (j==LC_BINDS && marked!=r->count[0]) return NULL;
+    return pixels==512u*396u && marked==bins[0]+bins[1]+bins[2]+bins[3] ? row : NULL;
+}
+static void lc_deltas(const struct lc_report *r,u64 frame)
+{
+    if (r->overflow) {
+        fprintf(stderr,"victory_metal: material delta unavailable %llu overflow %u\n",frame,r->overflow);
+        return;
+    }
+    unsigned first=0;
+    for (unsigned j=0; j<r->probes; j++) {
+        const unsigned begin=first,end=r->through[j];
+        first=end;
+        if (begin>=end || end>r->n || end>LC_BINDS) continue;
+        if (!memchr(r->type+begin,2,end-begin)) continue;
+        const u64 handle=r->pipeline[begin];
+        u64 samples=0;
+        int valid=!r->overflow && !r->skipped && !r->merged;
+        for (unsigned i=begin; i<end; i++) {
+            if (r->pipeline[i]!=handle || r->type[i]!=2) valid=0;
+            samples+=r->results[i];
+        }
+        const uint32_t *a=lc_histogram(r,j ? j-1 : LC_BINDS), *b=lc_histogram(r,j);
+        if (!valid || !a || !b) {
+            fprintf(stderr,"victory_metal: material delta unavailable %llu %u-%u\n",frame,begin,end);
+            continue;
+        }
+        char line[4096];
+        int len=snprintf(line,sizeof line,"victory_metal: material delta %llu %u-%u %llx %llu:",frame,begin,end,handle,samples);
+        unsigned changed=0;
+        for (unsigned i=0;i<256 && len>0;i++) if (a[i]!=b[i]) {
+            const int diff=(int)b[i]-(int)a[i];
+            const int n=snprintf(line+len,sizeof line-(size_t)len," %u/%d",i,diff);
+            if (n<=0 || (size_t)n>=sizeof line-(size_t)len) { len=0; break; }
+            len+=n;
+            if (diff>0) changed+=(unsigned)diff;
+        }
+        // The histogram gives a lower bound on distinct writes. It cannot
+        // distinguish an unchanged write from a pixel the draw missed.
+        if (changed>samples || !lc_line(STDERR_FILENO,line,sizeof line,len))
+            fprintf(stderr,"\nvictory_metal: material delta incomplete %llu %u-%u\n",frame,begin,end);
+    }
+}
+static struct lc_report *lc_attach(MTLRenderPassDescriptor *pass, id<MTLCommandBuffer> commands, u64 frame, id<MTLBuffer> __strong *storage)
+{
+    id<MTLBuffer> buffer = [device newBufferWithLength:sizeof(struct lc_report) options:MTLResourceStorageModeShared];
+    if (!buffer) { fprintf(stderr, "victory_metal: lamp coverage allocation failed\n"); return NULL; }
+    memset(buffer.contents, 0, buffer.length);
+    pass.visibilityResultBuffer = buffer;
+    *storage = buffer;
+    static uint32_t ordinal;
+    static u64 last_frame;
+    if (frame != last_frame) { ordinal = 0; last_frame = frame; }
+    struct lc_report *stamp = buffer.contents;
+    stamp->count[0] = stamp->count[1] = ~0u;
+    stamp->ordinal = ++ordinal;
+    const unsigned pixel = (unsigned)pass.colorAttachments[5].texture.pixelFormat;
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        // Keep the buffer alive through GPU completion, including for
+        // command buffers made with unretained references.
+        if (done.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr,"victory_metal: lamp coverage failed %llu\n",frame);
+            return;
+        }
+        dispatch_async(bm_queue, ^{
+            const struct lc_report *r = buffer.contents;
+            u64 samples = 0, control = 0;
+            unsigned lampRuns = 0, visible = 0;
+            for (unsigned i=0; i<r->n && i<LC_BINDS; ++i) {
+                if (r->type[i]==1) {
+                    ++lampRuns;
+                    samples += r->results[i];
+                    visible += r->results[i] != 0;
+                } else control += r->results[i];
+            }
+            fprintf(stderr,"victory_metal: lamp coverage %llu runs %u visible %u samples %llu control %llu overflow %u mixed %u format %u ordinal %u\n",
+                        frame,lampRuns,visible,samples,control,r->skipped,r->merged,pixel,r->ordinal);
+            if (r->probes) {
+                lc_deltas(r,frame);
+                unsigned prev=0, changed=0;
+                uint32_t sum=0, old[4]={0};
+                for (unsigned j=0;j<r->probes;j++) {
+                    const unsigned end=r->through[j];
+                    const uint32_t *v=r->bins[j];
+                    if (memcmp(v,old,sizeof old) || (j==0 && r->count[0])) {
+                        u64 handle=r->pipeline[prev], ns=0;
+                        for (unsigned i=prev;i<end;i++) {
+                            if (handle!=r->pipeline[i]) handle=0;
+                            ns+=r->results[i];
+                        }
+                        fprintf(stderr,"victory_metal: checkpoint %llu %u %u-%u %llx %llu bins %u %u %u %u\n",
+                                frame,++changed,prev,end,handle,ns,v[0],v[1],v[2],v[3]);
+                        memcpy(old,v,sizeof old);
+                    }
+                    sum=v[0]+v[1]+v[2]+v[3]; prev=end;
+                }
+                fprintf(stderr,"victory_metal: checkpoints %llu %u events %u through %u of %u total %u before %u after %u\n",
+                        frame,r->probes,changed,prev,r->n,sum,r->count[0],r->count[1]);
+            }
+            const unsigned n = (r->ordinal<=4 || r->count[0] || r->count[1]) ? r->n : 0;
+            char line[192 + LC_BINDS*40];
+            int len = snprintf(line,sizeof line,"victory_metal: surface writers %llu %u m4 %u %u fmt %u use %u slot %u n %u skipped %u:",frame,r->ordinal,r->count[0],r->count[1],r->target,r->usage,r->attachment,n,r->skipped);
+            unsigned i = 0;
+            for (; i<n && i<LC_BINDS && len>0 && len<(int)sizeof line-40; ++i) {
+                const int size = snprintf(line+len,sizeof line-(size_t)len," %llx/%llu",r->pipeline[i],r->results[i]);
+                if (size <= 0 || (size_t)size >= sizeof line-(size_t)len) break;
+                len += size;
+            }
+            if (i!=n || !lc_line(STDERR_FILENO,line,sizeof line,len))
+                fprintf(stderr,"\nvictory_metal: surface writers incomplete %llu %u\n",frame,r->ordinal);
+        });
+    }];
+    return buffer.contents;
+}
 static void conc_drop(u64 handle)
 {
     nb_drop(handle);
@@ -8673,6 +10935,8 @@ static void conc_drop(u64 handle)
         atomic_compare_exchange_strong(&cull_pipe, &old, 0);
     }
     skip_drop(handle);
+    if (atomic_load(&tour_pipe_n)) tour_drop(handle);
+    if (atomic_load_explicit(&lc_n, memory_order_relaxed)) lc_change(handle, 0);
     if (!conc_n && !split_n) return;
     os_unfair_lock_lock(&conc_lock);
     for (int i = 0; i < conc_n; i++) if (conc_handles[i] == handle) { conc_handles[i] = conc_handles[--conc_n]; break; }
@@ -8807,6 +11071,25 @@ static NTSTATUS make_pipeline(void *p)
         a->ok = 1;
         return 0;
     }
+    if (a->kind == 0x600 && (a->threads_y == 2 || a->threads_y == 3)) {
+        if (lc_on()) lc_change(a->handle, a->threads_y==3 ? 2 : 1);
+        a->ok = 1;
+        return 0;
+    }
+    if (a->kind == 0x600 && a->threads_y == 1) { // the title's meshlet cull (VICTORY_METAL_CULL_CUT)
+        const char *cut = getenv("VICTORY_METAL_CULL_CUT");
+        if (cut && !strcmp(cut, "1")) {
+            atomic_store(&cull_pipe, a->handle);
+            fprintf(stderr, "victory_metal: VICTORY_METAL_CULL_CUT=1: meshlet visibility pipeline %#llx\n", a->handle);
+        }
+        a->ok = 1;
+        return 0;
+    }
+    if (a->kind == 0x600 && a->threads_x) { // VICTORY_METAL_TOUR: the stops at which it is left out
+        tour_add(a->handle, (unsigned)a->threads_x);
+        a->ok = 1;
+        return 0;
+    }
     if (a->kind == 0x600) { // its dispatches are left out (VICTORY_METAL_SKIP_DISPATCH)
         skip_add(a->handle);
         a->ok = 1;
@@ -8905,14 +11188,9 @@ static NTSTATUS make_pipeline(void *p)
         }
         a->handle = hand_out(pipeline);
         const char *conc_list = getenv("VICTORY_METAL_CONCURRENT_PIPES");
-        const char *cut = getenv("VICTORY_METAL_CULL_CUT");
-        if (conc_list || cut || getenv("VICTORY_METAL_GPU_TIMES") || error_detail() || metal_labels()) {
+        if (conc_list || getenv("VICTORY_METAL_GPU_TIMES") || error_detail() || metal_labels()) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
-            if (cut && !strcmp(cut, "1") && h == 0x907007b43643644aull && a->len == 39008) {
-                atomic_store(&cull_pipe, a->handle);
-                fprintf(stderr, "victory_metal: VICTORY_METAL_CULL_CUT=1: meshlet visibility pipeline %#llx\n", a->handle);
-            }
             // VICTORY_METAL_LABELS=1: the hash by handle for an encoder's label (also when no other switch notes it).
             if (metal_labels() && !getenv("VICTORY_METAL_GPU_TIMES") && !error_detail()) pf_note(a->handle, h);
             // What bounds how many of its threads a core keeps (registers: max threads; group memory: its length).
@@ -9141,6 +11419,14 @@ static NTSTATUS make_graphics(void *p)
                 return 0;
             }
             a->handle = hand_out(pipeline);
+            if (lc_on()) {
+                unsigned alpha = 0, blend = 0;
+                for (int i = 0; i < 8; ++i) if (a->colors[i]) {
+                    if ((a->blend[i] >> 27) & MTLColorWriteMaskAlpha) alpha |= 1u << i;
+                    if (a->blend[i] & 1u) blend |= 1u << i;
+                }
+                fprintf(stderr, "victory_metal: material state %llx alpha %u blend %u\n", a->handle, alpha, blend);
+            }
             a->ok = 1;
         }
     return 0;
@@ -10608,6 +12894,68 @@ static void upscale_tidy(id<MTLComputeCommandEncoder> enc, id<MTLTexture> color,
     [enc setComputePipelineState:up_tidy_pipe[copies ? 3 : 4]];
     [enc dispatchThreadgroupsWithIndirectBuffer:up_tidy_args indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
+// VICTORY_METALFX_REACTIVE=1 (off by default): how little of its history MetalFX takes, pixel by pixel (its reactive mask, macOS 14.4). What moved
+// far since the frame before is looked up in a picture that was itself put together from pictures that moved: its detail wears off, and what a car,
+// its shadow or its lamps left on the road is mixed in for some frames, which is the trail behind a car at speed. From FROM pixels of the title's
+// picture a frame on less of the history is taken, from TO on 1 - MOST of it. What stands still on the screen (the camera's own car, a cabin), and a
+// pixel's width round it, keeps all of it. FROM,TO,MOST instead of 1: other limits, for trying. VICTORY_METAL_AB=reactive: in every other 64 frames only.
+static id<MTLTexture> up_react;
+static float up_react_set[3] = { 2, 8, 0.8f };
+static const char *UPSCALE_REACT_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct ReactSet { uint w, h; float2 scale; float from, to, most; uint inverted; };\n"
+    "kernel void upscale_react(texture2d<float, access::read> motion [[texture(0)]], depth2d<float, access::sample> depth [[texture(1)]],\n"
+    "                          texture2d<half, access::write> out [[texture(2)]], constant ReactSet &k [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (p.x >= k.w || p.y >= k.h) return;\n"
+    "    // The nearest of the pixels round this one says whose edge it is, as in the upscaler itself.\n"
+    "    constexpr sampler near(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
+    "    const float2 size = float2(depth.get_width(), depth.get_height());\n"
+    "    const float4 a = depth.gather(near, float2(p) / size), b = depth.gather(near, (float2(p) + 1.0f) / size);\n" // the four pixels up and left, the four down and right
+    "    const float2 c = float2(depth.sample(near, (float2(p) + float2(1.5f, -0.5f)) / size), depth.sample(near, (float2(p) + float2(-0.5f, 1.5f)) / size));\n"
+    "    const float z[8] = { a.x, a.w, a.z, b.z, b.x, b.y, c.x, c.y }; const int2 o[8] = { int2(-1, 0), int2(-1, -1), int2(0, -1), int2(1, 0), int2(0, 1), int2(1, 1), int2(1, -1), int2(-1, 1) };\n"
+    "    float best = b.w; int2 from = int2(0, 0); // Equal depth keeps this pixel's own motion.\n"
+    "    for (int i = 0; i < 8; ++i) if (k.inverted != 0u ? z[i] > best : z[i] < best) { best = z[i]; from = o[i]; }\n"
+    "    const float2 m = motion.read(uint2(clamp(int2(p) + from, int2(0), int2(k.w, k.h) - 1))).xy;\n"
+    "    // (65504: the title knows no way for this pixel. MetalFX looks outside its history then, and takes this frame's alone.)\n"
+    "    const bool known = all((as_type<uint2>(m) & 0x7fffffffu) < as_type<uint>(5000.0f));\n"
+    "    // On a smooth receding plane more valid subpixel samples survive.\n"
+    "    // Retain them along the road. Keep the full response at depth edges.\n"
+    "    const float center = b.w, bend = max(abs(a.x+b.z-2.0f*center),abs(a.z+b.x-2.0f*center));\n"
+    "    const float plane = k.inverted && center > 0.0f ? smoothstep(.001f*center,.004f*center,b.x-a.z) * (1.0f-smoothstep(.002f*center,.01f*center,bend)) : 0.0f;\n"
+    "    out.write(half4(half(known ? k.most * (1.0f - 0.1875f*plane) * smoothstep(k.from, k.to, length(m * k.scale)) : 0.0f)), p);\n"
+    "}\n";
+static int upscale_react_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METALFX_REACTIVE");
+        float a = 0, b = 0, m = 0;
+        int want = v && *v && strcmp(v, "0") != 0;
+        if (want && strcmp(v, "1") != 0) {
+            want = sscanf(v, "%f,%f,%f", &a, &b, &m) == 3 && a >= 0 && b > a && m >= 0 && m <= 1;
+            if (want) { up_react_set[0] = a; up_react_set[1] = b; up_react_set[2] = m; }
+        }
+        if (want && ![MTLFXTemporalScalerDescriptor instancesRespondToSelector:@selector(setReactiveMaskTextureEnabled:)]) want = 0;
+        on = want;
+    }
+    return on;
+}
+static id<MTLComputePipelineState> upscale_react_pipeline(void)
+{
+    static id<MTLComputePipelineState> made;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:UPSCALE_REACT_SOURCE] options:nil error:&e];
+        id<MTLFunction> f = [l newFunctionWithName:@"upscale_react"];
+        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (made) fprintf(stderr, "victory_metal: the upscaler takes less of its history where things move by %.1f pixels a frame or more, %.0f%% less from %.1f on (VICTORY_METALFX_REACTIVE)\n",
+                          up_react_set[0], 100 * up_react_set[2], up_react_set[1]);
+        else fprintf(stderr, "victory_metal: VICTORY_METALFX_REACTIVE did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+    });
+    return made;
+}
 // VICTORY_METAL_CLEAR_BARRIER=1 (off by default): each clear of a writable view is followed by a barrier for buffers
 // and textures at once. Dispatches overlap with VICTORY_METAL_SERIAL_COMPUTE=0, and a typed buffer view reads through
 // the texture cache, which the barrier for buffers before the clear alone did not cover. From WinMac 3056cd6
@@ -10843,6 +13191,9 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
     // the global queue while this block is still making the scaler.
     id<MTLCommandQueue> warm_queue = queue;
     const int clean = color.pixelFormat == MTLPixelFormatRGBA16Float && upscale_clean_on();
+    const int react = upscale_react_on();
+    // Prepare compatible wire and shadow kernels while the scaler compiles.
+    if (upscale_tidy_on() && upscale_tidy_fits(color, depth, motion, c)) (void)upscale_tidy_ready();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         uint64_t t0 = mach_absolute_time();
         if (clean) (void)upscale_clean_pipeline();
@@ -10861,6 +13212,10 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
             d.outputWidth = want.v[2];
             d.outputHeight = want.v[3];
             d.autoExposureEnabled = want.v[8] != 0;
+            if (react && upscale_react_pipeline()) {
+                d.reactiveMaskTextureEnabled = YES;
+                d.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
+            }
             // This work already runs off the submit thread. Finish building
             // the optimized scaler here before using it for real frames.
             if ([d respondsToSelector:@selector(setRequiresSynchronousInitialization:)])
@@ -10907,6 +13262,11 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
                 wd.pixelFormat = (MTLPixelFormat)want.v[6];
                 id<MTLTexture> wm = [device newTextureWithDescriptor:wd];
                 if (wc && wz && wm) {
+                    if (react && upscale_react_pipeline()) {
+                        wd.usage = s.reactiveTextureUsage | MTLTextureUsageShaderRead;
+                        wd.pixelFormat = MTLPixelFormatR8Unorm;
+                        s.reactiveMaskTexture = [device newTextureWithDescriptor:wd];
+                    }
                     s.colorTexture = wc;
                     s.depthTexture = wz;
                     s.motionTexture = wm;
@@ -10915,7 +13275,10 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
                     s.motionVectorScaleX = 1.0f;
                     s.motionVectorScaleY = 1.0f;
                     s.reset = YES;
-                    id<MTLCommandBuffer> wb = [warm_queue commandBuffer];
+                    // A configured reactive mask is required on every encode,
+                    // including this disposable first run.
+                    BOOL ready = !react || !upscale_react_pipeline() || s.reactiveMaskTexture != nil;
+                    id<MTLCommandBuffer> wb = ready ? [warm_queue commandBuffer] : nil;
                     if (wb) {
                         [s encodeToCommandBuffer:wb];
                         [wb commit];
@@ -10927,6 +13290,7 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
                     s.depthTexture = nil;
                     s.motionTexture = nil;
                     s.outputTexture = nil;
+                    if (react) s.reactiveMaskTexture = nil;
                 }
             } @catch (NSException *x) {
                 fprintf(stderr, "victory_metal: the upscaler's first run on textures of our own was refused: %s\n", x.reason.UTF8String ?: "?");
@@ -11117,7 +13481,7 @@ static int pull_batch_level(void)
     return level;
 }
 // VICTORY_METAL_AB=<cull|pad|tile16|merge|bounds|rcp|loops;
-// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, skip, gpu_times, display_free, display_first, display, hand, sort, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
+// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, skip, gpu_times, display_free, display_first, display, hand, order, sort, fragwait, reactive, tour, cull, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void);
@@ -11130,7 +13494,7 @@ static int ab_by_frames(void)
     static int on = -1;
     if (on < 0) {
         static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "skip", "gpu_times",
-                                          "display_free", "display_first", "display", "hand", "sort"};
+                                          "display_free", "display_first", "display", "hand", "watch18", "order", "sort", "fragwait", "reactive", "tour", "cull"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
@@ -11747,6 +14111,90 @@ static u64 pull_batch_end(const u64 *w, u64 words, u64 at, u64 *passes)
     *passes = prepped;
     return end;
 }
+// VICTORY_METAL_BLINK_METER=2: the marks of lamps ("blink marks", including frames where no lamp marks survive). The title lights its picture by
+// material: a compute program gives every pixel the number of its light (30 materials four times over) as a depth, and each light is one indirect draw
+// that is only made where another program found its material. Counted in the lower middle of the picture, before the first pass of such draws: the
+// pixels whose surface is a lamp (materials 4, 23 and 24), how red ordinary lamps (4) glow there, the pixels that have a lamp's light, those of 4 that have
+// another; then the lamps' draws: record, the number and the part the draw itself was given, and the instances it ran with.
+enum { BM_MARKS = 160, BM_MARK_PASSES = 4, BM_MARK_DRAWS = 256 };
+static struct bm_mark_frame {
+    u64 number; int n; __strong id<MTLBuffer> counts;
+    struct { int draws; struct { uint32_t off, tile, index, part, on; } of[BM_MARK_DRAWS]; } pass[BM_MARK_PASSES];
+} bm_mark_frames[BM_FRAMES];
+static u64 bm_surface_number;
+static __strong id<MTLTexture> bm_surface[2]; // the last pass's of six colours or more: its first and its sixth
+static void bm_marks_surface(const u64 *o)
+{
+    if (!o[0] || !o[25] || !bm_size[0]) return;
+    id<MTLTexture> a = TOBJ(o[0]), b = TOBJ(o[25]);
+    if (a.width == bm_size[0] && a.height == bm_size[1] && b.width == a.width && b.height == a.height && a.sampleCount == 1 && b.sampleCount == 1) { bm_surface[0] = a; bm_surface[1] = b; bm_surface_number = bm_number + 1; }
+}
+static int bm_marks_wanted(const u64 *w, u64 words, u64 at, const u64 *o)
+{
+    id<MTLTexture> d = o[40] ? TOBJ(o[40]) : nil; int n = 0;
+    if (!d || !bm_size[0] || bm_surface_number != bm_number + 1 || !bm_surface[0] || d.width != bm_size[0] || d.height != bm_size[1] || d.sampleCount != 1) return 0;
+    for (u64 i = at; i < words;) {
+        const u64 h = w[i], l = (h >> 16) & 0xffff, k = h & 0xffff;
+        if (!l || k == K_END_PASS || k == K_PASS) break;
+        n += k == K_INDIRECT && l == 17 && w[i + 1] == 0 && w[i + 4] == 16;
+        i += l;
+    }
+    return n >= 8;
+}
+static void bm_marks_pass(id<MTLComputeCommandEncoder> c, id<MTLCommandBuffer> commands, id<MTLBuffer> scratch, const u64 *clamped, u64 k, const u64 *w, u64 words, u64 at, const u64 *o)
+{
+    const u64 number = bm_number + 1; struct bm_mark_frame *f = &bm_mark_frames[number % BM_FRAMES];
+    if (!f->counts) f->counts = [device newBufferWithLength:BM_MARK_PASSES * BM_MARKS * 4 options:MTLResourceStorageModeShared];
+    if (!f->counts || !bm_pipe[2]) return;
+    if (f->number != number) { f->number = number; f->n = 0; memset(f->counts.contents, 0, f->counts.length); }
+    if (f->n >= BM_MARK_PASSES) return;
+    const int pass = f->n++; int n = 0; u64 least = ~0ull; uint32_t user[2] = { 0xffff, 0xffff };
+    for (u64 i = at; i < words && n < BM_MARK_DRAWS;) {
+        const u64 h = w[i], l = (h >> 16) & 0xffff, kind = h & 0xffff, *a = w + i + 1;
+        if (!l || kind == K_END_PASS || kind == K_PASS) break;
+        if (kind == K_ARGS && l == 6 && a[0] == 0 && a[1] && a[2] >= 48) memcpy(user, (const uint8_t *)(uintptr_t)a[1] + 40, 8);
+        if (kind == K_INDIRECT && l == 17) {
+            if (a[0] == 0 && a[3] == 16) {
+                const u64 record = OBJ(a[1]) ? ((id<MTLBuffer>)OBJ(a[1])).gpuAddress + a[2] : 0;
+                f->pass[pass].of[n].off = (uint32_t)clamped[k]; f->pass[pass].of[n].tile = (uint32_t)record; f->pass[pass].of[n].index = user[0]; f->pass[pass].of[n].part = user[1];
+                f->pass[pass].of[n].on = ~0u; least = MIN(least, record & 0xffffffffu); n++;
+            }
+            k++;
+        }
+        i += l;
+    }
+    for (int i = 0; i < n; i++) f->pass[pass].of[i].tile = (f->pass[pass].of[i].tile - (uint32_t)least) / 16;
+    f->pass[pass].draws = n;
+    const struct { uint32_t x, y, at, pad; } m = { bm_size[0] * 3 / 10, bm_size[1] * 2 / 5, (uint32_t)(pass * BM_MARKS), 0 };
+    [c setComputePipelineState:bm_pipe[2]]; [c setBuffer:f->counts offset:0 atIndex:0]; [c setBytes:&m length:sizeof m atIndex:1];
+    [c setTexture:TOBJ(o[40]) atIndex:0]; [c setTexture:bm_surface[0] atIndex:1]; [c setTexture:bm_surface[1] atIndex:2];
+    [c dispatchThreads:MTLSizeMake(bm_size[0] * 2 / 5, bm_size[1] * 11 / 20, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)done; const uint8_t *s = scratch.contents;
+        if (f->number == number) for (int i = 0; i < n; i++) f->pass[pass].of[i].on = f->pass[pass].of[i].off ? ((const uint32_t *)(s + f->pass[pass].of[i].off))[1] : ~0u;
+    }];
+}
+static void bm_marks_say(u64 number)
+{
+    const struct bm_mark_frame *f = &bm_mark_frames[number % BM_FRAMES];
+    if (f->number != number || !f->counts) return;
+    const uint32_t *c = f->counts.contents;
+    char l[4000]; int at = snprintf(l, sizeof l, "victory_metal: blink marks %llu:", number);
+    for (int p = 0; p < f->n && at < (int)sizeof l - 384; p++) {
+        const uint32_t *q = c + p * BM_MARKS;
+        at += snprintf(l + at, sizeof l - (size_t)at, "%s surface %u/%u/%u red %.1f other %u (%u); light", p ? " |" : "", q[124], q[143], q[144], q[156] / 16.0, q[157], q[158]);
+        if (lc_on() && at >= 0 && at < (int)sizeof l - 128)
+            at += snprintf(l + at, sizeof l - (size_t)at, " low=%.4f", q[159] / 4096.0);
+        for (int i = 0; i < 120 && at < (int)sizeof l - 96; i++) if (q[i]) at += snprintf(l + at, sizeof l - (size_t)at, " %d:%u", i, q[i]);
+        uint32_t on = 0; for (int i = 0; i < f->pass[p].draws; i++) on += f->pass[p].of[i].on == 1;
+        at += snprintf(l + at, sizeof l - (size_t)at, "; draws %d, %u run;", f->pass[p].draws, on);
+        for (int i = 0; i < f->pass[p].draws && at < (int)sizeof l - 80; i++) {
+            const uint32_t t = f->pass[p].of[i].tile, m = t % 30; if (t >= 120 || (m != 4 && m != 23 && m != 24)) continue;
+            at += snprintf(l + at, sizeof l - (size_t)at, " %u=%u.%u:%d", t, f->pass[p].of[i].index, f->pass[p].of[i].part, (int)f->pass[p].of[i].on);
+        }
+    }
+    fprintf(stderr, "%s\n", l);
+}
 // Whether the ring has room for runs: the most a pass or a run took (PH_PASS_MOST) is at most a quarter of it. Two runs
 // after one another share the ring (VICTORY_METAL_MESH_PULL_AHEAD), so one that is twice as large still fits.
 static int pull_batch_room(void)
@@ -12014,13 +14462,21 @@ static void bp_add(const struct gt_rec *r, double ms, double vms, double fms)
 // Under gt_lock, once a window (`wall_ns`, 0 for the first): the lines, then a new window.
 static void bp_say(u64 wall_ns)
 {
+    // Count requested Presents on every path, including frame generation.
+    // Start the interval at the first report, discarding pre-window calls.
+    static u64 before;
+    const u64 now = atomic_load(&present_no), presents = now - before;
+    before = now;
     if (wall_ns) {
+        // The interpolation buffer runs outside these title encoders.
+        fprintf(stderr, "victory_metal: generation totals %llu frames, %llu ns\n",
+                atomic_load(&fg_gpu_n), atomic_load(&fg_gpu_ns));
         const u64 own0 = atomic_exchange(&gt_own_ns[0], 0), own1 = atomic_exchange(&gt_own_ns[1], 0), bufs = atomic_exchange(&gt_own_buffers, 0);
         fprintf(stderr, "victory_metal: gpu by pass (5 s, %llu presents, wall %.1f ms): command buffers %llu, busy %.1f ms, idle between "
                 "command buffers %.1f ms; fully timed command buffers %llu (%.1f ms): encoders %.1f ms (their union), gaps between "
                 "encoders %.1f ms, before the first and after the last %.1f ms; encoders untimed %llu, rows lost %llu; own cost: "
                 "submit thread %.2f ms, completion thread %.2f ms, sample buffers %llu (%.1f MiB)\n",
-                atomic_exchange(&bp_presents, 0), (double)wall_ns / 1e6, bp_cbs, bp_busy_ms, bp_idle_ms, bp_full_cbs, bp_full_ms,
+                presents, (double)wall_ns / 1e6, bp_cbs, bp_busy_ms, bp_idle_ms, bp_full_cbs, bp_full_ms,
                 bp_union_ms, bp_gaps_ms, bp_edges_ms, bp_untimed, bp_lost, (double)own0 / 1e6, (double)own1 / 1e6, bufs,
                 (double)bufs * 8.0 * 4 * GT_MAX / 1048576.0);
         static const char kc[3] = {'c', 'r', 'b'};
@@ -12242,6 +14698,13 @@ static void present_half(void)
         const int b = atomic_load(&ab_b);
         atomic_fetch_add(&cp_presents[b], 1);
         cp_frame(b);
+        if (tour_stops()) { // (B: every stop but the first)
+            const int at = atomic_load(&tour_at);
+            atomic_fetch_add(&tour_presents[at], 1);
+            atomic_fetch_add(&tour_since, 1);
+            if (++presents % AB_FRAMES == 0) { atomic_store(&tour_at, (at + 1) % tour_stops()); atomic_store(&tour_since, 0); atomic_store(&ab_b, atomic_load(&tour_at) != 0); }
+            return;
+        }
         if (++presents % AB_FRAMES == 0) atomic_store(&ab_b, !b);
     } else if (atomic_load(&cp_last)) {
         atomic_fetch_add(&cp_presents[atomic_load(&cp_last) - 1], 1);
@@ -12300,15 +14763,17 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         if (rec[i].kind != 1 || rec[i].dcmds) continue;
         uint64_t a = t[GT_AT(i)], b = t[GT_AT(i) + 1];
         if ((!a || a == ~0ull) && gt_q == 4) a = t[GT_AT(i) + 3];
-        if (!a || a == ~0ull || b == ~0ull || b < a) continue;
-        half->empty_ms += (double)(b - a) * gt.ns_per_tick / 1e6;
+        double ms = gt_span_ms(a, b, gt.ns_per_tick, cb_ms);
+        if (ms < 0) continue;
+        half->empty_ms += ms;
         half->empty_timed++;
     }
     if (gt.ns_per_tick > 0) {
         for (int i = 0; i < n; i++) {
             uint64_t a = t[GT_AT(i)], b = t[GT_AT(i) + 1];
-            if (a == ~0ull || b == ~0ull || b < a || (a == 0 && b != 0)) continue;
-            double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
+            // Use the same enclosing-buffer check as the gap and union counters.
+            double ms = gt_span_ms(a, b, gt.ns_per_tick, cb_ms);
+            if (ms < 0) continue;
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
             if (k == 0) { const int cz = rec[i].cause < ENC_CAUSES ? (int)rec[i].cause : ENC_TITLE; gt.cause_ms[cz] += ms; gt.cause_n[cz]++; }
@@ -12316,7 +14781,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             double vms = -1, wms = 0, fms = 0;
             if (k == 1 && gt_q == 4) {
                 uint64_t ve = t[GT_AT(i) + 2], fs = t[GT_AT(i) + 3];
-                if (a && ve && fs && ve != ~0ull && fs != ~0ull && ve >= a && fs <= b) {
+                if (a && ve && fs && ve != ~0ull && fs != ~0ull && ve >= a && ve <= b && fs >= a && fs <= b) {
                     vms = (double)(ve - a) * gt.ns_per_tick / 1e6;
                     wms = fs > ve ? (double)(fs - ve) * gt.ns_per_tick / 1e6 : 0;
                     fms = (double)(b - fs) * gt.ns_per_tick / 1e6;
@@ -12942,7 +15407,10 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         #define AB_ON(name_) (!ab_name() || strcmp(ab_name(), (name_)) != 0 || ab_now)
         // VICTORY_METAL_SKIP_DISPATCH: whether this command buffer leaves its programs' dispatches out.
         const int skip_now = atomic_load(&skip_n) && AB_ON("skip");
-        #define SKIPPED(pipe_) (skip_now && skip_has(pipe_))
+        const int tour_now = tour_stops() ? atomic_load(&tour_at) : 0, tour_fresh = tour_now >= 0 && tour_stops() && atomic_load(&tour_since) < TOUR_SETTLE;
+        int tour_off = 0; // the pipeline set last draws nothing at this stop
+        #define TOUR_LEFT(pipe_) (tour_now && tour_has(pipe_, tour_now) && (atomic_fetch_add(&tour_left[tour_now], 1), 1))
+        #define SKIPPED(pipe_) ((skip_now && skip_has(pipe_)) || TOUR_LEFT(pipe_))
         const int nb_b = AB_ON("bounds"), nb_second = ab_now ? 1 << NB_RCP | 1 << NB_LOOPS | 1 << NB_NOFENCE | 1 << NB_SLOTS | 1 << NB_ALL : 0;
         const int nb_on = atomic_load(&nb_n) ? (nb_b ? 1 << NB_BOUNDS : 0) | nb_second : 0;
         const int nb_named = ab_name() && (strcmp(ab_name(), "bounds") == 0 || strcmp(ab_name(), "rcp") == 0 || strcmp(ab_name(), "loops") == 0
@@ -12977,6 +15445,11 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
         id<MTLRenderCommandEncoder> render = nil;
+        struct lc_report *lc = NULL;
+        struct lc_probe probe = {0};
+        id<MTLBuffer> lc_storage = nil;
+        id<MTLTexture> lc_surface = nil;
+        const int measure_lamps = blink_on() == 2 && lc_on();
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
@@ -12991,7 +15464,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         // encoder opened right after a render pass (it waits and updates `gfence` only), `after_gonly` whether the
         // last encoder ended was one (the pass after it waits for `gfence` before its geometry, `fence` before its
         // fragment stage); `g3` whether compute and blit encoders update `gfence` too.
-        const int rr_frag_wait = rr_frag_level(), g3 = rr_frag_wait >= 3;
+        const int g3 = rr_frag_level() >= 3, rr_frag_wait = AB_ON("fragwait") ? rr_frag_level() : 0;
         int prep_gonly = 0, after_gonly = 0;
         int compute_opened = ENC_TITLE; // why the open compute encoder was opened (ENC_*)
         int pull_pass = 0; // VICTORY_METAL_MESH_PULL: the open render pass has pulled draws (END_RENDER updates `pfence`)
@@ -13057,7 +15530,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
             else { [compute updateFence:fence]; if (g3) [compute updateFence:gfence]; after_gonly = 0; } \
             prep_gonly = 0; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { last_enc = 2; after_gonly = 0; [blit updateFence:fence]; if (g3) [blit updateFence:gfence]; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { last_enc = 3; after_gonly = 0; if (pull_pass) { [render updateFence:pfence[pull_slot] afterStages:MTLRenderStageVertex]; pfence_armed[pull_slot] = 1; pull_pass = 0; } [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define END_RENDER if (render) { if (lc && probe.pipe) { lc_checkpoint(render,&probe,lc,lc_storage,default_depth,0); probe.pipe=nil; } last_enc = 3; after_gonly = 0; if (pull_pass) { [render updateFence:pfence[pull_slot] afterStages:MTLRenderStageVertex]; pfence_armed[pull_slot] = 1; pull_pass = 0; } [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; if (lc) { lc_sample(commands, fence, lc_surface, lc_storage, 1); lc = NULL; lc_storage = nil; lc_surface = nil; } render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE OPEN_COMPUTE(0)
 #define OPEN_COMPUTE(after_fx_) if (compute && compute_conc != want_conc) { END_COMPUTE } \
         if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; compute_opened = compute_cause; atomic_fetch_add(&enc_compute, 1); enc_named = 0; \
@@ -13077,7 +15550,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
             if (ed) compute.label = [NSString stringWithFormat:@"compute %u (%s%s)", ed_n++, ED_CAUSE[compute_cause < ENC_CAUSES ? compute_cause : 0], want_conc ? ", concurrent" : ""]; \
-            if (g3 && (compute_cause == ENC_PASS_PREP || compute_cause == ENC_MESH_PULL) && last_enc == 3) { prep_gonly = 1; [compute waitForFence:gfence]; } \
+            if (rr_frag_wait >= 3 && (compute_cause == ENC_PASS_PREP || compute_cause == ENC_MESH_PULL) && last_enc == 3) { prep_gonly = 1; [compute waitForFence:gfence]; } \
             else [compute waitForFence:fence]; } \
         compute_cause = ENC_TITLE;
 #define BLIT if (!blit) { END_COMPUTE END_RENDER atomic_fetch_add(&enc_blit, 1); sw_chain = 0; pull_run_broken = 1; \
@@ -13161,6 +15634,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         uint32_t *pull_next = NULL; // VICTORY_METAL_MESH_PULL_SORT: per pulled draw, the next one of its compute pipeline in its pass
         u64 pull_n = 0;
         int pull_vb = 0, pargs_pending = 0;
+        id<MTLBuffer> lc_args = nil;
         float half_vp[2] = { 0, 0 }; // half the size of the open pass's first viewport, in pixels
         // The mesh draws whose groups the GPU writes into the scratch (`mq_*`): where, and the threads of a group.
         const int mq_on = mesh_count_on() && AB_ON("gpu_times");
@@ -13176,7 +15650,21 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         // indices: four vertices for each primitive, which are the arguments the prep wrote for it. A plain pulled
         // draw after it finds the ring where it was.
 #define PULL_DRAW(pd) do { \
+            if (lc && lc_has(cur_rpipe)) lc_begin(render, lc, cur_rpipe); \
             const int wide_ = (pd)->pa[14] != 0; \
+            if (lc && lc_has(cur_rpipe)) { \
+                if (!lc_args) { \
+                    lc_args = [device newBufferWithLength:sizeof(struct lc_draws) options:MTLResourceStorageModeShared]; \
+                    if (lc_args) memset(lc_args.contents, 0, lc_args.length); \
+                } \
+                struct lc_draws *draw_ = lc_args.contents; \
+                if (!draw_) ++lc->skipped; \
+                else { \
+                    if (!draw_->n) draw_->frame = bm_number + 1; \
+                    if (draw_->n == LC_RUNS || (pd)->out_off > scratch.length || scratch.length - (pd)->out_off < 64 || draw_->frame != bm_number+1) ++draw_->overflow; \
+                    else { draw_->off[draw_->n] = (pd)->out_off; draw_->wide[draw_->n++] = wide_; } \
+                } \
+            } \
             if (!pull_vb) { \
                 [render useResource:pull_ring_buf usage:MTLResourceUsageRead stages:MTLRenderStageVertex]; \
                 [render useResource:scratch usage:MTLResourceUsageRead stages:MTLRenderStageVertex]; \
@@ -13318,10 +15806,11 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 }
                 if (kind == K_RENDER_PIPELINE && len == 3 && o[0] != cur_rpipe) {
                     int seen = 0;
-                    for (int q = 0; q < pp_n; q++) if (pp_seen[q] == o[0]) { seen = 1; break; }
+                    // pp_n estimates distinct changes beyond the sampled prefix.
+                    for (int q = 0; q < pp_n && q < (int)(sizeof pp_seen / sizeof pp_seen[0]); q++) if (pp_seen[q] == o[0]) { seen = 1; break; }
                     pp_sets_here++;
                     if (seen) pp_returns_here++;
-                    else { if (pp_n < 64) pp_seen[pp_n] = o[0]; pp_n++; }
+                    else { if (pp_n < (int)(sizeof pp_seen / sizeof pp_seen[0])) pp_seen[pp_n] = o[0]; pp_n++; }
                 }
                 if (kind == K_END_PASS || kind == K_PASS) { // (a pass also ends where the next begins)
                     if (dmr_prev && dmr_len == 1) atomic_fetch_add(&dm_single, 1);
@@ -13563,13 +16052,17 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                                           (const void *)(uintptr_t)m[1], m[2], m[3], m[4], m[7], table);
                     }
                     [render useResource:scratch usage:MTLResourceUsageRead stages:MTLRenderStageMesh | MTLRenderStageFragment];
+                    if (lc) lc_begin(render, lc, mr->pipeline);
                     [render setRenderPipelineState:OBJ(mr->pipeline)];
                     [render drawMeshThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:mr->args_off
                                        threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
                                          threadsPerMeshThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                     MQ_ADD(mr->args_off, MQ_MERGED, o[8] * o[9] * o[10]);
                     // Back to the title's pipeline and the last draw's arguments, for what follows.
-                    if (cur_rpipe) [render setRenderPipelineState:OBJ(cur_rpipe)];
+                    if (cur_rpipe) {
+                        [render setRenderPipelineState:OBJ(cur_rpipe)];
+                        if (lc) lc_begin(render, lc, cur_rpipe);
+                    }
                     for (int st = 1; st <= 2; st++) {
                         const u64 *la = last_args[st];
                         if (la) merge_bind(render, st, tlab, tlab_ptr, &tlab_used, tlab_cap, cur_rtlab, cur_rh,
@@ -13584,6 +16077,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 off = clamped_at ? clamped_at[k] : 0;
                 if (!off || off == ~0ull) break;
                 render_dirty = 1;
+                if (tour_off) { atomic_fetch_add(&tour_left[tour_now], 1); rect_expanded_next = 0; break; }
                 if (o[0] == 4 || o[0] == 5) {
                     uint32_t vertices = (uint32_t)o[8], prims = (uint32_t)o[9];
                     if (!vertices || !prims) break;
@@ -13659,9 +16153,9 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 }
                 want_conc = 0;
                 // VICTORY_METAL_EXTRA_BARRIERS: one of ours where the title has none.
-                if (extra_barriers() && compute_dirty && AB_ON("barriers")) {
+                if ((tour_word(tour_now, "barriers") || extra_barriers()) && compute_dirty && AB_ON("barriers")) {
                     static u64 seen;
-                    if (++seen % extra_barriers() == 0) {
+                    if (++seen % (extra_barriers() ?: 1) == 0) {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         atomic_fetch_add(&extra_sent, 1);
                     }
@@ -13868,6 +16362,22 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 if (!mp_join) {
                 END_BLIT
                 END_RENDER
+                }
+                if (blink_on() == 2) bm_marks_surface(o);
+                if (blink_on() == 2 && !mp_join && o[0] && bm_stage_wanted(TOBJ(o[0])) && blink_ready()) { // VICTORY_METAL_BLINK_METER=2: what it holds so far
+                    u64 bpipe = 0;
+                    for (u64 i = at + len; i < a->words;) {
+                        const u64 h = w[i], l = (h >> 16) & 0xffff, hk = h & 0xffff;
+                        if (!l || hk == K_END_PASS || hk == K_PASS) break;
+                        if (hk == K_RENDER_PIPELINE) { bpipe = w[i + 1]; break; }
+                        i += l;
+                    }
+                    want_conc = 0; compute_cause = ENC_CLEAR_UAV;
+                    COMPUTE
+                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    bm_stage_pass(compute, TOBJ(o[0]), bpipe);
+                    RESET_COMPUTE_CACHE();
+                    END_COMPUTE
                 }
                 // VICTORY_MERGE_DRAWS: the pass's runs of indirect mesh draws to merge, their tables and jobs.
                 u64 merge_jobs_off = 0, merge_jobs = 0;
@@ -14378,6 +16888,16 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                         }
                     }
                 }
+                if (blink_on() == 2 && !mp_join && clamped_at && scratch && bm_marks_wanted(w, a->words, at + len, o) && blink_ready()) { // VICTORY_METAL_BLINK_METER=2
+                    compute_cause = ENC_CLEAR_UAV;
+                    COMPUTE
+                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    // A reused prep encoder may only have waited for vertex work.
+                    // The diagnostic reads the previous pass's fragment attachments.
+                    if (prep_gonly) { [compute waitForFence:fence]; prep_gonly = 0; }
+                    bm_marks_pass(compute, commands, scratch, clamped_at, indirect_seen, w, a->words, at + len, o);
+                    RESET_COMPUTE_CACHE();
+                }
                 // VICTORY_METAL_MESH_PULL: the pulled draws' kernels, a dispatch a draw in a concurrent encoder of
                 // their own after the prep's (their groups and records are read in fence order). After a prep encoder
                 // that waited for `gfence` alone (level 3), this one does too.
@@ -14605,6 +17125,33 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                     if (prep_jobs) atomic_fetch_add(&bpx_one_prep, 1);
                     if (o[48] * o[49] >= 300000) atomic_fetch_add(&bpx_one_big, 1);
                 }
+                if (measure_lamps && ((bm_number + 1) & 2u) == 0u && bm_surface_number == bm_number + 1 &&
+                    bm_surface[0] && blink_ready()) {
+                    id<MTLTexture> ref = bm_surface[0];
+                    for (unsigned idx=0; idx<8; ++idx) {
+                        MTLRenderPassColorAttachmentDescriptor *target = pass.colorAttachments[idx];
+                        id<MTLTexture> tex = target.texture;
+                        if (!tex || (tex != ref && (tex.parentTexture ?: tex) != (ref.parentTexture ?: ref)) ||
+                            tex.width != bm_size[0] || tex.height != bm_size[1] || target.level || target.slice ||
+                            tex.parentRelativeLevel != ref.parentRelativeLevel || tex.parentRelativeSlice != ref.parentRelativeSlice ||
+                            target.storeAction != MTLStoreActionStore) continue;
+                        lc = lc_attach(pass, commands, bm_number + 1, &lc_storage);
+                        if (lc) {
+                            lc_surface = ref;
+                            lc->attachment = idx;
+                            if (idx==0 && lc->ordinal==3 && ((bm_number+1)&6u)==0 &&
+                                o[48]==1280 && o[49]==720 && (probe.pipe=lc_program(pass))) {
+                                probe.nv=probe.ns=1;
+                                probe.vp[0]=(MTLViewport){0,0,1280,720,0,1};
+                                probe.sc[0]=(MTLScissorRect){0,0,1280,720};
+                            }
+                            if (tex == ref && target.loadAction == MTLLoadActionClear && target.clearColor.alpha == 0.0) lc->count[0] = 0;
+                            if (target.loadAction == MTLLoadActionLoad) lc_sample(commands, fence, ref, lc_storage, 0);
+                            [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) { (void)cb; (void)ref; }];
+                        }
+                        break;
+                    }
+                }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
                 if (ed) render.label = [NSString stringWithFormat:@"render %u (%llux%llu)", ed_n++, (unsigned long long)o[48], (unsigned long long)o[49]];
@@ -14651,7 +17198,20 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 if (len != 3 || !render) { ok = 0; break; }
                 if (gt_cur && gt_cur->kind == 1 && !gt_cur->pipe) gt_cur->pipe = o[0];
                 if (gt_cur && gt_cur->kind == 1 && gt_cur->lastp != o[0]) { gt_cur->pchg++; gt_cur->lastp = o[0]; }
+                if (lc && (cur_rpipe != o[0] || cur_rdstate != o[1]) && lc_checkpoint(render,&probe,lc,lc_storage,default_depth,o[0])) {
+                    // The incoming title state and visibility slot are bound immediately below.
+                    cur_rpipe=0; cur_rdstate=~0ull;
+                    if (cur_has_raster) {
+                        [render setCullMode:(MTLCullMode)cur_raster[0]];
+                        [render setTriangleFillMode:(MTLTriangleFillMode)cur_raster[2]];
+                        [render setDepthBias:as_float(cur_raster[3]) slopeScale:as_float(cur_raster[4]) clamp:as_float(cur_raster[5])];
+                    }
+                    [render setViewports:probe.vp count:probe.nv];
+                    [render setScissorRects:probe.sc count:probe.ns];
+                }
                 if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; ED_POST(render, "draws", o[0]); }
+                if (lc) lc_begin(render, lc, o[0]);
+                tour_off = tour_now && tour_has(o[0], tour_now);
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
                 break;
             case K_RASTER:
@@ -14675,6 +17235,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                                          as_float(x[2]), as_float(x[2] >> 32)};
                 }
                 [render setViewports:v count:o[0]];
+                if (lc && probe.pipe) { probe.nv=(unsigned)o[0]; memcpy(probe.vp,v,o[0]*sizeof(v[0])); }
                 if (o[0]) { half_vp[0] = (float)v[0].width * 0.5f; half_vp[1] = (float)v[0].height * 0.5f; }
                 mp_vp = 1;
                 break;
@@ -14693,6 +17254,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                     r[i] = (MTLScissorRect){sx, sy, sw, sh};
                 }
                 [render setScissorRects:r count:o[0]];
+                if (lc && probe.pipe) { probe.ns=(unsigned)o[0]; memcpy(probe.sc,r,o[0]*sizeof(r[0])); }
                 mp_sc = 1;
                 break;
             }
@@ -14770,11 +17332,13 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
             case K_DRAW:
                 if (len != 6 || !render) { ok = 0; break; }
                 render_dirty = 1;
+                if (tour_off) { atomic_fetch_add(&tour_left[tour_now], 1); break; }
                 [render drawPrimitives:(MTLPrimitiveType)o[0] vertexStart:o[1] vertexCount:o[2] instanceCount:o[3] baseInstance:o[4]];
                 break;
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
                 render_dirty = 1;
+                if (tour_off) { atomic_fetch_add(&tour_left[tour_now], 1); break; }
                 [render drawIndexedPrimitives:(MTLPrimitiveType)o[0] indexCount:o[1]
                                     indexType:o[2] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
                                   indexBuffer:OBJ(o[3]) indexBufferOffset:o[4]
@@ -14860,6 +17424,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                                           (const void *)(uintptr_t)m[1], m[2], m[3], m[4], m[7], table);
                     }
                     [render useResource:scratch usage:MTLResourceUsageRead stages:MTLRenderStageMesh | MTLRenderStageFragment];
+                    if (lc) lc_begin(render, lc, mr->pipeline);
                     [render setRenderPipelineState:OBJ(mr->pipeline)];
                     if (mr->groups)
                         [render drawMeshThreadgroups:MTLSizeMake(mr->groups, 1, 1)
@@ -14867,7 +17432,10 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                            threadsPerMeshThreadgroup:MTLSizeMake(o[3], o[4], o[5])];
                     if (mq_on) mq_note(MQ_MERGED, mr->groups, o[3] * o[4] * o[5]);
                     // Back to the title's pipeline and the last draw's arguments, for what follows.
-                    if (cur_rpipe) [render setRenderPipelineState:OBJ(cur_rpipe)];
+                    if (cur_rpipe) {
+                        [render setRenderPipelineState:OBJ(cur_rpipe)];
+                        if (lc) lc_begin(render, lc, cur_rpipe);
+                    }
                     for (int st = 1; st <= 2; st++) {
                         const u64 *la = last_args[st];
                         if (la) merge_bind(render, st, tlab, tlab_ptr, &tlab_used, tlab_cap, cur_rtlab, cur_rh,
@@ -14966,6 +17534,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
             }
             case K_AMBIENT: {
                 if (len != 10) { ok = 0; break; }
+                if (tour_word(tour_now, "ambient")) break;
                 contact_start();
                 __unsafe_unretained id<MTLComputePipelineState> ap = ambient_pipeline(o[0]);
                 if (!ap || !ambient_cells || !ambient_points || !o[4] || !o[5] || !o[6]) break;
@@ -15043,7 +17612,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
             case K_UPSCALE: {
                 // Multiple upscales can precede a single present. The last
                 // must supply its own inputs even if an earlier one succeeded.
-                const int pending_cut = fg_pin.reset;
+                int pending_cut = fg_pin.reset;
                 fg_pin.valid = 0;
                 fg_pin.reset = 1; // cleared by fg_capture_note after a successful copy
                 if (len != 8) { ok = 0; break; }
@@ -15102,6 +17671,47 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 const u64 history_context = (u64)uc[11] | ((u64)(uc[8] & 2) << 32);
                 const int history_cut = upscale_discontinuity(&up_previous, now_ns(), atomic_load(&present_no),
                                                               history_context, (__bridge void *)us, (uc[8] & 8) != 0);
+                if (us && upscale_react_on() && upscale_react_pipeline()) {
+                    const MTLTextureUsage uneed = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | us.reactiveTextureUsage;
+                    if (!up_react || up_react.width != ucolor.width || up_react.height != ucolor.height || (up_react.usage & uneed) != uneed) {
+                        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:ucolor.width height:ucolor.height mipmapped:NO];
+                        td.usage = uneed;
+                        td.storageMode = MTLStorageModePrivate;
+                        id<MTLTexture> t = [device newTextureWithDescriptor:td];
+                        retire(up_react);
+                        up_react = t;
+                    }
+                    if (up_react) {
+                        const struct { uint32_t w, h; float sx, sy, from, to, most; uint32_t inverted; } ur = {
+                            uc[0], uc[1], uf[6].f, uf[7].f, up_react_set[0], up_react_set[1], AB_ON("reactive") && !tour_word(tour_now, "reactive") ? up_react_set[2] : 0, (uc[8] & 2) != 0 };
+                        want_conc = 0;
+                        compute_cause = ENC_CLEAR_UAV;
+                        COMPUTE
+                        if (compute_dirty && !utidy) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        RESET_COMPUTE_CACHE();
+                        [compute setComputePipelineState:upscale_react_pipeline()];
+                        [compute setBytes:&ur length:sizeof ur atIndex:0];
+                        [compute setTexture:umotion atIndex:0];
+                        [compute setTexture:udepth atIndex:1];
+                        [compute setTexture:up_react atIndex:2];
+                        [compute dispatchThreadgroups:MTLSizeMake((uc[0] + 7) / 8, (uc[1] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                        compute_dirty = 3;
+                    }
+                    if (up_react) us.reactiveMaskTexture = up_react;
+                    else {
+                        // Never submit a reactive scaler with an absent or
+                        // stale mask. Preserve the frame and invalidate both
+                        // temporal histories before the next good upscale.
+                        static _Atomic int warned;
+                        if (!atomic_exchange(&warned, 1)) fprintf(stderr, "victory_metal: could not allocate reactive mask, restarting history\n");
+                        us = nil;
+                        pending_cut = 1;
+                        up_previous = (struct upscale_history){0};
+                        up = upscale_pipeline(uout.pixelFormat, 1);
+                        if (!up) { ok = 0; break; }
+                        if (compute_dirty && compute) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                    }
+                }
                 if (us) {
                     // MetalFX encodes into the command buffer with encoders of its own: ours end first, and it waits
                     // for and updates the fence they share.
@@ -15140,6 +17750,17 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                 compute_dirty &= ~2; // (a buffer written before in this encoder still waits for its barrier)
                 up_number++;
+                if (blink_on() && us && blink_ready()) { // VICTORY_METAL_BLINK_METER
+                    const u64 bid = ++bm_number; struct bm_frame *bf = &bm_frames[bid % BM_FRAMES]; const int bside = tour_stops() ? (tour_fresh ? -1 : tour_now) : ab_by_frames() && ab_now;
+                    const uint32_t bw = uc[0], bh = uc[1]; bm_size[0] = bw; bm_size[1] = bh;
+                    if (lc_on()) fprintf(stderr, "victory_metal: phase %llu %.7f %.7f\n",bid,uf[4].f,uf[5].f);
+                    dispatch_sync(bm_queue, ^{ bf->number = bid; bf->has = 0; bf->side = bside; bf->w = bw; bf->h = bh; });
+                    bm_light_pass(compute, utitle, nil, bf, BM_TITLE, uc[0], uc[1], NULL, 0);
+                    bm_light_pass(compute, uscratch, nil, bf, BM_SCALED, uc[2], uc[3], NULL, 0);
+                    bm_light_pass(compute, udepth, umotion, bf, BM_WAY, uc[0], uc[1], &uf[6].f, (uc[8] & 2) != 0);
+                    RESET_COMPUTE_CACHE();
+                    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) { if (done.status == MTLCommandBufferStatusCompleted) dispatch_async(bm_queue, ^{ bm_done(bid, 3); }); }];
+                }
                 const char *ud_dir = up_dump_next();
                 if (ud_dir) { // VICTORY_UPSCALE_DUMP
                     struct up_dump_head uh = { .magic = 0x31445055u, .version = 1, .number = (uint32_t)up_number, .constants = (uint32_t)(o[6] < 80 ? o[6] : 80) };
@@ -15294,6 +17915,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         if (!gq_buf) { free(gq); gq = NULL; gq_n = 0; }
         // The mesh draws' arguments (`mq_*`): the scratch up to the last of them, copied after all of the buffer's
         // work for the completed handler to read.
+        if (ok && lc_args && scratch) lc_finish(lc_args, scratch, commands, fence);
         id<MTLBuffer> mq_buf = nil;
         if (ok && mq_n && scratch) {
             u64 bytes = 0;
@@ -15363,7 +17985,12 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         struct gt_rec *gt_copy = NULL;
         if (gt_sb && gt_n) {
             const u64 own0 = now_ns();
-            gt_copy = malloc(gt_n * sizeof *gt_copy); memcpy(gt_copy, gt_rec, gt_n * sizeof *gt_copy);
+            gt_copy = malloc(gt_n * sizeof *gt_copy);
+            if (gt_copy) memcpy(gt_copy, gt_rec, gt_n * sizeof *gt_copy);
+            else {
+                static _Atomic int warned;
+                if (!atomic_exchange(&warned, 1)) fprintf(stderr, "victory_metal: out of memory copying GPU timings, samples lost\n");
+            }
             atomic_fetch_add(&gt_own_ns[0], now_ns() - own0);
         }
         int gt_count = gt_n, gt_missed = gt_untimed;
@@ -15417,6 +18044,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 os_unfair_lock_unlock(&gt_lock);
             }
             if (nb_half || nb_listed || atomic_load(&nb_first)) nb_say(nb_half);
+            if (tour_stops() && done.status == MTLCommandBufferStatusCompleted) tour_note(tour_now, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
             if (ab_clearpass() || ab_by_frames()) {
                 char text[1700];
                 os_unfair_lock_lock(&gt_lock);
@@ -15436,7 +18064,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
             if (tl_commit > 0 && done.GPUEndTime > done.GPUStartTime) {
                 double hdl = tl_now();
                 os_unfair_lock_lock(&tl_lock);
-                tl_ring[tl_head++ % 64] = (struct tl_ev){ serial, tl_commit, done.GPUStartTime, done.GPUEndTime, hdl, tl_nec, tl_nd, tl_ner, tl_ndraw };
+                tl_ring[tl_head++ % TL_CAPACITY] = (struct tl_ev){ serial, tl_commit, done.GPUStartTime, done.GPUEndTime, hdl, tl_nec, tl_nd, tl_ner, tl_ndraw };
                 if (tl_slow && tl_head >= 40 && hdl - tl_slow_at > 0.12) {
                     fprintf(stderr, "victory_metal: timeline SLOW FRAME (a present %.1f ms after the one before, limit %.0f ms; presents before it %.1f %.1f %.1f ms apart)\n", tl_slow_gap * 1e3, tl_limit_s * 1e3,
                             tl_slow_before[2] * 1e3, tl_slow_before[1] * 1e3, tl_slow_before[0] * 1e3);

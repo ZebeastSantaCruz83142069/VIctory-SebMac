@@ -6,37 +6,45 @@ VIctory-SebMac pairs a native Mac launcher with a runtime you build locally. Cho
 
 | Choose a release | Download | What to expect |
 | --- | --- | --- |
-| **[v0.1.7 prerelease](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.7)** | [Launcher 1.1.10 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.7/VIctory-SebMac-v0.1.7-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.7/VIctory-SebMac-v0.1.7-macOS-arm64.zip.sha256) | Smoother frame delivery in short tests, new motion fixes, chip presets and the F7 menu. |
-| **[v0.1.6 stable](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.6)** | [Launcher 1.1.9 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.6/VIctory-SebMac-v0.1.6-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.6/VIctory-SebMac-v0.1.6-macOS-arm64.zip.sha256) | Previous release for regular play and rollback. [v0.1.6 setup](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.6/docs/sebmac-setup.md) |
+| **[v0.1.8 stable](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.8)** | [Launcher 1.1.11 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip.sha256) | First person with F6, a five-page F7 menu and fixes for moving edges, glass and shadows. [Changes and known issues](docs/changes-v0.1.8.md) |
+| [v0.1.7 prerelease](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.7) | [Launcher 1.1.10 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.7/VIctory-SebMac-v0.1.7-macOS-arm64.zip) | Earlier F7 menu and chip presets. [Setup](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.7/docs/sebmac-setup.md) |
+| [v0.1.6](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.6) | [Launcher 1.1.9 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.6/VIctory-SebMac-v0.1.6-macOS-arm64.zip) | Earlier release for rollback. [Setup](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.6/docs/sebmac-setup.md) |
 
-The launcher's update checker follows stable releases. Download the **v0.1.7 prerelease** manually. Choose the **macOS-arm64.zip** asset to get the app. GitHub's automatic source archives contain source only.
+Find v0.1.8 under **Builds → Check for updates** or download it here. Choose the **macOS-arm64.zip** asset for the app. GitHub’s automatic source archives contain source only.
+
+**Known issues** include uneven frame times, residual trails and occasional brake-light flicker. Night driving and sustained performance need more testing. Keep a save backup and your previous build.
 
 [Setup](docs/sebmac-setup.md) · [Menu controls](#victory-sebmac-mod-menu) · [Presets](#choose-a-preset) · [Benchmarks](#benchmarks) · [Release history](WHATS-NEW.md)
 
 ## Get started
 
-1. **Verify the ZIP.** Save the ZIP and its checksum in the same folder. For v0.1.7, open Terminal in that folder and run the command below. Wait for `OK` before extracting.
+1. **Verify the ZIP.** Save the ZIP and its checksum in the same folder. For v0.1.8, open Terminal in that folder and run the command below. Wait for `OK` before extracting.
 
    ```sh
-   shasum -a 256 -c VIctory-SebMac-v0.1.7-macOS-arm64.zip.sha256
+   shasum -a 256 -c VIctory-SebMac-v0.1.8-macOS-arm64.zip.sha256
    ```
 
 2. **Keep your previous build and back up your saves.** Extract the ZIP and read `START HERE.txt`. The app is ad hoc signed and unnotarized. It opens without a runtime.
 3. **Build R7 locally to play.** Follow the [setup guide](docs/sebmac-setup.md). You supply your own compatible game files, [texture table](docs/sebmac-setup.md#packed-textures) and local dependencies. The game and playable runtime stay on your Mac.
-4. **Open Builds → Refresh.** Select the **v0.1.7 runtime**, choose **Verify files** and check the **Selected** badge. A launcher upgrade preserves your previous selection. Let shader preparation finish before the first play.
+4. **Open Builds → Refresh.** Select the **v0.1.8 runtime**, choose **Verify files** and check the **Selected** badge. A launcher upgrade preserves your previous selection. Let shader preparation finish before the first play.
 
-**To roll back**, quit the game, select v0.1.6 in **Builds**, verify its files and reopen the previous launcher. R7 builds share the play prefix. Changing builds keeps the same saves. [Upgrade and rollback guide](launcher/app/README.md#upgrade-an-existing-installation)
+**To roll back**, quit the game, select your previous runtime in **Builds**, verify its files and reopen the previous launcher. R7 builds share the play prefix. Changing builds keeps the same saves. [Upgrade and rollback guide](launcher/app/README.md#upgrade-an-existing-installation)
 
 ## Victory-SebMac Mod Menu
 
-The menu requires the **v0.1.7 runtime** and native Metal. Leave **Controls → In-game overlay → Victory-SebMac Mod Menu** on. Start the game and press **F7** with the game in front. Use **Fn + F7** or **Globe + F7** if the top row controls media.
+Park the car and press **F6** or **Fn + F6** to switch first person on or off. Check the camera state in **F7 → 3 View**. The new controls require the [v0.1.8 runtime](docs/sebmac-setup.md). Updating the launcher alone keeps your previous runtime selected. [Camera requirements and rollback](docs/mod-menu.md#first-person)
+
+The menu requires native Metal and a runtime with menu support. Leave **Controls → In-game overlay → Victory-SebMac Mod Menu** on. Start the game and press **F7** with the game in front. Use **Fn + F7** or **Globe + F7** if the top row controls media.
 
 | Key | Action |
 | --- | --- |
 | ↑ / ↓ | Move between rows |
 | ← / → or Return | Change or activate a setting |
-| R | Restore the current profile's settings |
+| ⌫ | Restore the selected value in the multi-page menu |
+| R | Restore the launch profile and clear the lap timer in the multi-page menu |
 | Esc or F7 | Close the panel |
+
+In v0.1.8, open the panel with the keyboard first. Use the D-pad to navigate, LB/RB to change pages, A to choose, X to reset a row and B to close.
 
 Try night vision, neon edges, fisheye, camera speed, steering response or a throttle limit. The game keeps running while the menu is open. Changes last for the session. The menu leaves saves, money, inventory and mission progress alone. [All effects and controls](docs/mod-menu.md)
 
@@ -55,9 +63,13 @@ Generic **Pro** and **Max** remain available. The **16, 32 and 64 GB** options s
 
 ## Benchmarks
 
-R7 now limits how long a real frame waits for a late generated-frame callback. Standard keeps the 1280 × 720 scene, 1920 × 1080 output and UI, MetalFX, frame generation and 4 GiB texture cache. Set `VICTORY_FRAMEGEN_HAND=0` in **All switches** to compare the previous scheduling behavior.
+Standard uses a 1280 × 720 scene, 1920 × 1080 output and UI, MetalFX, frame generation and a 4 GiB texture cache. In v0.1.8 the display timing defaults stay the same. Optional 1440p presentation can increase GPU time.
 
-The first drives between common landmarks used the same starting save on a 24-core GPU M1 Max. The v0.1.7 test runtime was built from `c976fc46`, before the final launcher changes. Traffic and trip lengths varied.
+The [v0.1.8 test results](docs/changes-v0.1.8.md#what-has-been-checked) cover controlled scenes with known reference images. The new moving-edge check passed 416 of 416 cases. Real driving still needs a matched comparison. There is no confirmed FPS gain.
+
+### Earlier driving results
+
+Earlier drives between common landmarks used the same starting save on a 24-core GPU M1 Max. The v0.1.7 test runtime was built from `c976fc46`, before the final launcher changes. Traffic and trip lengths varied.
 
 | First drive | v0.1.6 | v0.1.7 test build |
 | --- | ---: | ---: |
@@ -71,7 +83,7 @@ The first drives between common landmarks used the same starting save on a 24-co
 
 The short samples show fewer large pauses. They do not establish an FPS gain. The full 355-second restart sample still had one 116.7 ms display gap on v0.1.7. Sustained driving, live visual quality and physical controller reconnects need further testing.
 
-### Motion and lighting
+### Earlier motion and lighting tests
 
 These controlled tests use synthetic scenes with a known midpoint. Lower values mean fewer errors.
 

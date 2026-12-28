@@ -28,7 +28,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
@@ -40,7 +40,7 @@ use super::screen;
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
-    queued: AtomicBool,
+    queued: Once,
     /// Whether it went into the queue of pipelines a draw waits for, and
     /// whether a worker took it (it may be in both queues).
     now: AtomicBool,
@@ -72,6 +72,9 @@ pub(crate) struct Pending {
     /// whether a draw has used it yet.
     pub(crate) key: String,
     used: AtomicBool,
+    /// Overlapping waits for the same pipeline cost their union, including
+    /// across frame boundaries. Use one logical frame for its lifetime.
+    lifetime: FrameWait,
     /// How long draws have waited for it in vain so far, in microseconds
     /// ([`wait`]: one frame's allowance in all, then it is not waited for
     /// again).
@@ -110,7 +113,7 @@ impl Pending {
             key,
             shaders,
             graphics,
-            queued: AtomicBool::new(false),
+            queued: Once::new(),
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             made,
@@ -121,6 +124,7 @@ impl Pending {
             lod_asked: AtomicBool::new(false),
             skipped_shader,
             used: AtomicBool::new(false),
+            lifetime: FrameWait::new(),
             waited_us: AtomicU64::new(0),
         }
     }
@@ -459,14 +463,28 @@ static LEFT_OUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// before it was made: what the title has it write only once is missing from
 /// then on.
 pub(crate) fn note_left_out(p: &Pending) {
-    if p.compute && p.made.get().is_none() && !p.said_left_out.swap(true, Ordering::Relaxed) {
-        tracing::warn!(shaders = ?p.shaders, "a dispatch was left out: its pipeline is not made yet");
-    }
     match state(p) {
-        None => LEFT_OUT[0].fetch_add(1, Ordering::Relaxed),
-        Some(false) => LEFT_OUT[1].fetch_add(1, Ordering::Relaxed),
-        Some(true) => return,
-    };
+        None => {
+            LEFT_OUT[0].fetch_add(1, Ordering::Relaxed);
+            if !p.said_left_out.swap(true, Ordering::Relaxed) {
+                if p.compute {
+                    tracing::warn!(key = %p.key, shaders = ?p.shaders, "a dispatch was left out: its pipeline is not made yet");
+                } else {
+                    tracing::warn!(
+                        key = %p.key, taken = p.taken.load(Ordering::Relaxed),
+                        base_ready = p.metal.get().is_some_and(Option::is_some),
+                        pull_ready = p.pull.get().is_some_and(Option::is_some),
+                        waited_us = p.lifetime.elapsed(Instant::now()).as_micros() as u64, pending = waiting(),
+                        "a draw was left out: its pipeline is not made yet"
+                    );
+                }
+            }
+        }
+        Some(false) => {
+            LEFT_OUT[1].fetch_add(1, Ordering::Relaxed);
+        }
+        Some(true) => {}
+    }
 }
 
 /// The draws and dispatches [`note_left_out`] counted since the last call:
@@ -485,13 +503,22 @@ fn start(p: &Arc<Pending>, now: bool) {
 
 /// Which queue `p` goes into now (true: the one draws wait for), if any.
 fn enqueue(p: &Pending, now: bool) -> Option<bool> {
-    let first = !p.queued.swap(true, Ordering::Relaxed);
-    if first {
+    enqueue_after_accounting(p, now, || {
         PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         if p.screen {
             screen::queued();
         }
-    }
+    })
+}
+
+// A racing draw may promote an early entry and finish it before the
+// first thread submits it. Publish both counters before either can run.
+fn enqueue_after_accounting(p: &Pending, now: bool, count: impl FnOnce()) -> Option<bool> {
+    let mut first = false;
+    p.queued.call_once(|| {
+        count();
+        first = true;
+    });
     let ahead = now && !p.now.swap(true, Ordering::Relaxed);
     (first || ahead && !p.taken.load(Ordering::Relaxed)).then_some(ahead)
 }
@@ -504,6 +531,14 @@ pub(crate) fn early(p: &Arc<Pending>) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, false);
     }
+}
+
+fn allowance(
+    p: &Pending, frame: u64, started: Instant, allowed: Duration, frames: &FrameWait,
+) -> Option<(u64, Duration, Duration)> {
+    p.lifetime.enter_if(0, started, allowed, |_, own| {
+        frames.enter_current(frame, started, allowed).map(|(f, left)| (f, left.min(own), own))
+    })
 }
 
 /// Waits for `p` while frame `frame` has budget left.
@@ -526,15 +561,10 @@ fn wait(p: &Pending, frame: u64) {
 /// its draws are left out until a worker has made it, where each frame
 /// waited its whole allowance for it anew before.
 fn wait_within(p: &Pending, frame: u64, allowed: Duration, frames: &FrameWait) -> Duration {
-    let own = allowed.saturating_sub(Duration::from_micros(p.waited_us.load(Ordering::Relaxed)));
-    if own.is_zero() {
-        return Duration::ZERO;
-    }
     let started = Instant::now();
-    let Some(left) = frames.enter(frame, started, allowed) else {
+    let Some((frame, left, own)) = allowance(p, frame, started, allowed, frames) else {
         return Duration::ZERO;
     };
-    let left = left.min(own);
     {
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -551,8 +581,10 @@ fn wait_within(p: &Pending, frame: u64, allowed: Duration, frames: &FrameWait) -
     }
     let ended = Instant::now();
     let waited = ended.saturating_duration_since(started);
-    if p.made.get().is_none() {
-        p.waited_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    if let Some(span) = p.lifetime.leave(0, ended)
+        && p.made.get().is_none()
+    {
+        p.waited_us.fetch_add(span.as_micros() as u64, Ordering::Relaxed);
         if own <= waited {
             tracing::debug!(shaders = ?p.shaders, ms = allowed.as_millis() as u64, "a pipeline was not made within the waiting allowed; not waited for again");
         }
@@ -806,6 +838,30 @@ fn drained() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn promotion_waits_for_initial_accounting() {
+        use std::sync::Barrier;
+        let p = Pending::new(Vec::new(), None, &[]);
+        let start = Barrier::new(2);
+        let counted = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let demand = scope.spawn(|| {
+                start.wait();
+                let place = enqueue_after_accounting(&p, true, || panic!("counted twice"));
+                assert!(counted.load(Ordering::Relaxed));
+                place
+            });
+            let early = enqueue_after_accounting(&p, false, || {
+                start.wait();
+                assert!(!p.queued.is_completed());
+                std::thread::yield_now();
+                counted.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(early, Some(false));
+            assert_eq!(demand.join().unwrap(), Some(true));
+        });
+    }
+
     /// An early start is queued once; a draw waiting for it puts it ahead,
     /// once, unless a worker has taken it.
     #[test]
@@ -876,12 +932,41 @@ mod tests {
             &[],
         ));
         assert!(ready(&p).is_none());
-        assert!(p.queued.load(Ordering::Relaxed));
+        assert!(p.queued.is_completed());
         let started = Instant::now();
         while p.made.get().is_none() && started.elapsed() < Duration::from_secs(10) {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn overlapping_draws_charge_one_pipeline_wait_even_across_frames() {
+        let ms = Duration::from_millis(1);
+        let t = Instant::now();
+        let p = Pending::new(Vec::new(), None, &[]);
+        let other = Pending::new(Vec::new(), None, &[]);
+        let frames = FrameWait::new();
+        assert_eq!(frames.enter(1, t, 50 * ms), Some(50 * ms));
+        assert_eq!(frames.leave(1, t + 37 * ms), Some(37 * ms));
+        for _ in 0..4 {
+            assert_eq!(allowance(&p, 1, t + 37 * ms, 50 * ms, &frames), Some((1, 13 * ms, 50 * ms)));
+        }
+        for _ in 0..3 {
+            assert!(p.lifetime.leave(0, t + 50 * ms).is_none());
+            assert!(frames.leave(1, t + 50 * ms).is_none());
+        }
+        assert_eq!(p.lifetime.leave(0, t + 50 * ms), Some(13 * ms));
+        assert_eq!(frames.leave(1, t + 50 * ms), Some(13 * ms));
+        assert!(allowance(&other, 1, t + 50 * ms, 50 * ms, &frames).is_none());
+        assert_eq!(other.lifetime.elapsed(t + 51 * ms), Duration::ZERO);
+        assert_eq!(allowance(&p, 2, t + 51 * ms, 50 * ms, &frames), Some((2, 37 * ms, 37 * ms)));
+        assert_eq!(p.lifetime.leave(0, t + 88 * ms), Some(37 * ms));
+        assert_eq!(frames.leave(2, t + 88 * ms), Some(37 * ms));
+        assert!(allowance(&p, 3, t + 88 * ms, 50 * ms, &frames).is_none());
+        assert_eq!(allowance(&other, 3, t + 88 * ms, 50 * ms, &frames), Some((3, 50 * ms, 50 * ms)));
+        assert_eq!(other.lifetime.leave(0, t + 89 * ms), Some(ms));
+        assert_eq!(frames.leave(3, t + 89 * ms), Some(ms));
     }
 
     /// A pipeline no worker makes (never queued here) is waited for one
@@ -999,8 +1084,8 @@ mod tests {
         early(&warm);
         assert_eq!(
             (
-                cold.queued.load(Ordering::Relaxed),
-                warm.queued.load(Ordering::Relaxed)
+                cold.queued.is_completed(),
+                warm.queued.is_completed()
             ),
             (false, false)
         );

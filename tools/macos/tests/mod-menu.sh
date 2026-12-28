@@ -19,7 +19,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <stdlib.h>
 #include <string.h>
 typedef uint64_t u64;
-static _Atomic u64 state[2], *mod_menu_word;
+static _Atomic u64 state[7], *mod_menu_word;
 static _Atomic int layer_scale = 1;
 static id<MTLDevice> device;
 static unsigned pipelineCalls, effectCalls, panelBuilds;
@@ -27,7 +27,7 @@ static u64 clock_ns;
 static u64 now_ns(void) { return clock_ns; }
 static double fg_real_fps(void) { return 30.0; }
 OBJC
-    sed -n '/^static id<MTLRenderPipelineState> present_pipeline,/p; /^static NSString \*const PRESENT_SOURCE = @/,/^    ".*";$/p; /^static id<MTLRenderPipelineState> make_present_pipeline(void)$/,/^}$/p' "$src"
+    sed -n '/^static id<MTLRenderPipelineState> present_pipeline,/p; /^static NSString \*const PRESENT_SOURCE = @/,/^    ".*";$/p; /^static MTLCompileOptions \*fitted_sharpness(void)$/,/^}$/p; /^static id<MTLRenderPipelineState> make_present_pipeline(void)$/,/^}$/p' "$src"
     sed -n '/^struct fps_hud_uniform {/,/^};$/p; /^static int fps_overlay_enabled(/,/^}$/p; /^static uint8_t hud_char_code(/,/^}$/p; /^static BOOL prepare_fps_hud(/,/^}$/p' "$src"
     sed -n '/^static int present_fit(void)$/,/^}$/p; /^static BOOL present_viewport(/,/^}$/p; /^\/\/ MOD_MENU_BEGIN/,/^\/\/ MOD_MENU_END/p' "$src" |
         sed -e '/^static id<MTLRenderPipelineState> mod_pipeline(/,/^{$/s/^{$/{ ++pipelineCalls;/' \
@@ -77,7 +77,7 @@ static void render(u64 value, BOOL original, BOOL blend, BOOL showHUD, BOOL bars
                 [e setFragmentBytes:&fps length:sizeof(fps) atIndex:0];
                 [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
             }
-            assert(mod_draw_panel(e, target, word));
+            assert(mod_draw_panel(e, target, word) == MOD_SEEN);
         }
         [e endEncoding]; [b commit]; [b waitUntilCompleted];
         assert(b.status == MTLCommandBufferStatusCompleted);
@@ -95,7 +95,7 @@ static unsigned changed(Pixels a, Pixels b) {
 // Keep the title badge active throughout. The profile enables FPS, so a
 // broken Hide override cannot pass just because the profile was already off.
 static void check_hud_layers(void) {
-    const u64 row = 5ull << 56, panel = (1ull << 63) | row;
+    const u64 row = 25ull << 56, panel = (1ull << 63) | row;
     const u64 show = 1ull << 20, hide = 2ull << 20;
     const struct mod_layout box = mod_fit(W, H, atomic_load(&layer_scale));
     const uint8_t badge[] = {53, 91, 203, 255}; // target is BGRA
@@ -182,38 +182,55 @@ int main(int argc, char **argv) {
         }
         // Check before explicit pipeline warmup. Equal pixels alone can hide an extra draw.
         mod_menu_word = NULL;
-        assert(!mod_encoded(YES) && !mod_encoded(NO));
+        assert(!mod_encoded(MOD_SEEN) && !mod_encoded(MOD_LOST) && !mod_encoded(MOD_BARE));
         render(0,YES,NO,NO,NO,plain);
         render(0,NO,NO,NO,NO,actual);
         assert(!changed(plain,actual));
         mod_menu_word = state;
-        render((6ull<<56) | (1ull<<24) | (2ull<<20),NO,NO,NO,NO,actual);
+        render((13ull<<56) | (1ull<<24) | (2ull<<20),NO,NO,NO,NO,actual);
         assert(!changed(plain,actual));
         assert(!pipelineCalls && !effectCalls && !panelBuilds);
         atomic_store(&state[0],0);
-        assert(!mod_draw_panel(nil, nil, 0));
-        const u64 firstTicket = mod_encoded(YES);
-        assert(!atomic_load(&state[1]));
-        mod_feedback(firstTicket, YES);
-        assert(atomic_load(&state[1]) == (firstTicket | 1));
-        assert(!mod_encoded(NO));
-        mod_feedback(firstTicket, YES);
-        assert(!(atomic_load(&state[1]) & 1));
-        const u64 resumed = mod_encoded(YES);
-        mod_feedback(resumed, YES);
-        mod_feedback(firstTicket, NO);
-        assert(atomic_load(&state[1]) == (resumed | 1));
+        assert(mod_draw_panel(nil, nil, 0) == MOD_LOST);
+        const u64 firstTicket = mod_encoded(MOD_SEEN);
+        assert(firstTicket && !(firstTicket & 3) && !atomic_load(&state[1]));
+        mod_feedback(firstTicket, MOD_SEEN);
+        assert(atomic_load(&state[1]) == (firstTicket | MOD_SEEN));
+        assert(!mod_encoded(MOD_LOST));
+        mod_feedback(firstTicket, MOD_SEEN);
+        assert((atomic_load(&state[1]) & 3) == MOD_LOST);
+        const u64 resumed = mod_encoded(MOD_SEEN);
+        mod_feedback(resumed, MOD_SEEN);
+        mod_feedback(firstTicket, MOD_LOST);
+        assert(atomic_load(&state[1]) == (resumed | MOD_SEEN));
         // Command failure is associated with the original ticket. Neither a
         // stale positive callback nor a delayed error can roll back the result.
-        const u64 older = mod_encoded(YES), failed = mod_encoded(YES);
-        mod_feedback(failed, NO);
-        mod_feedback(older, YES);
-        mod_feedback(failed, YES);
-        assert(atomic_load(&state[1]) == failed);
-        const u64 recovered = mod_encoded(YES);
-        mod_feedback(recovered, YES);
-        mod_feedback(failed, NO);
-        assert(atomic_load(&state[1]) == (recovered | 1));
+        const u64 older = mod_encoded(MOD_SEEN), failed = mod_encoded(MOD_SEEN);
+        mod_feedback(failed, MOD_LOST);
+        mod_feedback(older, MOD_SEEN);
+        mod_feedback(failed, MOD_SEEN);
+        assert(atomic_load(&state[1]) == (failed | MOD_LOST));
+        const u64 recovered = mod_encoded(MOD_SEEN);
+        mod_feedback(recovered, MOD_SEEN);
+        mod_feedback(failed, MOD_LOST);
+        assert(atomic_load(&state[1]) == (recovered | MOD_SEEN));
+        // A menu that cannot be drawn is told apart from a picture that was
+        // lost, and at once. The next good picture takes it back.
+        assert(!mod_encoded(MOD_BARE));
+        assert(atomic_load(&state[1]) > recovered + 3 && (atomic_load(&state[1]) & 3) == MOD_BARE);
+        id<MTLRenderPipelineState> layer = overlay_pipeline;
+        overlay_pipeline = nil;
+        {
+            id<MTLCommandBuffer> b = [queue commandBuffer];
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = target;
+            id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:pass];
+            assert(mod_draw_panel(e, target, 1ull<<63) == MOD_BARE && mod_draw_panel(e, nil, 1ull<<63) == MOD_LOST);
+            [e endEncoding]; [b commit]; [b waitUntilCompleted];
+        }
+        overlay_pipeline = layer;
+        mod_feedback(mod_encoded(MOD_SEEN), MOD_SEEN);
+        assert((atomic_load(&state[1]) & 3) == MOD_SEEN && !panelBuilds);
         assert(mod_pipeline());
         for (int test = 0; test < 8; ++test) {
             render(0, YES, test & 1, test & 2, test & 4, plain);
@@ -255,11 +272,80 @@ int main(int argc, char **argv) {
         }
         render(open,NO,NO,NO,NO,actual);
         assert(!changed(first,actual));
-        render(1ull<<48,NO,NO,NO,NO,actual);
+        // The laps, what was just done and the key signs repaint it once each. The pad's readings never do.
+        unsigned builds = panelBuilds;
+        const struct { unsigned word; u64 value; } says[] = {{3,(2ull<<60)|4502|(8230ull<<20)|(8014ull<<40)},{4,3},{6,3},{6,1<<3},{6,2<<3},{6,0}};
+        for (unsigned i=0;i<sizeof says/sizeof says[0];i++) {
+            atomic_store(&state[says[i].word],says[i].value);
+            for (int k=0;k<2;k++) render(open,NO,NO,NO,NO,k ? actual : first);
+            assert(panelBuilds == ++builds && !changed(first,actual));
+        }
+        atomic_store(&state[5],100|(3<<24));
+        render(open,NO,NO,NO,NO,actual);
+        assert(panelBuilds == builds && !changed(first,actual));
+        // Caught between two words of a new set it keeps the one it has.
+        atomic_store(&state[2],1);
+        atomic_store(&state[3],0);
+        render(open,NO,NO,NO,NO,actual);
+        assert(panelBuilds == builds && !changed(first,actual));
+        atomic_store(&state[2],0);
+        for (int i=3;i<6;i++) atomic_store(&state[i],0);
+        // A native camera request has no postprocessing or FPS side effect.
+        render(1ull<<22,NO,NO,NO,NO,actual);
+        assert(!changed(plain,actual));
+        for (u64 marker = 0; marker < 4; ++marker) {
+            assert(fps_overlay_enabled((marker<<22)|(1ull<<20)));
+            assert(!fps_overlay_enabled((marker<<22)|(2ull<<20)));
+        }
+        render(1ull<<34,NO,NO,NO,NO,actual);
         assert(!changed(plain,actual));
         render(0,NO,NO,NO,NO,actual);
         assert(!changed(plain,actual));
-        printf("Mod menu: %u visual choices, %d panel rows, 8 unmodified paths, HUD, FPS, blending, bars and reset passed\n",count,MOD_ROWS);
+        // F6 with the panel closed: a word in its own place, then the plain picture again.
+        // What was done in the panel says nothing on a closed one.
+        const struct mod_layout note = mod_note_fit(W,H,atomic_load(&layer_scale));
+        for (u64 code=0;code<=MOD_VIEW_PENDING;code++) {
+            atomic_store(&state[6],code);
+            render(1ull<<22,NO,NO,NO,NO,actual);
+            assert(code < MOD_VIEW_ON ? !changed(plain,actual) : changed(plain,actual) > 500);
+            for (int y=0;y<H;y++) for (int x=0;x<W;x++)
+                if (x<note.x || x>=note.x+note.w || y<note.y || y>=note.y+note.h) assert(!memcmp(plain[y][x],actual[y][x],4));
+        }
+        atomic_store(&state[6],0);
+        render(1ull<<22,NO,NO,NO,NO,actual);
+        assert(!changed(plain,actual));
+        // Dashboard-only draws keep every pixel outside their viewport,
+        // including the title HUD. A half-published lap cannot be used.
+        atomic_store(&state[2],1);
+        render(1ull<<47,NO,NO,NO,NO,actual);
+        assert(!changed(plain,actual));
+        atomic_store(&state[3],(1ull<<60)|2014|(9832ull<<20)|(9156ull<<40));
+        atomic_store(&state[4],5);
+        atomic_store(&state[5],75|(20<<8)|(61<<16)|(3<<24));
+        atomic_store(&state[2],2);
+        for (u64 kind=1;kind<=3;kind++) for (u64 corner=0;corner<=2;corner++) {
+            const u64 word = (kind<<47)|(corner<<49);
+            const struct mod_layout b = mod_race_fit(W,H,atomic_load(&layer_scale),word);
+            render(word,NO,NO,NO,NO,actual);
+            assert(changed(plain,actual) > 1000);
+            for (int y=0;y<H;y++) for (int x=0;x<W;x++) {
+                if (x<b.x || x>=b.x+b.w || y<b.y || y>=b.y+b.h)
+                    assert(!memcmp(plain[y][x],actual[y][x],4));
+            }
+        }
+        // A set caught half written leaves the last whole readout up. It must not blink.
+        const u64 shown = (3ull<<47)|(2ull<<49);
+        render(shown,NO,NO,NO,NO,first);
+        atomic_store(&state[2],3);
+        atomic_store(&state[5],0);
+        render(shown,NO,NO,NO,NO,actual);
+        assert(!changed(first,actual));
+        atomic_store(&state[2],4);
+        render(shown,NO,NO,NO,NO,actual);
+        assert(changed(first,actual));
+        render(0,NO,NO,NO,NO,actual);
+        assert(!changed(plain,actual));
+        printf("Mod menu: %u visual choices, %d panel rows, 9 dashboard layouts, 8 unmodified paths, HUD, FPS, blending, bars and reset passed\n",count,MOD_ROWS);
     }
 }
 OBJC

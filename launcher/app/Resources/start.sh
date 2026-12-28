@@ -204,7 +204,7 @@ if [ -e PROVENANCE.txt ]; then
         /^Runtime feature max-visuals-v1$/ && ++visuals > 1 { exit 1 }
     ' PROVENANCE.txt || stop 'R7 release verification failed. Ambiguous build metadata.'
     required="$required PROVENANCE.txt"
-    if LC_ALL=C grep -Fqx 'Runtime release v0.1.7' PROVENANCE.txt; then
+    if LC_ALL=C grep -Fqx -e 'Runtime release v0.1.7' -e 'Runtime release v0.1.8' PROVENANCE.txt; then
         required="$required target/wine-cx/lib/wine/x86_64-unix/winebus.so"
     fi
 fi
@@ -334,9 +334,9 @@ check_data() {
 # Switches that no translation depends on, so that a change of them is no reason for another pass. Only names that the
 # translator does not read may stand here (tests/start-script.sh looks); one that is missing costs a short pass, no more.
 apart='MOD_MENU|FRAMEGEN|FRAMEGEN_[A-Z_]*|WINDOW_[A-Z_]*|RENDER_SIZE|LOD_SCALE|SMALL_CULL|VEHICLE_LOD_BIAS|SPEED_DETAIL_PATCH'
-apart="$apart|METAL_(UPSCALER|UPSCALER_SHARPEN|UPSCALE_QHD|CONTACT_RAYS|FULLSCREEN|PRESENT_ASPECT|PRESENT_SHARP|RETINA|DISPLAY_SYNC|FPS_OVERLAY|BUDGET_GB|KEEP_HEAPS|MESH_PULL_AHEAD|HIGH_PRIORITY)"
+apart="$apart|METAL_(UPSCALER|UPSCALER_SHARPEN|UPSCALE_QHD|CONTACT_RAYS|FULLSCREEN|PRESENT_ASPECT|PRESENT_SHARP|PRESENT_STRENGTH|RETINA|DISPLAY_SYNC|FPS_OVERLAY|BUDGET_GB|KEEP_HEAPS|MESH_PULL_AHEAD|HIGH_PRIORITY)|METALFX_REACTIVE"
 apart="$apart|PAD_[A-Z_]*|STICK_DEADZONE|ONE_PAD|MOUSE|MOUSE_SENS|INPUT_[A-Z_]*|DUALSENSE|DS_[A-Z_]*|PROMPTS|SILENT_AUDIO|AUDIO_PACING|SPATIAL_QUEUE|XMA_FAST|XMA_FIRST|AUDIO_STEADY|AUDIO_REPORT|DSP_[A-Z_]*"
-apart="$apart|TIME_STEP_MAX|PIPELINE_WAIT_MS|KEPT_MIPS_MB|SPILL_SHADERS|BCPACK_TABLES|DSTORAGE_INFLATE_CACHE|THREAD_PRIORITY|BUILDING_HOLDER_FIRST|FRAME_WAIT_DIRECT|STARTUP_FLOOR|STARTUP_REPORT|QOS|CRASH_TRAIL|CPU_LOAD|NO_HANG_WATCHDOG|KEYS"
+apart="$apart|TIME_STEP_MAX|PIPELINE_WAIT_MS|KEPT_MIPS_MB|SPILL_SHADERS|BCPACK_TABLES|DSTORAGE_INFLATE_CACHE|THREAD_PRIORITY|BUILDING_HOLDER_FIRST|FRAME_WAIT_DIRECT|FRAME_LATE|STARTUP_FLOOR|STARTUP_REPORT|QOS|CRASH_TRAIL|CPU_LOAD|NO_HANG_WATCHDOG|KEYS"
 apart="$apart|AMBIENT|AMBIENT_[A-Z_]*|LOD_MASK_ALL|DISPATCH_WAIT|STEP_OVER|CONSOLE"
 #
 # At preparation time retain the most recent pipelines first, then fill any
@@ -468,7 +468,7 @@ prepare_shaders() {
     # identifies the archive but predates the per-segment inventory.
     track_segments=0 archive_tag_required=0
     if [ -f "$rt/PROVENANCE.txt" ]; then
-        if LC_ALL=C grep -Fqx -e 'Runtime release V1.05' -e 'Runtime release v0.1.6' -e 'Runtime release v1.0.6' -e 'Runtime release v0.1.7' "$rt/PROVENANCE.txt"; then
+        if LC_ALL=C grep -Fqx -e 'Runtime release V1.05' -e 'Runtime release v0.1.6' -e 'Runtime release v1.0.6' -e 'Runtime release v0.1.7' -e 'Runtime release v0.1.8' "$rt/PROVENANCE.txt"; then
             track_segments=1 archive_tag_required=1
         elif LC_ALL=C grep -Fqx 'Runtime release v0.1.4' "$rt/PROVENANCE.txt"; then
             archive_tag_required=1

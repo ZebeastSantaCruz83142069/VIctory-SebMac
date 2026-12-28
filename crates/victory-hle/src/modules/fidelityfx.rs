@@ -398,6 +398,21 @@ fn jitter(index: i32, count: i32) -> [f32; 2] {
     [halton(i, 2) - 0.5, halton(i, 3) - 0.5]
 }
 
+// Diagnostic only. The sign of Halton X normally predicts frame parity.
+// Permute adjacent pairs within a cycle to test those variables separately
+// at the same resolution, with the exact same set of sample positions.
+fn phase_index(index: i32, count: i32, probe: bool) -> i32 {
+    if !probe {
+        return index;
+    }
+    let i = index.rem_euclid(count);
+    match i % 4 {
+        1 if i + 1 < count => i + 1,
+        2 => i - 1,
+        _ => i,
+    }
+}
+
 /// The kinds of a chain of descriptions, the first 8.
 fn chain(mut desc: *const Header) -> Vec<String> {
     let mut kinds = Vec::new();
@@ -648,7 +663,12 @@ fn probe_query(desc: *mut Header) -> u32 {
             if q.count <= 0 || q.x.is_null() || q.y.is_null() {
                 return PARAMETER;
             }
-            let [x, y] = jitter(q.index, q.count);
+            static PROBE: OnceLock<bool> = OnceLock::new();
+            let probe = *PROBE.get_or_init(|| {
+                std::env::var("VICTORY_LAMP_PHASE").is_ok_and(|v| v == "1")
+                    && std::env::var("VICTORY_METAL_BLINK_METER").is_ok_and(|v| v == "2")
+            });
+            let [x, y] = jitter(phase_index(q.index, q.count, probe), q.count);
             once!(
                 info,
                 index = q.index,
@@ -1147,6 +1167,25 @@ mod tests {
         assert_eq!(f32::from_bits(c[9]), 0.5);
         dispatch.resources[3] = none;
         assert_eq!(metal_constants(&probe, &dispatch, 0.0, [1.0, 1.0])[8], 4 | 16);
+    }
+
+    #[test]
+    fn phase_probe_keeps_every_sample_once_and_separates_parity() {
+        for n in 1..=64 {
+            let mut indices: Vec<_> = (0..n).map(|i| phase_index(i, n, true)).collect();
+            indices.sort_unstable();
+            assert_eq!(indices, (0..n).collect::<Vec<_>>());
+            for i in -n..n {
+                assert_eq!(phase_index(i, n, false), i);
+                assert_eq!(phase_index(i + n, n, true), phase_index(i, n, true));
+            }
+        }
+        for parity in 0..2 {
+            let positive = (parity..18).step_by(2)
+                .filter(|i| jitter(phase_index(*i, 18, true), 18)[0] >= 0.0)
+                .count();
+            assert_eq!(positive, 5 - parity as usize);
+        }
     }
 
     /// 1280x720 into 1920x1080 (the Series S profile): 8 * 1.5^2 phases,

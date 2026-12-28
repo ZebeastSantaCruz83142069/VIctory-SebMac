@@ -16,7 +16,7 @@ trap 'rm -rf "$tmp"' EXIT
 typedef unsigned long long u64;
 static id<MTLDevice> device;
 OBJC
-    sed -n '/^static id<MTLRenderPipelineState> present_pipeline,/p; /^static NSString \*const PRESENT_SOURCE = @/,/^    ".*";$/p; /^static id<MTLRenderPipelineState> make_present_pipeline(void)$/,/^}$/p' "$src"
+    sed -n '/^static id<MTLRenderPipelineState> present_pipeline,/p; /^static NSString \*const PRESENT_SOURCE = @/,/^    ".*";$/p; /^static MTLCompileOptions \*fitted_sharpness(void)$/,/^}$/p; /^static id<MTLRenderPipelineState> make_present_pipeline(void)$/,/^}$/p' "$src"
     sed -n '/^static int present_fit(void)$/,/^}$/p; /^static BOOL present_viewport(/,/^}$/p; /^\/\/ PRESENT_PLANES_BEGIN/,/^\/\/ PRESENT_PLANES_END/p' "$src"
     cat <<'OBJC'
 typedef uint8_t Grid[5][5][4]; // BGRA, including a black border around the viewport

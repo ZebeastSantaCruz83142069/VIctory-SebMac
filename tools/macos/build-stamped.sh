@@ -28,11 +28,11 @@ exe="target/x86_64-pc-windows-gnullvm/release/victory.exe"
 dll="target/$B/x86_64-windows/victory_metal.dll"
 so="target/$B/x86_64-unix/victory_metal.so"
 
-st_exe=$(tree_state crates apps Cargo.toml Cargo.lock ':(exclude,glob)crates/*/examples/**')
+st_exe=$(tree_state crates apps Cargo.toml Cargo.lock launcher/app/Resources/first-pipelines.txt ':(exclude,glob)crates/*/examples/**')
 if [ "${ZV_BRIDGE_ONLY:-0}" = 1 ]; then
     was=$(sed -n 's/^commit=//p' "$exe.stamp" 2>/dev/null); was_tree=$(sed -n 's/^tree=//p' "$exe.stamp" 2>/dev/null)
     if [ ! -f "$exe" ] || [ -z "$was" ] || [ "$exe" -nt "$exe.stamp" ] || [ "$was_tree" != clean ] || [ "$st_exe" != clean ] ||
-        ! g diff --quiet "$was" HEAD -- crates apps Cargo.toml Cargo.lock ':(exclude,glob)crates/*/examples/**'; then
+        ! g diff --quiet "$was" HEAD -- crates apps Cargo.toml Cargo.lock launcher/app/Resources/first-pipelines.txt ':(exclude,glob)crates/*/examples/**'; then
         echo "build-stamped: ZV_BRIDGE_ONLY=1: no victory.exe here built from these sources: build it too" >&2; exit 1
     fi
     st_exe="clean, unchanged since it was built from $was"

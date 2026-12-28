@@ -25,7 +25,7 @@ trap 'rm -f "$tmp/qhd.m" "$tmp/qhd"; rmdir "$tmp"' EXIT
 #include <stdlib.h>
 #include <string.h>
 typedef uint64_t u64;
-static _Atomic u64 words[2], *mod_menu_word = words;
+static _Atomic u64 words[7], *mod_menu_word = words;
 static _Atomic int layer_scale = 2;
 static id<MTLDevice> device;
 static u64 clock_ns;
@@ -33,13 +33,14 @@ static u64 now_ns(void) { return clock_ns; }
 static double fg_real_fps(void) { return 30.0; }
 OBJC
     # Only extract source. The bridge shell program is never sourced or run.
-    sed -n '/^static id<MTLRenderPipelineState> present_pipeline,/p; /^static NSString \*const PRESENT_SOURCE = @/,/^    ".*";$/p; /^static id<MTLRenderPipelineState> make_present_pipeline(void)$/,/^}$/p' "$src"
+    sed -n '/^static id<MTLRenderPipelineState> present_pipeline,/p; /^static NSString \*const PRESENT_SOURCE = @/,/^    ".*";$/p; /^static MTLCompileOptions \*fitted_sharpness(void)$/,/^}$/p; /^static id<MTLRenderPipelineState> make_present_pipeline(void)$/,/^}$/p' "$src"
     sed -n '/^struct fps_hud_uniform {/,/^};$/p; /^static int fps_overlay_enabled(/,/^}$/p; /^static uint8_t hud_char_code(/,/^}$/p; /^static BOOL prepare_fps_hud(/,/^}$/p' "$src"
     sed -n '/^static int present_fit(void)$/,/^}$/p; /^static BOOL present_viewport(/,/^}$/p; /^\/\/ MOD_MENU_BEGIN/,/^\/\/ MOD_MENU_END/p' "$src"
     cat <<'OBJC'
 
 static struct fps_hud_uniform testHud;
-static int generatedPath;
+static int generatedPath, r7;
+static double gpu_ms;
 enum { SW = 1920, SH = 1080, QW = 2560, QH = 1440 };
 typedef struct { uint8_t c[4]; } QPixel; // BGRA8Unorm for inputs and readback
 typedef struct { int width, height, top, rows; } QFrame;
@@ -161,6 +162,8 @@ static void draw(QFrame f, id<MTLTexture> target, id<MTLTexture> image, id<MTLTe
         [cb commit];
         [cb waitUntilCompleted];
         REQUIRE(cb.status == MTLCommandBufferStatusCompleted);
+        gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+        if (!out) return;
         [target getBytes:out bytesPerRow:f.width*sizeof(QPixel)
               fromRegion:MTLRegionMake2D(0,0,f.width,f.height) mipmapLevel:0];
     }
@@ -232,8 +235,8 @@ static void profiles(const QPixel *base, const QPixel *qhd) {
     }
     REQUIRE(visible);
     // At phase zero both steps coincide with pixel boundaries on both grids.
-    // The dedicated plateau correction should beat the shipping sharp filter
-    // on those transitions. Aliased stripes have no such ordering guarantee.
+    // At 0.4 require a strict gain. At R7 strength the control is already
+    // exact on aligned edges, so both outputs must match the target exactly.
     if (!phase) {
         Score a = {0}, b = {0};
         for (int edge=640; edge<=1920; edge+=1280) for (int x=edge-1; x<=edge; ++x) {
@@ -242,7 +245,8 @@ static void profiles(const QPixel *base, const QPixel *qhd) {
             measure(&b,qhd[320*QW+x],truth);
         }
         printf("aligned plate edges, target absolute error, baseline/QHD %llu/%llu\n",a.absError,b.absError);
-        REQUIRE(b.absError < a.absError);
+        if (r7) REQUIRE(b.absError == 0 && a.absError == 0);
+        else REQUIRE(b.absError < a.absError);
     }
 }
 static void report(void) {
@@ -250,6 +254,7 @@ static void report(void) {
     for (int i=0; i<3; ++i) {
         Score a = scores[i][0], b = scores[i][1];
         REQUIRE(a.n && a.n == b.n);
+        REQUIRE(b.absError < a.absError && b.sqError < a.sqError);
         printf("%s (%llu channels), target error in UNorm8, baseline/QHD MAE %.6f/%.6f MSE %.6f/%.6f\n",
                names[i],a.n,(double)a.absError/a.n,(double)b.absError/b.n,
                (double)a.sqError/a.n,(double)b.sqError/b.n);
@@ -264,6 +269,39 @@ static void equivalent(QFrame f, id<MTLTexture> image, id<MTLTexture> mix, id<MT
         draw(f,target,image,mix,hud,0,NO,b);
         REQUIRE(!memcmp(a,b,bytes(f)));
         free(a); free(b);
+    }
+}
+// With a stationary scene, alternating real and blended frames should
+// have exactly the same edges. With movement, both filtered inputs count.
+static void blend_quality(QFrame f) {
+    @autoreleasepool {
+        id<MTLTexture> target = texture(f.width,f.height,YES);
+        id<MTLTexture> first = texture(SW,SH,NO);
+        frame(0);
+        upload(first);
+        frame(5);
+        QPixel *a = buffer(f), *b = buffer(f), *c = buffer(f), *d = buffer(f);
+        for (unsigned look=0; look<=2; ++look) {
+            u64 state = look==2 ? (5ull<<4) : look ? (1ull<<4) : 0;
+            // Alpha and HUD are independent of the two scene inputs.
+            draw(f,target,first,nil,ui,state,NO,a);
+            draw(f,target,first,first,ui,state,NO,b);
+            REQUIRE(!memcmp(a,b,bytes(f)));
+            draw(f,target,first,nil,nil,state,NO,a);
+            draw(f,target,picture,nil,nil,state,NO,b);
+            REQUIRE(memcmp(a,b,bytes(f)));
+            draw(f,target,first,picture,nil,state,NO,c);
+            draw(f,target,picture,first,nil,state,NO,d);
+            for (size_t i=0; i<(size_t)f.width*f.height; i++) {
+                for (unsigned k=0; k<4; ++k) {
+                    int delta = 2*(int)c[i].c[k] - a[i].c[k] - b[i].c[k];
+                    REQUIRE(abs(delta)<=2);
+                    REQUIRE(abs((int)d[i].c[k] - c[i].c[k])<=1);
+                }
+            }
+        }
+        free(a); free(b); free(c); free(d);
+        frame(0);
     }
 }
 static void fitted(QFrame f) {
@@ -374,7 +412,7 @@ static void layers(void) {
         generatedPath = 0;
 
         stage = "controls and menu";
-        const u64 controls = (6ull<<56) | (1ull<<24); // camera speed, no picture bits
+        const u64 controls = (13ull<<56) | (1ull<<24); // camera speed, no picture bits
         draw(f,target,picture,nil,ui,controls,NO,test);
         REQUIRE(!memcmp(test,composed,bytes(f)));
         draw(f,target,picture,nil,ui,controls | (1ull<<63),NO,test);
@@ -399,6 +437,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         stage = "configuration";
         REQUIRE(argc == 3);
+        r7 = getenv("VICTORY_METAL_PRESENT_STRENGTH") && atof(getenv("VICTORY_METAL_PRESENT_STRENGTH")) == 1.0;
         REQUIRE(!setenv("VICTORY_METAL_PRESENT_ASPECT","fit",1));
         REQUIRE(!setenv("VICTORY_METAL_FPS_OVERLAY","0",1));
         REQUIRE(!setenv("VICTORY_METAL_UPSCALE_QHD",argv[1],1));
@@ -415,6 +454,7 @@ int main(int argc, char **argv) {
         if (!enabled) {
             stage = "disabled parity";
             equivalent(exact,picture,nil,ui);
+            equivalent(exact,picture,picture,ui);
             printf("QHD=%s sharp=%s: original pixels preserved\n",argv[1],argv[2]);
             return 0;
         }
@@ -436,7 +476,14 @@ int main(int argc, char **argv) {
         upload(small);
         equivalent(exact,small,nil,nil);
         stage = "blend fallback";
-        equivalent(exact,picture,ui,nil);
+        equivalent(native,picture,ui,nil);
+        equivalent(exact,picture,small,nil);
+        if (getenv("VICTORY_FRAMEGEN") && !strcmp(getenv("VICTORY_FRAMEGEN"),"1")) {
+            stage = "frame blend, stationary, moving, UI and lens";
+            blend_quality(exact);
+            blend_quality(bars);
+            puts("QHD blended midpoint matches both filtered inputs at fit and full screen");
+        } else equivalent(exact,picture,ui,nil);
         stage = "overlay only";
         equivalent(bars,nil,nil,ui);
         motion();
@@ -444,6 +491,19 @@ int main(int argc, char **argv) {
         fitted(bars);
         stage = "4112x2580 fit";
         fitted(large);
+        if (r7) {
+            id<MTLTexture> target = texture(large.width,large.height,YES);
+            double costs[2] = {0};
+            frame(3);
+            for (int i=0; i<36; ++i) for (int j=0; j<2; ++j) {
+                int variant = (i & 1) ^ j;
+                draw(large,target,picture,nil,nil,0,!variant,NULL);
+                REQUIRE(isfinite(gpu_ms) && gpu_ms > 0);
+                if (i >= 4) costs[variant] += gpu_ms;
+            }
+            printf("Fitted GPU time at %dx%d, 32 pairs, baseline/QHD %.4f/%.4f ms\n",
+                   large.width,large.rows,costs[0]/32,costs[1]/32);
+        }
         layers();
         puts("QHD: 12 moving phases, hard cut, fallback paths, fitted bars, UI and controls passed");
     }
@@ -455,6 +515,9 @@ OBJC
     -framework Foundation -framework CoreGraphics -framework CoreText -framework Metal \
     "$tmp/qhd.m" -o "$tmp/qhd"
 # Each process starts with fresh dispatch_once state for the real switch gates.
+unset VICTORY_FRAMEGEN
 "$tmp/qhd" 0 1
 "$tmp/qhd" 1 0
-"$tmp/qhd" 1 1
+VICTORY_METAL_PRESENT_STRENGTH=0.4 "$tmp/qhd" 1 1
+VICTORY_METAL_PRESENT_STRENGTH=1.0 "$tmp/qhd" 1 1
+VICTORY_FRAMEGEN=1 VICTORY_METAL_PRESENT_STRENGTH=0.6 "$tmp/qhd" 1 1

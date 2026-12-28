@@ -17,7 +17,7 @@ struct AdvancedPage: View {
     static func requirement(for name: String, in build: Build?) -> String? {
         if name == ModMenu.name && !ModMenu.available(in: build) { return ModMenu.requirement }
         if Compose.needsMaxVisuals(name) && build?.supportsMaxVisuals != true {
-            return "Choose a compatible R7 v0.1.7 build to use this switch."
+            return "Choose a compatible R7 build, v0.1.7 or later, to use this switch."
         }
         return nil
     }

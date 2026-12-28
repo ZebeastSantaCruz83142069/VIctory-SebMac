@@ -11,13 +11,13 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 # The launcher (Builds.releases) and its start.sh tell a runtime by this name.
-RELEASE = "v0.1.7"
+RELEASE = "v0.1.8"
 DEFAULT_DEST = Path.home() / "Library/Application Support/VIctory-SebMac/runtime-dev"
 BINARY = "target/x86_64-pc-windows-gnullvm/release/victory.exe"
 BINARIES = (BINARY, "target/metal-forja/x86_64-windows/victory_metal.dll",
             "target/metal-forja/x86_64-unix/victory_metal.so")
 # Keep in sync with the stamp inputs in build-stamped.sh.
-EXE_SOURCES = ("crates", "apps", "Cargo.toml", "Cargo.lock", ":(exclude,glob)crates/*/examples/**")
+EXE_SOURCES = ("crates", "apps", "Cargo.toml", "Cargo.lock", "launcher/app/Resources/first-pipelines.txt", ":(exclude,glob)crates/*/examples/**")
 BRIDGE_SOURCES = ("tools/macos/metal-bridge.sh", "tools/macos/metal-bridge-mach.sh", "tools/macos/metal-contact-rays.sh", "tools/macos/gnullvm-cc.sh")
 WINE = "target/wine-cx"
 FRAMEWORK = f"{WINE}/lib/external/D3DMetal.framework/Versions/A"
@@ -52,12 +52,15 @@ FEATURES = ("mod-menu-v1", "max-visuals-v1")
 def check_features(root):
     """Guard against version labels or profile exports attached to old binaries."""
     profile = (root / "tools/macos/zver-r7.sh").read_text().splitlines()
-    for switch in ("VICTORY_MOD_MENU", "VICTORY_FRAMEGEN_HAND"):
-        if [line for line in profile if line.startswith(f"export {switch}=")] != [f"export {switch}=1"]:
+    for switch, value in (("VICTORY_MOD_MENU", "1"), ("VICTORY_FRAMEGEN_HAND", "1"), ("VICTORY_FRAMEGEN_ORDER", "0"),
+                          ("VICTORY_FRAMEGEN_CABIN", "1"), ("VICTORY_FRAMEGEN_TRAFFIC", "2"), ("VICTORY_FRAMEGEN_SHADE", "2"),
+                          ("VICTORY_FRAMEGEN_LAMP", "2"), ("VICTORY_METAL_PREPARE_R7", "1")):
+        if [line.split("#")[0].strip() for line in profile if line.startswith(f"export {switch}=")] != [f"export {switch}={value}"]:
             raise ValueError(f"Missing or conflicting profile default for {switch}")
     for path, tokens in (
-        (BINARY, (b"VICTORY_MOD_MENU",)),
-        (BINARIES[2], (b"Victory-SebMac Mod Menu", b"VICTORY_FRAMEGEN_HAND",
+        (BINARY, (b"VICTORY_MOD_MENU", b"VICTORY_METAL_PREPARE_R7")),
+        (BINARIES[2], (b"Victory-SebMac Mod Menu", b"VICTORY_FRAMEGEN_HAND", b"VICTORY_FRAMEGEN_ORDER",
+                       b"VICTORY_FRAMEGEN_CABIN", b"VICTORY_FRAMEGEN_TRAFFIC",
                        b"VICTORY_METAL_UPSCALE_QHD", b"VICTORY_METAL_CONTACT_RAYS")),
     ):
         with (root / path).open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:

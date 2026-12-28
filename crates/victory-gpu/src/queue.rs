@@ -510,7 +510,8 @@ pub(crate) struct Plane {
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, token: u64, flags: u32) {
     crate::sync_census::note(crate::sync_census::Site::Execute2, flags, u32::from(token != 0), 0, 0);
-    execute(this, count, lists);
+    // mac: which frame its work is of (`VICTORY_FRAME_LATE`).
+    crate::late::submitting(token, || execute(this, count, lists));
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
 /// submissions are complete when they run, so it signals as Signal does.
@@ -836,6 +837,11 @@ extern "system" fn present(
     #[cfg(windows)]
     crate::host::present_ahead::settle_for_present(FRAMES.load(Ordering::Relaxed) + 1);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    // mac: the title's frame leaves its hands (`VICTORY_FRAME_LATE`).
+    // SAFETY: the title passes `planes` plane parameters.
+    crate::late::presented(if planes == 0 || plane_parameters.is_null() { 0 } else { unsafe { (*plane_parameters).token } });
+    // mac: lamp maps left behind what a compute program wrote (`VICTORY_TWIN_LOG`).
+    crate::twin_log::presented();
     // mac: the frame's draws, for `VICTORY_KEYS=menu:` (`last_presented`).
     #[cfg(windows)]
     note_last_frame(

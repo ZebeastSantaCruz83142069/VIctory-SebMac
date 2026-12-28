@@ -17,6 +17,8 @@ export VICTORY_MIPS_ON_CARD=1
 export VICTORY_METAL_TEX_MIP_DROP=0
 export VICTORY_METAL_TEX_MIP_COPY_REMADE=1
 export VICTORY_PIPELINE_WAIT_MS=50
+# Fill gaps in the shader preparation list supplied by older R7 launchers.
+export VICTORY_METAL_PREPARE_R7=1
 export VICTORY_METAL_MSC_FLAGS=0x487
 export VICTORY_METAL_SERIAL_COMPUTE=0
 export VICTORY_METAL_MESH_PULL=1
@@ -26,9 +28,8 @@ export VICTORY_LEGACY_MUL=plain
 export VICTORY_HOST_DAZ=1
 export VICTORY_HALVES_GROUP_SKIP=1
 export VICTORY_METAL_CLAMP_NO_SPLIT=1
-# Keep meshlet visibility counts in order before and after the cull.
-# Other dispatches retain the normal batched path.
-export VICTORY_METAL_CULL_CUT=1
+# Diagnostic only. Splitting visibility work did not resolve lamp flicker.
+export VICTORY_METAL_CULL_CUT=0
 export VICTORY_METAL_RR_FRAG_WAIT=3
 export VICTORY_METAL_HOLD_RELEASE=1
 export VICTORY_METAL_STREAM_FAST=1
@@ -111,6 +112,7 @@ export VICTORY_SHADER_CLEAN=0  # experimental on Apple family 7
 export VICTORY_ROAD_NORMAL_BIAS=0  # optional softer bridge deck normals
 export VICTORY_SKIP_INTRO=1  # the studio's film ends with its first frame: straight on to the loading screen
 export VICTORY_METAL_PRESENT_ASPECT=fit
+export VICTORY_METAL_PRESENT_STRENGTH=1.0  # the picture fitted to the screen keeps more of its fine detail
 
 # Only the observed transition programs need the quad mask. Keep full
 # coverage for screen passes, lighting, UI and unrecognised masks.
@@ -146,6 +148,10 @@ export VICTORY_METAL_CPU_PICTURES=1
 export VICTORY_METAL_CONSERVATIVE_GRID=40x23
 export VICTORY_METAL_NARROW_OR=1
 export VICTORY_FRAMEGEN_CAMERA=1
+# The step of the camera is found from what goes past it, not from its own car or, from the driver's seat, the cabin.
+export VICTORY_FRAMEGEN_CABIN=1
+# Other cars are generated where they were at that time, not in the middle of their way over the screen.
+export VICTORY_FRAMEGEN_TRAFFIC=2
 export VICTORY_FRAMEGEN_PLANE=1
 export VICTORY_FRAMEGEN_LIGHT=1
 # The road the camera's own car hides is remembered: the pictures in between keep it whole behind the car.
@@ -158,14 +164,19 @@ export VICTORY_FRAMEGEN_TRACK=1
 export VICTORY_FRAMEGEN_COALESCE=1
 # The picture itself (visual pass, 24 December 2026); each of them is off with =0.
 export VICTORY_FRAMEGEN_DETAIL=1  # generated frames: the fine detail of the real ones
-export VICTORY_FRAMEGEN_SHADE=1  # generated frames: road under trees keeps its spots of light and shade
-export VICTORY_FRAMEGEN_LAMP=1  # generated frames: light that stands still on the screen stays where it is at night
+export VICTORY_FRAMEGEN_SHADE=2  # generated frames: road under trees and between street lamps keeps its light and shade
+export VICTORY_FRAMEGEN_LAMP=2  # generated frames: light that stands still on the screen, the red of the tail lamps too, stays where it is at night
 export VICTORY_METALFX_WIRES=1  # wires and thin masts reach MetalFX as lines, not as strings of beads
 export VICTORY_METALFX_DITHER=1  # the dots at the edges of shadows are evened out before MetalFX
+export VICTORY_METAL_UPSCALER_SHARPEN=0.6  # drawn drives keep 2 to 5 % more of the detail than with 0.4 and edges stay clean; the launcher's slider wins
+export VICTORY_METALFX_REACTIVE=1  # road that a car or its shadow has just left keeps no trail of them
 export VICTORY_FRAMEGEN_QUEUE=1
 export VICTORY_FRAMEGEN_PACE=seen
 # Allow 14–35 ms for the display callback after the generated frame is ready and due.
 export VICTORY_FRAMEGEN_HAND=1
+# Real frames as in v0.1.7. With 1 two of them wait their turn: they reached the screen 8 ms later in drives (22 ms in the
+# slowest tenth) and were hardly more even for it (27 December 2026).
+export VICTORY_FRAMEGEN_ORDER=0
 # M3 Max through M5 Max opt into VICTORY_METAL_UPSCALE_QHD and
 # VICTORY_METAL_CONTACT_RAYS from their profiles. Standard leaves both off.
 # F7 opens the session menu. All visual and control effects start off.

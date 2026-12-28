@@ -4,6 +4,12 @@ VIctory-SebMac starts from a clean source snapshot of the ZverDVD R6 line at `a7
 
 The public fork substitutes exact fingerprints for selected original instruction windows, defaults to private development paths and adds synthetic launcher tests. The upstream fleet workers and scheduled workflows are omitted. The historical notes describe prior versions. Their performance numbers do not establish R7 performance.
 
+## F7 Cockpit local edition
+
+On 27 December 2026 the SebMac camera module was adapted from [vodka-macos](https://github.com/mathiash98/vodka-macos) and the native selector design by the LARP contributors, under GPL-3.0-or-later. Relevant upstream files are [the build table](https://github.com/mathiash98/vodka-macos/blob/main/crates/larp-game/src/hooks.rs), [the controller](https://github.com/mathiash98/vodka-macos/blob/main/crates/larp-hle/src/firstperson.rs), [startup](https://github.com/mathiash98/vodka-macos/blob/main/apps/larp/src/hooks.rs) and [the x64 calling convention](https://github.com/mathiash98/vodka-macos/blob/main/apps/larp/src/camera_x64.s). The compatibility profile was cross-checked against [WinMac 60f9694c](https://github.com/sahib453/WinMac/blob/60f9694c1668e1c1695d4738649df8d7d67c875d/crates/winmac-game/src/hooks.rs). These contributions retain their authors’ copyright and GPL-3.0-or-later terms. See [LICENSE](LICENSE).
+
+SebMac uses its own loader and F7 Race menu. Local changes include verification of both code ranges and the entry fingerprint, per-camera restoration, checks on live view storage, session-only controls, the Metal row and regression tests. No third-party camera binary or title content is included.
+
 ## Upstream work
 
 See the [original ZverDVD credits](ZverDVD.md#credits-and-origins) and [change history](WHATS-NEW.md) for authors, components and source revisions. Preserve the original file-level notices.

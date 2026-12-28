@@ -37,4 +37,5 @@ if [[ $(uname -s) == Darwin ]]; then
     sh tools/macos/tests/fg-turn.sh
     sh tools/macos/tests/fg-rear.sh --score-selftest
     sh tools/macos/tests/bridge-syntax.sh
+    sh tools/macos/tests/mod-menu-layout.sh
 fi

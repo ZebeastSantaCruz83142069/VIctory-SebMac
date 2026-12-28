@@ -24,6 +24,9 @@ struct Frame {
     /// The threads waiting now, and since when at least one has been.
     waiters: u32,
     since: Option<Instant>,
+    // Timestamps are sampled before the mutex. The final thread to leave
+    // may have woken first. Never move a span end back or count it twice.
+    latest: Option<Instant>,
 }
 
 /// The frame's waiting so far, for every thread that waits in it.
@@ -31,31 +34,59 @@ pub(super) struct FrameWait(Mutex<Frame>);
 
 impl FrameWait {
     pub(super) const fn new() -> Self {
-        Self(Mutex::new(Frame { frame: u64::MAX, spent: Duration::ZERO, waiters: 0, since: None }))
+        Self(Mutex::new(Frame { frame: u64::MAX, spent: Duration::ZERO, waiters: 0, since: None, latest: None }))
     }
 
     /// A thread is about to wait in frame `frame` at `now`, where a frame
     /// may wait `allowed` in all: how long it may wait, `None` if nothing is
     /// left. A wait that is given must be ended with [`FrameWait::leave`].
+    #[cfg(test)]
     pub(super) fn enter(&self, frame: u64, now: Instant, allowed: Duration) -> Option<Duration> {
+        self.enter_current(frame, now, allowed).map(|(_, left)| left)
+    }
+
+    /// A caller arriving with an older frame can share the time still
+    /// left on the current one. Return the frame to pass to leave.
+    pub(super) fn enter_current(&self, frame: u64, now: Instant, allowed: Duration) -> Option<(u64, Duration)> {
+        self.enter_if(frame, now, allowed, |f, left| Some((f, left)))
+    }
+
+    // Join the pipeline and frame allowance together, always in that
+    // order. Neither account is charged if either budget ran out.
+    pub(super) fn enter_if<T>(
+        &self, frame: u64, now: Instant, allowed: Duration,
+        admit: impl FnOnce(u64, Duration) -> Option<T>,
+    ) -> Option<T> {
         let mut f = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // The counter is monotone. A caller preempted before taking this
+        // lock must not replace a newer frame and renew its allowance.
+        let frame = if f.frame == u64::MAX { frame } else { frame.max(f.frame) };
         if f.frame != frame {
             // (Threads still waiting in the frame before leave without being counted.)
-            *f = Frame { frame, spent: Duration::ZERO, waiters: 0, since: None };
+            *f = Frame { frame, spent: Duration::ZERO, waiters: 0, since: None, latest: None };
         }
+        let now = f.latest.map_or(now, |last| last.max(now));
         let running = f.since.map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
         let left = allowed.saturating_sub(f.spent.saturating_add(running));
         if left.is_zero() {
             return None;
         }
+        let entry = admit(frame, left)?;
         if f.waiters == 0 {
             f.since = Some(now);
         }
+        f.latest = Some(now);
         f.waiters += 1;
-        Some(left)
+        Some(entry)
     }
 
-    /// The wait [`FrameWait::enter`] gave in frame `frame` ends at `now`.
+    pub(super) fn elapsed(&self, now: Instant) -> Duration {
+        let f = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = f.latest.map_or(now, |last| last.max(now));
+        f.spent.saturating_add(f.since.map_or(Duration::ZERO, |t| now.saturating_duration_since(t)))
+    }
+
+    /// The wait [`FrameWait::enter_current`] gave in frame `frame` ends at `now`.
     /// With the last thread waiting, the time the frame was held up since
     /// the first of them began (for the frame line); `None` while another
     /// still waits, or once a later frame has begun.
@@ -64,6 +95,8 @@ impl FrameWait {
         if f.frame != frame || f.waiters == 0 {
             return None;
         }
+        let now = f.latest.map_or(now, |last| last.max(now));
+        f.latest = Some(now);
         f.waiters -= 1;
         if f.waiters > 0 {
             return None;
@@ -79,6 +112,33 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn late_final_leave_cannot_refund_the_longer_wait() {
+        let (w, t) = (FrameWait::new(), Instant::now());
+        assert_eq!(w.enter(0, t + 37 * MS, 50 * MS), Some(50 * MS));
+        assert_eq!(w.enter(0, t + 48 * MS, 50 * MS), Some(39 * MS));
+        assert_eq!(w.leave(0, t + 87 * MS), None);
+        assert_eq!(w.elapsed(t + 50 * MS), 50 * MS);
+        assert_eq!(w.enter(0, t + 51 * MS, 50 * MS), None);
+        assert_eq!(w.leave(0, t + 50 * MS), Some(50 * MS));
+        assert_eq!(w.enter(0, t + 90 * MS, 50 * MS), None);
+    }
+
+    #[test]
+    fn late_arrival_does_not_reopen_the_next_frames_budget() {
+        let (w, t) = (FrameWait::new(), Instant::now());
+        assert_eq!(w.enter(7, t, 50 * MS), Some(50 * MS));
+        assert_eq!(w.enter(8, t + MS, 50 * MS), Some(50 * MS));
+        let (live, left) = w.enter_current(7, t + 47 * MS, 50 * MS).unwrap();
+        assert_eq!((live, left), (8, 4 * MS));
+        assert_eq!(w.leave(live, t + 48 * MS), None);
+        assert_eq!(w.leave(7, t + 48 * MS), None);
+        assert_eq!(w.enter(8, t + 49 * MS, 50 * MS), Some(2 * MS));
+        assert_eq!(w.leave(8, t + 50 * MS), None);
+        assert_eq!(w.leave(8, t + 51 * MS), Some(50 * MS));
+        assert_eq!(w.enter_current(7, t + 52 * MS, 50 * MS), None);
+    }
 
     /// Waits one after another on one thread: each gets what the ones
     /// before left, and the next frame the whole allowance again.
