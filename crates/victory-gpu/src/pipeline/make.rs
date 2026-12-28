@@ -72,6 +72,9 @@ pub(crate) struct Pending {
     /// whether a draw has used it yet.
     pub(crate) key: String,
     used: AtomicBool,
+    /// Overlapping waits for the same pipeline cost their union, including
+    /// across frame boundaries. Use one logical frame for its lifetime.
+    lifetime: FrameWait,
     /// How long draws have waited for it in vain so far, in microseconds
     /// ([`wait`]: one frame's allowance in all, then it is not waited for
     /// again).
@@ -121,6 +124,7 @@ impl Pending {
             lod_asked: AtomicBool::new(false),
             skipped_shader,
             used: AtomicBool::new(false),
+            lifetime: FrameWait::new(),
             waited_us: AtomicU64::new(0),
         }
     }
@@ -470,7 +474,7 @@ pub(crate) fn note_left_out(p: &Pending) {
                         key = %p.key, taken = p.taken.load(Ordering::Relaxed),
                         base_ready = p.metal.get().is_some_and(Option::is_some),
                         pull_ready = p.pull.get().is_some_and(Option::is_some),
-                        waited_us = p.waited_us.load(Ordering::Relaxed), pending = waiting(),
+                        waited_us = p.lifetime.elapsed(Instant::now()).as_micros() as u64, pending = waiting(),
                         "a draw was left out: its pipeline is not made yet"
                     );
                 }
@@ -529,6 +533,14 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
 }
 
+fn allowance(
+    p: &Pending, frame: u64, started: Instant, allowed: Duration, frames: &FrameWait,
+) -> Option<(u64, Duration, Duration)> {
+    p.lifetime.enter_if(0, started, allowed, |_, own| {
+        frames.enter_current(frame, started, allowed).map(|(f, left)| (f, left.min(own), own))
+    })
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     if p.screen && wait_long(p) || p.compute && dispatches_wait() && wait_dispatch(p) {
@@ -549,15 +561,10 @@ fn wait(p: &Pending, frame: u64) {
 /// its draws are left out until a worker has made it, where each frame
 /// waited its whole allowance for it anew before.
 fn wait_within(p: &Pending, frame: u64, allowed: Duration, frames: &FrameWait) -> Duration {
-    let own = allowed.saturating_sub(Duration::from_micros(p.waited_us.load(Ordering::Relaxed)));
-    if own.is_zero() {
-        return Duration::ZERO;
-    }
     let started = Instant::now();
-    let Some((frame, left)) = frames.enter_current(frame, started, allowed) else {
+    let Some((frame, left, own)) = allowance(p, frame, started, allowed, frames) else {
         return Duration::ZERO;
     };
-    let left = left.min(own);
     {
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -574,8 +581,10 @@ fn wait_within(p: &Pending, frame: u64, allowed: Duration, frames: &FrameWait) -
     }
     let ended = Instant::now();
     let waited = ended.saturating_duration_since(started);
-    if p.made.get().is_none() {
-        p.waited_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    if let Some(span) = p.lifetime.leave(0, ended)
+        && p.made.get().is_none()
+    {
+        p.waited_us.fetch_add(span.as_micros() as u64, Ordering::Relaxed);
         if own <= waited {
             tracing::debug!(shaders = ?p.shaders, ms = allowed.as_millis() as u64, "a pipeline was not made within the waiting allowed; not waited for again");
         }
@@ -929,6 +938,35 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn overlapping_draws_charge_one_pipeline_wait_even_across_frames() {
+        let ms = Duration::from_millis(1);
+        let t = Instant::now();
+        let p = Pending::new(Vec::new(), None, &[]);
+        let other = Pending::new(Vec::new(), None, &[]);
+        let frames = FrameWait::new();
+        assert_eq!(frames.enter(1, t, 50 * ms), Some(50 * ms));
+        assert_eq!(frames.leave(1, t + 37 * ms), Some(37 * ms));
+        for _ in 0..4 {
+            assert_eq!(allowance(&p, 1, t + 37 * ms, 50 * ms, &frames), Some((1, 13 * ms, 50 * ms)));
+        }
+        for _ in 0..3 {
+            assert!(p.lifetime.leave(0, t + 50 * ms).is_none());
+            assert!(frames.leave(1, t + 50 * ms).is_none());
+        }
+        assert_eq!(p.lifetime.leave(0, t + 50 * ms), Some(13 * ms));
+        assert_eq!(frames.leave(1, t + 50 * ms), Some(13 * ms));
+        assert!(allowance(&other, 1, t + 50 * ms, 50 * ms, &frames).is_none());
+        assert_eq!(other.lifetime.elapsed(t + 51 * ms), Duration::ZERO);
+        assert_eq!(allowance(&p, 2, t + 51 * ms, 50 * ms, &frames), Some((2, 37 * ms, 37 * ms)));
+        assert_eq!(p.lifetime.leave(0, t + 88 * ms), Some(37 * ms));
+        assert_eq!(frames.leave(2, t + 88 * ms), Some(37 * ms));
+        assert!(allowance(&p, 3, t + 88 * ms, 50 * ms, &frames).is_none());
+        assert_eq!(allowance(&other, 3, t + 88 * ms, 50 * ms, &frames), Some((3, 50 * ms, 50 * ms)));
+        assert_eq!(other.lifetime.leave(0, t + 89 * ms), Some(ms));
+        assert_eq!(frames.leave(3, t + 89 * ms), Some(ms));
     }
 
     /// A pipeline no worker makes (never queued here) is waited for one
