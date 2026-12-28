@@ -233,6 +233,8 @@ static uint8_t *exit_replay(struct maker *other, const struct maker *live, struc
     const uint32_t *old=live->held[live->now ^ 1].contents;
     if (!(old[0]&1u) || (old[0]&4u) || !old[1]) return NULL;
     memcpy(other->held[other->now].contents,old,HELD*4);
+    other->prior[other->now]=live->prior[live->now ^ 1];
+    other->latest[other->now]=live->latest[live->now ^ 1];
     uint8_t *q=make(other,a,b,513);
     const uint32_t *now=other->held[other->now].contents;
     if (!(now[0]&1u) || (now[0]&4u) || !now[1]) { free(q); return NULL; }
@@ -339,6 +341,7 @@ static BOOL exposure_reset(struct maker *m, struct shot a, struct shot b, const 
     for (int reset = 0; reset <= 1; ++reset) {
         const uint32_t flags = 513u | (reset ? 1024u : 0u);
         memset(m->held[m->now].contents,0,HELD*4);
+        m->prior[m->now]=m->latest[m->now]=nil;
         uint8_t *clean = make(m,a,b,flags);
         if (!clean) return NO;
         uint32_t *old = m->held[m->now].contents;
@@ -369,6 +372,7 @@ static BOOL exposure_cut(struct maker *m, struct shot a) {
     if (!after) return NO;
     // Replay the same cut cold. The first post-cut pair may use B's new road.
     for (int j = 0; j < 2; ++j) memset(m->held[j].contents,0,HELD*4);
+    m->prior[m->now]=m->latest[m->now]=nil;
     cut = make(m,a,b,513);
     uint8_t *cold = cut ? make(m,b,c,513) : NULL;
     const double diff = cold ? off_by(after,cold,0,0,OW,OH,NULL) : INFINITY;
@@ -400,7 +404,11 @@ static BOOL exposure_steps(const struct maker *day, struct shot a, uint8_t *cons
                           texture(m.dev,DW,DH,MTLPixelFormatRG32Float,move[n],8) };
         if (!j && !exposure_reset(&m,a,b,warm,p)) ok = NO;
         free(p);
-        if (!j) memcpy(m.held[m.now].contents,warm,HELD*4);
+        if (!j) {
+            memcpy(m.held[m.now].contents,warm,HELD*4);
+            m.prior[m.now]=day->prior[day->now];
+            m.latest[m.now]=day->latest[day->now];
+        }
         uint8_t *q = make(&m,a,b,513);
         if (!q) return NO;
         const uint32_t *now = m.held[m.now].contents;

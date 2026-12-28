@@ -123,7 +123,7 @@ enum { GX = (DW+7)/8, GY = (DH+7)/8, TX = (DW+63)/64, TY = (DH+63)/64 };
 static const float NEARP=0.1f, FARP=10000.0f;
 
 struct shot { id<MTLTexture> picture, depth, move; };
-struct maker { id<MTLDevice> dev; id<MTLCommandQueue> queue; id<MTLLibrary> lib; id<MTLBuffer> keys, held[2]; int now; BOOL road; __strong id<MTLComputePipelineState> pipe[22]; };
+struct maker { id<MTLDevice> dev; id<MTLTexture> prior[2], latest[2]; id<MTLCommandQueue> queue; id<MTLLibrary> lib; id<MTLBuffer> keys, held[2]; int now; BOOL road; __strong id<MTLComputePipelineState> pipe[22]; };
 #ifdef REAR_CHROME
 static int chromeTrack;
 #endif
@@ -138,6 +138,7 @@ static BOOL ready(struct maker *m, id<MTLDevice> dev, id<MTLCommandQueue> queue,
     defines[@"TRACK_FG"]=@(chromeTrack);
     opts.preprocessorMacros=defines;
 #endif
+    for (int h=0; h<2; ++h) { m->prior[h]=nil; m->latest[h]=nil; }
     m->dev = dev; m->queue = queue; m->road = road; m->now = 0; m->lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE] options:opts error:&err];
     if (!m->lib) { NSLog(@"%@", err); return NO; }
     if (!road && [m->lib newFunctionWithName:@"mvfg_road"]) { NSLog(@"the source turns its own switches on: VICTORY_FRAMEGEN_ROAD=0 would not be the generator without them"); return NO; }
@@ -158,6 +159,10 @@ static uint8_t *make(struct maker *m, struct shot a, struct shot b, uint32_t fla
     static const int GROUPS[22][3] = { {GX,GY,8}, {GX,GY,8}, {GX,GY,8}, {TX,TY,16}, {240,135,8}, {240,135,8}, {TX,TY,8}, {2,1,16}, {GX,GY,8}, {GX,GY,8}, {240,68,8}, {240,68,8},
                                        {32,18,8}, {1,1,16}, {1,1,16}, {30,11,8}, {1,1,16}, {30,11,8}, {96,60,8}, {240,68,8}, {240,68,8}, {GX,GY,8} };
     struct fg_k k = { .rsz={DW,DH}, .rsz_a={DW,DH}, .osz={OW,OH}, .vscale={1,1}, .vscale_a={1,1}, .t=0.5f, .flags=flags, .nearp=NEARP, .farp=FARP };
+    id<MTLTexture> prev = m->prior[m->now];
+    if (prev && m->latest[m->now] == a.picture && prev != a.picture && prev != b.picture &&
+        m->road && (flags & (512u|1024u)) == 512u && prev.width == a.picture.width &&
+        prev.height == a.picture.height && prev.pixelFormat == a.picture.pixelFormat) k.pad = 1;
     id<MTLTexture> (^scratch)(int, int, MTLPixelFormat) = ^(int w, int h, MTLPixelFormat f) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
         d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; return [m->dev newTextureWithDescriptor:d]; };
@@ -168,6 +173,7 @@ static uint8_t *make(struct maker *m, struct shot a, struct shot b, uint32_t fla
     id<MTLTexture> bound[9] = { a.picture, b.picture, b.depth, b.move, a.depth, a.move, scratch(DW, DH, MTLPixelFormatRGBA16Float), scratch(DW, DH, MTLPixelFormatRGBA16Float), out };
     if (!c || !out || !bound[6] || !bound[7]) { fprintf(stderr,"Missing compute resources\n"); return NULL; }
     for (int i = 0; i < 9; ++i) [c setTexture:bound[i] atIndex:i];
+    [c setTexture:k.pad ? prev : a.picture atIndex:9];
     for (int s = 0; s < (m->road ? 13 : 10); ++s) {
         if (s) [c memoryBarrierWithScope:MTLBarrierScopeTextures | MTLBarrierScopeBuffers];
         for (int i = 0; i < 3; ++i) {
@@ -186,6 +192,8 @@ static uint8_t *make(struct maker *m, struct shot a, struct shot b, uint32_t fla
         }
     }
     [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    m->prior[m->now] = (flags & 512u) && cb.status == MTLCommandBufferStatusCompleted ? a.picture : nil;
+    m->latest[m->now] = b.picture;
     if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return NULL; }
     uint8_t *p = malloc(OW*OH*4); assert(p);
     [out getBytes:p bytesPerRow:OW*4 fromRegion:MTLRegionMake2D(0,0,OW,OH) mipmapLevel:0];

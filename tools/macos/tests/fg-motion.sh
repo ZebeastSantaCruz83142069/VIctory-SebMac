@@ -156,7 +156,9 @@ static BOOL moving_wall(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComp
         const uint32_t from = 0;
         [c setBytes:&from length:4 atIndex:4]; [c setBuffer:keys offset:0 atIndex:1];
         for (int n = 0; n < 6; ++n) [c setTexture:bound[n] atIndex:n];
-        [c setTexture:field(dev,R,R,dx,dy,0.03f) atIndex:7]; [c setTexture:out atIndex:8];
+        id<MTLTexture> directField = field(dev,R,R,dx,dy,0.03f);
+        [c setTexture:directField atIndex:6]; [c setTexture:directField atIndex:7]; [c setTexture:out atIndex:8];
+        [c setTexture:bound[0] atIndex:9]; [c setBytes:&from length:4 atIndex:2];
         [c dispatchThreadgroups:MTLSizeMake(side/8,side/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
         [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); return NO; }
@@ -211,7 +213,9 @@ static BOOL pan_edge(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLCompute
         const uint32_t from = 0;
         [c setBytes:&from length:4 atIndex:4];
         for (int j = 0; j < 6; ++j) [c setTexture:bound[j] atIndex:j];
-        [c setTexture:field(dev,R,R,dx,dy,0.03f) atIndex:7]; [c setTexture:out atIndex:8];
+        id<MTLTexture> directField = field(dev,R,R,dx,dy,0.03f);
+        [c setTexture:directField atIndex:6]; [c setTexture:directField atIndex:7]; [c setTexture:out atIndex:8];
+        [c setTexture:bound[0] atIndex:9]; [c setBytes:&from length:4 atIndex:2];
         [c dispatchThreadgroups:MTLSizeMake(side/8,side/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
         [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); return NO; }
@@ -621,7 +625,8 @@ int main(void) {
                 [c setBytes:&k length:sizeof k atIndex:0]; { const uint32_t from = 0; [c setBytes:&from length:4 atIndex:4]; }
                 [c setBuffer:keys offset:0 atIndex:1];
                 for (int i = 0; i < 6; ++i) [c setTexture:inputs[i] atIndex:i];
-                [c setTexture:level atIndex:7]; [c setTexture:out atIndex:8];
+                [c setTexture:level atIndex:6]; [c setTexture:level atIndex:7]; [c setTexture:out atIndex:8];
+                [c setTexture:inputs[0] atIndex:9]; { const uint32_t none=0; [c setBytes:&none length:4 atIndex:2]; }
                 [c dispatchThreadgroups:MTLSizeMake(side/8,side/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
                 [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
                 if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return 1; }
@@ -762,7 +767,7 @@ static struct shot take(id<MTLDevice> dev, const struct scene *s, float at) {
     o.picture = texture(dev, OW, OH, MTLPixelFormatRGBA8Unorm, p, 4); o.depth = texture(dev, DW, DH, MTLPixelFormatR32Float, d, 4); o.move = texture(dev, DW, DH, MTLPixelFormatRG32Float, m, 8);
     free(p); free(d); free(m); return o;
 }
-struct maker { id<MTLDevice> dev; id<MTLCommandQueue> queue; id<MTLLibrary> lib; id<MTLBuffer> keys, held[2]; int now; BOOL road; __strong id<MTLComputePipelineState> pipe[22]; };
+struct maker { id<MTLDevice> dev; id<MTLTexture> prior[2], latest[2]; id<MTLCommandQueue> queue; id<MTLLibrary> lib; id<MTLBuffer> keys, held[2]; int now; BOOL road; __strong id<MTLComputePipelineState> pipe[22]; };
 static int lamp = 2; // (fg-night.sh runs the drive without it as well)
 static BOOL cabin = YES; // (and fg-seat.sh without this one and with the values v0.1.7 had for these)
 static int shade = 2, traffic = 2;
@@ -773,6 +778,7 @@ static BOOL ready(struct maker *m, id<MTLDevice> dev, id<MTLCommandQueue> queue,
     NSError *err = nil; MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.preprocessorMacros = @{@"STABLE_FG": @1, @"FILL_FG": @1, @"CUT_PCT": @(FG_CUT_PCT), @"CUT_LOG_FG": @0, @"RIM_FG": @1, @"EDGE_FG": @1, @"CAMERA_FG": @1, @"PLANE_FG": @1, @"LIGHT_FG": @1,
                                 @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road), @"DETAIL_FG": @(road), @"SHADE_FG": @(road ? shade : 0), @"LAMP_FG": @(road ? lamp : 0), @"MIRROR_FG": @(mirror_enabled), @"CABIN_FG": @(cabin), @"TRAFFIC_FG": @(traffic)};
+    for (int h=0; h<2; ++h) { m->prior[h]=nil; m->latest[h]=nil; }
     m->dev = dev; m->queue = queue; m->road = road; m->now = 0; m->lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE] options:opts error:&err];
     if (!m->lib) { NSLog(@"%@", err); return NO; }
     if (!road && [m->lib newFunctionWithName:@"mvfg_road"]) { NSLog(@"the source turns its own switches on: VICTORY_FRAMEGEN_ROAD=0 would not be the generator without them"); return NO; }
@@ -793,6 +799,10 @@ static uint8_t *make(struct maker *m, struct shot a, struct shot b, uint32_t fla
     static const int GROUPS[22][3] = { {GX,GY,8}, {GX,GY,8}, {GX,GY,8}, {TX,TY,16}, {240,135,8}, {240,135,8}, {TX,TY,8}, {2,1,16}, {GX,GY,8}, {GX,GY,8}, {240,68,8}, {240,68,8},
                                        {32,18,8}, {1,1,16}, {1,1,16}, {30,11,8}, {1,1,16}, {30,11,8}, {96,60,8}, {240,68,8}, {240,68,8}, {GX,GY,8} };
     struct fg_k k = { .rsz={DW,DH}, .rsz_a={DW,DH}, .osz={OW,OH}, .vscale={1,1}, .vscale_a={1,1}, .t=0.5f, .flags=flags, .nearp=NEARP, .farp=FARP };
+    id<MTLTexture> prev = m->prior[m->now];
+    if (prev && m->latest[m->now] == a.picture && prev != a.picture && prev != b.picture &&
+        m->road && (flags & (512u|1024u)) == 512u && prev.width == a.picture.width &&
+        prev.height == a.picture.height && prev.pixelFormat == a.picture.pixelFormat) k.pad = 1;
     id<MTLTexture> (^scratch)(int, int, MTLPixelFormat) = ^(int w, int h, MTLPixelFormat f) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
         d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; return [m->dev newTextureWithDescriptor:d]; };
@@ -802,6 +812,7 @@ static uint8_t *make(struct maker *m, struct shot a, struct shot b, uint32_t fla
     [c setBytes:&k length:sizeof k atIndex:0]; [c setBuffer:m->keys offset:0 atIndex:1]; [c setBuffer:m->held[m->now] offset:0 atIndex:2]; m->now ^= 1; [c setBuffer:m->held[m->now] offset:0 atIndex:3];
     id<MTLTexture> bound[9] = { a.picture, b.picture, b.depth, b.move, a.depth, a.move, scratch(DW, DH, MTLPixelFormatRGBA16Float), scratch(DW, DH, MTLPixelFormatRGBA16Float), out };
     for (int i = 0; i < 9; ++i) [c setTexture:bound[i] atIndex:i];
+    [c setTexture:k.pad ? prev : a.picture atIndex:9];
     for (int s = 0; s < (m->road ? 13 : 10); ++s) {
         if (s) [c memoryBarrierWithScope:MTLBarrierScopeTextures | MTLBarrierScopeBuffers];
         for (int i = 0; i < 3; ++i) {
@@ -820,6 +831,8 @@ static uint8_t *make(struct maker *m, struct shot a, struct shot b, uint32_t fla
         }
     }
     [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    m->prior[m->now] = (flags & 512u) && cb.status == MTLCommandBufferStatusCompleted ? a.picture : nil;
+    m->latest[m->now] = b.picture;
     if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return NULL; }
     uint8_t *p = malloc(OW*OH*4); assert(p);
     [out getBytes:p bytesPerRow:OW*4 fromRegion:MTLRegionMake2D(0,0,OW,OH) mipmapLevel:0];

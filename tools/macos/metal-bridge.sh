@@ -5299,7 +5299,7 @@ static const char *MVFG_SOURCE =
     "}\n"
     "#endif\n"
     "static inline void resolve_body(const K k, uint2 gid, const device uint *keys, T frameA, T frameB, T depthB, T mvB,\n"
-    "                                T depthA, T mvA, T dil, T lvl0, texture2d<float, access::write> outImg)\n"
+    "                                T depthA, T mvA, T dil, T lvl0, texture2d<float, access::write> outImg, T priorImg, uint priorState)\n"
     "{\n"
     "    const float t = k.t;\n"
     "    const int2 p = int2(gid);\n"
@@ -5762,28 +5762,66 @@ static const char *MVFG_SOURCE =
     "        if ((pane & 0xc000c000u) == 0x40004000u && CAMERA_OF(k,keys) == 3u &&\n"
     "            (k.flags & (F_RESET_A|F_HDR)) == 0u && all(k.rszA==k.rsz) &&\n"
     "            visA && visB && validA && pair_depth && !filled && !hole && softA>0.75f && !silhouette && edge<4096u &&\n"
-    "            meters(k,v.z)>0.30f && meters(k,v.z)<1.5f && all(c>float2(64,4)) && all(c+float2(64,4)<lim)) {\n"
+    "            meters(k,v.z)>0.30f && meters(k,v.z)<1.5f && all(min(qA,qB)>=float2(64.5f,4.5f)) && all(max(qA,qB)<=lim-float2(64.5f,4.5f))) {\n"
     "            const float3 lum = float3(0.25f,0.5f,0.25f);\n"
     "            const float ya = dot(cA.rgb,lum), yb = dot(cB.rgb,lum);\n"
     "            const float2 d = (float2(uint2(pane,pane>>7u)&127u)-64.0f)/16.0f;\n"
-    "            if (max(ya,yb)>145.0f && abs(ya-yb)>48.0f && dot(m-d,m-d)<0.5f) {\n"
-    "                const float cut = (ya+yb)*0.5f;\n"
-    "                float dx=0, center=0, mate=0;\n"
-    "                const bool fit = ya>yb ? mirror_shift(k,frameA,frameB,qA,qB,ya,cut,dx,center,mate) :\n"
-    "                                         mirror_shift(k,frameB,frameA,qB,qA,yb,cut,dx,center,mate);\n"
-    "                if (fit) {\n"
-    "                    const float2 dm = float2(ya>yb ? dx : -dx,0);\n"
-    "                    const float2 a=qA+t*dm, b=qB-(1.0f-t)*dm;\n"
-    "                    const float za=rzA(int2(a/scA)), zb=rzB(int2(b/sc));\n"
-    "                    const float2 ac=qA+float2(ya>yb ? center : center-dx,0);\n"
-    "                    const float2 bc=qB+float2(ya>yb ? center-dx : center,0);\n"
-    "                    const float ca=rzA(int2(ac/scA)), cb=rzB(int2(bc/sc));\n"
-    "                    const float la=rzA(int2((ac+float2(mate,0))/scA)), lb=rzB(int2((bc+float2(mate,0))/sc));\n"
-    "                    const float3 u=bilinear(k,frameA,a).rgb, w=bilinear(k,frameB,b).rgb;\n"
-    "                    if (max(abs(za-v.z),abs(zb-v.z))<0.05f*v.z && max(abs(ca-v.z),abs(cb-v.z))<0.05f*v.z &&\n"
-    "                        max(abs(la-v.z),abs(lb-v.z))<0.05f*v.z && all(abs(u-w)<=32.0f) &&\n"
-    "                        abs(dot(u-w,lum)) < 0.5f*abs(ya-yb))\n"
-    "                        o.rgb=mix(u,w,t);\n"
+    "            if (k.pad0 == 1u && (priorState&5u)==1u && dot(m-d,m-d)<0.5f) {\n"
+    "                bool left = ya>yb;\n"
+    "                float xs=0.0f, high=max(ya,yb), low=min(ya,yb);\n"
+    "                // A fast, narrow light may cross the whole space between\n"
+    "                // the two real samples. Require opposite bright edges.\n"
+    "                const bool gap=high<104.0f;\n"
+    "                if (!gap && high<=145.0f && high-low>48.0f) {\n"
+    "                    // At an antialiased boundary, move the seed one pixel\n"
+    "                    // inward only if the other neighbor is dark.\n"
+    "                    const float2 q=left ? qA : qB;\n"
+    "                    const float2 hop=float2(1,0);\n"
+    "                    const float l=dot(bilinear(k,left ? frameA : frameB,q-hop).rgb,lum);\n"
+    "                    const float r=dot(bilinear(k,left ? frameA : frameB,q+hop).rgb,lum);\n"
+    "                    if (max(l,r)>145.0f && min(l,r)<104.0f) {\n"
+    "                        xs=l>r ? -1.0f : 1.0f;\n"
+    "                        high=max(l,r);\n"
+    "                    }\n"
+    "                }\n"
+    "                if (gap) {\n"
+    "                    const float2 step=float2(4.0f,0);\n"
+    "                    const float l=dot(bilinear(k,frameA,qA-step).rgb,lum);\n"
+    "                    const float r=dot(bilinear(k,frameA,qA+step).rgb,lum);\n"
+    "                    xs=l>r ? -4.0f : 4.0f;\n"
+    "                    left=true;\n"
+    "                    if (max(l,r)>145.0f && min(l,r)<104.0f &&\n"
+    "                        dot(bilinear(k,frameB,qB-float2(xs,0)).rgb,lum)>145.0f)\n"
+    "                        high=max(l,r);\n"
+    "                }\n"
+    "                if (high>145.0f && high-low>48.0f) {\n"
+    "                    const float cut=(high+low)*0.5f;\n"
+    "                    float dx=0, center=0, mate=0;\n"
+    "                    const float2 seed=float2(xs,0);\n"
+    "                    const bool fit=left ? mirror_shift(k,frameA,frameB,qA+seed,qB+seed,high,cut,dx,center,mate) :\n"
+    "                                          mirror_shift(k,frameB,frameA,qB+seed,qA+seed,high,cut,dx,center,mate);\n"
+    "                    if (fit) {\n"
+    "                        center+=xs;\n"
+    "                        const float2 dm=float2(left ? dx : -dx,0);\n"
+    "                        const float2 a=qA+t*dm, b=qB-(1.0f-t)*dm;\n"
+    "                        const float za=rzA(int2(a/scA)), zb=rzB(int2(b/sc));\n"
+    "                        const float2 ac=qA+float2(left ? center : center-dx,0);\n"
+    "                        const float2 bc=qB+float2(left ? center-dx : center,0);\n"
+    "                        const float ca=rzA(int2(ac/scA)), cb=rzB(int2(bc/sc));\n"
+    "                        const float la=rzA(int2((ac+float2(mate,0))/scA)), lb=rzB(int2((bc+float2(mate,0))/sc));\n"
+    "                        // Synchronized indicators alternating A-B-A have\n"
+    "                        // the same two-frame geometry as a moving reflection.\n"
+    "                        const float2 old=(float2(uint2(pane>>16u,pane>>23u)&127u)-64.0f)/16.0f;\n"
+    "                        const float2 reverse=ac+old-dm;\n"
+    "                        const bool reversal=dot(bilinear(k,priorImg,reverse).rgb,lum)>cut &&\n"
+    "                            dot(bilinear(k,priorImg,reverse+float2(mate,0)).rgb,lum)>cut;\n"
+    "                        const float3 u=bilinear(k,frameA,a).rgb, w=bilinear(k,frameB,b).rgb;\n"
+    "                        const bool supported=xs==0.0f || dot(bilinear(k,priorImg,ac+old+dm).rgb,lum)>cut;\n"
+    "                        if (supported && !reversal && max(abs(za-v.z),abs(zb-v.z))<0.05f*v.z && max(abs(ca-v.z),abs(cb-v.z))<0.05f*v.z &&\n"
+    "                            max(abs(la-v.z),abs(lb-v.z))<0.05f*v.z && all(abs(u-w)<=32.0f) &&\n"
+    "                            abs(dot(u-w,lum))<0.5f*(high-low) && (!gap || dot(u,lum)>cut))\n"
+    "                            o.rgb=mix(u,w,t);\n"
+    "                    }\n"
     "                }\n"
     "            }\n"
     "        }\n"
@@ -6107,18 +6145,18 @@ static const char *MVFG_SOURCE =
     "kernel void mvfg_resolve(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
     "                         const device uint *keys [[buffer(1)]], constant uint &from [[buffer(4)]], T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
     "                         T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]],\n"
-    "                         T dil [[texture(6)]], T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]])\n"
+    "                         T dil [[texture(6)]], T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]], T priorImg [[texture(9)]], constant uint &priorState [[buffer(2)]])\n"
     "{\n"
-    "    resolve_body(kc, uint2(id.x, id.y + from), keys, frameA, frameB, depthB, mvB, depthA, mvA, dil, lvl0, outImg);\n"
+    "    resolve_body(kc, uint2(id.x, id.y + from), keys, frameA, frameB, depthB, mvB, depthA, mvA, dil, lvl0, outImg, priorImg, priorState);\n"
     "}\n"
     "kernel void mvfg_resolve_sdr(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
     "                             const device uint *keys [[buffer(1)]], constant uint &from [[buffer(4)]], T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
     "                             T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]],\n"
-    "                             T dil [[texture(6)]], T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]])\n"
+    "                             T dil [[texture(6)]], T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]], T priorImg [[texture(9)]], constant uint &priorState [[buffer(2)]])\n"
     "{\n"
     "    K k = kc;\n"
     "    k.flags = F_DEPTH_INVERTED | (PLANE_FG ? F_PLANE : 0u);\n"
-    "    resolve_body(k, uint2(id.x, id.y + from), keys, frameA, frameB, depthB, mvB, depthA, mvA, dil, lvl0, outImg);\n"
+    "    resolve_body(k, uint2(id.x, id.y + from), keys, frameA, frameB, depthB, mvB, depthA, mvA, dil, lvl0, outImg, priorImg, priorState);\n"
     "}\n"
     "#if LIGHT_FG\n"
     "// The shadow of the camera's own car stands still on the screen while the road runs under it, so a sample carried\n"
@@ -8555,7 +8593,7 @@ static void fg_timed(id<MTLCommandBuffer> commands)
 }
 static struct fg_k fg_last_k; // the constants of the last generation, for VICTORY_FRAMEGEN_DUMP
 // Records the frame half-way between slots a (the older) and b into fg_gen[b]; NO where it cannot be.
-static BOOL fg_generate(int a, int b)
+static BOOL fg_generate(int a, int b, int prev)
 {
     id<MTLTexture> pa = fg_ring[a], pb = fg_ring[b];
     const struct fg_inputs *ia = &fg_in[a], *ib = &fg_in[b];
@@ -8590,6 +8628,16 @@ static BOOL fg_generate(int a, int b)
         if (!(fg_road_mem[i] = fg_buf(fg_road_mem[i], FG_ROAD_BYTES))) return NO;
     struct fg_k k = { { ib->rsz[0], ib->rsz[1] }, { ia->rsz[0], ia->rsz[1] }, { (uint32_t)pb.width, (uint32_t)pb.height },
                       { ib->vscale[0], ib->vscale[1] }, { ia->vscale[0], ia->vscale[1] }, 0.5f, 0, flags, ib->planes[0], ib->planes[1], 0 };
+    // The previous real picture is protected from reuse by fg_write_slot.
+    // It can veto a reversal, never supply color to the new picture.
+    id<MTLTexture> prior = pa;
+    if (road && fg_road_slot == a && prev >= 0 && prev != a && prev != b &&
+        fg_in[prev].valid && !ia->reset && !ib->reset && fg_ohas[prev] && (flags & FG_PLANE_BIT) &&
+        fg_in[prev].rsz[0] == ia->rsz[0] && fg_in[prev].rsz[1] == ia->rsz[1] &&
+        fg_ring[prev].width == pa.width && fg_ring[prev].height == pa.height && fg_ring[prev].pixelFormat == pf) {
+        prior = fg_ring[prev];
+        k.pad = 1;
+    }
     id<MTLCommandBuffer> commands = [queue commandBuffer];
     if (!commands) return NO;
     if (road && fg_road_slot != a) { // what is kept is of another frame than the older one of this pair
@@ -8610,6 +8658,8 @@ static BOOL fg_generate(int a, int b)
     [c setTexture:fg_depth[b] atIndex:2]; [c setTexture:fg_motion[b] atIndex:3];
     [c setTexture:fg_depth[a] atIndex:4]; [c setTexture:fg_motion[a] atIndex:5];
     [c setTexture:fg_dil atIndex:6]; [c setTexture:fg_lvl atIndex:7]; [c setTexture:fg_gen[b] atIndex:8];
+    [c setTexture:prior atIndex:9];
+    if (!road) { const uint32_t none = 0; [c setBytes:&none length:sizeof none atIndex:2]; }
     MTLSize g8 = MTLSizeMake(8, 8, 1), rg = MTLSizeMake((k.rsz[0] + 7) / 8, (k.rsz[1] + 7) / 8, 1);
     MTLBarrierScope all = MTLBarrierScopeTextures | MTLBarrierScopeBuffers;
     if (road) {
@@ -9206,7 +9256,7 @@ static void fg_submit(struct present_args *a)
     atomic_fetch_add(&pull_presents, 1);
     // Only the two published slots can acquire new readers here.
     pthread_mutex_lock(&fg_mu);
-    int l = fg_latest, w = fg_write_slot(l, fg_prevslot, fg_reading);
+    int l = fg_latest, prev = fg_prevslot, w = fg_write_slot(l, prev, fg_reading);
     pthread_mutex_unlock(&fg_mu);
     pthread_mutex_lock(&submit_lock);
     // The halves of VICTORY_METAL_AB turn by the title's presents, shown this way too: without it a run with frame
@@ -9272,7 +9322,7 @@ static void fg_submit(struct present_args *a)
             else { fg_mfx_last = w; if (reset) atomic_fetch_add(&fg_n_reset, 1); else { gen = 1; atomic_fetch_add(&fg_n_gen, 1); } }
         }
         else if (reset) atomic_fetch_add(&fg_n_reset, 1);
-        else if (fg_frame = a->frame, fg_generate(l, w)) { gen = 1; atomic_fetch_add(&fg_n_gen, 1); }
+        else if (fg_frame = a->frame, fg_generate(l, w, prev)) { gen = 1; atomic_fetch_add(&fg_n_gen, 1); }
         else atomic_fetch_add(&fg_n_wait, 1);
         fg_road_slot = gen && fg_mode() == 2 ? w : -1;
         fg_report();

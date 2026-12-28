@@ -6,10 +6,11 @@
 # Requires macOS with Metal; no game. The CPU draws every picture, the one
 # half way between two of them too, so what a generated frame should show is known exactly. The last four pictures count, in the fast
 # drives all of those from one street lamp to the next: as the car passes one its own shadow swings around it.
-# FG_SEAT_GLASS=1..4 and FG_SEAT_MIRROR=1..11 are separate tests with --drive 3 --view seat.
+# FG_SEAT_GLASS=1..4 and FG_SEAT_MIRROR=1..14 are separate tests with --drive 3 --view seat.
 # Mirrors 1..4 move in either direction with and without cabin sway. 5..9 are
 # stationary, blinking, repeated, alternating and far-depth controls.
-# Each must remain byte-identical with tracking on and off.
+# Modes 5..12 must remain byte-identical with tracking on and off.
+# 13 and 14 score full narrow lamps and their centers during fast motion.
 # Usage: sh tools/macos/tests/fg-seat.sh [--bridge FILE] [--drive 0..10] [--view seat|chase] [--out FOLDER]
 # Each drive runs with the values of v0.1.7 (VICTORY_FRAMEGEN_CABIN=0, _SHADE=1, _TRAFFIC=0, _LAMP=1: "before") and with those of R7 now
 # (1, 2, 2 and 2: "now") on the same pictures. All twenty-two run one after the other unless
@@ -88,7 +89,7 @@ static struct moment moment_of(int d, float n, BOOL seat) {
     m.car[2] = (struct pose){ -3.7f, 40 + v->step*last + 9 + (v->extra & CALM ? 1.5f : v->step + 1.6f)*(last - n), (float)M_PI };  // meets the camera at the end
     m.wheel = 0.35f*sinf(0.35f*n);
     m.sway[0] = 0.0016f*sinf(1.7f*n); m.sway[1] = 0.0011f*sinf(2.3f*n + 1); // (the cabin moves by a pixel or two against the camera)
-    if (mirror==1 || mirror==3) m.sway[0]=m.sway[1]=0;
+    if (mirror==1 || mirror==3 || mirror>=13) m.sway[0]=m.sway[1]=0;
     return m;
 }
 static struct eye eye_of(const struct moment *m) {
@@ -166,7 +167,19 @@ static int reflection(const struct moment *m, float x, float y, float *rgb) {
     if (mirror==8 || mirror>=10) lamp = fabsf(u-((int)m->n%2 ? 4.5f : -4.5f)) < 4.f && b<.19f*scale;
     // An unrelated stationary light and a matching pair on another surface.
     if (mirror==10 && fabsf(u-27)<7.f && b<.19f*scale) lamp=YES;
-    if (mirror==11 && fabsf(u-27-((int)m->n%2 ? 4.5f : -4.5f))<4.f && b<.19f*scale) lamp=YES;
+    if ((mirror==11 || mirror==12) && fabsf(u-27-((int)m->n%2 ? 4.5f : -4.5f))<4.f && b<.19f*scale) lamp=YES;
+    // Continuous narrow reflections. In the overlap-free part, neither
+    // unwarped endpoint is bright. Score the center separately as mode 14.
+    if (mirror==13 || mirror==14) {
+        const float mid = 10.0f*(m->n-drives[3].frames+3);
+        const float dx = fabsf(fabsf(u-mid)-13.0f);
+        lamp = dx<3.0f && b<4.0f;
+        if (rgb) {
+            rgb[0]=lamp?1.0f:.09f; rgb[1]=lamp?.94f:.09f; rgb[2]=lamp?.80f:.1035f;
+        }
+        if (lamp) return mirror==14 && dx>1.5f ? 0 : 1;
+        return b<4.0f && dx>3.5f && dx<9.5f ? 2 : 0;
+    }
     if (mirror==7) lamp = fabsf(remainderf(u,13.f))<4.f && b<.19f*scale;
     if (rgb) {
         const float k=(fabsf(X)<.95f && Y>=.16f && Y<1.08f) ? .14f :
@@ -371,8 +384,8 @@ static void keep(const char *folder, int d, BOOL seat, const char *what, const u
 }
 static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, const char *folder) {
     struct maker m[2] = {{0}}; struct score off[3] = {{{0}}}; float step[2][64]; int found[2] = {0}, ground[2] = {0}; BOOL ok = YES; const int frames = drives[d].frames, last = mirror==6 || (mirror==8 || mirror>=10) ? 8 : scored_(d);
-    uint8_t *base = mirror>=5 ? malloc(OW*OH*4) : NULL;
-    if (mirror>=5 && !base) return NO;
+    uint8_t *base = mirror>=5 && mirror<13 ? malloc(OW*OH*4) : NULL;
+    if (mirror>=5 && mirror<13 && !base) return NO;
     for (int on = 0; on < 2; ++on) {
         cabin = on; shade = on ? 2 : 1; traffic = on ? 2 : 0; lamp = on ? 2 : 1;
         if (mirror) {
@@ -388,6 +401,27 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
         if (n) {
             const struct moment half = moment_of(d, n-0.5f, seat); uint8_t *want = scored ? draw(&half) : NULL; uint16_t *where = scored ? regions_(&half) : NULL;
             if (scored) add(&off[2], p, want, where); // (the newer frame shown in place of a generated one)
+            // Repeat one valid, fast-moving pair with only the previous
+            // history marked cut. The prior picture must no longer help.
+            // Restore the input slot before the ordinary scored dispatch.
+            if (mirror==13 && n==frames-3) {
+                uint8_t *cut[2];
+                for (int on=0; on<2; ++on) {
+                    struct maker *h=&m[on];
+                    const int input=h->now;
+                    uint32_t *state=h->held[input].contents;
+                    const uint32_t saved=*state;
+                    if ((saved & 5u)!=1u || h->latest[input]!=a.picture || !h->prior[input]) return NO;
+                    *state=saved|4u;
+                    cut[on]=make(h,a,b,513);
+                    *state=saved;
+                    h->now=input;
+                    if (!cut[on]) return NO;
+                }
+                if (memcmp(cut[0],cut[1],OW*OH*4)) { fprintf(stderr,"reflection crossed cut\n"); ok=NO; }
+                else printf("prior cut rejected, checking clean replay\n");
+                free(cut[0]); free(cut[1]);
+            }
             for (int on = 0; on < 2; ++on) {
                 uint8_t *q = make(&m[on], a, b, 513); if (!q) return NO;
                 const uint32_t *w = (const uint32_t *)m[on].keys.contents + 4*DW*DH + 4; // CAM_AT
@@ -418,15 +452,21 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
     for (int on = 0; on <= HAS_CABIN; ++on) printf("  %-8s step found in %d of %d, the last %.2f of %.2f m, the ground in %d\n", on ? "now" : "before", found[on], last, step[on][frames-1], drives[d].step, ground[on]);
     printf("  %-24s %8s   newer frame       before            now\n", "levels off, plainly wrong", "pixels");
     for (int r = 0; r < REGIONS; ++r) {
-        const double n = off[0].n[r] ? off[0].n[r] : 1; if (off[0].n[r] < 400) continue;
+        const double n = off[0].n[r] ? off[0].n[r] : 1; if (off[0].n[r] < (mirror==14 && r==R_MLAMP ? 300 : 400)) continue;
         const double e[3] = { off[0].sum[r]/n, off[1].sum[r]/n, off[2].sum[r]/n }, w[3] = { 100*off[0].wrong[r]/n, 100*off[1].wrong[r]/n, 100*off[2].wrong[r]/n };
         const BOOL fine = !HAS_CABIN || (e[1] <= e[0] + 0.5 && w[1] <= w[0] + 1.0 && (r != R_BEHIND || e[1] <= e[2] + 0.3)); ok &= fine; // (behind the own car never worse than the newer frame held still)
         printf("  %-24s %8ld  %6.2f %5.1f%%  %6.2f %5.1f%%", names_[r], off[0].n[r]/last, e[2], w[2], e[0], w[0]); if (HAS_CABIN) printf("  %6.2f %5.1f%%  %s", e[1], w[1], fine ? "ok" : "WORSE"); printf("\n");
     }
-    if (mirror && (off[1].n[R_MLAMP]<400 || off[1].n[R_MTRAIL]<400)) return NO;
-    if (mirror && mirror<=4) for (int r=R_MLAMP; r<=R_MTRAIL; ++r) {
+    if (mirror && (off[1].n[R_MLAMP]<(mirror==14 ? 300 : 400) || off[1].n[R_MTRAIL]<400)) return NO;
+    if (mirror && (mirror<=4 || mirror>=13)) for (int r=R_MLAMP; r<=R_MTRAIL; ++r) {
         ok &= off[1].sum[r] < .85*off[0].sum[r] && off[1].wrong[r] < .9*off[0].wrong[r];
         ok &= off[1].sum[r] < off[2].sum[r] && off[1].wrong[r] < off[2].wrong[r];
+    }
+    if (mirror>=13) {
+        // Fast narrow lights must retain their bright center and leave
+        // neither endpoint behind on the mirror.
+        for (int r=R_MLAMP; r<=R_MTRAIL; ++r)
+            ok &= off[1].wrong[r] < 0.05*off[1].n[r];
     }
     if (pane && seat) {
         if (off[1].n[R_GLASS]<400 || off[1].n[R_TRAIL]<400 || off[1].n[R_SHOULDER]<400) return NO;
@@ -438,7 +478,7 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
         ok &= copy < (pane<3 ? 0.02 : 0.01);
     }
     if (HAS_CABIN) { // The step itself has to be right, and from the seat the whole picture nearer to the truth for it.
-        const BOOL right = found[1] == last && fabsf(step[1][frames-1] - drives[d].step) < 0.02f*drives[d].step + 0.004f, nearer = !seat || (mirror>=5 ? off[1].sum[R_ALL]==off[0].sum[R_ALL] : off[1].sum[R_ALL] < off[0].sum[R_ALL]);
+        const BOOL right = found[1] == last && fabsf(step[1][frames-1] - drives[d].step) < 0.02f*drives[d].step + 0.004f, nearer = !seat || (mirror>=5 && mirror<13 ? off[1].sum[R_ALL]==off[0].sum[R_ALL] : off[1].sum[R_ALL] < off[0].sum[R_ALL]);
         // The road near the car goes with the car's speed, and an oncoming car is where it was (by day; at night only its lamps show).
         const double road = off[1].sum[R_ROAD]/fmax(off[1].n[R_ROAD], 1); const BOOL runs = road < (drives[d].extra ? 1.8 : 1.2), there = d || off[1].sum[R_CARS] < 0.7*off[0].sum[R_CARS];
         if (!runs) printf("  the road near the car does not go with it\n"); if (!there) printf("  the other cars are not where they were\n"); ok &= runs && there;
@@ -460,8 +500,8 @@ int main(int count, char **args) { @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> queue = [dev newCommandQueue]; if (!queue || count < 3) return 2;
     pane = getenv("FG_SEAT_GLASS") ? atoi(getenv("FG_SEAT_GLASS")) : 0;
     mirror = getenv("FG_SEAT_MIRROR") ? atoi(getenv("FG_SEAT_MIRROR")) : 0;
-    if (mirror && (mirror<1 || mirror>11 || !HAS_CABIN || pane || atoi(args[1])!=3 || strcmp(args[2],"seat"))) {
-        fprintf(stderr,"FG_SEAT_MIRROR=1..11 needs --drive 3 --view seat and a compatible bridge\n"); return 2;
+    if (mirror && (mirror<1 || mirror>14 || !HAS_CABIN || pane || atoi(args[1])!=3 || strcmp(args[2],"seat"))) {
+        fprintf(stderr,"FG_SEAT_MIRROR=1..14 needs --drive 3 --view seat and a compatible bridge\n"); return 2;
     }
     if (pane && (pane<1 || pane>4 || atoi(args[1])!=3 || strcmp(args[2], "seat"))) {
         fprintf(stderr,"FG_SEAT_GLASS=1..4 needs --drive 3 --view seat\n"); return 2;

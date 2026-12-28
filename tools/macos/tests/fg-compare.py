@@ -111,6 +111,7 @@ int main(void) {
         for (int r = 0; r < ROUNDS; ++r) {
             for (int v = 0; v < 2; ++v) {
                 m[v].now = 0;
+                for (int h = 0; h < 2; ++h) m[v].prior[h] = m[v].latest[h] = nil;
                 for (int h = 0; h < 2; ++h) memset(m[v].held[h].contents, 0, HELD*4);
             }
             for (int i = 0; i < PAIRS; ++i) @autoreleasepool {
