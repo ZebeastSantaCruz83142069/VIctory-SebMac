@@ -80,12 +80,15 @@ pub(crate) extern "system" fn set_interval(
         tracing::info!(?interval, "frame interval");
     }
     // A new interval starts from now, after the last tick handed out.
+    // next_tick reserves a tick under this lock. An interval change
+    // must include every reservation made before the change.
+    let mut clock = clock();
     let first = LAST
         .iter()
         .map(|t| t.load(Ordering::Relaxed))
         .max()
         .unwrap_or(0);
-    *clock() = Some(Clock {
+    *clock = Some(Clock {
         start: Instant::now(),
         interval,
         first,
@@ -128,14 +131,17 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// the frame thread, run perf3). A wait that
 /// comes within `limit` takes the tick here, under the clock's lock, so two
 /// threads waiting for one kind never take the same tick.
-fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
+/// Return the clock reading behind the delay too. A thread may lose
+/// its core between reserving a tick and starting its sleep.
+fn next_tick(kind: u32, limit: Duration) -> (u64, Duration, Instant) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
         interval: SIXTIETH,
         first: 0,
     });
-    let elapsed = c.start.elapsed().as_nanos();
+    let sampled = Instant::now();
+    let elapsed = sampled.saturating_duration_since(c.start).as_nanos();
     let interval = c.interval.as_nanos().max(1);
     let tick = (c.first + (elapsed / interval) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
     let at = u128::from(tick - c.first) * interval;
@@ -143,7 +149,7 @@ fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
     if wait <= limit {
         last(kind).fetch_max(tick, Ordering::Relaxed);
     }
-    (tick, wait)
+    (tick, wait, sampled)
 }
 
 /// Device method: blocks until the next tick (or the time-out); an origin
@@ -162,12 +168,12 @@ pub(crate) extern "system" fn wait(
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // The tick is only logged (diagnostics); taking it is what counts.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (tick, wait) = next_tick(kind, limit);
+    let (tick, wait, sampled) = next_tick(kind, limit);
     let (hr, sleep) = if wait > limit { (TIMEOUT, limit) } else { (S_OK, wait) };
-    let timed = sleeps::on().then(Instant::now);
-    rest(sleep, direct());
-    if let Some(at) = timed {
-        sleeps::note(kind, sleep, at.elapsed());
+    let timed = sleeps::on();
+    rest_from(sampled, sleep, direct());
+    if timed {
+        sleeps::note(kind, sleep, sampled.elapsed());
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -226,14 +232,28 @@ fn direct() -> bool {
 /// into `sched_yield`: a frame that was late already gave its core away,
 /// twice, and could wait 10 ms for the next one. `direct` does neither.
 pub(crate) fn rest(sleep: Duration, direct: bool) {
-    if !direct {
-        return std::thread::sleep(sleep);
+    rest_from(Instant::now(), sleep, direct);
+}
+
+fn rest_from(start: Instant, sleep: Duration, direct: bool) {
+    if sleep.is_zero() && direct {
+        return;
     }
-    let start = Instant::now();
-    // (It can end early: a token left over, or a wake-up for no reason. Whole
-    // milliseconds, rounded down: the host rounds up, and wakes a little late.)
-    while let Some(left) = sleep.checked_sub(start.elapsed()).filter(|left| !left.is_zero()) {
-        std::thread::park_timeout(Duration::from_millis((left.as_millis() as u64).max(1)));
+    if !direct {
+        return std::thread::sleep(sleep.saturating_sub(start.elapsed()));
+    }
+    park_until(start, sleep, Instant::now, std::thread::park_timeout);
+}
+
+fn park_until(start: Instant, sleep: Duration, mut now: impl FnMut() -> Instant, mut park: impl FnMut(Duration)) {
+    // A token left over or a spurious wake can end a park early. Keep
+    // the same deadline on every retry. The host rounds milliseconds up.
+    loop {
+        let left = sleep.saturating_sub(now().saturating_duration_since(start));
+        if left.is_zero() {
+            return;
+        }
+        park(Duration::from_millis((left.as_millis() as u64).max(1)));
     }
 }
 
@@ -423,7 +443,7 @@ mod tests {
             .collect();
         assert!(flips.windows(2).all(|w| w[1] == w[0] + 1), "{flips:?}");
         // Even when a flip wait begins on the tick another just ended on.
-        let (tick, _) = next_tick(FLIP, Duration::ZERO);
+        let (tick, ..) = next_tick(FLIP, Duration::ZERO);
         assert!(tick > flips[3]);
         // A flip wait begun after its tick passed (two ticks missed) ends at
         // once, on the latest tick passed; the next one waits for the next.
@@ -436,6 +456,28 @@ mod tests {
         assert!(late >= flips[3] + 2, "{late} after {}", flips[3]);
         assert_eq!(wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token), S_OK);
         assert_eq!(LAST[2].load(Ordering::Relaxed), late + 1);
+    }
+
+    #[test]
+    fn preemption_and_early_wakes_share_the_reserved_tick() {
+        let sampled = Instant::now();
+        let ms = Duration::from_millis(1);
+        // Descheduled for 12 ms after reserving a tick 16 ms away.
+        // A spurious wake follows at 15 ms. Replaying the original delay
+        // would hold the first park for 16 ms instead of the remaining 4.
+        let mut times = [12_u32, 15, 16].into_iter();
+        let mut parks = Vec::new();
+        park_until(
+            sampled,
+            16 * ms,
+            || sampled + times.next().unwrap() * ms,
+            |left| parks.push(left),
+        );
+        assert_eq!(parks, [4 * ms, ms]);
+        // Already late, including a short timeout before the tick.
+        for delay in [16 * ms, 3 * ms, Duration::ZERO] {
+            park_until(sampled, delay, || sampled + 18 * ms, |_| panic!("slept past the deadline"));
+        }
     }
 
     /// A sleep without Wine's server lasts as long as it should, whatever
@@ -535,8 +577,8 @@ mod tests {
     fn waits_begun_together_take_different_ticks() {
         const VBLANK: u32 = 1;
         let long = Duration::from_secs(1);
-        let (first, _) = next_tick(VBLANK, long);
-        let (second, _) = next_tick(VBLANK, long);
+        let (first, ..) = next_tick(VBLANK, long);
+        let (second, ..) = next_tick(VBLANK, long);
         assert!(second > first, "{second} after {first}");
         next_tick(VBLANK, Duration::ZERO);
         assert_eq!(last(VBLANK).load(Ordering::Relaxed), second);

@@ -46,6 +46,9 @@ pub(crate) struct Pending {
     now: AtomicBool,
     taken: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    // A compile only wakes threads that need this pipeline. Cold shader
+    // batches otherwise wake every waiter on every worker completion.
+    done: (Mutex<()>, Condvar),
     /// The Metal pipeline (`VICTORY_GPU=metal`), made where `made` is.
     metal: OnceLock<Option<super::metal::MetalPipeline>>,
     /// `VICTORY_MERGE_DRAWS`: a mesh pipeline's merged-draw variant.
@@ -117,6 +120,7 @@ impl Pending {
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             made,
+            done: (Mutex::new(()), Condvar::new()),
             metal: OnceLock::new(),
             merged: OnceLock::new(),
             pull: OnceLock::new(),
@@ -126,6 +130,23 @@ impl Pending {
             used: AtomicBool::new(false),
             lifetime: FrameWait::new(),
             waited_us: AtomicU64::new(0),
+        }
+    }
+
+    // A worker publishes made before taking this lock to notify. Check
+    // it under the same lock so completion cannot be missed before parking.
+    fn wait_for_completion(&self, deadline: Instant) {
+        let (lock, done) = &self.done;
+        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.made.get().is_none() {
+            let rest = deadline.saturating_duration_since(Instant::now());
+            if rest.is_zero() {
+                break;
+            }
+            held = done
+                .wait_timeout(held, rest)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 
@@ -193,7 +214,7 @@ impl Pending {
             );
             made
         });
-        let (lock, done) = &DONE;
+        let (lock, done) = &self.done;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
         drop(_held);
@@ -327,9 +348,6 @@ fn log(what: &str, key: &str, rest: impl FnOnce() -> String) {
         let _ = writeln!(file, "{what}\t{key}\t{}", rest());
     }
 }
-
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Waiting allowed per title frame, over all threads: 500 ms, or
 /// `VICTORY_PIPELINE_WAIT_MS` (0 to 500). Shorter trades a frame frozen on a
@@ -565,20 +583,7 @@ fn wait_within(p: &Pending, frame: u64, allowed: Duration, frames: &FrameWait) -
     let Some((frame, left, own)) = allowance(p, frame, started, allowed, frames) else {
         return Duration::ZERO;
     };
-    {
-        let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while p.made.get().is_none() {
-            let rest = left.saturating_sub(started.elapsed());
-            if rest.is_zero() {
-                break;
-            }
-            held = done
-                .wait_timeout(held, rest)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-    }
+    p.wait_for_completion(started + left);
     let ended = Instant::now();
     let waited = ended.saturating_duration_since(started);
     if let Some(span) = p.lifetime.leave(0, ended)
@@ -603,10 +608,10 @@ fn wait_within(p: &Pending, frame: u64, allowed: Duration, frames: &FrameWait) -
 /// time screen passes have before the next present. False if none is left,
 /// and `p` waits as the others do.
 fn wait_long(p: &Pending) -> bool {
-    let Some(left) = screen::left(crate::queue::presented()) else {
+    let Some(deadline) = screen::deadline(crate::queue::presented()) else {
         return false;
     };
-    let (made, ms) = until_made(p, left);
+    let (made, ms) = until_made(p, deadline);
     if !made {
         screen::ran_out();
     }
@@ -616,29 +621,17 @@ fn wait_long(p: &Pending) -> bool {
     true
 }
 
-/// Waits for `p` for up to `left`: whether it is made, and how long that was,
-/// in milliseconds.
-fn until_made(p: &Pending, left: Duration) -> (bool, u64) {
+/// Whether `p` is made and milliseconds waited. Use the screen pass
+/// deadline even if scheduling delayed this thread after it was admitted.
+fn until_made(p: &Pending, deadline: Instant) -> (bool, u64) {
     let started = Instant::now();
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        held = done
-            .wait_timeout(held, rest)
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
-    }
-    drop(held);
+    p.wait_for_completion(deadline);
     (p.made.get().is_some(), started.elapsed().as_millis() as u64)
 }
 
 /// `VICTORY_DISPATCH_WAIT=1` (mac; off by default): a dispatch waits for its
 /// pipeline as passes over the screen do, up to their time between two presents
-/// ([`screen::left_for_dispatches`]), and compute pipelines are made ahead of
+/// ([`screen::dispatch_deadline`]), and compute pipelines are made ahead of
 /// the draws'. A draw left out is missing for some frames. A dispatch may write
 /// what the title does not write again: with 2 to 25 draws and dispatches left
 /// out as the world came up, its palms stood without some of their fronds for
@@ -662,10 +655,10 @@ fn wait_dispatch(p: &Pending) -> bool {
     if p.gave_up.load(Ordering::Relaxed) {
         return false;
     }
-    let Some(left) = screen::left_for_dispatches(crate::queue::presented()) else {
+    let Some(deadline) = screen::dispatch_deadline(crate::queue::presented()) else {
         return false;
     };
-    let (made, ms) = until_made(p, left);
+    let (made, ms) = until_made(p, deadline);
     if !made {
         p.gave_up.store(true, Ordering::Relaxed);
     }
@@ -901,6 +894,19 @@ mod tests {
         assert_eq!([(true, true), (true, false), (false, true), (false, false)].map(|(now, dispatch)| place(now, dispatch)), [0, 1, 2, 3]);
     }
 
+    #[test]
+    fn an_unrelated_waiter_cannot_block_completion() {
+        let waiting = Pending::new(Vec::new(), None, &[]);
+        let ready = Pending::new(Vec::new(), None, &[]);
+        let _checking = waiting.done.0.lock().unwrap();
+        // A shared completion lock would serialize these two. Check
+        // before calling make so a regression fails instead of hanging.
+        assert!(ready.done.0.try_lock().is_ok());
+        ready.make();
+        assert!(until_made(&ready, Instant::now()).0);
+        assert!(waiting.made.get().is_none());
+    }
+
     /// A dispatch waits past a frame's allowance until its pipeline is made;
     /// for one that is not, once.
     #[test]
@@ -917,7 +923,7 @@ mod tests {
         maker.join().unwrap();
         assert!(p.made.get().is_some() && !p.gave_up.load(Ordering::Relaxed));
         let never = Pending::new(Vec::new(), None, &[]);
-        assert_eq!(until_made(&never, Duration::from_millis(5)).0, false);
+        assert_eq!(until_made(&never, Instant::now() + Duration::from_millis(5)).0, false);
         never.gave_up.store(true, Ordering::Relaxed);
         assert!(!wait_dispatch(&never), "not a second time");
     }

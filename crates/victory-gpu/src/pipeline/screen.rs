@@ -72,18 +72,18 @@ struct Waits {
 }
 
 impl Waits {
-    /// How much longer a screen pass may be waited for after `presents`
-    /// presents; `None` when it waits as the other pipelines do.
-    fn left(&mut self, presents: u64, now: Instant, budget: Duration) -> Option<Duration> {
+    /// The deadline for a screen pass after `presents` presents, or
+    /// `None` when it waits as the other pipelines do.
+    fn deadline(&mut self, presents: u64, now: Instant, budget: Duration) -> Option<Instant> {
         if self.late {
             return None;
         }
-        self.window_left(presents, now, budget)
+        self.window_deadline(presents, now, budget)
     }
 
-    /// What is left of the running wait after `presents` presents, which all
-    /// long waits share; the first one starts it.
-    fn window_left(&mut self, presents: u64, now: Instant, budget: Duration) -> Option<Duration> {
+    /// All long waits between two presents share the same end. Return it
+    /// unchanged so a preempted waiter cannot restart the remaining time.
+    fn window_deadline(&mut self, presents: u64, now: Instant, budget: Duration) -> Option<Instant> {
         let end = match self.window {
             // A late waiter can share the running deadline but must
             // never renew it by arriving with an older present count.
@@ -93,8 +93,7 @@ impl Waits {
                 now + budget
             }
         };
-        let left = end.saturating_duration_since(now);
-        (!left.is_zero()).then_some(left)
+        (now < end).then_some(end)
     }
 
     /// A wait ended without its pipeline; whether that is news.
@@ -123,17 +122,17 @@ fn waits() -> std::sync::MutexGuard<'static, Waits> {
     WAITS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// How much longer a screen pass may be waited for before the next present;
-/// `None` when it waits as the other pipelines do.
-pub(super) fn left(presents: u64) -> Option<Duration> {
-    waits().left(presents, Instant::now(), budget()?)
+/// When the current screen pass wait must end, or `None` when it
+/// waits as the other pipelines do.
+pub(super) fn deadline(presents: u64) -> Option<Instant> {
+    waits().deadline(presents, Instant::now(), budget()?)
 }
 
 /// The same for a dispatch (`super::make`, `VICTORY_DISPATCH_WAIT`): it waits
 /// within the screen passes' time, so that the two together stay under the
 /// watchdog, and also while screen passes are late.
-pub(super) fn left_for_dispatches(presents: u64) -> Option<Duration> {
-    waits().window_left(presents, Instant::now(), budget()?)
+pub(super) fn dispatch_deadline(presents: u64) -> Option<Instant> {
+    waits().window_deadline(presents, Instant::now(), budget()?)
 }
 
 /// A screen pass was queued.
@@ -185,12 +184,12 @@ mod tests {
     fn stale_present_cannot_restart_the_watchdog() {
         let (mut w, t) = (new(), Instant::now());
         let budget = Duration::from_secs(15);
-        assert_eq!(w.window_left(7, t, budget), Some(budget));
+        assert_eq!(w.window_deadline(7, t, budget), Some(t + budget));
         let next = t + budget;
-        assert_eq!(w.window_left(8, next, budget), Some(budget));
+        assert_eq!(w.window_deadline(8, next, budget), Some(next + budget));
         let last = next + Duration::from_secs(14);
-        assert_eq!(w.window_left(7, last, budget), Some(Duration::from_secs(1)));
-        assert_eq!(w.window_left(8, next + budget, budget), None);
+        assert_eq!(w.window_deadline(7, last, budget), Some(next + budget));
+        assert_eq!(w.window_deadline(8, next + budget, budget), None);
     }
 
     /// Unset or unreadable is the default, `0` is off, and no value goes
@@ -214,12 +213,12 @@ mod tests {
     fn waits_between_two_presents_share_one_end() {
         let (mut w, t, budget) = (new(), Instant::now(), Duration::from_secs(15));
         let s = Duration::from_secs;
-        assert_eq!(w.left(7, t, budget), Some(s(15)));
+        assert_eq!(w.deadline(7, t, budget), Some(t + s(15)));
         // A second thread, 14 s later: one second, not fifteen more.
-        assert_eq!(w.left(7, t + s(14), budget), Some(s(1)));
-        assert_eq!(w.left(7, t + s(15), budget), None);
-        assert_eq!(w.left(7, t + s(40), budget), None);
-        assert_eq!(w.left(8, t + s(40), budget), Some(s(15)));
+        assert_eq!(w.deadline(7, t + s(14), budget), Some(t + s(15)));
+        assert_eq!(w.deadline(7, t + s(15), budget), None);
+        assert_eq!(w.deadline(7, t + s(40), budget), None);
+        assert_eq!(w.deadline(8, t + s(40), budget), Some(t + s(55)));
     }
 
     /// A wait that runs out ends the long waits until every queued screen
@@ -228,16 +227,16 @@ mod tests {
     fn a_wait_that_runs_out_is_not_repeated() {
         let (mut w, t, budget) = (new(), Instant::now(), Duration::from_secs(15));
         (w.open, w.late) = (2, false);
-        assert!(w.left(1, t, budget).is_some());
+        assert!(w.deadline(1, t, budget).is_some());
         assert!(w.ran_out());
         // A second thread whose wait ends at the same time.
         assert!(!w.ran_out());
-        assert_eq!(w.left(1, t, budget), None);
-        assert_eq!(w.left(2, t, budget), None);
+        assert_eq!(w.deadline(1, t, budget), None);
+        assert_eq!(w.deadline(2, t, budget), None);
         assert!(!w.made());
-        assert_eq!(w.left(3, t, budget), None);
+        assert_eq!(w.deadline(3, t, budget), None);
         assert!(w.made());
-        assert_eq!(w.left(4, t, budget), Some(budget));
+        assert_eq!(w.deadline(4, t, budget), Some(t + budget));
     }
 
     /// Dispatches wait to the same end as the screen passes, and still wait
@@ -246,13 +245,13 @@ mod tests {
     fn dispatches_share_the_screen_passes_window() {
         let (mut w, t, budget) = (new(), Instant::now(), Duration::from_secs(15));
         let s = Duration::from_secs;
-        assert_eq!(w.left(3, t, budget), Some(s(15)));
-        assert_eq!(w.window_left(3, t + s(10), budget), Some(s(5)));
+        assert_eq!(w.deadline(3, t, budget), Some(t + s(15)));
+        assert_eq!(w.window_deadline(3, t + s(10), budget), Some(t + s(15)));
         w.open = 1;
         assert!(w.ran_out());
-        assert_eq!(w.left(4, t + s(20), budget), None);
-        assert_eq!(w.window_left(4, t + s(20), budget), Some(s(15)));
-        assert_eq!(w.window_left(4, t + s(35), budget), None);
+        assert_eq!(w.deadline(4, t + s(20), budget), None);
+        assert_eq!(w.window_deadline(4, t + s(20), budget), Some(t + s(35)));
+        assert_eq!(w.window_deadline(4, t + s(35), budget), None);
     }
 
     /// A pipeline made just as its wait ends leaves nothing late.
