@@ -63,6 +63,7 @@ static void reset(void)
     fg_waiting_n = 0; atomic_store(&finished, 0);
     fg_seen_pair = fg_pair = fg_timed_pair = fg_shown_pair = fg_gone_pair = fg_late_pair = fg_at_work = 0;
     fg_seen_at = fg_lead = fg_due = fg_made_when = fg_made_hold = 0;
+    fg_watch_min = 0.014;
     fg_made_pair = fg_lag_n = 0; memset(fg_lags, 0, sizeof fg_lags);
     atomic_store(&fg_turn_going, 0); atomic_store(&fg_newest, 0);
     atomic_store(&fg_n_lost, 0); atomic_store(&fg_n_hurried, 0); atomic_store(&fg_n_early, 0); atomic_store(&fg_n_unseen, 0);
@@ -79,7 +80,7 @@ static void made(u64 pair) { [picture(pair, 1) present]; } // a generated one go
 // Its completed handler: in how long it is due. (fg_show calls fg_made_late when the wait after that is over, too.)
 static double due_in(double hold)
 {
-    const double wait = fg_made_done(fg_made_pair + 1, hold);
+    const double wait = fg_made_done(fg_made_pair + 1, hold, 0);
     os_unfair_lock_lock(&fg_turn_lock);
     const double due = wait - fg_seen_wait();
     os_unfair_lock_unlock(&fg_turn_lock);
@@ -95,7 +96,7 @@ static double wait_after(int n, double lag)
         pair++;
         fg_due = 0; // due at once
         made(pair);
-        (void)fg_made_done(pair, 0.025);
+        (void)fg_made_done(pair, 0.025, 0);
         title(pair, 0.030);
         clock_now += lag;
         seen(pair, clock_now);
@@ -181,7 +182,7 @@ static void cases(void)
     double from = clock_now;
     made(2);
     clock_now = from + 0.005;
-    NEAR(fg_made_done(2, 0.030), 0.014);
+    NEAR(fg_made_done(2, 0.030, 0), 0.014);
     title(2, 0.030);
     clock_now = from + 0.012;
     shown(1, clock_now, 0.0);
@@ -189,7 +190,7 @@ static void cases(void)
     NEAR(fg_made_late(2), 0.012 + 0.030 + 0.014 - 0.019);
     assert(logged == 1 && fg_n_unseen == 0);
     clock_now = from + 0.0565;
-    assert(fg_made_done(1, 0.025) == 0.0 && fg_made_pair == 2);
+    assert(fg_made_done(1, 0.025, 0) == 0.0 && fg_made_pair == 2);
     shown(1, clock_now, 0.0);
     NEAR(fg_due, from + 0.012);
     assert(fg_made_late(2) == 0.0 && logged == 2 && log_[1].at == 0.0 && fg_n_unseen == 1);
@@ -201,7 +202,7 @@ static void cases(void)
     seen(1, from);
     made(2);
     clock_now = from + 0.010;
-    NEAR(fg_made_done(2, 0.025), 0.045 + 0.014);
+    NEAR(fg_made_done(2, 0.025, 0), 0.045 + 0.014);
     title(2, 0.030);
     clock_now = from + 0.050;
     shown(1, clock_now, 0.030);
@@ -215,7 +216,7 @@ static void cases(void)
     // A time further away than any hold is a clock gone wrong: no longer wait for that.
     reset();
     made(1);
-    (void)fg_made_done(1, 0.025);
+    (void)fg_made_done(1, 0.025, 0);
     title(1, 0.030);
     fg_due = clock_now + 30;
     assert(fg_made_late(1) == 0.0 && logged == 2 && fg_n_unseen == 1);
@@ -225,14 +226,14 @@ static void cases(void)
     made(1);
     title(1, 0.030);
     seen(1, clock_now);
-    assert(fg_made_done(1, 0.025) == 0.0);
+    assert(fg_made_done(1, 0.025, 0) == 0.0);
     shown(2, clock_now + 0.045, 0.0);
     shown(1, clock_now + 0.080, 0.030);
     NEAR(fg_due, clock_now + 0.045);
     assert(fg_lead == 0.0);
     made(3);
-    (void)fg_made_done(3, 0.025);
-    assert(fg_made_done(3, 0.010) == 0.0);
+    (void)fg_made_done(3, 0.025, 0);
+    assert(fg_made_done(3, 0.010, 0) == 0.0);
     clock_now += 0.1;
     assert(fg_made_late(3) == 0.0 && fg_n_unseen == 1);
     assert(fg_made_late(3) == 0.0 && fg_n_unseen == 1);
@@ -310,14 +311,39 @@ static void waits(void)
     NEAR(wait_after(15, 0.0125), 0.025);
     // One the display dropped, one of another pair and one shown before its time teach nothing wrong.
     const u64 n = fg_lag_n, pair = fg_seen_pair;
-    (void)fg_made_done(pair + 1, 0.025); seen(pair + 1, 0.0);
+    (void)fg_made_done(pair + 1, 0.025, 0); seen(pair + 1, 0.0);
     seen(pair + 2, clock_now);
     assert(fg_lag_n == n);
     fg_due = clock_now + 0.005;
-    NEAR(fg_made_done(pair + 3, 0.025), 0.055);
+    NEAR(fg_made_done(pair + 3, 0.025, 0), 0.055);
     clock_now += 0.020;
     seen(pair + 3, clock_now);
     assert(fg_lag_n == n + 1 && fg_lags[n % FG_LAGS] == 0.0);
+
+    // A callback after one slow display step still owns the pair. A
+    // missing one must never strand the title or release it twice.
+    reset();
+    made(1);
+    NEAR(fg_made_done(1, 0.0, 1), 0.018);
+    title(1, 0.028);
+    clock_now += 0.016;
+    seen(1, clock_now); settle();
+    assert(logged == 2 && fg_n_unseen == 0);
+    assert(fg_made_late(1) == 0.0 && fg_n_unseen == 0);
+    reset();
+    made(1);
+    NEAR(fg_made_done(1, 0.0, 1), 0.018);
+    title(1, 0.028);
+    clock_now += 0.018;
+    assert(fg_made_late(1) == 0.0 && fg_n_unseen == 1 && logged == 2);
+    assert(fg_made_late(1) == 0.0 && fg_n_unseen == 1 && logged == 2);
+    reset();
+    NEAR(wait_after(15, 0.006), 0.014);
+    fg_due=0;
+    NEAR(fg_made_done(fg_seen_pair+1, 0.0, 1), 0.018);
+    assert(fg_made_done(fg_seen_pair+1, 0.0, 0)==0.0);
+    NEAR(fg_seen_wait(), 0.018);
+    reset();
 }
 
 // A title that is ahead of the GPU: it tells of a frame every `every` seconds, and the pictures are there `behind` later. The
@@ -438,7 +464,7 @@ static void *gpu(void *unused)
         while (atomic_load(&done_pair) < pair) (usleep)(5);
         if (rand_r(&seed) % 40 == 0) (usleep)(rand_r(&seed) % 900);
         const int lost = rand_r(&seed) % 100 == 0;
-        double wait = hand ? fg_made_done(pair, 0.0001) : 0.0;
+        double wait = hand ? fg_made_done(pair, 0.0001, 0) : 0.0;
         if (!lost) atomic_store(&answered, pair);
         else while (wait > 0.0) { (usleep)((unsigned)(wait * 1e6)); wait = fg_made_late(pair); } // (off: nobody looks for it)
     }

@@ -3301,6 +3301,7 @@ static u64 fg_off_n;
 // Count completed displays, not just generated work. Some drawables
 // never reach the display (presentedTime == 0).
 static u64 fg_delivered[2], fg_unshown, fg_gap90;
+static u64 fg_missed[3]; // unpaired title, paired title, generated
 static double fg_previous_time;
 static void fg_delivery_report(void)
 {
@@ -3312,20 +3313,28 @@ static void fg_delivery_report(void)
     last = now;
     os_unfair_lock_lock(&fg_pace_lock);
     u64 real = fg_delivered[0], gen = fg_delivered[1], zero = fg_unshown, gaps = fg_gap90;
+    const u64 single = fg_missed[0], paired = fg_missed[1], midpoint = fg_missed[2];
+    fg_missed[0] = fg_missed[1] = fg_missed[2] = 0;
     fg_delivered[0] = fg_delivered[1] = fg_unshown = fg_gap90 = 0;
     os_unfair_lock_unlock(&fg_pace_lock);
     fprintf(stderr, "victory_metal: delivery %.3f s: real %llu generated %llu unshown %llu gaps90 %llu visible_fps %.2f\n",
             seconds, real, gen, zero, gaps, (real + gen)/seconds);
+    if (zero) fprintf(stderr,"victory_metal: zero display timestamps unpaired %llu paired %llu generated %llu\n",single,paired,midpoint);
 }
 // VICTORY_FRAMEGEN_TIMES=1 (a diagnostic, off by default): a line for every picture: when it was handed over, when the
 // GPU ran it (start and end) and when it reached the display, in seconds of one clock; and what came before: when the
 // title's present had told of the frame, when the display thread began with it, had a drawable, and was past the submit
 // lock (`side`: the half of VICTORY_METAL_AB).
 static int fg_times(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_FRAMEGEN_TIMES"); on = v && strcmp(v, "1") == 0; } return on; }
-static void fg_presented(int generated, double at)
+static void fg_presented(int generated, int paired, double at)
 {
     os_unfair_lock_lock(&fg_pace_lock);
-    if (!isfinite(at) || at <= 0.0) { fg_unshown++; os_unfair_lock_unlock(&fg_pace_lock); return; }
+    if (!isfinite(at) || at <= 0.0) {
+        fg_unshown++;
+        fg_missed[generated ? 2 : !!paired]++;
+        os_unfair_lock_unlock(&fg_pace_lock);
+        return;
+    }
     fg_delivered[!!generated]++;
     // Count delayed callbacks but never rewind the display-phase estimator.
     if (at <= fg_previous_time) { os_unfair_lock_unlock(&fg_pace_lock); return; }
@@ -3475,17 +3484,21 @@ static double fg_made_due(double hold, double now)
 // How long past its time a generated picture is waited for: twice what the middle one of the last 15 took to be heard of, so
 // that none is given up on that is only on its way to a display with longer steps (60 Hz; a ProMotion display in Low Power
 // Mode). 14 ms at least, which is what it comes to at 120 Hz (the usual there is 6 ms), and 35 ms at most. Under fg_turn_lock.
+// VICTORY_METAL_AB=watch18 compares the normal 14 ms rescue floor with
+// one 60 Hz step plus callback slack. Choose once per generated picture
+// under fg_turn_lock, including any later correction of that pair's due time.
+static double fg_watch_min = 0.014;
 static double fg_seen_wait(void)
 {
     double v[FG_LAGS];
-    if (fg_lag_n < FG_LAGS) return 0.014;
+    if (fg_lag_n < FG_LAGS) return fg_watch_min;
     memcpy(v, fg_lags, sizeof v);
     for (int i = 1; i < FG_LAGS; i++) for (int k = i; k > 0 && v[k] < v[k - 1]; k--) { const double t = v[k]; v[k] = v[k - 1]; v[k - 1] = t; }
-    return fmin(fmax(2.0 * v[FG_LAGS / 2], 0.014), 0.035);
+    return fmin(fmax(2.0 * v[FG_LAGS / 2], fg_watch_min), 0.035);
 }
 // The GPU has finished the generated picture of `pair`, which is to be shown `hold` after the title's frame before it (one that
 // ended in an error is waited for as long). In how many seconds fg_made_late is to look for it.
-static double fg_made_done(u64 pair, double hold)
+static double fg_made_done(u64 pair, double hold, int longer)
 {
     os_unfair_lock_lock(&fg_turn_lock);
     // Completion notifications can race with presentation or arrive after a newer pair.
@@ -3495,6 +3508,7 @@ static double fg_made_done(u64 pair, double hold)
     }
     const double now = fg_clock();
     fg_made_pair = pair; fg_made_hold = hold;
+    fg_watch_min = longer ? 0.018 : 0.014;
     fg_made_when = fmax(fg_made_due(hold, now), now);
     const double wait = fg_made_when - now + fg_seen_wait();
     os_unfair_lock_unlock(&fg_turn_lock);
@@ -3544,6 +3558,7 @@ static void fg_watch(u64 pair, double wait) // looks for the generated picture o
         if (more > 0.0) fg_watch(pair, more);
     });
 }
+static int fg_watch_trial;
 static int fg_hand_now; // for the frame at work (the display thread's alone)
 static int fg_hand(void)
 {
@@ -3552,6 +3567,9 @@ static int fg_hand(void)
         const char *v = getenv("VICTORY_FRAMEGEN_HAND");
         on = v && !strcmp(v, "1") && fg_own_queue();
         if (on) {
+            const char *trial = getenv("VICTORY_METAL_AB");
+            fg_watch_trial = trial && !strcmp(trial, "watch18");
+            if (fg_watch_trial) fprintf(stderr, "victory_metal: watch18 trial B uses an 18 ms rescue floor\n");
             fg_hand_queue = dispatch_queue_create("victory hand over", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
             fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_HAND=1: a title's frame waits 14 ms for a generated picture that is due, or twice the display's usual delay, up to 35 ms\n");
         }
@@ -9005,7 +9023,7 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
             [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
                 double at = shown.presentedTime, told = (double)now_ns() * 1e-9;
                 if (rhythm == 2) { if (generated) fg_turn_seen(couple, at, hand); else fg_turn_shown(couple, at, half); }
-                fg_presented(generated, at);
+                fg_presented(generated, half > 0.0, at);
                 if (at > 0.0) mod_feedback(mod_frame, MOD_SEEN);
                 if (fg_times()) fprintf(stderr, "victory_metal: framegen times: %llu %s handed %.4f hold %.4f shown %.4f own %d pace %d told %.4f half %.4f put %.4f woke %.4f drawable %.4f through %.4f side %d\n",
                                         n, generated ? "made" : "title", handed, hold, at, own, rhythm, told, half, put, woke, drawable_at, through_at, side);
@@ -9013,9 +9031,10 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
             if (fg_times()) [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 fprintf(stderr, "victory_metal: framegen times: %llu gpu %.4f to %.4f\n", n, done.GPUStartTime, done.GPUEndTime);
             }];
+            const int longer = hand && generated && fg_watch_trial && side;
             if (hand && generated) [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 (void)done;
-                const double wait = fg_made_done(couple, hold);
+                const double wait = fg_made_done(couple, hold, longer);
                 if (wait > 0.0) fg_watch(couple, wait);
             }];
         } else if (mod_frame) {
@@ -13368,7 +13387,7 @@ static int ab_by_frames(void)
     static int on = -1;
     if (on < 0) {
         static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "skip", "gpu_times",
-                                          "display_free", "display_first", "display", "hand", "order", "sort", "fragwait", "reactive", "tour", "cull"};
+                                          "display_free", "display_first", "display", "hand", "watch18", "order", "sort", "fragwait", "reactive", "tour", "cull"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;
