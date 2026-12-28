@@ -712,6 +712,17 @@ impl Recording {
     fn new_list() -> Recording {
         Recording { blend: first_blend(blend_ones()), plan_now: plan::now(), ..Recording::default() }
     }
+
+    pub(super) fn with_pipeline(pipeline: This) -> Recording {
+        Recording { pipeline: pipeline as usize, ..Self::new_list() }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn recorded_pipeline(this: This) -> usize {
+    let mut pipeline = 0;
+    with_state(this, |r| pipeline = r.pipeline);
+    pipeline
 }
 
 /// Root views by what went wrong (no wrap holds the address, its wrap ends
@@ -3347,7 +3358,7 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
         let (plan_changed, plan_places) = (std::mem::take(&mut r.plan_changed), std::mem::take(&mut r.plan_places));
-        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, plan_changed, plan_places, ..Recording::new_list() };
+        *r = Recording { arg_buf, stage_args, plan_changed, plan_places, ..Recording::with_pipeline(pipeline) };
     });
     // mac: `VICTORY_MASK_COUNT=1` (`crate::mask_count`): the list's mask is
     // full again, as the D3D12 host's reset says (the WinMac port's #77).
@@ -5885,6 +5896,14 @@ mod tests {
         assert_eq!(clear_words(c, 0), c.map(f32::to_bits));
         assert_eq!([format::mtl::R32_UINT, format::mtl::R16_SINT, format::mtl::RGBA8_UINT].map(int_kind), [1, 2, 1]);
         assert_eq!(int_kind(format::mtl::R32_FLOAT), 0);
+    }
+
+    #[test]
+    fn a_new_or_reset_list_retains_the_pipeline_before_any_draw() {
+        // Recording stores the address without accessing a device.
+        let id: This = std::ptr::dangling::<u8>().cast();
+        assert_eq!(Recording::with_pipeline(id).pipeline, id as usize);
+        assert_eq!(Recording::with_pipeline(std::ptr::null()).pipeline, 0);
     }
 
     #[test]
