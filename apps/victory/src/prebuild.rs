@@ -36,6 +36,16 @@ use crate::translate::lock;
 
 /// Where a native program's container is: file, source, and its stage.
 type Found = (usize, usize, HwStage);
+type Candidate = (Found, Option<u64>);
+
+/// A native program can occur in more than one container. Prefer the
+/// pack's explicit SGD5 shader identity when it names the stage. Break
+/// ties by file and source order, independent of the unpacking workers.
+fn source_for(candidates: &[Candidate], owner: Option<u64>) -> Option<Found> {
+    candidates.iter().copied()
+        .min_by_key(|&(found, shader)| (owner.is_some() && shader != owner, found))
+        .map(|(found, _)| found)
+}
 
 /// One pipeline to make: a graphics or compute record of the pack.
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +70,7 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
         .iter()
         .flat_map(|root| {
             walkdir::WalkDir::new(root)
+                .sort_by_file_name()
                 .into_iter()
                 .filter_map(Result::ok)
         })
@@ -85,8 +96,15 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
     // Every container by the hash instructions its native program starts
     // with, which the pack's programs start with too.
     let sources: Vec<Vec<Source>> = files.iter().map(|(_, d)| sources(d)).collect();
-    let programs: Mutex<HashMap<[u8; 24], Found>> = Mutex::new(HashMap::new());
+    let programs: Mutex<HashMap<[u8; 24], Vec<Candidate>>> = Mutex::new(HashMap::new());
+    let mut databases = Vec::new();
     for (f, list) in sources.iter().enumerate() {
+        let dbs = sgd5::databases(&files[f].1);
+        let by_offset: HashMap<_, _> = dbs.iter()
+            .flat_map(|db| db.shaders.iter().flatten())
+            .map(|s| (s.record.offset, s.hash))
+            .collect();
+        databases.extend(dbs);
         let next = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..threads.min(list.len()) {
@@ -97,8 +115,12 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
                         let Some(bytes) = source.bytes() else {
                             continue;
                         };
+                        let owner = match source {
+                            Source::Packed(record) => by_offset.get(&record.offset).copied(),
+                            Source::Raw { .. } => None,
+                        };
                         for (id, stage) in program_ids(&bytes) {
-                            lock(&programs).entry(id).or_insert((f, i, stage));
+                            lock(&programs).entry(id).or_default().push(((f, i, stage), owner));
                         }
                     }
                 });
@@ -106,8 +128,6 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
         });
     }
     let programs = programs.into_inner().unwrap_or_else(|e| e.into_inner());
-    let databases: Vec<sgd5::Database> =
-        files.iter().flat_map(|(_, d)| sgd5::databases(d)).collect();
     let named = Named::find(&pack, &databases);
     eprintln!(
         "{}: shader pack, {} graphics and {} compute pipelines; states named: {} depth-stencil, {} rasteriser, {} blend",
@@ -119,8 +139,8 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
         named.blend.len(),
     );
 
-    let container = |code: &[u8]| -> Option<(Vec<u8>, HwStage)> {
-        let &(f, i, stage) = programs.get(&shaderpack::program_id(code)?)?;
+    let container = |code: &[u8], owner: Option<u64>| -> Option<(Vec<u8>, HwStage)> {
+        let (f, i, stage) = source_for(programs.get(&shaderpack::program_id(code)?)?, owner)?;
         let bytes = sources[f][i].bytes()?;
         // As the title passes it: the container's own size.
         let size = u32::from_le_bytes(bytes.get(0x18..0x1c)?.try_into().ok()?) as usize;
@@ -131,7 +151,8 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
         let g = match job {
             Job::Graphics(i) => &graphics[i],
             Job::Compute(i) => {
-                let (cs, _) = container(compute[i].stage.program).ok_or("shader not found")?;
+                let (cs, _) = container(compute[i].stage.program, Some(compute[i].shader_hash))
+                    .ok_or("shader not found")?;
                 return Ok(Prebuild::compute(&cs));
             }
         };
@@ -141,10 +162,10 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
         }
         let (first, stage) = vs
             .or(gs)
-            .and_then(|s| container(s.program))
+            .and_then(|s| container(s.program, Some(g.shader_hash)))
             .ok_or("shader not found")?;
         let pixel = match ps {
-            Some(ps) => Some(container(ps.program).ok_or("shader not found")?.0),
+            Some(ps) => Some(container(ps.program, None).ok_or("shader not found")?.0),
             None => None,
         };
         let mesh = match stage {
@@ -181,8 +202,12 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
                     .collect()
             }
         };
+        let owner = match job {
+            Job::Compute(i) => compute[i].shader_hash,
+            Job::Graphics(i) => graphics[i].shader_hash,
+        };
         let names: Vec<String> = (stages.iter())
-            .map(|(stage, code)| match container(code) {
+            .map(|(stage, code)| match container(code, (*stage != "pixel").then_some(owner)) {
                 Some((c, _)) => format!("{stage} {}", &blake3::hash(&c).to_hex()[..16]),
                 None => format!("{stage} ?"),
             })
@@ -246,7 +271,9 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
     });
     let listed = listed.into_inner();
     if let Some(file) = keys_only {
-        std::fs::write(file, lock(&lines).join("\n"))?;
+        let mut rows = lock(&lines);
+        rows.sort_unstable();
+        std::fs::write(file, rows.join("\n"))?;
     }
     let mut todo = todo.into_inner().unwrap_or_else(|e| e.into_inner());
     if require_list && !supplement.is_empty() && !todo.iter().any(|&(rank, _)| rank < SUPPLEMENT) {
@@ -393,6 +420,23 @@ mod tests {
         assert_ne!(fallback(a), fallback(b));
         assert_eq!(fallback("unknown"), None);
         assert_eq!(super::listed_place(a, &Default::default(), |_| None), None);
+    }
+
+    #[test]
+    fn repeated_native_program_uses_the_pack_owner_before_source_order() {
+        use super::{HwStage::Ms, source_for};
+        let early = (0, 4, Ms);
+        let later = (0, 9, Ms);
+        let other = (1, 2, Ms);
+        let mut candidates = [(later, Some(42)), (other, Some(42)), (early, Some(11))];
+        for _ in 0..2 {
+            assert_eq!(source_for(&candidates, Some(42)), Some(later));
+            assert_eq!(source_for(&candidates, Some(11)), Some(early));
+            assert_eq!(source_for(&candidates, Some(99)), Some(early));
+            assert_eq!(source_for(&candidates, None), Some(early));
+            candidates.reverse();
+        }
+        assert_eq!(source_for(&[], None), None);
     }
 
     #[test]
