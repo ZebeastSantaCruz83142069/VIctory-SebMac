@@ -545,7 +545,6 @@ static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs;
 // The present command buffers' GPU time (not in the PE side's gpu_ns, which sums the title's command buffers).
 static _Atomic u64 present_gpu_ns;
 // VICTORY_METAL_GPU_BY_PASS (with its table, further on): presents since its last lines, and a command buffer's note.
-static _Atomic u64 bp_presents;
 static void bp_cb_note(id<MTLCommandBuffer> done);
 // What a hole of the GPU, over 1 ms with nothing of ours to run, was spent on: until the title's call that the next
 // command buffer is of; from there until it was handed on (its heaps synced, its textures uploaded); until the thread
@@ -9243,7 +9242,6 @@ static NTSTATUS present(void *p)
         atomic_fetch_add(&pull_presents, 1);
         atomic_fetch_add(&pa_presents, 1);
         present_half();
-        atomic_fetch_add(&bp_presents, 1);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         if (!commands) {
             mod_encoded(MOD_LOST);
@@ -13516,7 +13514,7 @@ static void bm_marks_surface(const u64 *o)
 {
     if (!o[0] || !o[25] || !bm_size[0]) return;
     id<MTLTexture> a = TOBJ(o[0]), b = TOBJ(o[25]);
-    if (a.width == bm_size[0] && a.height == bm_size[1] && b.width == a.width && b.height == a.height && a.sampleCount == 1) { bm_surface[0] = a; bm_surface[1] = b; bm_surface_number = bm_number + 1; }
+    if (a.width == bm_size[0] && a.height == bm_size[1] && b.width == a.width && b.height == a.height && a.sampleCount == 1 && b.sampleCount == 1) { bm_surface[0] = a; bm_surface[1] = b; bm_surface_number = bm_number + 1; }
 }
 static int bm_marks_wanted(const u64 *w, u64 words, u64 at, const u64 *o)
 {
@@ -13572,7 +13570,7 @@ static void bm_marks_say(u64 number)
     for (int p = 0; p < f->n && at < (int)sizeof l - 384; p++) {
         const uint32_t *q = c + p * BM_MARKS;
         at += snprintf(l + at, sizeof l - (size_t)at, "%s surface %u/%u/%u red %.1f other %u (%u); light", p ? " |" : "", q[124], q[143], q[144], q[156] / 16.0, q[157], q[158]);
-        for (int i = 0; i < 120; i++) if (q[i]) at += snprintf(l + at, sizeof l - (size_t)at, " %d:%u", i, q[i]);
+        for (int i = 0; i < 120 && at < (int)sizeof l - 96; i++) if (q[i]) at += snprintf(l + at, sizeof l - (size_t)at, " %d:%u", i, q[i]);
         uint32_t on = 0; for (int i = 0; i < f->pass[p].draws; i++) on += f->pass[p].of[i].on == 1;
         at += snprintf(l + at, sizeof l - (size_t)at, "; draws %d, %u run;", f->pass[p].draws, on);
         for (int i = 0; i < f->pass[p].draws && at < (int)sizeof l - 80; i++) {
@@ -13849,6 +13847,11 @@ static void bp_add(const struct gt_rec *r, double ms, double vms, double fms)
 // Under gt_lock, once a window (`wall_ns`, 0 for the first): the lines, then a new window.
 static void bp_say(u64 wall_ns)
 {
+    // Count requested Presents on every path, including frame generation.
+    // Start the interval at the first report, discarding pre-window calls.
+    static u64 before;
+    const u64 now = atomic_load(&present_no), presents = now - before;
+    before = now;
     if (wall_ns) {
         // The interpolation buffer runs outside these title encoders.
         fprintf(stderr, "victory_metal: generation totals %llu frames, %llu ns\n",
@@ -13858,7 +13861,7 @@ static void bp_say(u64 wall_ns)
                 "command buffers %.1f ms; fully timed command buffers %llu (%.1f ms): encoders %.1f ms (their union), gaps between "
                 "encoders %.1f ms, before the first and after the last %.1f ms; encoders untimed %llu, rows lost %llu; own cost: "
                 "submit thread %.2f ms, completion thread %.2f ms, sample buffers %llu (%.1f MiB)\n",
-                atomic_exchange(&bp_presents, 0), (double)wall_ns / 1e6, bp_cbs, bp_busy_ms, bp_idle_ms, bp_full_cbs, bp_full_ms,
+                presents, (double)wall_ns / 1e6, bp_cbs, bp_busy_ms, bp_idle_ms, bp_full_cbs, bp_full_ms,
                 bp_union_ms, bp_gaps_ms, bp_edges_ms, bp_untimed, bp_lost, (double)own0 / 1e6, (double)own1 / 1e6, bufs,
                 (double)bufs * 8.0 * 4 * GT_MAX / 1048576.0);
         static const char kc[3] = {'c', 'r', 'b'};

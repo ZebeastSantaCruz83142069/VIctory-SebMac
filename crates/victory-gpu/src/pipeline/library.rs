@@ -1006,7 +1006,7 @@ impl Used {
     /// in no order, as earlier builds saved it, reads as well).
     fn read(listed: &str) -> Used {
         let mut before = HashMap::new();
-        for (place, key) in listed.lines().filter(|l| !l.is_empty()).enumerate() {
+        for (place, key) in listed.lines().filter(|key| valid_early_key(key)).enumerate() {
             before.entry(key.to_owned()).or_insert(place);
         }
         Used {
@@ -1066,9 +1066,41 @@ pub(crate) fn keep_early_list() {
     drop(used());
 }
 
-/// Whether the title pipeline with `key` was drawn with in an earlier run.
+/// A shorter list supplied by an older launcher can be sufficient for
+/// prebuilding the archive, yet still fail to enqueue those same pipelines
+/// when the title creates them. Augment only scheduling, never the recorded
+/// history or the disk provenance checked by the prebuilder.
 pub(crate) fn wanted_early(key: &str) -> bool {
-    early_place(key).is_some()
+    static R7: OnceLock<bool> = OnceLock::new();
+    let r7 = *R7.get_or_init(|| {
+        crate::metal::on() && std::env::var("VICTORY_METAL_PREPARE_R7").as_deref() == Ok("1")
+    });
+    if r7 {
+        // Build the immutable lookup outside the global history lock.
+        let _ = r7_keys();
+    }
+    used().as_ref().is_some_and(|u| u.wants(key, r7))
+}
+
+fn valid_early_key(key: &str) -> bool {
+    key.len() == 32 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn r7_keys() -> &'static HashSet<&'static str> {
+    static EXTRA: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    EXTRA.get_or_init(|| {
+        include_str!("../../../../launcher/app/Resources/first-pipelines.txt")
+            .lines()
+            .filter(|line| valid_early_key(line))
+            .collect()
+    })
+}
+
+impl Used {
+    fn wants(&self, key: &str, r7: bool) -> bool {
+        self.before.contains_key(key)
+            || (r7 && !self.before.is_empty() && self.before.len() < EARLY_MAX && r7_keys().contains(key))
+    }
 }
 
 /// Its place in the list of those, if it is there: the lower, the more recent
@@ -1091,6 +1123,27 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metal_runtime_supplements_only_the_early_schedule() {
+        let full = include_str!("../../../../launcher/app/Resources/first-pipelines.txt");
+        let a = full.lines().next().unwrap();
+        let b = full.lines().last().unwrap();
+        let shorter = Used::read(a);
+        assert!(shorter.wants(a, false));
+        assert!(shorter.wants(b, true));
+        assert!(!shorter.wants(b, false));
+        assert_eq!(shorter.list(), [a]);
+        assert!(!Used::default().wants(b, true));
+        assert!(!Used::read("!garbage").wants(b, true));
+        let mixed = Used::read(&format!("{a}\r\ntruncated\n{a}\n"));
+        assert_eq!(mixed.list(), [a]);
+        assert!(mixed.wants(b, true));
+        let complete = Used::read(full);
+        assert!(complete.wants(b, false) && complete.wants(b, true));
+        assert!(!complete.wants("ffffffffffffffffffffffffffffffff", true));
+        assert!(!complete.wants("bad", true));
+    }
 
     /// A size the host cannot give is refused, not fatal; others are zeros.
     #[test]

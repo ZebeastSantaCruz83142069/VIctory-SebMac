@@ -459,14 +459,22 @@ static LEFT_OUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// before it was made: what the title has it write only once is missing from
 /// then on.
 pub(crate) fn note_left_out(p: &Pending) {
-    if p.compute && p.made.get().is_none() && !p.said_left_out.swap(true, Ordering::Relaxed) {
-        tracing::warn!(shaders = ?p.shaders, "a dispatch was left out: its pipeline is not made yet");
-    }
     match state(p) {
-        None => LEFT_OUT[0].fetch_add(1, Ordering::Relaxed),
-        Some(false) => LEFT_OUT[1].fetch_add(1, Ordering::Relaxed),
-        Some(true) => return,
-    };
+        None => {
+            LEFT_OUT[0].fetch_add(1, Ordering::Relaxed);
+            if !p.said_left_out.swap(true, Ordering::Relaxed) {
+                if p.compute {
+                    tracing::warn!(key = %p.key, shaders = ?p.shaders, "a dispatch was left out: its pipeline is not made yet");
+                } else {
+                    tracing::warn!(key = %p.key, "a draw was left out: its pipeline is not made yet");
+                }
+            }
+        }
+        Some(false) => {
+            LEFT_OUT[1].fetch_add(1, Ordering::Relaxed);
+        }
+        Some(true) => {}
+    }
 }
 
 /// The draws and dispatches [`note_left_out`] counted since the last call:

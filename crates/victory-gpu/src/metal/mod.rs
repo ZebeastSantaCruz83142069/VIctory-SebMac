@@ -791,6 +791,8 @@ impl Metal {
                 pipelines_waiting = crate::pipeline::making(),
                 skipped_unmade = format_args!("{:.2}", unmade as f64 / frames),
                 skipped_refused = format_args!("{:.2}", refused as f64 / frames),
+                unmade_count = unmade,
+                refused_count = refused,
                 gpu_errors = self.errors(),
                 completed = self.completed(),
                 worst_ms = format_args!("{:.0}", p.worst_ns as f64 / 1e6),
