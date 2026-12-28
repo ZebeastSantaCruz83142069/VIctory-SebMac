@@ -135,7 +135,11 @@ R7 keeps the v0.1.7 settings below and adds these switches.
 - `VICTORY_METAL_PREPARE_R7=1` supplements a valid older launcher preparation list with missing R7 pipelines. The runtime uses the same additional keys for early scheduling.
 - `VICTORY_METAL_UPSCALE_QHD=1` is optional. After MetalFX, the higher-resolution path fits the 1920 × 1080 picture to a viewport of at least 2560 × 1440 before the HUD. On M1 Max, use **Standard** and the separate **Display** option to retain the ordinary effects.
 
-For local measurements, use `VICTORY_METAL_BLINK_METER=2` and `VICTORY_LAMP_COVERAGE=1`. The counters track material changes across color passes and affect timing. Adding `VICTORY_LAMP_WRITERS=1` samples the material between groups of draws in the third surface pass. The `VICTORY_LAMP_PHASE=1` diagnostic reorders camera offsets only when requested through the supported jitter query. The title may supply its own sequence. These controls stay off in normal play.
+For local measurements, use `VICTORY_METAL_BLINK_METER=2` and `VICTORY_LAMP_COVERAGE=1`. The counters track material changes across color passes and affect timing. Adding `VICTORY_LAMP_WRITERS=1` samples the material between groups of draws in the third surface pass. For selected deferred draws this also compares material counts immediately before and after the draw. The separate `VICTORY_METAL_MESH_PULL_SCOPE=except-surfaces` control uses native mesh processing for those draws. The `VICTORY_LAMP_PHASE=1` diagnostic reorders camera offsets only when requested through the supported jitter query. The title may supply its own sequence. These controls stay off in normal play.
+
+With the R7 display queue and callback pacing, `VICTORY_METAL_AB=watch18` tests a minimum rescue delay of 18 ms in alternating 64-frame blocks. The ordinary minimum stays at 14 ms. Both retain the adaptive limit of 35 ms. A delayed acknowledgement can still report a displayed picture. The delivery counters separate zero timestamps for unpaired frames, paired real frames and generated frames.
+
+`VICTORY_GLASS_LOG=1` reports the observed integer view and aggregate shadow flags for 320 × 180 or 80 × 45 grids. It also reports possible links between fine and coarse grids. A missing sample is inconclusive. The probe adds readbacks and is unsuitable for performance measurements.
 
 `VICTORY_METAL_PULL_SHARE=1` allows compatible mesh pipelines to share a live Metal compute pipeline for the same translation. It excludes sorting, merged draws and static samplers. It is off by default.
 

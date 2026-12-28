@@ -14,7 +14,7 @@ The frame generator makes a picture between two real ones. The following changes
 
 - The road uncovered by a moving car draws on both real pictures. The aim is to keep the car’s shadow, reflected red light and the road moving at their own speeds.
 - The camera follows the road and the scenery even when the dashboard takes up much of the screen. A cut clears the old car bounds. Oncoming vehicles, their shadows and their lights get separate motion estimates.
-- Fine windshield streaks can move with the cabin while the scenery moves behind them. The check looks at both real pictures and rejects repeating patterns that also match the world motion.
+- Fine windshield streaks can move with the cabin while the scenery moves behind them. A light passing behind a faint streak retains its color even if it has the same brightness as its surroundings. The check looks at both real pictures and rejects repeating patterns that also match the world motion.
 - In first person, bright pairs moving sideways in a reflection can slide across the mirror while its housing stays still. Both lights must move together and lie at the expected depth. The previous real picture helps reject alternating flashes. It supplies no color. A camera cut resets tracking.
 - `VICTORY_FRAMEGEN_MIRROR=0` disables the reflection correction. `VICTORY_FRAMEGEN_GLASS=0` disables both glass corrections. See [the R7 settings](macos.md#r7-defaults-in-v018) for the individual controls.
 
@@ -28,7 +28,7 @@ The frame generator makes a picture between two real ones. The following changes
 
 Park the car and press **F6**, or **Fn + F6** on a keyboard with media keys. Press it again to return. **F7 → 3 View** shows **Pending**, then **Waiting** if the game has yet to accept the camera. **First person on** confirms acceptance. A phone view already active when you press F6 no longer confirms the request. Each session starts with first person off.
 
-The redesigned panel supports controller navigation. Use the D-pad to move, LB and RB to change pages, A to choose, X to reset a row and B to close. The game continues while the panel is open. Brief interruptions keep the menu settings. Held lap keys stay suppressed until release if the panel loses its picture. See [the menu guide](mod-menu.md).
+The redesigned panel supports controller navigation. Use the D-pad to move, LB and RB to change pages, A to choose, X to reset a row and B to close. The game continues while the panel is open. Brief interruptions keep the menu settings. Held lap keys stay suppressed until release if the panel loses its picture. A held D-pad direction can no longer take over a keyboard tap, and a reconnected controller cannot inherit a repeating row change. See [the menu guide](mod-menu.md).
 
 ## Startup and pacing
 
@@ -38,4 +38,10 @@ A draw that needs a queued pipeline can now raise its priority only after the qu
 
 Drawn scenes provide a known true middle picture. In four moving mirror cases, 83–90% of the reflected lamp pixels were wrong by over 24 color levels with cabin motion alone. With the reflection correction this fell to 11–28%. In eight controls, including alternating lights, the images were byte-identical with the correction on or off. A narrow pair of lights moving ten pixels per frame matched the reference at the measured lamp and trail samples. The windshield tests include a stationary cabin and camera sway. In the latter, mean error on a bright streak fell from 95.60 to 13.30 levels.
 
+In a separate crossing test, a red light passes behind a faint streak against a blue background. The earlier correction lost its color at all 183 samples. The new correction kept the light red at all 183 and reduced mean color error there from 95.67 to 9.67 on an eight-bit scale.
+
 These figures measure the test scenes. For the remaining checks in the title, see [the validation guide](r7-validation.md).
+
+## Open issues
+
+Some driving scenes still show interpolation trails and uneven frame delivery. The brake lights can alternate between bright and dim in real frames before interpolation. Night driving and a sustained speed comparison with Cockpit are still being checked. There is no confirmed FPS gain yet.
