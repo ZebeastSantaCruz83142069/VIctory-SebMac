@@ -8062,6 +8062,19 @@ static const char *BLINK_SOURCE =
     "    for (uint y = a.y; y < b.y; ++y) for (uint x = a.x; x < b.x; ++x) { float d = depth.read(uint2(x, y)).r; if (!k.inverted) d = 1 - d; sum += d; if (d > near) { near = d; at = uint2(x, y); } }\n"
     "    const float2 m = motion.read(at).xy * k.scale;\n"
     "    out[k.at + p.y * CELLS.x + p.x] = float4(all(abs(m) < 4096.0f) ? m : float2(1e9f), sum / float((b.x - a.x) * (b.y - a.y)), near);\n"
+    "}\n"
+    "struct M { uint2 from; uint at, pad; };\n"
+    "static inline bool lamp(uint m) { return m == 4 || m == 23 || m == 24; }\n"
+    "kernel void blink_marks(depth2d<float> tiles [[texture(0)]], texture2d<float> surface [[texture(1)]], texture2d<float> glow [[texture(2)]],\n"
+    "                        device atomic_uint *out [[buffer(0)]], constant M &k [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    const uint2 q = k.from + p; const uint i = uint(round(tiles.read(q) * 65535.0f)), m = uint(round(surface.read(q).a * 255.0f)) & 31;\n"
+    "    if (i < 120 && lamp(i % 30)) atomic_fetch_add_explicit(&out[k.at + i], 1, memory_order_relaxed);\n"
+    "    if (!lamp(m)) return;\n"
+    "    atomic_fetch_add_explicit(&out[k.at + 120 + m], 1, memory_order_relaxed);\n"
+    "    const uint4 b = uint4(round(glow.read(q) * 255.0f)); const uint v = b.r | b.g << 8 | b.b << 16 | b.a << 24;\n"
+    "    if (m == 24) atomic_fetch_add_explicit(&out[k.at + 156], uint(min(float(v & 511) * exp2(float(v >> 27) - 24.0f), 4096.0f) * 16.0f), memory_order_relaxed);\n"
+    "    if (m == 24 && i % 30 != 24) atomic_fetch_add_explicit(&out[k.at + 157], 1, memory_order_relaxed);\n"
+    "    if (m == 24 && i % 30 != 24) atomic_store_explicit(&out[k.at + 158], i, memory_order_relaxed);\n"
     "}\n";
 static int blink_on(void)
 {
@@ -8074,14 +8087,16 @@ struct bm_frame { u64 number; __strong id<MTLBuffer> cells; int has, side; uint3
 static struct bm_frame bm_frames[BM_FRAMES];
 static struct bm_sum { long frames; double light; struct { long n, over; double off; } kind[BM_KINDS][4]; struct { long n, beside_n; double way, off, turn, made, beside; } age[BM_AGES]; } bm_sums[TOUR_STOPS + 1]; // (the last: not counted)
 static struct bm_row { u64 number; int side, has; float v[8]; } bm_rows[256];
-static dispatch_queue_t bm_queue; static id<MTLComputePipelineState> bm_pipe[2]; static u64 bm_said, bm_told;
+static dispatch_queue_t bm_queue; static id<MTLComputePipelineState> bm_pipe[3]; static u64 bm_said, bm_told;
+static void bm_marks_say(u64 number); // (with the command stream's kinds, below)
 static int blink_ready(void)
 {
     static int ready; static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil; id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:BLINK_SOURCE] options:nil error:&e];
-        id<MTLFunction> f = [l newFunctionWithName:@"blink_light"], g = [l newFunctionWithName:@"blink_way"];
+        id<MTLFunction> f = [l newFunctionWithName:@"blink_light"], g = [l newFunctionWithName:@"blink_way"], m = [l newFunctionWithName:@"blink_marks"];
         if (f && g) { bm_pipe[0] = [device newComputePipelineStateWithFunction:f error:&e]; bm_pipe[1] = [device newComputePipelineStateWithFunction:g error:&e]; }
+        if (m) bm_pipe[2] = [device newComputePipelineStateWithFunction:m error:&e];
         for (int i = 0; i < BM_FRAMES; i++) bm_frames[i].cells = [device newBufferWithLength:BM_PARTS * BM_CELLS * sizeof(bm_cell) options:MTLResourceStorageModeShared];
         bm_queue = dispatch_queue_create("victory.blink", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
         ready = bm_pipe[0] && bm_pipe[1] && bm_frames[BM_FRAMES - 1].cells && bm_queue;
@@ -8235,7 +8250,7 @@ static void bm_done(u64 number, int parts)
     n->has |= parts; const int first = parts & 1; struct bm_sum *s = &bm_sums[n->side < 0 ? TOUR_STOPS : n->side]; // (just after a stop of the tour began: not counted)
     if (blink_on() == 2) {
         struct bm_row *r = &bm_rows[number % 256]; if (r->number != number) *r = (struct bm_row){ .number = number, .side = n->side };
-        r->has |= parts; if (first) { bm_lamps(n, BM_TITLE, &r->v[0], &r->v[4]); bm_lamps(n, BM_SCALED, &r->v[1], &r->v[5]); bm_stages(n, r->v[0], r->v[4]); }
+        r->has |= parts; if (first) { bm_lamps(n, BM_TITLE, &r->v[0], &r->v[4]); bm_lamps(n, BM_SCALED, &r->v[1], &r->v[5]); bm_stages(n, r->v[0], r->v[4]); bm_marks_say(number); }
         else { bm_lamps(n, BM_REAL, &r->v[2], &r->v[6]); if (parts & 8) bm_lamps(n, BM_MADE, &r->v[3], &r->v[7]); }
     }
     const bm_cell *way = (const bm_cell *)n->cells.contents + BM_WAY * BM_CELLS; const float sx = (float)BM_W / n->w, sy = (float)BM_H / n->h;
@@ -13378,6 +13393,90 @@ static u64 pull_batch_end(const u64 *w, u64 words, u64 at, u64 *passes)
     *passes = prepped;
     return end;
 }
+// VICTORY_METAL_BLINK_METER=2: the marks of lamps ("blink marks", a line a frame while the camera's own car shows any). The title lights its picture by
+// material: a compute program gives every pixel the number of its light (30 materials four times over) as a depth, and each light is one indirect draw
+// that is only made where another program found its material. Counted in the lower middle of the picture, before the first pass of such draws: the
+// pixels whose surface is a lamp (materials 4, 23 and 24), how red the car's lamps (24) glow there, the pixels that have a lamp's light, those of 24 that have
+// another; then the lamps' draws: record, the number and the part the draw itself was given, and the instances it ran with.
+enum { BM_MARKS = 160, BM_MARK_PASSES = 4, BM_MARK_DRAWS = 256 };
+static struct bm_mark_frame {
+    u64 number; int n; __strong id<MTLBuffer> counts;
+    struct { int draws; struct { uint32_t off, tile, index, part, on; } of[BM_MARK_DRAWS]; } pass[BM_MARK_PASSES];
+} bm_mark_frames[BM_FRAMES];
+static __strong id<MTLTexture> bm_surface[2]; // the last pass's of six colours or more: its first and its sixth
+static void bm_marks_surface(const u64 *o)
+{
+    if (!o[0] || !o[25] || !bm_size[0]) return;
+    id<MTLTexture> a = TOBJ(o[0]), b = TOBJ(o[25]);
+    if (a.width == bm_size[0] && a.height == bm_size[1] && b.width == a.width && b.height == a.height && a.sampleCount == 1) { bm_surface[0] = a; bm_surface[1] = b; }
+}
+static int bm_marks_wanted(const u64 *w, u64 words, u64 at, const u64 *o)
+{
+    id<MTLTexture> d = o[40] ? TOBJ(o[40]) : nil; int n = 0;
+    if (!d || !bm_size[0] || !bm_surface[0] || d.width != bm_size[0] || d.height != bm_size[1] || d.sampleCount != 1) return 0;
+    for (u64 i = at; i < words;) {
+        const u64 h = w[i], l = (h >> 16) & 0xffff, k = h & 0xffff;
+        if (!l || k == K_END_PASS || k == K_PASS) break;
+        n += k == K_INDIRECT && l == 17 && w[i + 1] == 0 && w[i + 4] == 16;
+        i += l;
+    }
+    return n >= 8;
+}
+static void bm_marks_pass(id<MTLComputeCommandEncoder> c, id<MTLCommandBuffer> commands, id<MTLBuffer> scratch, const u64 *clamped, u64 k, const u64 *w, u64 words, u64 at, const u64 *o)
+{
+    const u64 number = bm_number + 1; struct bm_mark_frame *f = &bm_mark_frames[number % BM_FRAMES];
+    if (!f->counts) f->counts = [device newBufferWithLength:BM_MARK_PASSES * BM_MARKS * 4 options:MTLResourceStorageModeShared];
+    if (!f->counts || !bm_pipe[2]) return;
+    if (f->number != number) { f->number = number; f->n = 0; memset(f->counts.contents, 0, f->counts.length); }
+    if (f->n >= BM_MARK_PASSES) return;
+    const int pass = f->n++; int n = 0; u64 least = ~0ull; uint32_t user[2] = { 0xffff, 0xffff };
+    for (u64 i = at; i < words && n < BM_MARK_DRAWS;) {
+        const u64 h = w[i], l = (h >> 16) & 0xffff, kind = h & 0xffff, *a = w + i + 1;
+        if (!l || kind == K_END_PASS || kind == K_PASS) break;
+        if (kind == K_ARGS && l == 6 && a[0] == 0 && a[1] && a[2] >= 48) memcpy(user, (const uint8_t *)(uintptr_t)a[1] + 40, 8);
+        if (kind == K_INDIRECT && l == 17) {
+            if (a[0] == 0 && a[3] == 16) {
+                const u64 record = OBJ(a[1]) ? ((id<MTLBuffer>)OBJ(a[1])).gpuAddress + a[2] : 0;
+                f->pass[pass].of[n].off = (uint32_t)clamped[k]; f->pass[pass].of[n].tile = (uint32_t)record; f->pass[pass].of[n].index = user[0]; f->pass[pass].of[n].part = user[1];
+                f->pass[pass].of[n].on = ~0u; least = MIN(least, record & 0xffffffffu); n++;
+            }
+            k++;
+        }
+        i += l;
+    }
+    for (int i = 0; i < n; i++) f->pass[pass].of[i].tile = (f->pass[pass].of[i].tile - (uint32_t)least) / 16;
+    f->pass[pass].draws = n;
+    const struct { uint32_t x, y, at, pad; } m = { bm_size[0] * 3 / 10, bm_size[1] * 2 / 5, (uint32_t)(pass * BM_MARKS), 0 };
+    [c setComputePipelineState:bm_pipe[2]]; [c setBuffer:f->counts offset:0 atIndex:0]; [c setBytes:&m length:sizeof m atIndex:1];
+    [c setTexture:TOBJ(o[40]) atIndex:0]; [c setTexture:bm_surface[0] atIndex:1]; [c setTexture:bm_surface[1] atIndex:2];
+    [c dispatchThreads:MTLSizeMake(bm_size[0] * 2 / 5, bm_size[1] * 11 / 20, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)done; const uint8_t *s = scratch.contents;
+        if (f->number == number) for (int i = 0; i < n; i++) f->pass[pass].of[i].on = f->pass[pass].of[i].off ? ((const uint32_t *)(s + f->pass[pass].of[i].off))[1] : ~0u;
+    }];
+}
+static void bm_marks_say(u64 number)
+{
+    const struct bm_mark_frame *f = &bm_mark_frames[number % BM_FRAMES]; static u64 last;
+    if (f->number != number || !f->counts) return;
+    const uint32_t *c = f->counts.contents; uint32_t any = 0;
+    for (int p = 0; p < f->n; p++) any += c[p * BM_MARKS + 144] + c[p * BM_MARKS + 24] + c[p * BM_MARKS + 54] + c[p * BM_MARKS + 84] + c[p * BM_MARKS + 114];
+    if (any) last = number;
+    if (number > last + 2 && number % 256) return;
+    char l[4000]; int at = snprintf(l, sizeof l, "victory_metal: blink marks %llu:", number);
+    for (int p = 0; p < f->n; p++) {
+        const uint32_t *q = c + p * BM_MARKS;
+        at += snprintf(l + at, sizeof l - (size_t)at, "%s surface %u/%u/%u red %.1f other %u (%u); light", p ? " |" : "", q[124], q[143], q[144], q[156] / 16.0, q[157], q[158]);
+        for (int i = 0; i < 120; i++) if (q[i]) at += snprintf(l + at, sizeof l - (size_t)at, " %d:%u", i, q[i]);
+        uint32_t on = 0; for (int i = 0; i < f->pass[p].draws; i++) on += f->pass[p].of[i].on == 1;
+        at += snprintf(l + at, sizeof l - (size_t)at, "; draws %d, %u run;", f->pass[p].draws, on);
+        for (int i = 0; i < f->pass[p].draws && at < (int)sizeof l - 80; i++) {
+            const uint32_t t = f->pass[p].of[i].tile, m = t % 30; if (t >= 120 || (m != 4 && m != 23 && m != 24)) continue;
+            at += snprintf(l + at, sizeof l - (size_t)at, " %u=%u.%u:%d", t, f->pass[p].of[i].index, f->pass[p].of[i].part, (int)f->pass[p].of[i].on);
+        }
+    }
+    fprintf(stderr, "%s\n", l);
+}
 // Whether the ring has room for runs: the most a pass or a run took (PH_PASS_MOST) is at most a quarter of it. Two runs
 // after one another share the ring (VICTORY_METAL_MESH_PULL_AHEAD), so one that is twice as large still fits.
 static int pull_batch_room(void)
@@ -15511,6 +15610,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 END_BLIT
                 END_RENDER
                 }
+                if (blink_on() == 2) bm_marks_surface(o);
                 if (blink_on() == 2 && !mp_join && o[0] && bm_stage_wanted(TOBJ(o[0])) && blink_ready()) { // VICTORY_METAL_BLINK_METER=2: what it holds so far
                     u64 bpipe = 0;
                     for (u64 i = at + len; i < a->words;) {
@@ -16034,6 +16134,13 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                             }
                         }
                     }
+                }
+                if (blink_on() == 2 && !mp_join && clamped_at && scratch && bm_marks_wanted(w, a->words, at + len, o) && blink_ready()) { // VICTORY_METAL_BLINK_METER=2
+                    compute_cause = ENC_CLEAR_UAV;
+                    COMPUTE
+                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    bm_marks_pass(compute, commands, scratch, clamped_at, indirect_seen, w, a->words, at + len, o);
+                    RESET_COMPUTE_CACHE();
                 }
                 // VICTORY_METAL_MESH_PULL: the pulled draws' kernels, a dispatch a draw in a concurrent encoder of
                 // their own after the prep's (their groups and records are read in fence order). After a prep encoder

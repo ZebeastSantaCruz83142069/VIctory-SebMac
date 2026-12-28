@@ -14,7 +14,10 @@
 //! title's writes on the GPU (its register 104, 16 bytes). The GPU reads the
 //! light table and the exposure later than the list was recorded, in the
 //! title's own memory. A thread of ours looks at both every half a
-//! millisecond and says each change with its time.
+//! millisecond and says each change with its time. It also looks at what the
+//! first lit lamps of each frame were given, in the title's memory, for
+//! [`HELD`] from when their list was recorded: a word that the title writes
+//! anew before the GPU has drawn that frame is the wrong one there.
 
 // Reached from the Metal lists, which only the Windows build has.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -34,6 +37,11 @@ const NAMED: usize = 48;
 /// How often the table is looked at, and the most changes a line names.
 const LOOK: std::time::Duration = std::time::Duration::from_micros(500);
 const CHANGES: usize = 12;
+/// How long what a lamp was given is looked at, and how many lamps a frame.
+const HELD: std::time::Duration = std::time::Duration::from_millis(400);
+const HELD_LAMPS: u32 = 3;
+/// A lamp that shines, not one that is out (a brake lamp has 3000).
+const LIT: f32 = 100.0;
 
 /// Whether the switch is on, read once.
 pub(crate) fn on() -> bool {
@@ -78,6 +86,24 @@ pub(crate) type Table = (u64, u64);
 /// The tables of a draw: lights, objects, the draws' pictures, the exposure.
 pub(crate) type Tables = [Table; 4];
 
+/// What a lamp was given, by name, in the order of [`Given`].
+pub(crate) const PARTS: [&str; 7] = ["light", "object", "draw", "picture", "material", "frame", "exposure"];
+
+/// Where each of [`PARTS`] lies, how many bytes of it, and how the heap's own
+/// copy names its table.
+pub(crate) type Given = [((u64, usize), Named); 7];
+
+/// Something a lamp of `frame` was given, as it was when its list was recorded.
+struct Held {
+    frame: u64,
+    part: usize,
+    at: u64,
+    was: Vec<u8>,
+    since: std::time::Instant,
+}
+
+static WATCHED: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+
 /// How the heap's own copy names a table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Named {
@@ -112,6 +138,10 @@ struct Log {
     /// Draws whose tables could not be read.
     unread: u64,
     named: [u64; 3],
+    /// Draws where the heap's own copy names a part's table elsewhere, and
+    /// lamps of the frame that are watched.
+    elsewhere: [u64; 7],
+    watched: u32,
     tables: Tables,
     before: Tables,
     lights: Vec<u8>,
@@ -145,13 +175,14 @@ impl Log {
                 format!("{} {n} differ {}", if self.tables[0].0 == self.before[0].0 { "same table" } else { "another table" }, first.join(" "))
             };
             format!(
-                "lamp log: frame {} draws {} unread {}; named there {} waits {} elsewhere {}; lights {} objects {} pictures {}; {lights}; copies {} {:x?}; exposure {:x} {:?} others {}; lamps {}",
+                "lamp log: frame {} draws {} unread {}; named there {} waits {} elsewhere {} {:?}; lights {} objects {} pictures {}; {lights}; copies {} {:x?}; exposure {:x} {:?} others {}; lamps {}",
                 self.frame,
                 self.draws,
                 self.unread,
                 self.named[0],
                 self.named[1],
                 self.named[2],
+                self.elsewhere,
                 hex(self.tables[0]),
                 hex(self.tables[1]),
                 hex(self.tables[2]),
@@ -202,10 +233,10 @@ fn log() -> std::sync::MutexGuard<'static, Log> {
     LOG.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A draw of lamps: its tables, how the heap's own copy names the lights',
-/// what it is given (`None`: not to be read), its material's address, and
-/// the light table's bytes, asked for once a frame.
-pub(crate) fn drawn(tables: Tables, named: Named, lamp: Option<Lamp>, material: u64, lights: impl FnOnce() -> Vec<u8>) {
+/// A draw of lamps: its tables, where each part of it lies and how the heap's
+/// own copy names that, what it is given (`None`: not to be read), its
+/// material's address, and the light table's bytes, asked for once a frame.
+pub(crate) fn drawn(tables: Tables, given: Given, lamp: Option<Lamp>, material: u64, lights: impl FnOnce() -> Vec<u8>) {
     let mut l = log();
     if let Some(line) = l.turn(crate::frame::current()) {
         tracing::info!("{line}");
@@ -217,11 +248,57 @@ pub(crate) fn drawn(tables: Tables, named: Named, lamp: Option<Lamp>, material: 
     }
     seen(tables[3].0);
     l.tables[3] = tables[3];
-    l.named[named as usize] += 1;
+    l.named[given[0].1 as usize] += 1;
+    for (n, (_, named)) in l.elsewhere.iter_mut().zip(&given) {
+        *n += u64::from(*named == Named::Elsewhere);
+    }
     match lamp {
-        Some(lamp) => l.lamp(material, lamp),
+        Some(lamp) => {
+            if lamp.shines() > LIT && l.watched < HELD_LAMPS {
+                l.watched += 1;
+                hold(l.frame, &given);
+            }
+            l.lamp(material, lamp);
+        }
         None => l.unread += 1,
     }
+}
+
+/// Has the thread look at what a lamp was given.
+fn hold(frame: u64, given: &Given) {
+    let since = std::time::Instant::now();
+    let mut held = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    for (part, &((at, bytes), _)) in given.iter().enumerate() {
+        if at != 0 && !held.iter().any(|h| (h.frame, h.at) == (frame, at)) {
+            held.push(Held { frame, part, at, was: look(at, bytes), since });
+        }
+    }
+}
+
+/// Those that changed since they were held, as lines, and how many of each
+/// part stood for the whole of [`HELD`]; both leave the list.
+fn held_changes(held: &mut Vec<Held>, now: std::time::Instant, stood: &mut [u64; 7], read: impl Fn(u64, usize) -> Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    held.retain(|h| {
+        let after = now.saturating_duration_since(h.since);
+        let is = read(h.at, h.was.len());
+        if is != h.was {
+            let word = |b: &[u8], i: usize| b.get(i * 4..i * 4 + 4).map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+            let words: Vec<String> = (0..h.was.len() / 4)
+                .filter(|&i| word(&h.was, i) != word(&is, i))
+                .take(4)
+                .map(|i| format!("{i}:{:x}>{:x}", word(&h.was, i), word(&is, i)))
+                .collect();
+            lines.push(format!("{} of frame {} written anew after {:.1} ms: {}", PARTS[h.part], h.frame, after.as_secs_f64() * 1e3, words.join(" ")));
+            return false;
+        }
+        if after >= HELD {
+            stood[h.part] += 1;
+            return false;
+        }
+        true
+    });
+    lines
 }
 
 /// Where exposures were read from, the first eight places.
@@ -246,8 +323,19 @@ fn watch((at, bytes): Table) {
             let began = std::time::Instant::now();
             let mut before = look(at, bytes);
             let mut exposures: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+            let (mut stood, mut said) = ([0u64; 7], began);
             loop {
                 std::thread::sleep(LOOK);
+                let now = std::time::Instant::now();
+                let lines = held_changes(&mut WATCHED.lock().unwrap_or_else(|e| e.into_inner()), now, &mut stood, look);
+                for line in lines {
+                    tracing::info!("lamp log: {line}; now frame {}", crate::frame::current());
+                }
+                if now.saturating_duration_since(said).as_secs() >= 5 {
+                    let counts: Vec<String> = PARTS.iter().zip(&stood).map(|(p, n)| format!("{p} {n}")).collect();
+                    tracing::info!("lamp log: stood for {} ms (5 s): {}", HELD.as_millis(), counts.join(" "));
+                    (stood, said) = ([0; 7], now);
+                }
                 let places = EXPOSURES.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 for place in places {
                     let now = look(place, 16);
@@ -322,6 +410,20 @@ mod tests {
         l.lamp(0x7, lamp(5, 4.0));
         let line = l.turn(3).expect("a draw");
         assert!(line.ends_with("lamps 7/3/8"), "{line}");
+    }
+
+    #[test]
+    fn what_a_lamp_was_given_is_told_when_it_is_written_anew() {
+        let since = std::time::Instant::now();
+        let held = |part, at| Held { frame: 7, part, at, was: vec![1, 0, 0, 0, 2, 0, 0, 0], since };
+        let mut all = vec![held(0, 100), held(1, 200)];
+        let mut stood = [0; 7];
+        let read = |at: u64, _: usize| if at == 200 { vec![1, 0, 0, 0, 9, 0, 0, 0] } else { vec![1, 0, 0, 0, 2, 0, 0, 0] };
+        let lines = held_changes(&mut all, since + std::time::Duration::from_millis(30), &mut stood, read);
+        assert_eq!(lines, ["object of frame 7 written anew after 30.0 ms: 1:2>9"]);
+        assert_eq!((all.len(), stood), (1, [0; 7]), "the other is looked at further");
+        assert!(held_changes(&mut all, since + HELD, &mut stood, read).is_empty());
+        assert_eq!((all.len(), stood[0]), (0, 1), "it stood for the whole time");
     }
 
     #[test]

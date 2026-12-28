@@ -2712,9 +2712,10 @@ impl Recording {
         }
         let lights_at = handle(ResourceType::Srv, 0, 0);
         let (lights, objects) = (lies(lights_at), lies(handle(ResourceType::Srv, 0, 14)));
-        let (pictures, frame) = (lies(handle(ResourceType::Srv, 0, 26)), lies(handle(ResourceType::Srv, 0, 20)));
-        let (own, material) = (lies(handle(ResourceType::Srv, 1, 16)), lies(handle(ResourceType::Cbv, 2, 4)));
-        let exposed = lies(handle(ResourceType::Srv, 0, 104));
+        // The others, in the order of `lamps::PARTS`.
+        let rest = [(ResourceType::Srv, 0, 14), (ResourceType::Srv, 1, 16), (ResourceType::Srv, 0, 26), (ResourceType::Cbv, 2, 4), (ResourceType::Srv, 0, 20), (ResourceType::Srv, 0, 104)]
+            .map(|(kind, slot, register)| handle(kind, slot, register));
+        let [_, own, pictures, material, frame, exposed] = rest.map(lies);
         let given = || {
             let object = words::<1>(&read(own, 0x14, 4)?)[0];
             let record = words::<12>(&read(objects, u64::from(object) * 48, 48)?);
@@ -2725,21 +2726,38 @@ impl Recording {
             let Some(Root::Constants(c)) = self.roots[0].get(4) else { return None };
             let pictures = words::<8>(&read(pictures, u64::from(*c.get(1)?), 32)?);
             let exposure = words::<4>(&read(exposed, 0, 16)?);
-            Some(Lamp { object, record, entry, light, strength: [day, night, dark], pictures, exposure })
+            let c = u64::from(*c.get(1)?);
+            Some((Lamp { object, record, entry, light, strength: [day, night, dark], pictures, exposure }, c))
         };
-        let named = || {
-            let at = lights_at?;
+        let named = |at: Option<u64>, (from, bytes): (u64, u64)| {
+            let at = at?;
             let (_, which) = self.heap_of(at)?;
             let heap = crate::descriptor::heap(self.heaps[which] as This);
             let (index, twin) = (heap.index(at)?, heap.metal()?);
             if twin.needs_mirror(index, at) {
                 return Some(Named::Waits);
             }
-            let there = crate::metal::memory::translate(lights.0, lights.1)?.gpu;
+            let there = crate::metal::memory::translate(from, bytes)?.gpu;
             Some(if twin.gpu_at(index) == Some(there) { Named::There } else { Named::Elsewhere })
         };
+        let given = given();
+        let at = |table: (u64, u64), offset: u64, bytes: usize| if table.0 == 0 { (0, 0) } else { (table.0 + offset, bytes) };
+        let places = given.as_ref().map_or([(0, 0); 7], |(l, c)| {
+            [
+                at(lights, u64::from(l.entry) * lamps::LIGHT as u64, lamps::LIGHT),
+                at(objects, u64::from(l.object) * 48, 48),
+                at(own, 0, 32),
+                at(pictures, *c, 32),
+                at(material, 0x18, 8),
+                at(frame, 0x628, 4),
+                at(exposed, 0, 16),
+            ]
+        });
+        let tables = [lights, objects, own, pictures, material, frame, exposed];
+        let handles = [lights_at, rest[0], rest[1], rest[2], rest[3], rest[4], rest[5]];
+        let parts = std::array::from_fn(|i| (places[i], named(handles[i], tables[i]).unwrap_or(Named::Elsewhere)));
         let table = || read(lights, 0, (lights.1 as usize).min(lamps::LIGHT * lamps::LIGHTS)).unwrap_or_default();
-        lamps::drawn([lights, objects, pictures, exposed], named().unwrap_or(Named::Elsewhere), given(), material.0, table);
+        lamps::drawn([lights, objects, pictures, exposed], parts, given.map(|(l, _)| l), material.0, table);
     }
 
     /// Copies the dword of title memory at `va` to `to` on the GPU.
