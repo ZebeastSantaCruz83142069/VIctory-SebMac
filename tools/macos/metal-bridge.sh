@@ -10511,7 +10511,7 @@ static int lc_has(u64 handle)
 struct lc_report {
     u64 results[LC_BINDS];
     u64 pipeline[LC_BINDS];
-    uint32_t count[2], ordinal, skipped, merged, n, target, usage;
+    uint32_t count[2], ordinal, skipped, merged, n, target, usage, attachment;
     uint8_t type[LC_BINDS];
 };
 static void lc_begin(id<MTLRenderCommandEncoder> render, struct lc_report *r, u64 pipeline)
@@ -10626,7 +10626,7 @@ static struct lc_report *lc_attach(MTLRenderPassDescriptor *pass, id<MTLCommandB
                         frame,lampRuns,visible,samples,control,r->skipped,r->merged,pixel,r->ordinal);
             const unsigned n = (r->count[0] || r->count[1]) ? r->n : 0;
             char line[192 + LC_BINDS*40];
-            int len = snprintf(line,sizeof line,"victory_metal: surface writers %llu %u m4 %u %u fmt %u use %u n %u skipped %u:",frame,r->ordinal,r->count[0],r->count[1],r->target,r->usage,n,r->skipped);
+            int len = snprintf(line,sizeof line,"victory_metal: surface writers %llu %u m4 %u %u fmt %u use %u slot %u n %u skipped %u:",frame,r->ordinal,r->count[0],r->count[1],r->target,r->usage,r->attachment,n,r->skipped);
             for (unsigned i=0; i<n && len>0 && len<(int)sizeof line-40; ++i)
                 len += snprintf(line+len,sizeof line-(size_t)len," %llx/%llu",r->pipeline[i],r->results[i]);
             fprintf(stderr,"%s\n",line);
@@ -11126,6 +11126,14 @@ static NTSTATUS make_graphics(void *p)
                 return 0;
             }
             a->handle = hand_out(pipeline);
+            if (lc_on()) {
+                unsigned alpha = 0, blend = 0;
+                for (int i = 0; i < 8; ++i) if (a->colors[i]) {
+                    if ((a->blend[i] >> 27) & MTLColorWriteMaskAlpha) alpha |= 1u << i;
+                    if (a->blend[i] & 1u) blend |= 1u << i;
+                }
+                fprintf(stderr, "victory_metal: material state %llx alpha %u blend %u\n", a->handle, alpha, blend);
+            }
             a->ok = 1;
         }
     return 0;
@@ -16836,6 +16844,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                         lc = lc_attach(pass, commands, bm_number + 1, &lc_storage);
                         if (lc) {
                             lc_surface = ref;
+                            lc->attachment = idx;
                             if (tex == ref && target.loadAction == MTLLoadActionClear && target.clearColor.alpha == 0.0) lc->count[0] = 0;
                             if (target.loadAction == MTLLoadActionLoad) lc_sample(commands, fence, ref, lc_storage, 0);
                             [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) { (void)cb; (void)ref; }];
@@ -17431,6 +17440,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 if (blink_on() && us && blink_ready()) { // VICTORY_METAL_BLINK_METER
                     const u64 bid = ++bm_number; struct bm_frame *bf = &bm_frames[bid % BM_FRAMES]; const int bside = tour_stops() ? (tour_fresh ? -1 : tour_now) : ab_by_frames() && ab_now;
                     const uint32_t bw = uc[0], bh = uc[1]; bm_size[0] = bw; bm_size[1] = bh;
+                    if (lc_on()) fprintf(stderr, "victory_metal: phase %llu %.7f %.7f\n",bid,uf[4].f,uf[5].f);
                     dispatch_sync(bm_queue, ^{ bf->number = bid; bf->has = 0; bf->side = bside; bf->w = bw; bf->h = bh; });
                     bm_light_pass(compute, utitle, nil, bf, BM_TITLE, uc[0], uc[1], NULL, 0);
                     bm_light_pass(compute, uscratch, nil, bf, BM_SCALED, uc[2], uc[3], NULL, 0);
