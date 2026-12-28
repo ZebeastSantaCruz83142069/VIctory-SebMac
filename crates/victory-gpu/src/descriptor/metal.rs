@@ -2156,7 +2156,12 @@ impl MetalHeap {
 
     /// Return the existing GPU view only for a completely mirrored slot
     /// with this generation. Never force the mirror or wait on its writer.
+    #[cfg(test)]
     pub(crate) fn settled_view(&self, index: u32, key: u64) -> Option<u64> {
+        self.settled_picture(index, key).map(|x| x.0)
+    }
+
+    pub(crate) fn settled_picture(&self, index: u32, key: u64) -> Option<(u64, Option<u32>)> {
         if self.sampler || index >= self.count || matches!(key, 0 | FORGOTTEN_KEY) {
             return None;
         }
@@ -2171,7 +2176,12 @@ impl MetalHeap {
         // SAFETY: in bounds, with the entry's stripe and resource read guard
         // held, late writes excluded. No pointer escapes these guards.
         let view = unsafe { std::ptr::addr_of!((*self.entries.add(i)).view).read_volatile() };
-        (view != 0).then_some(view)
+        // SAFETY: the same stripe serializes the 16-byte address entry.
+        // Only called for a typed texture. Read its packing flag, not a VA.
+        let mark = self.memory.as_ref().map(|(_, a, _)| unsafe {
+            a.at.cast::<[u32; 4]>().add(i).cast::<u32>().read()
+        });
+        (view != 0).then_some((view, mark))
     }
 
     /// Mirrors a batch of changed `(index, handle)` slots, sorting by slot index

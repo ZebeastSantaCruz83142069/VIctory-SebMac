@@ -151,6 +151,11 @@ pub(crate) fn twin_submitted(first: u8, late: Option<u8>, last: Option<u8>, newe
     (copy, last.unwrap_or(start))
 }
 
+fn glass_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_GLASS_LOG"))
+}
+
 // Diagnostic for the directional shadow classifier. No pixels or
 // descriptors leave the process. Count the two independent flags and
 // combinations, without counting padding as unmarked tiles.
@@ -173,21 +178,23 @@ impl Drop for MaskRead {
             // SAFETY: the allocation covers 180 complete rows and lives
             // through this destructor. Each GPU submission has retired.
             let data = unsafe { std::slice::from_raw_parts(self.base as *const u8, self.pitch * 180) };
-            let counts = tile_histogram(data, self.pitch, self.bytes);
-            tracing::info!(frame = self.frame, call = self.ordinal, bytes = self.bytes, format = self.format, ?counts, "glass mask: 0, 1, 2, 3, other");
+            let (counts, flagged) = tile_histogram(data, self.pitch, self.bytes);
+            tracing::info!(frame = self.frame, call = self.ordinal, bytes = self.bytes, format = self.format, ?counts, flagged, "glass mask: 0, 1, 2, 3, other");
         }
     }
 }
 
-fn tile_histogram(data: &[u8], pitch: usize, bytes: usize) -> [u32; 5] {
+fn tile_histogram(data: &[u8], pitch: usize, bytes: usize) -> ([u32; 5], u32) {
+    let mut flagged = 0;
     let mut histogram = [0; 5];
     for row in data.chunks_exact(pitch) {
         for texel in row[..320 * bytes].chunks_exact(bytes) {
             let value = texel.iter().rev().fold(0u32, |a, b| a << 8 | u32::from(*b));
             histogram[value.min(4) as usize] += 1;
+            flagged += u32::from(value & 2 != 0);
         }
     }
-    histogram
+    (histogram, flagged)
 }
 
 /// What a list has recorded and keeps until the queue has run it.
@@ -2363,6 +2370,9 @@ impl Recording {
             self.stage_args = stages;
             return None;
         }
+        if glass_log() {
+            self.glass_writer(p);
+        }
         self.apply_pending_twin_uses();
         if !self.pass() {
             self.stage_args = stages;
@@ -2626,12 +2636,130 @@ impl Recording {
         SAID.call_once(|| tracing::info!(size, "metal: probe ray directions zeroed before EvaluateRayRequests"));
     }
 
+    fn glass_writer(&self, p: &crate::pipeline::metal::MetalPipeline) {
+        for (shader, stage) in &p.stages {
+            if !matches!(stage, Visibility::Pixel) {
+                continue;
+            }
+            let which = match shader.hash.as_str() {
+                "9a326171ff144fc9" => 0,
+                "bd7357cd42c1dd88" => 1,
+                "7e34468f0fdf57bf" => 2,
+                _ => continue,
+            };
+            static CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+            let ordinal = CALLS[which].fetch_add(1, Ordering::Relaxed) + 1;
+            if ordinal > 3 && !ordinal.is_multiple_of(127) {
+                continue;
+            }
+            let Some(tr) = shader.translated() else { continue };
+            let mut candidates = tr.used.iter().filter(|u| u.kind == victory_shader::native::ResourceType::Uav
+                && u.root == RootType::Table && (u.lower_bound == 5 || (u.slot, u.table_offset_dwords) == (0, 1928)));
+            if let Some(u) = candidates.next() && candidates.next().is_none() {
+                self.glass_picture(u, true, ordinal, which);
+            } else if ordinal <= 3 {
+                tracing::info!(which, "glass mask: producer missing or ambiguous");
+            }
+        }
+    }
+
+    // The table entry at the start of the range is a candidate. A buffer
+    // stride is not a descriptor index. Never search adjacent heap slots.
+    fn glass_picture(&self, u: &victory_shader::native::UsedResource, writer: bool, ordinal: u64, which: usize)
+        -> Option<(Arc<MetalTexture>, u32, u32, usize)> {
+        let verbose = ordinal <= 3 || ordinal.is_multiple_of(if writer { 1270 } else { 610 });
+        if verbose {
+            tracing::info!(writer, register = u.lower_bound, stride = u.stride, slot = u.slot,
+                offset = u.table_offset_dwords, dwords = u.dwords, "glass mask: candidate");
+        }
+        let Some(&Root::Table(table)) = self.roots[usize::from(!writer)].get(usize::from(u.slot)) else { return None };
+        let Some((begin, end, step, heap)) = self.heap_spans[0] else { return None };
+        let Some(at) = table.checked_add(u64::from(u.table_offset_dwords) * 4) else { return None };
+        if table == 0 || table < begin || step == 0
+            || !(table - begin).is_multiple_of(step) || !(at - begin).is_multiple_of(step)
+            || at.checked_add(step).is_none_or(|next| next > end) {
+            return None;
+        }
+        let Ok(index) = u32::try_from((at - begin) / step) else { return None };
+        let Some((pin, key)) = crate::descriptor::view_and_key(at) else { return None };
+        use crate::descriptor::View;
+        let (resource, dxgi) = match &*pin {
+            View::Shader(resource, desc) if !writer && *resource != 0 && desc.is_none_or(|d| matches!(d[1], 0 | 4)) =>
+                (*resource as This, desc.map_or(0, |d| d[0])),
+            View::Unordered(resource, _, desc) if writer && *resource != 0 && desc.is_none_or(|d| matches!(d[1], 0 | 4)) =>
+                (*resource as This, desc.map_or(0, |d| d[0])),
+            View::Placed(unordered, resource, desc) if *unordered == writer && resource[0] == 3 && matches!(desc[1], 0 | 4) => {
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                if address == 0 || crate::mips::is_handle(address) {
+                    return None;
+                }
+                (crate::resource::texture_found_at(address, resource)??, desc[0])
+            }
+            _ => {
+                if verbose {
+                    tracing::info!(writer, "glass mask: not a 2D view");
+                }
+                return None;
+            }
+        };
+        let (_, desc) = crate::resource::texture_memory(resource)?;
+        let made = crate::metal::texture::texture_made(resource, dxgi).flatten();
+        let settled = heap.settled_picture(index, key);
+        if verbose {
+            tracing::info!(writer, width = desc.width, height = desc.height, base = desc.format, dxgi,
+                made = made.is_some(), settled = settled.is_some(), "glass mask: candidate input");
+        }
+        let t = made?;
+        let (id, mark) = settled?;
+        let t = t.promoted().unwrap_or(t);
+        let Some((format, level, slice)) = crate::metal::texture::shadow_view(&t, id) else {
+            if verbose {
+                tracing::info!(writer, "glass mask: unresolved view");
+            }
+            return None;
+        };
+        let width = (t.width >> level).max(1);
+        let height = (t.height >> level).max(1);
+        if verbose {
+            tracing::info!(writer, width, height, level, slice, format, "glass mask: effective view");
+        }
+        if (width, height) != (320, 180) {
+            return None;
+        }
+        let bytes = match format {
+            format::mtl::R8_UINT => 1usize,
+            format::mtl::R32_UINT => 4usize,
+            _ => return None,
+        };
+        // A run-local token lets us recognize the same live backing
+        // without logging pointers, descriptors or pixel values.
+        use std::sync::{Mutex, Weak};
+        static LAST: Mutex<Vec<Weak<MetalTexture>>> = Mutex::new(Vec::new());
+        let mut seen = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let weak = Arc::downgrade(&t);
+        let token = seen.iter().position(|w| w.ptr_eq(&weak)).or_else(|| {
+            if seen.len() >= 256 { return None; }
+            seen.push(weak);
+            Some(seen.len() - 1)
+        });
+        drop(seen);
+        use victory_shader::emit::{NARROW_PICTURE, NARROW_SIZE_BITS};
+        let packing = match mark {
+            None => "unknown",
+            Some(0) => "native",
+            Some(NARROW_PICTURE) => "zero-size",
+            Some(n) if n == (NARROW_PICTURE | (180 << NARROW_SIZE_BITS) | 320) => "sized",
+            _ => "other",
+        };
+        tracing::info!(writer, ordinal, which, frame = crate::frame::current(), ?token, level, slice, bytes, packing, "glass mask: matched view");
+        Some((t, level, slice, bytes))
+    }
+
     /// VICTORY_GLASS_LOG=1. Observe the actual input to alpha shadow
     /// classification in a diagnostic session. A blit can change scheduling,
     /// so the run must be kept separate from timing comparisons.
     fn glass_mask(&mut self, p: &crate::pipeline::metal::MetalPipeline, groups: Option<[u32; 3]>) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| crate::switch::on("VICTORY_GLASS_LOG")) {
+        if !glass_log() {
             return;
         }
         let Some((shader, _)) = p.stages.first() else { return };
@@ -2654,66 +2782,17 @@ impl Recording {
         if which != 0 || groups.is_some_and(|v| v.contains(&0)) || self.current.mask_read.is_some() {
             return;
         }
-        use victory_shader::native::ResourceType;
         let Some(tr) = shader.translated() else { return };
-        let mut srvs = tr.used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table && u.lower_bound == 247);
-        let Some(u) = srvs.next() else {
+        let mut srvs = tr.used.iter().filter(|u| u.kind == victory_shader::native::ResourceType::Srv
+            && u.root == RootType::Table && (u.lower_bound == 247 || (u.slot, u.table_offset_dwords) == (1, 56)));
+        let Some(u) = srvs.next() else { return };
+        if srvs.next().is_some() {
             if ordinal <= 3 {
-                tracing::info!("glass mask: classifier register absent");
-            }
-            return;
-        };
-        if srvs.next().is_some() || u.stride != 0 {
-            if ordinal <= 3 {
-                tracing::info!(stride = u.stride, "glass mask: ambiguous or indexed register");
+                tracing::info!("glass mask: ambiguous register");
             }
             return;
         }
-        let Some(&Root::Table(table)) = self.roots[1].get(usize::from(u.slot)) else { return };
-        let Some((begin, end, step, heap)) = self.heap_spans[0] else { return };
-        let Some(at) = table.checked_add(u64::from(u.table_offset_dwords) * 4) else { return };
-        if table == 0 || table < begin || step == 0
-            || !(table - begin).is_multiple_of(step) || !(at - begin).is_multiple_of(step)
-            || at.checked_add(step).is_none_or(|next| next > end) {
-            return;
-        }
-        let Ok(index) = u32::try_from((at - begin) / step) else { return };
-        let Some((pin, key)) = crate::descriptor::view_and_key(at) else { return };
-        let (resource, dxgi) = match &*pin {
-            crate::descriptor::View::Shader(resource, desc) if *resource != 0 => (*resource as This, desc.map_or(0, |d| d[0])),
-            crate::descriptor::View::Placed(false, resource, desc) => {
-                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                if resource[0] == 1 || address == 0 || crate::mips::is_handle(address) {
-                    return;
-                }
-                let Some(Some(found)) = crate::resource::texture_found_at(address, resource) else { return };
-                (found, desc[0])
-            }
-            _ => return,
-        };
-        let Some((_, desc)) = crate::resource::texture_memory(resource) else { return };
-        let made = crate::metal::texture::texture_made(resource, dxgi).flatten();
-        let id = heap.settled_view(index, key);
-        if ordinal <= 3 || ordinal.is_multiple_of(610) {
-            tracing::info!(width = desc.width, height = desc.height, base = desc.format, dxgi,
-                made = made.is_some(), settled = id.is_some(), "glass mask: classifier input");
-        }
-        let (Some(t), Some(id)) = (made, id) else { return };
-        let t = t.promoted().unwrap_or(t);
-        let Some((format, level, slice)) = crate::metal::texture::shadow_view(&t, id) else { return };
-        let width = (t.width >> level).max(1);
-        let height = (t.height >> level).max(1);
-        if ordinal <= 3 || ordinal.is_multiple_of(610) {
-            tracing::info!(width, height, level, slice, format, "glass mask: effective view");
-        }
-        if (width, height) != (320, 180) {
-            return;
-        }
-        let bytes = match format {
-            format::mtl::R8_UINT => 1usize,
-            format::mtl::R32_UINT => 4usize,
-            _ => return,
-        };
+        let Some((t, level, slice, bytes)) = self.glass_picture(u, false, ordinal, 3) else { return };
         let Some(m) = crate::metal::metal() else { return };
         let pitch = (320 * bytes).next_multiple_of(256);
         let Some(buf) = m.new_buffer(pitch * 180) else { return };
@@ -5189,7 +5268,7 @@ mod tests {
                     texel.copy_from_slice(&values[x % 5].to_le_bytes()[..bytes]);
                 }
             }
-            assert_eq!(tile_histogram(&tile, pitch, bytes), [11520; 5]);
+            assert_eq!(tile_histogram(&tile, pitch, bytes), ([11520; 5], if bytes == 1 { 34560 } else { 23040 }));
         }
     }
 
