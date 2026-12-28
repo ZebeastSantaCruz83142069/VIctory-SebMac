@@ -134,6 +134,28 @@ static void cases(void)
     fg_due = clock_now + 30;
     NEAR(due_in(0.025), 0);
 
+    // A lead learnt for presentAtTime only changes absolute title
+    // submission. A relative hold starts at the previous shown title.
+    for (int d = -1; d <= 1; d += 2) {
+        reset();
+        fg_lead = d * 0.008;
+        shown(1, clock_now - 0.005, 0.0);
+        const double remaining = fg_made_done(2, 0.025, 0);
+        if (fabs(remaining - (0.020 + 0.014)) > 1e-6) {
+            fprintf(stderr, "relative hold due in %.3f ms instead of 20.0 when absolute lead is %+.1f ms\n",
+                    (remaining - 0.014) * 1e3, fg_lead * 1e3);
+            exit(1);
+        }
+        // The actual preceding title was later than its estimate.
+        reset();
+        fg_lead = d * 0.008;
+        (void)fg_made_done(2, 0.025, 0);
+        clock_now += 0.010;
+        shown(1, clock_now - 0.002, 0.0);
+        clock_now += 0.004;
+        NEAR(fg_made_late(2), 0.019 + 0.014);
+    }
+
     // The display never says that it showed the generated picture. The title's frame waits for the watch and no longer, and
     // goes at once: that is what brings the other one to the screen.
     reset();

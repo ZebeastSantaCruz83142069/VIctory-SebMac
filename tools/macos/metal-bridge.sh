@@ -3486,9 +3486,11 @@ static void fg_turn_shown(u64 pair, double at, double half)
 }
 // When a generated picture is due: `hold` after the title's frame before it, or 0 if that has passed (or is not known).
 // A hold is at most two steps of a 60 Hz display; a time further away is a clock gone wrong. Under fg_turn_lock.
+// afterMinimumDuration: is a hold from the last visible title frame.
+// The lead for absolute presentAtTime: requests does not apply here.
 static double fg_made_due(double hold, double now)
 {
-    const double at = fg_due > 0.0 ? fg_due + hold - fg_lead : 0.0;
+    const double at = fg_due > 0.0 ? fg_due + hold : 0.0;
     return at <= now + 0.0005 || at > now + 0.1 ? 0.0 : at;
 }
 // How long past its time a generated picture is waited for: twice what the middle one of the last 15 took to be heard of, so
@@ -3533,7 +3535,7 @@ static double fg_made_late(u64 pair)
     const int unseen = fg_seen_pair < pair && fg_gone_pair < pair && fg_late_pair < pair;
     double more = 0.0;
     if (unseen && pair == fg_made_pair && fg_made_hold >= 0.0) {
-        const double now = fg_clock(), due = fg_due > 0.0 ? fg_due + fg_made_hold - fg_lead : 0.0;
+        const double now = fg_clock(), due = fg_due > 0.0 ? fg_due + fg_made_hold : 0.0;
         if (due > fg_made_when + 0.0005 && due < now + 0.1) { fg_made_when = due; more = due + fg_seen_wait() - now; }
         if (more < 0.0005) more = 0.0;
         fg_made_hold = -1.0; // Only one correction per pair, even if the display sends extra timestamps.
