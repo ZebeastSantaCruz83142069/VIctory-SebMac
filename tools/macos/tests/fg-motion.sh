@@ -233,7 +233,7 @@ static BOOL pan_edge(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLCompute
 // overlapping footprints, descending and ascending keys, holes and edges.
 static BOOL same_keys(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                       MTLCompileOptions *opts, id<MTLLibrary> combined) {
-    enum { W = 37, H = 29, COUNT = 6*W*H + 512 };
+    enum { W = 37, H = 61, COUNT = 6*W*H + 512 };
     MTLCompileOptions *plain = [MTLCompileOptions new];
     NSMutableDictionary *macros = [opts.preprocessorMacros mutableCopy];
     macros[@"COALESCE_FG"] = @0;
@@ -255,6 +255,16 @@ static BOOL same_keys(id<MTLDevice> dev, id<MTLCommandQueue> queue,
             v[1] = y < 16 ? 0 : 2;
             v[2] = 0.002f * (1 + (y & 1 ? x : W-1-x));
             v[3] = y < 16 || (x + y) % 7 != 0;
+            if (y >= 32) {
+                // A full group has four rows. Put the highest key at the top left
+                // so carrying it past the next row or column changes the result.
+                // Then try folded columns, staggered overlaps and reversed rows.
+                const int col = x & 7, row = y & 3;
+                v[0] = y < 40 ? 0 : y < 48 ? -2*(col & 1) : y < 56 ? 2*((x+y)%3 == 0) : 2*(7-2*col);
+                v[1] = y < 48 ? 0 : y < 56 ? 2*(col & 1) : 2*(3-2*row);
+                v[2] = 0.001f * (32 - 8*row - col);
+                v[3] = 1;
+            }
         }
         id<MTLTexture> dil = texture(dev,W,H,MTLPixelFormatRGBA32Float,vectors,16);
         keys[side] = [dev newBufferWithLength:COUNT*4 options:MTLResourceStorageModeShared];
@@ -492,6 +502,8 @@ int main(void) {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         assert(queue);
+        enum { usual, crossingMotion, fasterMotion, modestTurn };
+        int conflicts = 0, missed = 0;
         // Exercise base, camera, camera with moving edges, and the R7 resolve with road lighting.
         for (int variant = 0; variant < 4; ++variant) {
         const int camera = variant != 0, halo = variant >= 2, full = variant == 3;
@@ -529,7 +541,11 @@ int main(void) {
         // With one aligned neighbor the edge must still survive the other votes.
         for (int flanks = 1; flanks <= (full && (edge == 17 || edge == 21 || edge == 22) ? 4 : 1); ++flanks)
         for (int mixed = 0; mixed <= (edge == 17 && flanks > 1); ++mixed)
-        for (int doubled = 0; doubled <= 1; ++doubled) {
+        // All three project forward. Only a modest turn belongs to this edge.
+        for (int motion = usual; motion <= (edge == 17 ? modestTurn : edge >= 21 ? fasterMotion : usual); ++motion)
+        // At four render pixels the motion tolerance alone includes a full extra step.
+        for (int slow = 0; slow <= (edge == 17 && motion != usual && !mixed); ++slow)
+        for (int doubled = 0; doubled <= 1; ++doubled) @autoreleasepool {
             // Eight render pixels travel 12 output pixels at Standard and 16 at 2x.
             const int side = standard ? 3*R/2 : W;
             int aw = doubled && !vertical ? W : R, ah = doubled && vertical ? W : R;
@@ -537,7 +553,7 @@ int main(void) {
             int x = vertical ? side/4 : side/2, y = vertical ? side/2 : side/4;
             if (road) { y = 3*side/4; if (vertical) x = side/8; }
             // At four render pixels the confidence tolerance accepts a zero vector.
-            const int speed = edge >= 3 && edge <= 5 ? 4 : road ? 12 : glyph ? -16 : lone ? 16 : 8;
+            const int speed = slow || (edge >= 3 && edge <= 5) ? 4 : road ? 12 : glyph ? -16 : lone ? 16 : 8;
             const BOOL backdrop = glyph || edge == 6 || edge == 7 || (edge >= 10 && !lone); // Same stationary color in A and B.
             const BOOL wall = edge >= 10 && !lone, letter = edge == 7 || edge == 11 || edge == 14;
             int dx = vertical ? 0 : speed, dy = vertical ? speed : 0;
@@ -582,6 +598,14 @@ int main(void) {
                         float m[4] = {dx*amount[edge-15],dy*amount[edge-15],0,1};
                         if (edge == 19) m[0] = -10000;
                         if (edge == 20) { m[0] = -dy/2; m[1] = dx/2; }
+                        // For (16,0), try (8,24), (48,0) and (12,8). Rotate with the fixture.
+                        if (motion == crossingMotion) { m[0] = (dx-3*dy)/2; m[1] = (dy+3*dx)/2; }
+                        if (motion == fasterMotion) { m[0] = 3*dx; m[1] = 3*dy; }
+                        if (motion == modestTurn) { m[0] = 3*dx/4-dy/2; m[1] = 3*dy/4+dx/2; }
+                        // For (4,0), both (2,4) and (8,0) are within 4.5 pixels.
+                        // Neither agrees more closely than a stop. Keep (3,2).
+                        if (slow && motion == crossingMotion) { m[0] = dx/2-dy; m[1] = dy/2+dx; }
+                        if (slow && motion == fasterMotion) { m[0] = 2*dx; m[1] = 2*dy; }
                         for (int step = 1; step <= 2; ++step)
                             [inputs[2] replaceRegion:MTLRegionMake2D(bx+ux*step,by+uy*step,1,1) mipmapLevel:0 withBytes:near_ bytesPerRow:16];
                         [inputs[3] replaceRegion:MTLRegionMake2D(bx+ux,by+uy,1,1) mipmapLevel:0 withBytes:m bytesPerRow:16];
@@ -652,21 +676,26 @@ int main(void) {
                 // at matching depth (13), and preserve a distinct static marking (14).
                 int expected = glyph ? (edge == 21 ? 255 : 0) : letter ? 85 : cut || edge == 2 || edge == 8 || edge == 13 ? 0 : hole || edge == 1 || backdrop || edge == 15 || edge == 16 ? 255
                     : edge == 5 ? 119 : 128;
-                if (mixed && !cut) expected = 255;
+                if ((mixed || motion == modestTurn) && !cut) expected = 255;
+                const BOOL conflict = !cut && !mixed && (motion == crossingMotion || motion == fasterMotion);
+                if (conflict) ++conflicts;
                 if (history == 3 && !letter) expected = 0;
                 int tolerance = cut ? 0 : 1;
                 if (abs(p[0]-expected) > tolerance || p[1] != (glyph ? expected : 255) ||
                     abs(p[2]-expected) > tolerance || p[3] != 255) {
-                    if (flanks > 1) NSLog(@"near neighbors %d mixed %d", flanks, mixed);
+                    if (conflict && ++missed > 1) continue;
+                    if (motion || flanks > 1) NSLog(@"near neighbors %d mixed %d motion %d speed %d expected %d", flanks, mixed, motion, speed, expected);
                     NSLog(@"A %dx%d output %d vertical %d hole %d cut %d variant %d edge %d light %d history %d got %d %d %d %d",
                         aw,ah,side,vertical,hole,cut,variant,edge,shine,history,p[0],p[1],p[2],p[3]);
-                    return 1;
+                    if (!conflict) return 1;
                 }
             }
         }
         if (camera && !full && (!camera_step(dev, queue, lib, NO, 0) || !camera_step(dev, queue, lib, YES, 0) ||
                                 !camera_step(dev, queue, lib, NO, 2.0f) || !camera_step(dev, queue, lib, YES, 0.6f))) return 1;
         }
+        NSLog(@"Crossing or fast foreground neighbors: %d of %d midpoint and fixed glyph checks passed", conflicts-missed, conflicts);
+        if (!conflicts || missed) return 1;
     }
     return 0;
 }

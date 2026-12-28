@@ -2633,7 +2633,10 @@ static void mod_paint(CGContextRef ctx, u64 state, u64 extra, struct mod_race ra
                 : count ? [NSString stringWithFormat:@"%u changed",count] : @"Lap times";
             mod_text(ctx,word,edge,base,size-1,NO,1,rest ? MOD_MUTED : MOD_SOFT);
             if (rest) mod_box(ctx,slot-5,mid-1,10,2,1,MOD_DIM,1);
-            else {
+            else if (signs) {
+                if (focus) mod_ring(ctx,slot-12,mid-12,24,24,12,1.5,MOD_ACCENT);
+                mod_key(ctx,MOD_KEY_A,signs == 2,slot-mod_key_width[MOD_KEY_A]/2.,mid-10.5);
+            } else {
                 mod_box(ctx,slot-14,mid-10,28,20,5,focus ? MOD_ACCENT : MOD_CAP,1);
                 mod_return(ctx,slot,mid-.5,focus ? MOD_BASE : MOD_SOFT);
             }
@@ -3302,7 +3305,7 @@ static u64 fg_off_n;
 // never reach the display (presentedTime == 0).
 static u64 fg_delivered[2], fg_unshown, fg_gap90;
 static u64 fg_missed[3]; // unpaired title, paired title, generated
-static double fg_previous_time;
+static double fg_previous_time, fg_longest_gap;
 static void fg_delivery_report(void)
 {
     static u64 last;
@@ -3313,12 +3316,14 @@ static void fg_delivery_report(void)
     last = now;
     os_unfair_lock_lock(&fg_pace_lock);
     u64 real = fg_delivered[0], gen = fg_delivered[1], zero = fg_unshown, gaps = fg_gap90;
+    double longest_ms = fg_longest_gap * 1000.0;
+    fg_longest_gap = 0;
     const u64 single = fg_missed[0], paired = fg_missed[1], midpoint = fg_missed[2];
     fg_missed[0] = fg_missed[1] = fg_missed[2] = 0;
     fg_delivered[0] = fg_delivered[1] = fg_unshown = fg_gap90 = 0;
     os_unfair_lock_unlock(&fg_pace_lock);
-    fprintf(stderr, "victory_metal: delivery %.3f s: real %llu generated %llu unshown %llu gaps90 %llu visible_fps %.2f\n",
-            seconds, real, gen, zero, gaps, (real + gen)/seconds);
+    fprintf(stderr, "victory_metal: delivery %.3f s: real %llu generated %llu unshown %llu gaps90 %llu visible_fps %.2f longest_ms %.2f\n",
+            seconds, real, gen, zero, gaps, (real + gen)/seconds, longest_ms);
     if (zero) fprintf(stderr,"victory_metal: zero display timestamps unpaired %llu paired %llu generated %llu\n",single,paired,midpoint);
 }
 // VICTORY_FRAMEGEN_TIMES=1 (a diagnostic, off by default): a line for every picture: when it was handed over, when the
@@ -3338,7 +3343,12 @@ static void fg_presented(int generated, int paired, double at)
     fg_delivered[!!generated]++;
     // Count delayed callbacks but never rewind the display-phase estimator.
     if (at <= fg_previous_time) { os_unfair_lock_unlock(&fg_pace_lock); return; }
-    if (fg_previous_time && at - fg_previous_time >= 0.09) fg_gap90++;
+    // Keep the previous timestamp across reports so a hitch on the boundary is counted once.
+    if (fg_previous_time) {
+        double gap = at - fg_previous_time;
+        if (gap >= 0.09) fg_gap90++;
+        if (gap > fg_longest_gap) fg_longest_gap = gap;
+    }
     fg_previous_time = at;
     if (!generated) fg_at_real = fg_at_gen > 0.0 && fg_at_real == 0.0 ? at : -1.0;
     else {
@@ -4989,7 +4999,18 @@ static const char *MVFG_SOURCE =
     "    neighbors = float4(a.x, a.z, b.z, b.x); // left, up, right, down\n"
     "    return float2(a.y, max(max(a.z, a.x), max(b.z, b.x)));\n"
     "}\n"
-    "#if !HALO_FG\n"
+    "#if HALO_FG\n"
+    "// Forward motion alone can be a crossing detail or a much faster surface. Require the\n"
+    "// same tolerance as softA > 0.75 (1.125 times lim_m), squared in render pixels.\n"
+    "// At low speed the neighbor must still agree better than a stationary pixel.\n"
+    "static inline bool follows_edge(float2 adjacent, float2 selected)\n"
+    "{\n"
+    "    const float2 delta = adjacent - selected;\n"
+    "    const float speed2 = dot(selected, selected);\n"
+    "    return dot(adjacent, selected) > 0.25f * speed2 &&\n"
+    "           dot(delta, delta) < min(speed2, max(4.5f * 4.5f, 0.675f * 0.675f * speed2));\n"
+    "}\n"
+    "#else\n"
     "static inline bool near_edge(const K k, T depth, uint2 size, int2 q, float zP)\n"
     "{\n"
     "    for (int i = 0; i < 4; ++i) {\n"
@@ -5290,7 +5311,13 @@ static const char *MVFG_SOURCE =
     "            const float3 y = bilinear(k,dst,now+h).rgb;\n"
     "            if (dot(Y,y) <= max(cut,145.0f) || any(abs(x-y)>32.0f)) continue;\n"
     "            if (dot(Y,bilinear(k,dst,middle+h).rgb) < min(cut,dot(Y,y)-40.0f) &&\n"
-    "                dot(Y,bilinear(k,src,old+h-float2(shift,0)).rgb) < min(cut,dot(Y,x)-40.0f)) { companion=h.x; return true; }\n"
+    "                dot(Y,bilinear(k,src,old+h-float2(shift,0)).rgb) < min(cut,dot(Y,x)-40.0f)) {\n"
+    "                // A one-row glint is insufficient. Check the companion\n"
+    "                // on a row already supported by both primary lights.\n"
+    "                const float2 row=float2(0, (supportA & supportB & 1u) ? 2.0f : -2.0f);\n"
+    "                if (dot(Y,bilinear(k,src,old+h+row).rgb)>cut &&\n"
+    "                    dot(Y,bilinear(k,dst,now+h+row).rgb)>cut) { companion=h.x; return true; }\n"
+    "            }\n"
     "        }\n"
     "    }\n"
     "    return false;\n"
@@ -5300,7 +5327,7 @@ static const char *MVFG_SOURCE =
     "// A ridge has the same contrast to *both* sides in both frames. Exclude\n"
     "// repeating scenery which also lines up along the measured world motion.\n"
     "static inline bool pane_ridge(const K k, T a, T b, float2 x, float2 y, float2 axis, float2 m,\n"
-    "                              float3 base, float threshold, thread float3 &color)\n"
+    "                              float3 base, float threshold, bool agree, thread float3 &color)\n"
     "{\n"
     "    const float3 u = bilinear(k, a, x).rgb, v = bilinear(k, b, y).rgb;\n"
     "    const float3 lum = float3(0.25f, 0.5f, 0.25f);\n"
@@ -5313,8 +5340,20 @@ static const char *MVFG_SOURCE =
     "    if (any(min(min(x,y)-jump,min(y+m,x-m)) < float2(0.5f)) ||\n"
     "        any(max(max(x,y)+jump,max(y+m,x-m)) > float2(k.osz)-0.5f))\n"
     "        return false;\n"
-    "    const float3 left = bilinear(k,a,x-jump).rgb, right = bilinear(k,a,x+jump).rgb;\n"
-    "    const float3 left2 = bilinear(k,b,y-jump).rgb, right2 = bilinear(k,b,y+jump).rgb;\n"
+    "    float3 left = bilinear(k,a,x-jump).rgb, right = bilinear(k,a,x+jump).rgb;\n"
+    "    float3 left2 = bilinear(k,b,y-jump).rgb, right2 = bilinear(k,b,y+jump).rgb;\n"
+    "    // One shoulder can see a passing color at unchanged brightness.\n"
+    "    // Only trust a stationary line and a three-way match of the other taps.\n"
+    "    if (all(x==y) && all(abs(u-v)<4.0f)) {\n"
+    "        const float3 l=abs(left-left2), r=abs(right-right2);\n"
+    "        if (any(l>28.0f) && all(r<4.0f) && abs(dot(left-left2,lum))<4.0f) {\n"
+    "            if (all(abs(left-right)<4.0f)) left2=left;\n"
+    "            else if (all(abs(left2-right2)<4.0f)) left=left2;\n"
+    "        } else if (any(r>28.0f) && all(l<4.0f) && abs(dot(right-right2,lum))<4.0f) {\n"
+    "            if (all(abs(right-left)<4.0f)) right2=right;\n"
+    "            else if (all(abs(right2-left2)<4.0f)) right=right2;\n"
+    "        }\n"
+    "    }\n"
     "    if (min(min(dot(u-left,w),dot(u-right,w)),min(dot(v-left2,w),dot(v-right2,w))) < 13.0f ||\n"
     "        any(max(abs(left-left2),abs(right-right2))>28.0f) || any(abs(u-v)>48.0f) ||\n"
     "        any(abs((left+right)-(left2+right2))>28.0f))\n"
@@ -5329,8 +5368,15 @@ static const char *MVFG_SOURCE =
     "    // A changing background can have identical brightness but a very\n"
     "    // different hue. Preserve transmitted color through a faint streak.\n"
     "    const float3 bg = 0.25f*(left+right+left2+right2), delta = base-bg;\n"
-    "    if (any(delta>48.0f) && any(delta< -48.0f)) {\n"
-    "        if (any(max(abs(left-right),abs(left2-right2))>16.0f)) return false;\n"
+    "    // Two small losses in different channels can balance one large gain.\n"
+    "    // For that case, require agreement of both motion-compensated samples,\n"
+    "    // the same minimum color separation and almost unchanged brightness.\n"
+    "    const float spread = max(delta.x,max(delta.y,delta.z))-min(delta.x,min(delta.y,delta.z));\n"
+    "    const bool strong = any(delta>48.0f) && any(delta< -48.0f);\n"
+    "    if (strong || (agree && spread>96.0f && abs(dot(delta,lum))<6.0f)) {\n"
+    "        // If transmission is uncertain, a weaker color change alone must\n"
+    "        // not erase the measured ridge. Keep the original strong veto.\n"
+    "        if (any(max(abs(left-right),abs(left2-right2))>16.0f)) return !strong;\n"
     "        // For C = a*F + (1-a)*B and F in [0,255], every channel\n"
     "        // bounds a from below. Carry the largest possible fraction\n"
     "        // of the world change consistent with all three bounds.\n"
@@ -5338,7 +5384,7 @@ static const char *MVFG_SOURCE =
     "        const float3 room = select(bg,255.0f-bg,diff>0.0f);\n"
     "        const float3 bound = abs(diff)/select(room,float3(1.0f),room<=0.0f);\n"
     "        const float alpha = max(bound.x,max(bound.y,bound.z));\n"
-    "        if (alpha>0.5f || any(diff*sign(s)< -3.0f)) return false;\n"
+    "        if (alpha>0.5f || any(diff*sign(s)< -3.0f)) return !strong;\n"
     "        color = clamp(color+(1.0f-alpha)*delta,0.0f,255.0f);\n"
     "    }\n"
     "    return true;\n"
@@ -5547,14 +5593,13 @@ static const char *MVFG_SOURCE =
     "                           uint(neighbors.z > nearZ) + uint(neighbors.w > nearZ);\n"
     "            if (n == 1u) {\n"
     "                const float2 adjacent = mB((int2(qB / sc) + int2(dx, dy)));\n"
-    "                silhouette = dot(adjacent, v.xy) > 0.25f * dot(v.xy, v.xy);\n"
+    "                silhouette = follows_edge(adjacent, v.xy);\n"
     "            } else {\n"
     "                const int2 at = clamp(int2(qB / sc), int2(0), int2(k.rsz) - 1);\n"
-    "                const float threshold = 0.25f * dot(v.xy, v.xy);\n"
-    "                silhouette = (neighbors.x > nearZ && dot(mB((at + int2(-1, 0))), v.xy) > threshold) ||\n"
-    "                             (neighbors.y > nearZ && dot(mB((at + int2(0, -1))), v.xy) > threshold) ||\n"
-    "                             (neighbors.z > nearZ && dot(mB((at + int2(1, 0))), v.xy) > threshold) ||\n"
-    "                             (neighbors.w > nearZ && dot(mB((at + int2(0, 1))), v.xy) > threshold);\n"
+    "                silhouette = (neighbors.x > nearZ && follows_edge(mB((at + int2(-1, 0))), v.xy)) ||\n"
+    "                             (neighbors.y > nearZ && follows_edge(mB((at + int2(0, -1))), v.xy)) ||\n"
+    "                             (neighbors.z > nearZ && follows_edge(mB((at + int2(1, 0))), v.xy)) ||\n"
+    "                             (neighbors.w > nearZ && follows_edge(mB((at + int2(0, 1))), v.xy));\n"
     "            }\n"
     "            rejected_flank = !silhouette && (k.flags & F_PLANE) == 0u;\n"
     "        }\n"
@@ -5869,7 +5914,12 @@ static const char *MVFG_SOURCE =
     "                        const bool reversal=dot(bilinear(k,priorImg,reverse).rgb,lum)>cut &&\n"
     "                            dot(bilinear(k,priorImg,reverse+float2(mate,0)).rgb,lum)>cut;\n"
     "                        const float3 u=bilinear(k,frameA,a).rgb, w=bilinear(k,frameB,b).rgb;\n"
-    "                        const bool supported=xs==0.0f || dot(bilinear(k,priorImg,ac+old+dm).rgb,lum)>cut;\n"
+    "                        // A pair of stationary indicators can hold for two\n"
+    "                        // frames before switching. If both stayed in place,\n"
+    "                        // require evidence at the predicted previous position.\n"
+    "                        const bool supported=dot(bilinear(k,priorImg,ac+old+dm).rgb,lum)>cut ||\n"
+    "                            (xs==0.0f && (dot(bilinear(k,priorImg,ac+old).rgb,lum)<=cut ||\n"
+    "                                dot(bilinear(k,priorImg,ac+old+float2(mate,0)).rgb,lum)<=cut));\n"
     "                        if (supported && !reversal && max(abs(za-v.z),abs(zb-v.z))<0.05f*v.z && max(abs(ca-v.z),abs(cb-v.z))<0.05f*v.z &&\n"
     "                            max(abs(la-v.z),abs(lb-v.z))<0.05f*v.z && all(abs(u-w)<=32.0f) &&\n"
     "                            abs(dot(u-w,lum))<0.5f*(high-low) && (!gap || dot(u,lum)>cut))\n"
@@ -5890,15 +5940,26 @@ static const char *MVFG_SOURCE =
     "            const float2 axis = abs(m.x)>abs(m.y) ? float2(1,0) : float2(0,1);\n"
     "            float3 ridge;\n"
     "            const bool fixed = any(abs(o.rgb-b0.rgb)>13.0f) && all(abs(fetch(k,frameA,p).rgb-b0.rgb)<4.0f);\n"
-    "            if ((fixed && pane_ridge(k,frameA,frameB,c,c,axis,m,o.rgb,12.0f,ridge)) ||\n"
-    "                pane_ridge(k,frameA,frameB,c+t*d-offset,c-(1.0f-t)*d-offset,axis,m,o.rgb,28.0f,ridge))\n"
+    "            if ((fixed && pane_ridge(k,frameA,frameB,c,c,axis,m,o.rgb,12.0f,!differentTaps,ridge)) ||\n"
+    "                pane_ridge(k,frameA,frameB,c+t*d-offset,c-(1.0f-t)*d-offset,axis,m,o.rgb,28.0f,!differentTaps,ridge))\n"
     "                o.rgb = ridge;\n"
     "            else if (differentTaps) {\n"
     "                const bool a = any(abs(cA.rgb-b0.rgb)>18.0f) && all(abs(cB.rgb-b0.rgb)<10.0f);\n"
     "                const bool b = any(abs(cB.rgb-b0.rgb)>18.0f) && all(abs(cA.rgb-b0.rgb)<10.0f);\n"
-    "                if ((a || b) && (pane_ridge(k,frameA,frameB,a ? qA : qB+d,a ? qA-d : qB,axis,m,b0.rgb,12.0f,ridge) ||\n"
-    "                                pane_ridge(k,frameA,frameB,a ? qA : qB,a ? qA : qB,axis,m,b0.rgb,12.0f,ridge)))\n"
+    "                if ((a || b) && (pane_ridge(k,frameA,frameB,a ? qA : qB+d,a ? qA-d : qB,axis,m,b0.rgb,12.0f,false,ridge) ||\n"
+    "                                pane_ridge(k,frameA,frameB,a ? qA : qB,a ? qA : qB,axis,m,b0.rgb,12.0f,false,ridge)))\n"
     "                    o.rgb = a ? cB.rgb : cA.rgb;\n"
+    "                else if (!a && !b) {\n"
+    "                    const float3 Y=float3(0.25f,0.5f,0.25f);\n"
+    "                    const float dyA=abs(dot(cA.rgb-b0.rgb,Y)), dyB=abs(dot(cB.rgb-b0.rgb,Y));\n"
+    "                    const bool onA=dyA>18.0f && dyB<4.0f, onB=dyB>18.0f && dyA<4.0f;\n"
+    "                    const float3 other=onA ? cB.rgb : cA.rgb;\n"
+    "                    const float3 diff=other-b0.rgb;\n"
+    "                    const float2 at=onA ? qA : qB;\n"
+    "                    if ((onA || onB) && max(diff.x,max(diff.y,diff.z))-min(diff.x,min(diff.y,diff.z))>96.0f &&\n"
+    "                        pane_ridge(k,frameA,frameB,at,at,axis,m,other,12.0f,false,ridge))\n"
+    "                        o.rgb=other;\n"
+    "                }\n"
     "            }\n"
     "        }\n"
     "#endif\n"
@@ -6822,7 +6883,7 @@ static const char *MVFG_SOURCE =
     "    return !shown ? e : lay < -0.1f ? then.rgb : float3(0.0f);\n"
     "}\n"
     "#if CARS_FG\n"
-    "// How a car that moves by itself goes over the road close to a place of it, from the older frame to the newer one, in the newer\n"
+    "// How a car that moves by itself goes over the road close to a place of it, from the older frame to the newer one, in the halfway\n"
     "// camera's own directions (metres, across and down in half widths of the picture a metre away). Zero where there is none within\n"
     "// four metres, or one that keeps up with the camera: its shadow stands still on the screen as the camera's own car's does.\n"
     "static inline float4 car_near(const K k, const device uint *keys, T dil, float3 plane, float2 u)\n"
@@ -6859,7 +6920,11 @@ static const char *MVFG_SOURCE =
     "            continue;\n"
     "        sum += float4(way, 1.0f);\n"
     "    }\n"
-    "    return sum.w > 0.0f ? float4(sum.xyz / sum.w, 1.0f) : float4(0.0f);\n"
+    "    if (sum.w == 0.0f) return float4(0.0f);\n"
+    "    // goes_along offsets a ground point in the halfway camera. Turn the\n"
+    "    // measured displacement from B into those axes once per cell. A\n"
+    "    // displacement has no translation, even when the camera advances.\n"
+    "    return float4(carried(cam_of(k, keys, CAM_B_HALF), float4(sum.xyz / sum.w, 0.0f)), 1.0f);\n"
     "}\n"
     "#endif\n"
     "kernel void mvfg_lit(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]], const device uint *keys [[buffer(1)]],\n"
@@ -8384,9 +8449,15 @@ static const char *BLINK_SOURCE =
     "fragment void lc_mark(float4 p [[position]], float4 c [[color(0)]], device atomic_uint *n [[buffer(3)]]) {\n"
     "    const float code = round(c.a*255.0f);\n"
     "    const uint where = atomic_load_explicit(n+4,memory_order_relaxed);\n"
-    "    if (where && code >= 0.0f && code <= 255.0f)\n"
+    "    if (!(code >= 0.0f && code <= 255.0f)) return;\n"
+    "    const bool marked=(uint(code)&31u)==4u;\n"
+    "    const uint2 cell=uint2(p.xy)/uint2(64,36);\n"
+    "    if (where) {\n"
+    "        atomic_fetch_add_explicit(n+where+256u+(marked ? 0u : 400u)+cell.y*20u+cell.x,1u,memory_order_relaxed);\n"
+    "        if (cell.x<6u || cell.x>=14u || cell.y<8u || cell.y>=19u) return;\n"
     "        atomic_fetch_add_explicit(n+where+uint(code),1u,memory_order_relaxed);\n"
-    "    if ((uint(code)&31u)==4u)\n"
+    "    }\n"
+    "    if (marked)\n"
     "        atomic_fetch_add_explicit(n+((uint(p.x)&1u)|((uint(p.y)&1u)<<1)),1u,memory_order_relaxed);\n"
     "}\n"
     "kernel void blink_surface(texture2d<float,access::read> surface [[texture(0)]],\n"
@@ -10301,7 +10372,9 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             });
         }
         if (!out) {
-            snprintf(err, errlen, "the converter refused it (error %u)", e ? ir.ErrorCode(e) : 0);
+            // Both stages share this error buffer. Name the exact input that failed.
+            snprintf(err, errlen, "the converter refused it (error %u) dxil_kind=%d bytes=%llu ir_key=%.24s",
+                     e ? ir.ErrorCode(e) : 0, dxil_kind(dxil, len), (unsigned long long)len, key.UTF8String ?: "");
             if (e) ir.ErrorDestroy(e);
             if (in) ir.ObjectDestroy(in);
             ir.CompilerDestroy(compiler);
@@ -10585,7 +10658,7 @@ static NTSTATUS skip_test(void *p)
 // VICTORY_LAMP_COVERAGE=1, with the blink meter. The occlusion
 // counter measures surviving samples, independently of G-buffer values.
 // Pipeline registration and retirement can be concurrent with submission.
-enum { LC_PIPES = 128, LC_RUNS = 512, LC_BINDS = 1536, LC_CODES = 32 };
+enum { LC_PIPES = 128, LC_RUNS = 512, LC_BINDS = 1536, LC_CODES = 32, LC_CELLS = 400 };
 static os_unfair_lock lc_lock = OS_UNFAIR_LOCK_INIT;
 static u64 lc_pipes[LC_PIPES];
 static uint8_t lc_types[LC_PIPES];
@@ -10639,7 +10712,9 @@ struct lc_report {
     // First four counters are the exact parity totals. The fifth word
     // points forward to a private histogram or is zero for ordinary binds.
     _Alignas(16) uint32_t bins[LC_BINDS+1][8];
-    _Alignas(16) uint32_t codes[LC_CODES][256];
+    // Center alpha histogram followed by full-frame counts of material 4
+    // and of everything else in each 64 x 36 cell. No pixels are retained.
+    _Alignas(16) uint32_t codes[LC_CODES][256 + 2*LC_CELLS];
 };
 // Optional material checkpoints inside a single encoder. The before and
 // after texture reads are independent controls for the framebuffer fetch.
@@ -10705,7 +10780,9 @@ static int lc_checkpoint(id<MTLRenderCommandEncoder> enc, struct lc_probe *p, st
     [enc setTriangleFillMode:MTLTriangleFillModeFill]; [enc setCullMode:MTLCullModeNone];
     [enc setDepthBias:0 slopeScale:0 clamp:0];
     [enc setViewport:(MTLViewport){0,0,1280,720,0,1}];
-    [enc setScissorRect:(MTLScissorRect){384,288,512,396}];
+    // Only the two sides of selected material groups use the whole image.
+    if (r->bins[at][4]) [enc setScissorRect:(MTLScissorRect){0,0,1280,720}];
+    else [enc setScissorRect:(MTLScissorRect){384,288,512,396}];
     [enc setFragmentBuffer:storage offset:offset atIndex:3];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc setFragmentBuffer:nil offset:0 atIndex:3];
@@ -10798,6 +10875,10 @@ static void lc_sample(id<MTLCommandBuffer> commands, id<MTLFence> fence, id<MTLT
     [c updateFence:fence];
     [c endEncoding];
 }
+static int lc_in_crop(unsigned i)
+{
+    return i%20>=6 && i%20<14 && i/20>=8 && i/20<19;
+}
 static const uint32_t *lc_histogram(const struct lc_report *r, unsigned j)
 {
     if ((j>=r->probes && j!=LC_BINDS) || !r->bins[j][4]) return NULL;
@@ -10813,13 +10894,48 @@ static const uint32_t *lc_histogram(const struct lc_report *r, unsigned j)
         pixels+=row[i];
         if ((i&31u)==4u) marked+=row[i];
     }
-    if (j==LC_BINDS && marked!=r->count[0]) return NULL;
+    u64 center=0;
+    for (unsigned i=0; i<LC_CELLS; ++i) {
+        const u64 m=row[256+i];
+        if (m+row[256+LC_CELLS+i]!=64u*36u) return NULL;
+        if (lc_in_crop(i)) center+=m;
+    }
+    if (center!=marked || (j==LC_BINDS && marked!=r->count[0])) return NULL;
     return pixels==512u*396u && marked==bins[0]+bins[1]+bins[2]+bins[3] ? row : NULL;
+}
+// Cell differences bound how many pixels entered and left material 4.
+// Replacements inside one cell can cancel. No attribution to an object.
+static int lc_cells(const struct lc_report *r,u64 frame,unsigned begin,unsigned end,
+                    const uint32_t *a,const uint32_t *b,u64 samples)
+{
+    unsigned change[4]={0};
+    for (unsigned i=0; i<LC_CELLS; ++i) {
+        int d=(int)b[256+i]-(int)a[256+i];
+        change[(lc_in_crop(i) ? 0 : 2)+(d<0)] += (unsigned)(d<0 ? -d : d);
+    }
+    if (change[0]+change[1]+change[2]+change[3]>samples) return 0;
+    char line[192 + LC_CELLS*12];
+    int len=snprintf(line,sizeof line,"victory_metal: material cells %llu %u %u-%u %llx %llu crop %u %u outer %u %u:",
+        frame,r->ordinal,begin,end,r->pipeline[begin],samples,change[0],change[1],change[2],change[3]);
+    if (len<=0 || (size_t)len>=sizeof line) return 0;
+    for (unsigned i=0; i<LC_CELLS; ++i) if (a[256+i]!=b[256+i]) {
+        int n=snprintf(line+len,sizeof line-(size_t)len," %u/%d",i,(int)b[256+i]-(int)a[256+i]);
+        if (n<=0 || (size_t)n>=sizeof line-(size_t)len) return 0;
+        len+=n;
+    }
+    return lc_line(STDERR_FILENO,line,sizeof line,len);
 }
 static void lc_deltas(const struct lc_report *r,u64 frame)
 {
     if (r->overflow) {
         fprintf(stderr,"victory_metal: material delta unavailable %llu overflow %u\n",frame,r->overflow);
+        return;
+    }
+    if (!r->probes || r->probes>LC_BINDS) return;
+    const uint32_t *last=r->bins[r->probes-1];
+    if (r->through[r->probes-1]!=r->n || r->count[0]==~0u ||
+        last[0]+last[1]+last[2]+last[3]!=r->count[1]) {
+        fprintf(stderr,"victory_metal: material delta unavailable %llu endpoints\n",frame);
         return;
     }
     unsigned first=0;
@@ -10852,7 +10968,7 @@ static void lc_deltas(const struct lc_report *r,u64 frame)
         }
         // The histogram gives a lower bound on distinct writes. It cannot
         // distinguish an unchanged write from a pixel the draw missed.
-        if (changed>samples || !lc_line(STDERR_FILENO,line,sizeof line,len))
+        if (changed>samples || !lc_cells(r,frame,begin,end,a,b,samples) || !lc_line(STDERR_FILENO,line,sizeof line,len))
             fprintf(stderr,"\nvictory_metal: material delta incomplete %llu %u-%u\n",frame,begin,end);
     }
 }

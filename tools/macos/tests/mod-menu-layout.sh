@@ -45,6 +45,7 @@ static _Atomic u64 data[7], *mod_menu_word = data;
 static CGRect bounds[64];
 static NSString *said[64];
 static unsigned n, w, h, panels;
+static unsigned prompts[3]; // Return, A, Cross, including the footer
 static double margin;
 static void checkType(NSString *s, CTLineRef line, double x, double baseline) {
     CGFloat a = 0, d = 0;
@@ -68,6 +69,16 @@ OBJC
 sed -n '/^enum { MOD_W = /,/^\/\/ END_MOD_CANVAS/p; /^static BOOL mod_race_sample(/,/^}$/p' "$src" |
     sed '/^        x -= align < 0 /a\
     checkType(s,line,x,baseline);
+/^static void mod_return(/ {
+n
+a\
+    ++prompts[0];
+}
+/^static void mod_key(/ {
+n
+a\
+    if (key == MOD_KEY_A) ++prompts[playstation ? 2 : 1];
+}
 '
 cat <<'OBJC'
 static const CGRect *find(NSString *s) {
@@ -92,6 +103,7 @@ static void paint(u64 state, u64 extra, struct mod_race race, BOOL effects, BOOL
         w = wide ? MOD_WIDE_W : MOD_W;
         h = wide ? MOD_WIDE_H : MOD_H;
         n = 0;
+        prompts[0] = prompts[1] = prompts[2] = 0;
         margin = wide ? 16 : 18;
         CGContextRef c = mod_canvas(w,h);
         assert(c);
@@ -255,6 +267,15 @@ int main(int argc, char **argv) {
             for (unsigned row=0;row<MOD_ROWS;row++) if (mod_count[row]) full |= (u64)(mod_count[row]-1)<<mod_shift[row];
             for (u64 page=0;page<5;page++) paint(full|((u64)mod_start[page]<<56),signs<<3,longest,YES,wide);
             paint(~0ull,signs<<3,longest,YES,wide);
+            // Each live action adds one prompt. A pad also has one in the footer.
+            const struct { u64 row, changes; struct mod_race race; } actions[] = {
+                {3,0,usual}, {4,1ull<<35,none}, {27,1ull<<22,none},
+            };
+            for (unsigned i=0;i<3;i++) for (unsigned live=0;live<2;live++) {
+                u64 state = OPEN|(actions[i].row<<56)|(live ? actions[i].changes : 0);
+                paint(state,signs<<3,live ? actions[i].race : none,YES,wide);
+                for (unsigned k=0;k<3;k++) assert(prompts[k] == (k == signs ? live+(signs != 0) : 0));
+            }
             // Room between the keys, whichever signs are on them.
             CGContextRef c = mod_canvas(w,h);
             n = 0;

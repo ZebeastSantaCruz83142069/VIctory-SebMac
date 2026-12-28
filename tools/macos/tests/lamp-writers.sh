@@ -23,7 +23,7 @@ static dispatch_queue_t bm_queue;
     return buffer.contents;
 }
 int main(int argc, char **argv) { @autoreleasepool {
-  const unsigned starts=argc>1;
+  const unsigned starts=argc>1, swap=argc>2;
   // Cover the capacity check, a full-size record and the terminal newline.
   char line[192 + LC_BINDS*40];
   memset(line,'a',sizeof line);
@@ -35,7 +35,8 @@ int main(int argc, char **argv) { @autoreleasepool {
   device=MTLCreateSystemDefaultDevice(); NSError *e=nil;
   bm_queue=dispatch_queue_create("counter",DISPATCH_QUEUE_SERIAL);
   NSString *src=[[NSString stringWithUTF8String:BLINK_SOURCE] stringByAppendingString:
-    @"vertex float4 toScreen(uint i [[vertex_id]]) {return float4(float2((i<<1)&2,i&2)*2.0-1.0,0,1);} fragment float4 four() {return float4(0,0,0,4.0/255.0);}"];
+    @"vertex float4 toScreen(uint i [[vertex_id]]) {return float4(float2((i<<1)&2,i&2)*2.0-1.0,0,1);} fragment float4 four() {return float4(0,0,0,4.0/255.0);}"
+     "fragment float4 shifted(float4 p [[position]]) {return float4(0,0,0,p.x>=640.0f ? 4.0f/255.0f : 0.0f);}"];
   id<MTLLibrary> l=[device newLibraryWithSource:src options:nil error:&e];
   if(!l){NSLog(@"%@",e); return 3;}
   bm_pipe[3]=[device newComputePipelineStateWithFunction:[l newFunctionWithName:@"blink_surface"] error:&e];
@@ -44,7 +45,9 @@ int main(int argc, char **argv) { @autoreleasepool {
   desc.fragmentFunction=[l newFunctionWithName:@"four"];
   desc.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
   id<MTLRenderPipelineState> pipe=[device newRenderPipelineStateWithDescriptor:desc error:&e];
-  if (!pipe || !bm_pipe[3]){NSLog(@"%@",e);return 4;}
+  desc.fragmentFunction=[l newFunctionWithName:@"shifted"];
+  id<MTLRenderPipelineState> move=[device newRenderPipelineStateWithDescriptor:desc error:&e];
+  if (!pipe || !move || !bm_pipe[3]){NSLog(@"%@",e);return 4;}
   MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];
   ds.depthCompareFunction=MTLCompareFunctionAlways;ds.depthWriteEnabled=NO;
   id<MTLDepthStencilState> depth=[device newDepthStencilStateWithDescriptor:ds];
@@ -64,8 +67,8 @@ int main(int argc, char **argv) { @autoreleasepool {
   id<MTLBuffer> holder=nil;
   struct lc_report *report=lc_attach(pass,commands,8,&holder);
   if (!report || !holder) return 18;
-  __attribute__((objc_precise_lifetime)) NSArray *resources = @[holder, depth, pipe, fence, tex];
-  if (resources.count!=5) return 19;
+  __attribute__((objc_precise_lifetime)) NSArray *resources = @[holder, depth, pipe, fence, tex, move];
+  if (resources.count!=6) return 19;
   struct lc_probe test={0};
   test.pipe=lc_program(pass);
   if(!test.pipe || !depth) return 7;
@@ -74,9 +77,10 @@ int main(int argc, char **argv) { @autoreleasepool {
   [r waitForFence:fence beforeStages:MTLRenderStageVertex]; [r setRenderPipelineState:pipe];
   if (lc_checkpoint(r,&test,report,holder,depth,1+starts)!=(int)starts || report->probes) return 21;
   for (int b=0;b<2;b++){
-    [r setRenderPipelineState:pipe]; [r setDepthStencilState:depth];
+    const int replace=swap && b==1;
+    [r setRenderPipelineState:(replace ? move : pipe)]; [r setDepthStencilState:depth];
     lc_begin(r,report,b+1+starts);
-    [r setScissorRect:(MTLScissorRect){b*640u,0,640,720}];
+    [r setScissorRect:(MTLScissorRect){replace ? 0 : b*640u,0,replace ? 1280u : 640u,720}];
     [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     if(!lc_checkpoint(r,&test,report,holder,depth,b==0 ? 2+starts : 0)) return 8;
   }
@@ -85,6 +89,15 @@ int main(int argc, char **argv) { @autoreleasepool {
   [commands commit]; [commands waitUntilCompleted];dispatch_sync(bm_queue,^{});
   if(commands.status!=MTLCommandBufferStatusCompleted){NSLog(@"%@",commands.error);return 5;}
   printf("samples %llu %llu material %u -> %u, binds %u\n",report->results[0],report->results[1],report->count[0],report->count[1],report->n);
+  if (swap) {
+    // Same crop histogram, same four parity counts and same whole-screen
+    // M4 population. Only the spatial measurement detects the replacement.
+    const uint32_t *a=lc_histogram(report,0), *b=lc_histogram(report,1);
+    if (!a || !b || a[4]!=101376 || memcmp(a,b,256*sizeof(*a)) ||
+        memcmp(report->bins[0],report->bins[1],4*sizeof(*a)) ||
+        report->results[1]!=921600 || report->count[1]!=101376) return 23;
+    return 0;
+  }
   if(report->probes!=2 || report->through[0]!=1 || report->through[1]!=2) return 9;
   for(unsigned j=0;j<2;j++)for(unsigned i=0;i<4;i++)
     if(report->bins[j][i]!=25344u*(j+1)){printf("bad bin %u %u %u\n",j,i,report->bins[j][i]);return 10;}
@@ -109,3 +122,17 @@ PYTHON
 xcrun clang -O2 -fobjc-arc -framework Metal -framework Foundation "$tmp/test.m" -o "$tmp/test"
 VICTORY_LAMP_WRITERS=1 "$tmp/test"
 VICTORY_LAMP_WRITERS=1 "$tmp/test" first
+VICTORY_LAMP_WRITERS=1 "$tmp/test" first swap 2>"$tmp/swap"
+python3 -B - "$tmp/swap" <<'PYTHON'
+from pathlib import Path
+import sys
+records = [line for line in Path(sys.argv[1]).read_text().splitlines() if line.startswith('victory_metal: material cells ')]
+if len(records) != 2:
+    raise SystemExit('missing before/after coverage grid')
+header, body = records[-1].split(': ', 1)[1].split(':')
+if header != 'material cells 8 1 1-2 3 921600 crop 101376 101376 outer 359424 359424':
+    raise SystemExit('incorrect coverage totals')
+if body.split() != [f'{i}/{2304 if i % 20 >= 10 else -2304}' for i in range(400)]:
+    raise SystemExit('incorrect movement across the grid')
+print('all 400 cells detected the equal-population swap')
+PYTHON
