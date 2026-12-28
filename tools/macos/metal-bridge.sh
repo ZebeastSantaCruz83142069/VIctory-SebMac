@@ -8325,6 +8325,13 @@ static const char *BLINK_SOURCE =
     "struct M { uint2 from; uint at, pad; };\n"
     "static inline bool lamp(uint m) { return m == 4 || m == 23 || m == 24; }\n"
     "// Count the same material bits, immediately after each actual writer.\n"
+    "vertex float4 lc_corner(uint i [[vertex_id]]) {\n"
+    "    return float4(float2((i<<1)&2,i&2)*2.0f-1.0f,0.5f,1.0f);\n"
+    "}\n"
+    "fragment void lc_mark(float4 p [[position]], float4 c [[color(0)]], device atomic_uint *n [[buffer(3)]]) {\n"
+    "    if ((uint(round(c.a*255.0f))&31u)==4u)\n"
+    "        atomic_fetch_add_explicit(n+((uint(p.x)&1u)|((uint(p.y)&1u)<<1)),1u,memory_order_relaxed);\n"
+    "}\n"
     "kernel void blink_surface(texture2d<float,access::read> surface [[texture(0)]],\n"
     "                          device atomic_uint *out [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
     "    const uint2 q = p + uint2(surface.get_width()*3u/10u, surface.get_height()*2u/5u);\n"
@@ -10563,7 +10570,68 @@ struct lc_report {
     u64 pipeline[LC_BINDS];
     uint32_t count[2], ordinal, skipped, merged, n, target, usage, attachment;
     uint8_t type[LC_BINDS];
+    uint32_t probes, through[LC_BINDS];
+    _Alignas(16) uint32_t bins[LC_BINDS][4];
 };
+// Optional material checkpoints inside a single encoder. The before and
+// after texture reads are independent controls for the framebuffer fetch.
+// No color, stencil, depth, visibility or title argument writes.
+struct lc_probe {
+    __strong id<MTLRenderPipelineState> pipe;
+    MTLViewport vp[16]; MTLScissorRect sc[16];
+    unsigned nv, ns;
+};
+static id<MTLRenderPipelineState> lc_program(MTLRenderPassDescriptor *pass)
+{
+    const char *v = getenv("VICTORY_LAMP_WRITERS");
+    id<MTLTexture> a = pass.colorAttachments[0].texture;
+    if (!v || strcmp(v,"1") || !a || a.width!=1280 || a.height!=720 || a.sampleCount!=1 || pass.renderTargetArrayLength>1) return nil;
+    if (a.pixelFormat!=MTLPixelFormatRGBA8Unorm && a.pixelFormat!=MTLPixelFormatRGBA8Unorm_sRGB &&
+        a.pixelFormat!=MTLPixelFormatBGRA8Unorm && a.pixelFormat!=MTLPixelFormatBGRA8Unorm_sRGB &&
+        a.pixelFormat!=MTLPixelFormatRGBA16Float) return nil;
+    MTLPixelFormat fmt[10];
+    for (unsigned i=0;i<8;i++) fmt[i]=pass.colorAttachments[i].texture.pixelFormat;
+    fmt[8]=pass.depthAttachment.texture.pixelFormat;
+    fmt[9]=pass.stencilAttachment.texture.pixelFormat;
+    // The submission thread owns this small cache. Keep every state
+    // alive for command buffers using unretained references.
+    static MTLPixelFormat key[8][10];
+    static id<MTLRenderPipelineState> cache[8];
+    static unsigned used;
+    for (unsigned i=0;i<used;i++) if (!memcmp(key[i],fmt,sizeof fmt)) return cache[i];
+    if (used==8) return nil;
+    unsigned slot=used++;
+    memcpy(key[slot],fmt,sizeof fmt);
+    NSError *e=nil;
+    id<MTLLibrary> l=[device newLibraryWithSource:[NSString stringWithUTF8String:BLINK_SOURCE] options:nil error:&e];
+    MTLRenderPipelineDescriptor *d=[MTLRenderPipelineDescriptor new];
+    d.vertexFunction=[l newFunctionWithName:@"lc_corner"]; d.fragmentFunction=[l newFunctionWithName:@"lc_mark"];
+    for (unsigned i=0;i<8;i++) {
+        d.colorAttachments[i].pixelFormat=fmt[i];
+        d.colorAttachments[i].writeMask=MTLColorWriteMaskNone;
+    }
+    d.depthAttachmentPixelFormat=fmt[8]; d.stencilAttachmentPixelFormat=fmt[9];
+    if (d.vertexFunction && d.fragmentFunction) cache[slot]=[device newRenderPipelineStateWithDescriptor:d error:&e];
+    if (!cache[slot]) fprintf(stderr,"victory_metal: surface probe unavailable %s\n",e.localizedDescription.UTF8String ?: "?");
+    return cache[slot];
+}
+static int lc_checkpoint(id<MTLRenderCommandEncoder> enc, struct lc_probe *p, struct lc_report *r,
+                         id<MTLBuffer> storage, id<MTLDepthStencilState> depth)
+{
+    if (!p->pipe || !r->n || r->skipped || r->probes==LC_BINDS || !depth) return 0;
+    unsigned at=r->probes++;
+    r->through[at]=r->n;
+    [enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+    [enc setRenderPipelineState:p->pipe]; [enc setDepthStencilState:depth];
+    [enc setTriangleFillMode:MTLTriangleFillModeFill]; [enc setCullMode:MTLCullModeNone];
+    [enc setDepthBias:0 slopeScale:0 clamp:0];
+    [enc setViewport:(MTLViewport){0,0,1280,720,0,1}];
+    [enc setScissorRect:(MTLScissorRect){384,288,512,396}];
+    [enc setFragmentBuffer:storage offset:offsetof(struct lc_report,bins)+at*16 atIndex:3];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc setFragmentBuffer:nil offset:0 atIndex:3];
+    return 1;
+}
 static void lc_begin(id<MTLRenderCommandEncoder> render, struct lc_report *r, u64 pipeline)
 {
     // A fresh counter for each bind, also for passes with no lamp shader.
@@ -10674,7 +10742,28 @@ static struct lc_report *lc_attach(MTLRenderPassDescriptor *pass, id<MTLCommandB
             }
             fprintf(stderr,"victory_metal: lamp coverage %llu runs %u visible %u samples %llu control %llu overflow %u mixed %u format %u ordinal %u\n",
                         frame,lampRuns,visible,samples,control,r->skipped,r->merged,pixel,r->ordinal);
-            const unsigned n = (r->count[0] || r->count[1]) ? r->n : 0;
+            if (r->probes) {
+                unsigned prev=0, changed=0;
+                uint32_t sum=0, old[4]={0};
+                for (unsigned j=0;j<r->probes;j++) {
+                    const unsigned end=r->through[j];
+                    const uint32_t *v=r->bins[j];
+                    if (memcmp(v,old,sizeof old) || (j==0 && r->count[0])) {
+                        u64 handle=r->pipeline[prev], ns=0;
+                        for (unsigned i=prev;i<end;i++) {
+                            if (handle!=r->pipeline[i]) handle=0;
+                            ns+=r->results[i];
+                        }
+                        fprintf(stderr,"victory_metal: checkpoint %llu %u %u-%u %llx %llu bins %u %u %u %u\n",
+                                frame,++changed,prev,end,handle,ns,v[0],v[1],v[2],v[3]);
+                        memcpy(old,v,sizeof old);
+                    }
+                    sum=v[0]+v[1]+v[2]+v[3]; prev=end;
+                }
+                fprintf(stderr,"victory_metal: checkpoints %llu %u events %u through %u of %u total %u before %u after %u\n",
+                        frame,r->probes,changed,prev,r->n,sum,r->count[0],r->count[1]);
+            }
+            const unsigned n = (r->ordinal<=4 || r->count[0] || r->count[1]) ? r->n : 0;
             char line[192 + LC_BINDS*40];
             int len = snprintf(line,sizeof line,"victory_metal: surface writers %llu %u m4 %u %u fmt %u use %u slot %u n %u skipped %u:",frame,r->ordinal,r->count[0],r->count[1],r->target,r->usage,r->attachment,n,r->skipped);
             for (unsigned i=0; i<n && len>0 && len<(int)sizeof line-40; ++i)
@@ -15203,6 +15292,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         id<MTLBlitCommandEncoder> blit = nil;
         id<MTLRenderCommandEncoder> render = nil;
         struct lc_report *lc = NULL;
+        struct lc_probe probe = {0};
         id<MTLBuffer> lc_storage = nil;
         id<MTLTexture> lc_surface = nil;
         const int measure_lamps = blink_on() == 2 && lc_on();
@@ -15286,7 +15376,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
             else { [compute updateFence:fence]; if (g3) [compute updateFence:gfence]; after_gonly = 0; } \
             prep_gonly = 0; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { last_enc = 2; after_gonly = 0; [blit updateFence:fence]; if (g3) [blit updateFence:gfence]; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { last_enc = 3; after_gonly = 0; if (pull_pass) { [render updateFence:pfence[pull_slot] afterStages:MTLRenderStageVertex]; pfence_armed[pull_slot] = 1; pull_pass = 0; } [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; if (lc) { lc_sample(commands, fence, lc_surface, lc_storage, 1); lc = NULL; lc_storage = nil; lc_surface = nil; } render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define END_RENDER if (render) { if (lc && probe.pipe) { lc_checkpoint(render,&probe,lc,lc_storage,default_depth); probe.pipe=nil; } last_enc = 3; after_gonly = 0; if (pull_pass) { [render updateFence:pfence[pull_slot] afterStages:MTLRenderStageVertex]; pfence_armed[pull_slot] = 1; pull_pass = 0; } [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; if (lc) { lc_sample(commands, fence, lc_surface, lc_storage, 1); lc = NULL; lc_storage = nil; lc_surface = nil; } render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE OPEN_COMPUTE(0)
 #define OPEN_COMPUTE(after_fx_) if (compute && compute_conc != want_conc) { END_COMPUTE } \
         if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; compute_opened = compute_cause; atomic_fetch_add(&enc_compute, 1); enc_named = 0; \
@@ -16895,6 +16985,12 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                         if (lc) {
                             lc_surface = ref;
                             lc->attachment = idx;
+                            if (idx==0 && lc->ordinal==3 && ((bm_number+1)&6u)==0 &&
+                                o[48]==1280 && o[49]==720 && (probe.pipe=lc_program(pass))) {
+                                probe.nv=probe.ns=1;
+                                probe.vp[0]=(MTLViewport){0,0,1280,720,0,1};
+                                probe.sc[0]=(MTLScissorRect){0,0,1280,720};
+                            }
                             if (tex == ref && target.loadAction == MTLLoadActionClear && target.clearColor.alpha == 0.0) lc->count[0] = 0;
                             if (target.loadAction == MTLLoadActionLoad) lc_sample(commands, fence, ref, lc_storage, 0);
                             [commands addCompletedHandler:^(id<MTLCommandBuffer> cb) { (void)cb; (void)ref; }];
@@ -16948,6 +17044,17 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 if (len != 3 || !render) { ok = 0; break; }
                 if (gt_cur && gt_cur->kind == 1 && !gt_cur->pipe) gt_cur->pipe = o[0];
                 if (gt_cur && gt_cur->kind == 1 && gt_cur->lastp != o[0]) { gt_cur->pchg++; gt_cur->lastp = o[0]; }
+                if (lc && cur_rpipe != o[0] && lc_checkpoint(render,&probe,lc,lc_storage,default_depth)) {
+                    // The incoming title state and visibility slot are bound immediately below.
+                    cur_rpipe=0; cur_rdstate=~0ull;
+                    if (cur_has_raster) {
+                        [render setCullMode:(MTLCullMode)cur_raster[0]];
+                        [render setTriangleFillMode:(MTLTriangleFillMode)cur_raster[2]];
+                        [render setDepthBias:as_float(cur_raster[3]) slopeScale:as_float(cur_raster[4]) clamp:as_float(cur_raster[5])];
+                    }
+                    [render setViewports:probe.vp count:probe.nv];
+                    [render setScissorRects:probe.sc count:probe.ns];
+                }
                 if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; ED_POST(render, "draws", o[0]); }
                 if (lc) lc_begin(render, lc, o[0]);
                 tour_off = tour_now && tour_has(o[0], tour_now);
@@ -16974,6 +17081,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                                          as_float(x[2]), as_float(x[2] >> 32)};
                 }
                 [render setViewports:v count:o[0]];
+                if (lc && probe.pipe) { probe.nv=(unsigned)o[0]; memcpy(probe.vp,v,o[0]*sizeof(v[0])); }
                 if (o[0]) { half_vp[0] = (float)v[0].width * 0.5f; half_vp[1] = (float)v[0].height * 0.5f; }
                 mp_vp = 1;
                 break;
@@ -16992,6 +17100,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                     r[i] = (MTLScissorRect){sx, sy, sw, sh};
                 }
                 [render setScissorRects:r count:o[0]];
+                if (lc && probe.pipe) { probe.ns=(unsigned)o[0]; memcpy(probe.sc,r,o[0]*sizeof(r[0])); }
                 mp_sc = 1;
                 break;
             }
