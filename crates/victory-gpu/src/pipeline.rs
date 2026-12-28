@@ -19,12 +19,16 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::sync::OnceLock;
+#[cfg(windows)]
+use std::sync::LazyLock;
 use std::sync::{Arc, Mutex};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
+#[cfg(any(windows, test))]
+use crate::shader_cache::MissingSource;
 
 const PIPELINE_IIDS: [Iid; 4] = [
     guid(
@@ -164,10 +168,19 @@ fn spill(shader: &Shader, full: &[u8; 32]) {
 #[cfg(windows)]
 fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
     let path = spill_path(dir, full);
-    let there = std::fs::File::open(&path).is_ok();
+    use std::io::{Seek, SeekFrom};
+    // Asking for metadata on a pipeline worker can hang Wine (see read_file).
+    let there = std::fs::File::open(&path)
+        .and_then(|mut file| file.seek(SeekFrom::End(0)))
+        .is_ok_and(|n| n == shader.size as u64);
+    // Another pipeline may have translated the shared shader since it
+    // entered SHADERS. Never persist bytes already released by a translator.
+    let mut container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
+    if container.is_empty() || shader.translated.get().is_some() {
+        return;
+    }
     if !there {
         let Some(shard) = path.parent() else { return };
-        let mut container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let ok = crate::make_dir(shard).is_ok()
             && std::fs::write(&tmp, &*container).is_ok()
@@ -176,11 +189,11 @@ fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
             let _ = std::fs::remove_file(&tmp);
             return;
         }
-        *container = Vec::new();
-    } else {
-        *shader.container.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
     }
+    // Publish the file identity under the same lock used to read the bytes.
+    // A first translation must see either the container or its backing file.
     let _ = shader.spilled.set(*full);
+    *container = Vec::new();
 }
 
 impl Shader {
@@ -616,7 +629,40 @@ pub(crate) fn refuse_over_limit_mesh() -> bool {
     })
 }
 
+// Several workers can request the same pair or pull program for different
+// pipeline states. Share the disk lookup, translation and any refusal. Only
+// the slot lookup holds the map lock, so unrelated keys remain independent.
+#[cfg(any(windows, test))]
+type VariantSlot<T> = (OnceLock<Option<T>>, Mutex<()>);
+
+#[cfg(any(windows, test))]
+type VariantSlots<K, T> = Mutex<HashMap<K, Arc<VariantSlot<T>>>>;
+
+#[cfg(any(windows, test))]
+fn variant<K: Eq + std::hash::Hash, T: Clone>(
+    slots: &VariantSlots<K, T>,
+    key: K,
+    build: impl FnOnce() -> Result<Option<T>, MissingSource>,
+) -> Option<T> {
+    let cell = {
+        let mut slots = slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = slots.entry(key).or_default();
+        if let Some(hit) = slot.0.get() {
+            return hit.clone();
+        }
+        slot.clone()
+    };
+    // OnceLock::get_or_try_init is not stable on the workspace toolchain.
+    // Retry unavailable inputs, but publish a real refusal as None.
+    let (ready, guard) = cell.as_ref();
+    let _held = guard.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = ready.get() { return hit.clone(); }
+    let result = build().ok()?;
+    ready.get_or_init(|| result).clone()
+}
+
 #[cfg(windows)]
+#[derive(Clone)]
 struct LinkedPair {
     mesh: Arc<Shader>,
     pixel: Option<Arc<Shader>>,
@@ -694,50 +740,41 @@ pub(crate) fn translate_linked(
     ms: &Shader,
     ps: Option<&Shader>,
 ) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
-    static LINKED: Mutex<Option<HashMap<LinkedVariant, Option<LinkedPair>>>> = Mutex::new(None);
+    static LINKED: LazyLock<VariantSlots<LinkedVariant, LinkedPair>> = LazyLock::new(Mutex::default);
     let hashes = (ms.full_hash, ps.map(|p| p.full_hash));
     let key = LinkedVariant::new(hashes, ps.and_then(|p| p.options.as_ref()));
-    if let Some(hit) = LINKED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(&key))
-    {
-        return hit
-            .as_ref()
-            .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
-    }
+    variant(&LINKED, key, || link_pair(ms, ps, key)).map(|pair| (pair.mesh, pair.pixel))
+}
+
+#[cfg(windows)]
+fn link_pair(ms: &Shader, ps: Option<&Shader>, key: LinkedVariant) -> Result<Option<LinkedPair>, MissingSource> {
+    let base = ms.translated().ok_or(MissingSource)?;
+    let pixel = ps.map(|p| p.translated().map(|t| (p, t)).ok_or(MissingSource)).transpose()?;
     let options = with_bits(key.options(crate::translation_options()), ps);
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
         ps.map(|p| &p.full_hash),
         options,
         merge_mesh_rows(),
-        || {
-            let mesh_bytes = ms.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let pixel_bytes = ps.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
-            (mesh_bytes, pixel_bytes)
-        },
-    );
-    let result = match translated {
+        || (ms.console_container(), ps.map(Shader::console_container)),
+    )?;
+    Ok(match translated {
         Ok((ms_host, ps_host)) => {
             let outputs = victory_shader::emit::mesh_outputs(&ms_host.dxil);
             let ms_bytes = outputs.map(|o| o.bytes());
             // Metal's own count (`MeshOutputs::metal_bytes`, measured):
             // what D3DMetal refuses the pipeline for when it is over.
             let metal_bytes = outputs.map(|o| o.metal_bytes());
-            let ms_used = ms.translated()?.used.clone();
-            let ms_format = ms.translated()?.format;
             let mesh = ms.with_translation(Translated {
                 host: ms_host,
-                used: ms_used,
-                format: ms_format,
+                used: base.used.clone(),
+                format: base.format,
             });
-            let pixel = match (ps, ps_host) {
-                (Some(p), Some(host)) => Some(p.with_translation(Translated {
+            let pixel = match (pixel, ps_host) {
+                (Some((p, t)), Some(host)) => Some(p.with_translation(Translated {
                     host,
-                    used: p.translated()?.used.clone(),
-                    format: p.translated()?.format,
+                    used: t.used.clone(),
+                    format: t.format,
                 })),
                 _ => None,
             };
@@ -773,16 +810,7 @@ pub(crate) fn translate_linked(
             );
             None
         }
-    };
-    let out = result
-        .as_ref()
-        .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
-    LINKED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(key, result);
-    out
+    })
 }
 
 #[repr(C)]
@@ -963,18 +991,15 @@ pub(crate) fn translate_merged(
     ms: &Shader,
     ps: Option<&Shader>,
 ) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
-    static MERGED: Mutex<Option<HashMap<LinkedKey, Option<LinkedPair>>>> = Mutex::new(None);
+    static MERGED: LazyLock<VariantSlots<LinkedKey, LinkedPair>> = LazyLock::new(Mutex::default);
     let key = (ms.full_hash, ps.map(|p| p.full_hash));
-    if let Some(hit) = MERGED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(&key))
-    {
-        return hit
-            .as_ref()
-            .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
-    }
+    variant(&MERGED, key, || merge_pair(ms, ps)).map(|pair| (pair.mesh, pair.pixel))
+}
+
+#[cfg(windows)]
+fn merge_pair(ms: &Shader, ps: Option<&Shader>) -> Result<Option<LinkedPair>, MissingSource> {
+    let base = ms.translated().ok_or(MissingSource)?;
+    let pixel = ps.map(|p| p.translated().map(|t| (p, t)).ok_or(MissingSource)).transpose()?;
     let mut options = with_bits(crate::translation_options(), ps);
     options.merged_draws = true;
     let (translated, from_cache) = crate::shader_cache::host_linked(
@@ -982,13 +1007,9 @@ pub(crate) fn translate_merged(
         ps.map(|p| &p.full_hash),
         options,
         merge_mesh_rows(),
-        || {
-            let mesh_bytes = ms.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let pixel_bytes = ps.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
-            (mesh_bytes, pixel_bytes)
-        },
-    );
-    let result = match translated {
+        || (ms.console_container(), ps.map(Shader::console_container)),
+    )?;
+    Ok(match translated {
         Ok((ms_host, ps_host)) => {
             let metal_bytes = victory_shader::emit::mesh_outputs(&ms_host.dxil).map(|o| o.metal_bytes());
             if metal_bytes.is_some_and(|b| b > victory_shader::emit::METAL_MESH_OUTPUT_BYTES) {
@@ -997,14 +1018,14 @@ pub(crate) fn translate_merged(
             } else {
                 let mesh = ms.with_translation(Translated {
                     host: ms_host,
-                    used: ms.translated()?.used.clone(),
-                    format: ms.translated()?.format,
+                    used: base.used.clone(),
+                    format: base.format,
                 });
-                let pixel = match (ps, ps_host) {
-                    (Some(p), Some(host)) => Some(p.with_translation(Translated {
+                let pixel = match (pixel, ps_host) {
+                    (Some((p, t)), Some(host)) => Some(p.with_translation(Translated {
                         host,
-                        used: p.translated()?.used.clone(),
-                        format: p.translated()?.format,
+                        used: t.used.clone(),
+                        format: t.format,
                     })),
                     _ => None,
                 };
@@ -1016,16 +1037,7 @@ pub(crate) fn translate_merged(
             tracing::info!(mesh = %ms.hash, pixel = ps.map_or("none", |p| p.hash.as_str()), error = %e, "merged draws: pair not translated; not merged");
             None
         }
-    };
-    let out = result
-        .as_ref()
-        .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
-    MERGED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(key, result);
-    out
+    })
 }
 
 /// `VICTORY_METAL_MESH_PULL=1` (Mac, `VICTORY_GPU=metal`; a measurement while
@@ -1263,19 +1275,19 @@ pub(crate) struct Pulled {
 /// run of draws ([`pull_merge`]).
 #[cfg(windows)]
 pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
-    type Forms = HashMap<([u8; 32], bool), Option<Arc<Pulled>>>;
-    static PULL: Mutex<Option<Forms>> = Mutex::new(None);
-    let key = (ms.full_hash, merged);
-    if let Some(hit) = PULL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
-        return hit.clone();
-    }
-    let base = ms.translated()?;
+    static PULL: LazyLock<VariantSlots<([u8; 32], bool), Arc<Pulled>>> = LazyLock::new(Mutex::default);
+    variant(&PULL, (ms.full_hash, merged), || pull_form(ms, merged))
+}
+
+#[cfg(windows)]
+fn pull_form(ms: &Shader, merged: bool) -> Result<Option<Arc<Pulled>>, MissingSource> {
+    let base = ms.translated().ok_or(MissingSource)?;
     // A program with clip distances only with the switch, and only such a
     // program is translated with the option: the others' forms, and their
     // place in the shader cache, stay as they were.
     let plain = victory_shader::emit::mesh_pullable(&base.host.dxil);
     let clip = !plain && pull_more().0 && victory_shader::emit::mesh_pullable_with(&base.host.dxil, true);
-    let result = if !plain && !clip {
+    Ok(if !plain && !clip {
         None
     } else {
         let container = ms.console_container();
@@ -1286,7 +1298,7 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
         options.mesh_pull_once = pull_once();
         if container.is_empty() {
             tracing::info!(mesh = %ms.hash, "mesh pull: the container is gone; no pull variant");
-            None
+            return Err(MissingSource);
         } else {
             let (host, from_cache) = crate::shader_cache::host_shader_with(&container, options);
             let made = host.and_then(|mut host| {
@@ -1306,15 +1318,7 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
                 }
             }
         }
-    };
-    // Workers may translate the same mesh concurrently. Keep the first
-    // successful publication, including its weak cache of the live PSO.
-    let mut forms = PULL.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = forms.get_or_insert_with(HashMap::new).entry(key).or_default();
-    if entry.is_none() {
-        *entry = result;
-    }
-    entry.clone()
+    })
 }
 
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs
@@ -2109,6 +2113,37 @@ mod tests {
     use crate::object::{S_OK, slot};
 
     #[test]
+    fn variants_share_the_first_translation_and_retry_a_panic() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let start = Barrier::new(8);
+        let slots = VariantSlots::default();
+        let hits = std::thread::scope(|scope| {
+            let workers = (0..8).map(|_| scope.spawn(|| {
+                start.wait();
+                variant(&slots, (1, false), || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(Some(Arc::new(7)))
+                }).unwrap()
+            })).collect::<Vec<_>>();
+            workers.into_iter().map(|w| w.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(hits.iter().all(|hit| Arc::ptr_eq(hit, &hits[0])));
+        assert!(variant(&slots, (1, true), || {
+            assert!(slots.try_lock().is_ok(), "other keys need the map during a translation");
+            Ok(None)
+        }).is_none());
+        assert!(variant(&slots, (1, true), || panic!("cached refusal")).is_none());
+        let panic = std::panic::catch_unwind(|| variant(&slots, (2, false), || panic!("interrupted")));
+        assert!(panic.is_err());
+        assert_eq!(variant(&slots, (2, false), || Ok(Some(Arc::new(9)))).as_deref(), Some(&9));
+        assert!(variant(&slots, (3, false), || Err(MissingSource)).is_none());
+        assert_eq!(variant(&slots, (3, false), || Ok(Some(Arc::new(11)))).as_deref(), Some(&11));
+    }
+
+    #[test]
     fn linked_lod_and_ordinary_draws_keep_distinct_translations() {
         use victory_shader::emit::Options;
 
@@ -2178,6 +2213,29 @@ mod tests {
         let again = Shader::new("pixel", &bytes);
         spill_to(dir.path(), &again, &full);
         assert!(again.container.lock().unwrap().is_empty() && again.spilled.get() == Some(&full));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spilled_containers_never_publish_or_accept_empty_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = [9u8; 32];
+        let full = *blake3::hash(&bytes).as_bytes();
+        let path = spill_path(dir.path(), &full);
+        let consumed = Shader::new("compute", &bytes);
+        consumed.container.lock().unwrap().clear();
+        spill_to(dir.path(), &consumed, &full);
+        assert!(consumed.spilled.get().is_none() && !path.exists());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, []).unwrap();
+        let next = Shader::new("compute", &bytes);
+        spill_to(dir.path(), &next, &full);
+        // A host may refuse replacement. Keep the source in that case.
+        if next.spilled.get().is_some() {
+            assert_eq!(crate::read_file(&path).unwrap(), bytes);
+        } else {
+            assert_eq!(next.container.lock().unwrap().as_slice(), &bytes);
+        }
     }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {

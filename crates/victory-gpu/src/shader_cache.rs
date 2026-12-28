@@ -1225,6 +1225,15 @@ fn unchecked(options: &mut victory_shader::emit::Options, listed: bool) {
     options.memory_guard |= options.store_guard;
 }
 
+/// Missing source bytes are retryable. A translator refusal for a complete
+/// input remains a normal cache entry.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MissingSource;
+
+#[cfg(any(windows, test))]
+type Linked = Result<(HostShader, Option<HostShader>), String>;
+
 /// Linked translation of a mesh shader and optional paired pixel shader,
 /// cached on disk by `(translation_build, mesh_hash, pixel_hash, merge_rows)`.
 /// `load` runs only on cache misses so warm hits avoid cloning raw containers.
@@ -1235,16 +1244,35 @@ pub(crate) fn host_linked(
     options: victory_shader::emit::Options,
     merge_rows: u8,
     load: impl Fn() -> (Vec<u8>, Option<Vec<u8>>) + Send + Sync,
-) -> (Result<(HostShader, Option<HostShader>), String>, bool) {
+) -> Result<(Linked, bool), MissingSource> {
     let input = linked_key(translation_build(options), mesh_hash, pixel_hash, merge_rows);
-    let translate = move || {
-        let (mesh, pixel) = load();
-        victory_shader::emit::translate_linked(&mesh, pixel.as_deref(), options, merge_rows)
+    linked_from(CACHE.get(), &input, pixel_hash.is_some(), load, |mesh, pixel| {
+        victory_shader::emit::translate_linked(mesh, pixel, options, merge_rows)
             .map_err(|e| e.to_string())
+    })
+}
+
+#[cfg(any(windows, test))]
+fn linked_from(
+    cache: Option<&Cache>,
+    input: &[u8],
+    has_pixel: bool,
+    load: impl Fn() -> (Vec<u8>, Option<Vec<u8>>) + Send + Sync,
+    make: impl Fn(&[u8], Option<&[u8]>) -> Linked + Send + Sync,
+) -> Result<(Linked, bool), MissingSource> {
+    let sources = OnceLock::new();
+    let ready = || {
+        let (mesh, pixel) = sources.get_or_init(&load);
+        !mesh.is_empty() && pixel.is_some() == has_pixel && pixel.as_ref().is_none_or(|p| !p.is_empty())
     };
-    match CACHE.get() {
-        Some(cache) => cached_linked(cache, &input, translate),
-        None => (translate(), false),
+    let translate = || {
+        let (mesh, pixel) = sources.get().expect("checked linked sources");
+        make(mesh, pixel.as_deref())
+    };
+    match cache {
+        Some(cache) => cached_linked(cache, input, ready, translate),
+        None if ready() => Ok((translate(), false)),
+        None => Err(MissingSource),
     }
 }
 
@@ -1294,8 +1322,20 @@ impl<F: Fn() -> Result<(HostShader, Option<HostShader>), String> + Send + Sync> 
 fn cached_linked(
     cache: &Cache,
     input: &[u8],
-    translate: impl Fn() -> Result<(HostShader, Option<HostShader>), String> + Send + Sync,
-) -> (Result<(HostShader, Option<HostShader>), String>, bool) {
+    ready: impl Fn() -> bool + Sync,
+    translate: impl Fn() -> Linked + Send + Sync,
+) -> Result<(Linked, bool), MissingSource> {
+    // The cache invokes convert only on a miss. Check availability there,
+    // before encoding any result, keeping the converter identity unchanged.
+    struct Checked<'a>(&'a dyn Converter, &'a (dyn Fn() -> bool + Sync));
+    impl Converter for Checked<'_> {
+        fn id(&self) -> &'static str { self.0.id() }
+        fn version(&self) -> u32 { self.0.version() }
+        fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+            anyhow::ensure!((self.1)(), "linked shader source unavailable");
+            self.0.convert(input)
+        }
+    }
     let converter = TranslateLinked {
         translate,
         ran: AtomicBool::new(false),
@@ -1303,20 +1343,21 @@ fn cached_linked(
     };
     let take_made = || converter.made.lock().unwrap_or_else(|e| e.into_inner()).take();
     for _ in 0..2 {
-        let Ok(path) = cache.get_or_convert(&converter, input) else { break };
+        let Ok(path) = cache.get_or_convert(&Checked(&converter, &ready), input) else { break };
         if let Some(pair) = take_made() {
             MISSES.fetch_add(1, Ordering::Relaxed);
-            return (pair, false);
+            return Ok((pair, false));
         }
         if let Some(pair) = crate::read_file(&path).ok().and_then(|b| decode_linked(&b)) {
             let hit = !converter.ran.load(Ordering::Relaxed);
             (if hit { &HITS } else { &MISSES }).fetch_add(1, Ordering::Relaxed);
-            return (pair, hit);
+            return Ok((pair, hit));
         }
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (take_made().unwrap_or_else(|| (converter.translate)()), false)
+    if !ready() { return Err(MissingSource); }
+    Ok((take_made().unwrap_or_else(|| (converter.translate)()), false))
 }
 
 /// [`translation_build`]'s part for the marks (mac, prep115): each kind of
@@ -2472,6 +2513,33 @@ mod tests {
     }
 
     #[test]
+    fn linked_missing_inputs_retry_but_real_refusals_are_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let key = linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 0);
+        for (mesh, pixel) in [(vec![], Some(vec![2])), (vec![1], Some(vec![])), (vec![1], None)] {
+            let attempt = linked_from(Some(&cache), &key, true, || (mesh.clone(), pixel.clone()),
+                |_, _| panic!("missing source reached translator"));
+            assert_eq!(attempt, Err(MissingSource));
+            assert!(walk(dir.path()).is_empty());
+        }
+        let load = || (vec![1], Some(vec![2]));
+        let mut mesh = shader();
+        mesh.stage = HwStage::Ms;
+        let pair = Ok((mesh, Some(shader())));
+        let made = linked_from(Some(&cache), &key, true, load, |_, _| pair.clone());
+        assert_eq!(made, Ok((pair.clone(), false)));
+        let hit = |key: &[u8]| linked_from(Some(&cache), key, true,
+            || panic!("warm hit loaded source"), |_, _| panic!("warm hit translated"));
+        assert_eq!(hit(&key), Ok((pair, true)));
+        let other = linked_key(&[7; 32], &[3; 32], Some(&[2; 32]), 0);
+        let refused = Err("unsupported mesh".to_owned());
+        let made = linked_from(Some(&cache), &other, true, load, |_, _| refused.clone());
+        assert_eq!(made, Ok((refused.clone(), false)));
+        assert_eq!(hit(&other), Ok((refused, true)));
+    }
+
+    #[test]
     fn linked_translations_round_trip_and_cache() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
@@ -2490,8 +2558,8 @@ mod tests {
             Ok((ms.clone(), Some(ps.clone())))
         };
         let key_a = linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 0);
-        assert_eq!(cached_linked(&cache, &key_a, translate).1, false);
-        assert_eq!(cached_linked(&cache, &key_a, translate).1, true);
+        assert_eq!(cached_linked(&cache, &key_a, || true, translate).unwrap().1, false);
+        assert_eq!(cached_linked(&cache, &key_a, || true, translate).unwrap().1, true);
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 1));
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], None, 0));
