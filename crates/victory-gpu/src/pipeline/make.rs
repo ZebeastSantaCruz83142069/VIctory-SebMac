@@ -67,9 +67,10 @@ pub(crate) struct Pending {
     compute: bool,
     gave_up: AtomicBool,
     said_left_out: AtomicBool,
+    // A late pipeline can still fail. Record the first actual loss in each state.
+    said_refused: AtomicBool,
     /// Its shader named by `VICTORY_SKIP_PIPELINES`, if one is: it has no
     /// host pipeline and is never queued.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(super) skipped_shader: Option<String>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw has used it yet.
@@ -113,6 +114,7 @@ impl Pending {
             compute: shaders.first().is_some_and(|s| s.stage == "compute"),
             gave_up: AtomicBool::new(false),
             said_left_out: AtomicBool::new(false),
+            said_refused: AtomicBool::new(false),
             key,
             shaders,
             graphics,
@@ -489,7 +491,8 @@ pub(crate) fn note_left_out(p: &Pending) {
                     tracing::warn!(key = %p.key, shaders = ?p.shaders, "a dispatch was left out: its pipeline is not made yet");
                 } else {
                     tracing::warn!(
-                        key = %p.key, taken = p.taken.load(Ordering::Relaxed),
+                        key = %p.key, shaders = ?p.shaders, frame = crate::frame::current(),
+                        taken = p.taken.load(Ordering::Relaxed),
                         base_ready = p.metal.get().is_some_and(Option::is_some),
                         pull_ready = p.pull.get().is_some_and(Option::is_some),
                         waited_us = p.lifetime.elapsed(Instant::now()).as_micros() as u64, pending = waiting(),
@@ -500,6 +503,13 @@ pub(crate) fn note_left_out(p: &Pending) {
         }
         Some(false) => {
             LEFT_OUT[1].fetch_add(1, Ordering::Relaxed);
+            if !p.said_refused.load(Ordering::Relaxed) && !p.said_refused.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    key = %p.key, shaders = ?p.shaders, frame = crate::frame::current(),
+                    compute = p.compute, skipped = p.skipped_shader.is_some(),
+                    "a draw or dispatch was left out: its pipeline was refused, untranslated or skipped"
+                );
+            }
         }
         Some(true) => {}
     }
@@ -1009,10 +1019,15 @@ mod tests {
         note_left_out(&p);
         note_left_out(&p);
         assert_eq!(take_left_out(), [2, 0], "not made yet");
+        assert!(p.said_left_out.load(Ordering::Relaxed));
+        assert!(!p.said_refused.load(Ordering::Relaxed));
         p.make();
         assert_eq!(state(&p), Some(false));
+        assert!(!p.said_refused.load(Ordering::Relaxed));
         note_left_out(&p);
-        assert_eq!(take_left_out(), [0, 1], "refused");
+        assert!(p.said_refused.load(Ordering::Relaxed));
+        note_left_out(&p);
+        assert_eq!(take_left_out(), [0, 2], "refused");
         assert_eq!(take_left_out(), [0, 0], "taken");
     }
 

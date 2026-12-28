@@ -2674,8 +2674,11 @@ impl Recording {
         }
     }
 
-    /// Clears or scales the 3D ray-traced alpha-light volume right after
-    /// `CS_SpatialFilterAlpha` (`VICTORY_ALPHA_LIGHT`, matching `draw::State::alpha_light`).
+    fn lighting_slot(&self, table: u64, bytes: u64) -> Option<u64> {
+        let span = self.heap_spans[0].map(|(start, end, step, _)| (start, end, step));
+        crate::descriptor::lighting_handle(span, self.heaps[0], table, bytes)
+    }
+
     /// mac (`VICTORY_METAL_INIT_PROBE_RAYS=1`, off by default): before the
     /// screen probes' EvaluateRayRequests, on a frame whose ActivateRays is
     /// left out (`VICTORY_RAY_SKIP` with activate) and whose builder does not
@@ -2707,7 +2710,7 @@ impl Recording {
             return;
         }
         let Some(&Root::Table(table)) = self.roots[1].get(1) else { return };
-        let Some(view) = crate::descriptor::view(table + 416) else { return };
+        let Some(view) = self.lighting_slot(table, 416).and_then(crate::descriptor::view) else { return };
         if !matches!(&*view, View::Unordered(..) | View::Placed(true, ..)) {
             return;
         }
@@ -2771,13 +2774,8 @@ impl Recording {
             return None;
         }
         let Some(&Root::Table(table)) = self.roots[usize::from(compute)].get(usize::from(u.slot)) else { return None };
-        let Some((begin, end, step, heap)) = self.heap_spans[0] else { return None };
-        let Some(at) = table.checked_add(u64::from(u.table_offset_dwords) * 4) else { return None };
-        if table == 0 || table < begin || step == 0
-            || !(table - begin).is_multiple_of(step) || !(at - begin).is_multiple_of(step)
-            || at.checked_add(step).is_none_or(|next| next > end) {
-            return None;
-        }
+        let (begin, _, step, heap) = self.heap_spans[0]?;
+        let at = self.lighting_slot(table, u64::from(u.table_offset_dwords) * 4)?;
         let Ok(index) = u32::try_from((at - begin) / step) else { return None };
         mask_binding(heap.glass_slot(index)?)
     }
@@ -2969,7 +2967,7 @@ impl Recording {
         let (slot, at) = crate::glow_log::DEPTH;
         let picture = || {
             let Some(&Root::Table(table)) = self.roots[0].get(slot) else { return None };
-            let pin = crate::descriptor::view(table + at)?;
+            let pin = crate::descriptor::view(self.lighting_slot(table, at)?)?;
             let t = match &*pin {
                 &View::Shader(resource, _) => crate::metal::texture::texture(resource as This)?,
                 _ => return None,
@@ -2999,7 +2997,7 @@ impl Recording {
             let used = &translated.used;
             let u = used.iter().find(|u| u.kind == kind && u.root == RootType::Table && (u32::from(u.slot), u.lower_bound) == (u32::from(slot), register))?;
             let Some(&Root::Table(table)) = self.roots[0].get(usize::from(slot)) else { return None };
-            Some(table + u64::from(u.table_offset_dwords) * 4)
+            self.lighting_slot(table, u64::from(u.table_offset_dwords) * 4)
         };
         let lies = |handle: Option<u64>| -> (u64, u64) {
             use crate::descriptor::View;
@@ -3091,6 +3089,8 @@ impl Recording {
         self.current.stream.fix_place(0, 1, va, 4);
     }
 
+    /// Clears or scales the 3D ray-traced alpha-light volume right after
+    /// `CS_SpatialFilterAlpha` (`VICTORY_ALPHA_LIGHT`, matching `draw::State::alpha_light`).
     fn alpha_light(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
         use crate::descriptor::View;
         use victory_shader::native::ResourceType;
@@ -3108,7 +3108,8 @@ impl Recording {
             return;
         }
         let Some(Root::Table(table)) = self.roots[1].get(usize::from(slot)) else { return };
-        let Some(pin) = crate::descriptor::view(table + u64::from(offset) * 4) else { return };
+        let Some(at) = self.lighting_slot(*table, u64::from(offset) * 4) else { return };
+        let Some(pin) = crate::descriptor::view(at) else { return };
         let placed = crate::descriptor::host::placed_texture(&pin);
         let volume = match placed.as_ref().unwrap_or(&pin) {
             &View::Unordered(r, ..) if r != 0 => r as This,
@@ -5000,14 +5001,14 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             let Some(twin) = t.depth_twin() else { return };
             let Some(pt) = twin.planes.get(plane) else { return };
             r.use_depth_twin(&t, crate::metal::texture::TWIN, true);
-            let vf = if plane == 1 {
-                format::mtl::R8_UINT
-            } else if twin.is_u16 {
-                format::mtl::R16_UINT
+            // Match the R16_UNORM UAV exposed by texture_entry_of. The
+            // integer clear kernel would store the bits of the input float
+            // into the 16-bit plane without normalizing its value.
+            if float && plane == 0 && twin.is_u16 && format::pixel(pc) == format::mtl::R16_UNORM {
+                (pt.clone(), format::mtl::R16_UNORM, None)
             } else {
-                format::mtl::R32_UINT
-            };
-            (pt.clone(), vf, Some(false))
+                (pt.clone(), pt.format, Some(false))
+            }
         } else {
             if !format::shader_writable(t.format) {
                 return;
@@ -5422,6 +5423,69 @@ mod tests {
             // 256 bytes apart in the buffer kept live until the check ends.
             let pixels = unsafe { std::slice::from_raw_parts((out.cpu + row * 256) as *const u16, 16) };
             assert_eq!(pixels, &[if enabled { 0x7fff } else { 0x1234 }; 16]);
+        }
+        m.release(out.handle);
+        list_release(list);
+        allocator_release(allocator);
+    }
+
+    /// A floating clear of an R16_UNORM shadow UAV must leave normalized
+    /// depth in the integer twin, including rectangular clears on an array.
+    #[test]
+    fn d16_shadow_float_clears_preserve_normalized_depth() {
+        use super::super::{ALLOCATOR_IIDS, LIST_IIDS, allocator_release, create_allocator, create_list, list_release};
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED d16_shadow_float_clears_preserve_normalized_depth: no Metal bridge");
+            return;
+        };
+        let null: This = std::ptr::null();
+        let (mut allocator, mut list) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), 0);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[0], &mut list), 0);
+        let map = crate::resource::test_texture_shaped(16, 16, 55, 1, 6, 2, 1);
+        let tex = crate::metal::texture::texture(map).unwrap();
+        let plane = &tex.depth_twin().unwrap().planes[0];
+        let mut slot = [0u64; 4];
+        let cpu = slot.as_mut_ptr() as u64;
+        let view = |dxgi, slice| {
+            let desc = [dxgi, 5, 0, slice, 1, 0, 0, 0, 0, 0];
+            crate::descriptor::create_uav(null, map, null, &desc, cpu);
+        };
+        view(57, 0); // R16_UINT control
+        clear_unordered_uint(list, 0, cpu, map, &[0x1234, 0, 0, 0], 0, std::ptr::null());
+        view(56, 1); // R16_UNORM, same underlying depth texture
+        clear_unordered_float(list, 0, cpu, map, &[1.0; 4], 0, std::ptr::null());
+        let rect = RECT { left: 3, top: 1, right: 12, bottom: 10 };
+        clear_unordered_float(list, 0, cpu, map, &[0x4321u16 as f32 / 65535.0; 4], 1, &rect);
+
+        let out = m.new_buffer(65536).unwrap();
+        with_state(list, |r| {
+            let s = &mut r.current.stream;
+            s.barrier();
+            assert!(tex.record_twin_sync(true, s));
+            s.barrier();
+            s.clear_uav(5, plane.handle, 0, 16 | (16 << 32), 2, [0; 4]);
+            s.barrier();
+            assert!(tex.record_twin_sync(false, s));
+            s.barrier();
+            for layer in 0..2 {
+                s.download(plane.handle, 0, layer, [0, 0, 0], [16, 16, 1], out.handle, u64::from(layer) * 4096, 256, 4096);
+            }
+            let serial = m.submit(s).unwrap();
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        });
+        assert_eq!(m.errors(), 0);
+        for layer in 0..2 {
+            for y in 0..16 {
+                let at = out.cpu + layer * 4096 + y * 256;
+                // SAFETY: the completed copy has 16 aligned rows of 16 u16s per layer.
+                let row = unsafe { std::slice::from_raw_parts(at as *const u16, 16) };
+                for (x, &got) in row.iter().enumerate() {
+                    let inside = (3..12).contains(&x) && (1..10).contains(&y);
+                    let expected = if layer == 0 { 0x1234 } else if inside { 0x4321 } else { 0xffff };
+                    assert_eq!(got, expected, "layer {layer}, ({x}, {y})");
+                }
+            }
         }
         m.release(out.handle);
         list_release(list);

@@ -653,6 +653,51 @@ fn the_halves_of_an_ab_run_take_turns() {
     assert!(halves.len() >= 3 && halves[0].0 == 'A', "both changes came");
 }
 
+/// Run alone with VICTORY_METAL_MESH_PULL_SORT=1 and VICTORY_METAL_AB=sort.
+/// The first two passes alternate pipelines 512 times each. The three
+/// sorted passes set two pipelines each. Check the bridge's mesh pull
+/// line for 2,560 commands in five passes and 1,030 pipeline sets. A
+/// fallback to draw order would leave the picture unchanged too.
+#[test]
+#[ignore = "isolated Metal test, 5 s for the mesh pull counters, needs VICTORY_METAL_AB=sort"]
+fn sorted_pull_preserves_geometry_and_pixels() {
+    assert_eq!(std::env::var("VICTORY_METAL_AB").as_deref(), Ok("sort"));
+    assert_eq!(std::env::var("VICTORY_METAL_MESH_PULL_SORT").as_deref(), Ok("1"));
+    let m = metal().expect("the bridge");
+    let mut b = Bench::new(m);
+    let z = [PLAIN_Z, MARK_Z];
+    let programs = z.map(|depth| {
+        form_with(m, test_programs::mesh, depth, Options { mesh_pull: true, mesh_pull_once: true, ..Options::default() })
+    });
+    for old in std::mem::replace(&mut b.plain, programs) {
+        m.release(old.pipeline);
+    }
+    assert_ne!(b.plain[0].pipeline, b.plain[1].pipeline);
+    let draws: Vec<_> = (0..512)
+        .map(|i| Draw { pipe: i % 2, direct: i % 3 == 0, ..d(1 + (i % 5) as u32) })
+        .collect();
+    let want = Bench::model(&draws, |i| z[draws[i].pipe]);
+    let capture = |b: &mut Bench| {
+        let from = b.run(&draws, 0, false);
+        assert!(b.taken(&draws, from) == want, "vertices or indices changed");
+        b.run(&draws, 0, true);
+        let image = b.texels();
+        assert!(image.iter().filter(|pixel| pixel[0] != 0).count() > 500);
+        image
+    };
+    let plain = capture(&mut b);
+    for _ in 0..64 {
+        // SAFETY: no window is attached. The bridge only advances the A/B half.
+        unsafe { m.bridge.call(Call::Present, &mut PresentArgs::default()) };
+    }
+    assert!(capture(&mut b) == plain, "sorting changed the rendered pixels");
+    // The completion handler reports every five seconds. One more
+    // sorted pass triggers that report and waits for the handler.
+    std::thread::sleep(Duration::from_millis(5100));
+    assert!(b.frame(&draws, 1, 0) > 0.0, "missing completion");
+    assert_eq!(m.errors(), 0);
+}
+
 /// The bridge's "ab frames" line for a switch whose halves are blocks of 64
 /// presents: each half's frame time, frames of over 100 ms and the longest.
 /// Nothing is checked here (the line goes to the bridge's stderr): the first

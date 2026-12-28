@@ -499,7 +499,11 @@ impl MetalPipeline {
                     std::thread::sleep(std::time::Duration::from_millis(250 * tries));
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "metal: render pipeline refused");
+                    tracing::warn!(
+                        error = %e, key = %super::make::key(shaders, Some(g)), ?shaders, merged,
+                        coverage = shaders.iter().any(|s| s.is_coverage() || s.options.is_some_and(|o| o.lod_mask)),
+                        "metal: render pipeline refused"
+                    );
                     if let Some(p) = grid {
                         m.release(p.handle);
                     }
