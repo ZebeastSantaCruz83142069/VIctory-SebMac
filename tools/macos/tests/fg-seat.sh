@@ -6,7 +6,7 @@
 # Requires macOS with Metal; no game. The CPU draws every picture, the one
 # half way between two of them too, so what a generated frame should show is known exactly. The last four pictures count, in the fast
 # drives all of those from one street lamp to the next: as the car passes one its own shadow swings around it.
-# FG_SEAT_GLASS=1..4 and FG_SEAT_MIRROR=1..14 are separate tests with --drive 3 --view seat.
+# FG_SEAT_GLASS=1..5 and FG_SEAT_MIRROR=1..14 are separate tests with --drive 3 --view seat.
 # Mirrors 1..4 move in either direction with and without cabin sway. 5..9 are
 # stationary, blinking, repeated, alternating and far-depth controls.
 # Modes 5..12 must remain byte-identical with tracking on and off.
@@ -42,6 +42,9 @@ layout_() { sed -n '/^struct fg_k {/p; /^#define FG_CUT_PCT /p' "$1"; }
 grep -q 'CABIN_FG' "$src" && has=1 || has=0
 if [ -n "${FG_SEAT_MIRROR:-}" ]; then
     grep -q '#if MIRROR_FG' "$src" && grep -q '@"MIRROR_FG": @(mirror_enabled)' "$here/fg-motion.sh" || { echo 'Mirror tracking unavailable' >&2; exit 2; }
+fi
+if [ "${FG_SEAT_GLASS:-}" = 5 ]; then
+    grep -q '#if GLASS_FG' "$src" || { echo 'Glass tracking unavailable' >&2; exit 2; }
 fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -266,7 +269,12 @@ static struct hit seen(const struct moment *m, const struct eye *e, float x, flo
 // motion. FG_SEAT_GLASS=1 fixed, 2 swaying, 3 world, 4 repeating scenery.
 // The controls use drive 3 in seat view. The spacing of 4 matches one camera step.
 static int pane;
+// Mode 5 tests a stationary translucent streak with moving color behind
+// it. The two background colors have equal 1:2:1 luminance. Hold the
+// light fixed in the world and cross the streak at the last true midpoint.
+static struct eye cross_eye;
 static float glass_x(const struct moment *m, const struct eye *e, float x, float y) {
+    if (pane==5) return x*(.5f*OW)+537.5f;
     float u = x;
     if (pane == 2) { u -= m->sway[0]; y -= m->sway[1]; }
     if (pane >= 3) {
@@ -281,6 +289,16 @@ static float glass_x(const struct moment *m, const struct eye *e, float x, float
 static struct hit shown(const struct moment *m, const struct eye *e, float x, float y) {
     struct hit h = seen(m, e, x, y);
     if ((m->extra & GLOW) && h.id != CABIN && h.id != WHEEL) glow(m, e, x, y, h.c);
+    if (pane==5 && h.id==SKY) {
+        const float z=h.z/sqrtf(e->n);
+        float P[3], u, v;
+        for (int j=0; j<3; ++j) P[j]=e->at[j]+z*(e->right[j]*x*SL+e->ahead[j]+e->down[j]*y*SL);
+        const BOOL red=project_(&cross_eye,P,&u,&v) && fabsf(u*(.5f*OW)+537.5f)<1.8f;
+        h.c[0]=red ? .80f : .05f; h.c[1]=.10f; h.c[2]=red ? .05f : .80f;
+        if (y>-.34f && y<-.14f && fabsf(glass_x(m,e,x,y))<1.4f)
+            for (int j=0; j<3; ++j) h.c[j]=.75f*h.c[j]+.25f*(j==2 ? .90f : .72f);
+        return h;
+    }
     const float glass_y = y - (pane==2 ? m->sway[1] : 0);
     if (pane && m->seat && h.id!=CABIN && h.id!=WHEEL && glass_y > -0.34f && glass_y < -0.14f
         && (pane < 3 || h.id==SKY) && (pane!=4 || (x>-.50f && x<-.25f)) && fabsf(glass_x(m,e,x,y)) < 1.4f)
@@ -384,6 +402,11 @@ static void keep(const char *folder, int d, BOOL seat, const char *what, const u
 }
 static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, const char *folder) {
     struct maker m[2] = {{0}}; struct score off[3] = {{{0}}}; float step[2][64]; int found[2] = {0}, ground[2] = {0}; BOOL ok = YES; const int frames = drives[d].frames, last = mirror==6 || (mirror==8 || mirror>=10) ? 8 : scored_(d);
+    double cross_mae[2]={0};
+    if (pane==5) {
+        const struct moment ref=moment_of(d,frames-1.5f,seat);
+        cross_eye=eye_of(&ref);
+    }
     uint8_t *base = mirror>=5 && mirror<13 ? malloc(OW*OH*4) : NULL;
     if (mirror>=5 && mirror<13 && !base) return NO;
     for (int on = 0; on < 2; ++on) {
@@ -391,6 +414,10 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
         if (mirror) {
             // Hold every other feature fixed on both arms.
             cabin = 1; shade = 2; traffic = 2; lamp = 2; mirror_enabled = on;
+        }
+        if (pane==5) {
+            // Change glass tracking alone.
+            cabin=1; shade=2; traffic=2; lamp=2; mirror_enabled=0; glass_enabled=on;
         }
         if (!ready(&m[on], dev, queue, YES)) return NO;
         m[on].keys = [dev newBufferWithLength:m[on].keys.length options:MTLResourceStorageModeShared]; if (!m[on].keys) return NO; // (to read the step from)
@@ -424,6 +451,25 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
             }
             for (int on = 0; on < 2; ++on) {
                 uint8_t *q = make(&m[on], a, b, 513); if (!q) return NO;
+                if (pane==5 && n==frames-1) {
+                    int count=0, red=0;
+                    double err=0;
+                    for (int y=0; y<OH; ++y) {
+                        const int i=y*OW+422, j=4*i;
+                        if (!(where[i] & (1u<<R_GLASS))) continue;
+                        if (!(older[j+2]>195 && older[j]<70 && p[j+2]>195 && p[j]<70 && want[j]>185 && want[j+2]<80)) {
+                            fprintf(stderr,"invalid projected crossing at row %d\n", y);
+                            return NO;
+                        }
+                        ++count; red+=q[j]>q[j+2]+90;
+                        for (int c=0; c<3; ++c) err+=abs((int)q[j+c]-want[j+c]);
+                    }
+                    if (count<160) { fprintf(stderr,"empty crossing, %d samples\n",count); return NO; }
+                    cross_mae[on]=err/(3.0*count);
+                    printf("crossing arm %d red %d/%d MAE %.2f\n",on,red,count,cross_mae[on]);
+                    ok &= red>=0.95*count && cross_mae[on]<36.0;
+                    if (on) ok &= cross_mae[1]<=cross_mae[0]+0.5;
+                }
                 const uint32_t *w = (const uint32_t *)m[on].keys.contents + 4*DW*DH + 4; // CAM_AT
                 step[on][n] = ((const float *)w)[11]; if (scored) { found[on] += (w[36] & 2u) != 0; ground[on] += (*(const uint32_t *)m[on].held[m[on].now].contents & 1u) != 0; add(&off[on], q, want, where);
                     if (mirror || (pane && on)) {
@@ -503,8 +549,8 @@ int main(int count, char **args) { @autoreleasepool {
     if (mirror && (mirror<1 || mirror>14 || !HAS_CABIN || pane || atoi(args[1])!=3 || strcmp(args[2],"seat"))) {
         fprintf(stderr,"FG_SEAT_MIRROR=1..14 needs --drive 3 --view seat and a compatible bridge\n"); return 2;
     }
-    if (pane && (pane<1 || pane>4 || atoi(args[1])!=3 || strcmp(args[2], "seat"))) {
-        fprintf(stderr,"FG_SEAT_GLASS=1..4 needs --drive 3 --view seat\n"); return 2;
+    if (pane && (pane<1 || pane>5 || (pane==5 && !HAS_CABIN) || atoi(args[1])!=3 || strcmp(args[2], "seat"))) {
+        fprintf(stderr,"FG_SEAT_GLASS=1..5 needs --drive 3 --view seat\n"); return 2;
     }
     const BOOL ok = run(dev, queue, atoi(args[1]), !strcmp(args[2], "seat"), count > 3 ? args[3] : NULL); printf("  %s\n", !HAS_CABIN ? "measured only" : ok ? "passed" : "FAILED"); return !ok;
 } }
