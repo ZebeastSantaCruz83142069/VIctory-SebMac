@@ -87,6 +87,7 @@ const WRAP_CHUNK_SHIFT: usize = 10;
 /// Metadata collected while building one Metal heap entry (avoids TLS traffic).
 #[derive(Default)]
 struct SlotMeta {
+    wide_r8: bool,
     wrap_id: u64,
     /// mac (`made`): the wrap's (or span's) object, which a lookup pins for
     /// the segment being recorded; a slot written from what was kept pins it
@@ -122,6 +123,26 @@ struct SlotMeta {
     mip: bool,
     mip_ident: u64,
     mip_null: bool,
+}
+
+impl SlotMeta {
+    fn picture_mark(&self, view: &View) -> u32 {
+        // An unordered R8 view may actually address one R32 per pixel.
+        // Packing four byte addresses into a dword a second time sends
+        // transparent tile marks to the wrong pixels.
+        if self.wide_r8 { 0 } else { super::host::narrow_picture(view) }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn mask_mark_for_test(t: Arc<crate::metal::texture::MetalTexture>, w: u32, h: u32) -> u32 {
+    let mut meta = SlotMeta::default();
+    let resource = [3, 0, 0, 0, w, 0, h, 1 | 1 << 16, 62, 1, 0, 1, 4, 0];
+    let mut desc = [0; 16];
+    desc[..2].copy_from_slice(&[62, 4]);
+    texture_entry_of(t, std::ptr::null_mut(), Some(desc[..10].try_into().unwrap()), true, &mut meta)
+        .expect("unordered mask view");
+    meta.picture_mark(&View::Placed(true, resource, desc))
 }
 
 /// mac (`VICTORY_HEAP_SYNC_CACHE=1`, log only): a line for every frame
@@ -2848,7 +2869,7 @@ impl MetalHeap {
         };
         // What programs that set bits in a picture ask of it (`VICTORY_METAL_NARROW_OR=1`).
         if crate::mac_switches::narrow_or() && let Some(v) = view.as_deref() {
-            words[0] |= super::host::narrow_picture(v);
+            words[0] |= meta.picture_mark(v);
         }
         let stride = if self.strides.is_some() {
             view.as_deref().map_or(0, |v| super::host::view_stride(v) | super::host::view_kind(v))
@@ -4057,6 +4078,7 @@ fn texture_entry_of(
             t = n;
         }
     }
+    meta.wide_r8 = t.wide_r8();
     if !t.target {
         meta.texture = Some(t.clone());
     }

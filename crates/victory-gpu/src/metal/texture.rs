@@ -5806,6 +5806,37 @@ mod tests {
         assert_eq!(wrong, 0, "of {} texels", N * N * N);
     }
 
+    /// R7 enables both NARROW_OR and R8_ATOMICS. The view still says R8
+    /// after widening, but each mask bit must then land in its own dword.
+    #[test]
+    fn transparency_mask_uses_the_backing_texel_size() {
+        use super::super::wide_r8::FORCED;
+        use victory_shader::emit::{Options, test_programs};
+        if !converter("transparency_mask_uses_the_backing_texel_size") {
+            return;
+        }
+        let host = test_programs::set_mask_bits(Options { narrow_or: true, ..Options::default() }).expect("translated");
+        let (w, h) = (320u32, 180u32);
+        let groups = [w.div_ceil(test_programs::MASK_THREADS), h.div_ceil(test_programs::MASK_THREADS), 1];
+        for wide in [false, true] {
+            let previous = FORCED.replace(Some(wide));
+            let t = unordered(w, h, 0, 62);
+            FORCED.set(previous);
+            assert_eq!(t.wide_r8(), wide);
+            let mark = crate::descriptor::metal::mask_mark_for_test(t.clone(), w, h);
+            let bytes = if wide { 4 } else { 1 };
+            let (data, _) = after_a_dispatch(&t, bytes, &[], &host, groups, mark);
+            assert_eq!(data.len(), w as usize * h as usize * bytes);
+            let wrong = data.chunks_exact(bytes).enumerate().filter(|(i, pixel)| {
+                let value = pixel.iter().rev().fold(0u32, |n, &b| n << 8 | u32::from(b));
+                value != 1 << ((i % w as usize + i / w as usize) & 7)
+            }).count();
+            println!("transparency mask: {wrong} of {} wrong, wide={wide}, mark={mark:#x}", w * h);
+            assert_eq!(wrong, 0);
+            assert_eq!(mark == 0, wide);
+        }
+    }
+
     /// Bits a shader sets in a picture of 8 bits a texel land in their texels
     /// and nowhere else (`Options::narrow_or`): a program of the title's kind,
     /// through the converter, sets one bit in every texel of the picture and in
