@@ -310,6 +310,7 @@ HEAP_SYNC_FAST | 1;0 | A faster way to keep the game's references up to date. |
 HEAP_SYNC_THREADS | number | How many threads do that. |
 HEAP_SYNC_CALLER | 1;0 | The thread that sends work to the graphics chip does its own share of the preparation, and does not wait for helpers that have not begun. |
 HEAP_SYNC_CACHE | thread2;thread;1;0 | Remembers what the game's references were made into, so that they are not made again. thread2 remembers it for each thread and is the fastest. |
+HEAP_SYNC_RECORDS | 1;0 | Keeps unrelated graphics descriptors cached when a resource is released. | Experimental. Requires VICTORY_HEAP_SYNC_CACHE=thread2. If a worker misses an update it discards its entire cache.
 HEAP_SYNC_TYPED | 1;0 | Remembers one more kind of reference. | It goes with VICTORY_HEAP_SYNC_CACHE=thread2.
 SLOT_COUNT_LOCAL | 1;0 | Each thread keeps its own counters, so that threads do not wait for each other. |
 CENSUS_FAST | 1;0 | A faster count of what is in use. |

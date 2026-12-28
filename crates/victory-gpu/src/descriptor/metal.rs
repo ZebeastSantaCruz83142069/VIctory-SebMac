@@ -776,7 +776,7 @@ mod made {
         // mac (`VICTORY_HEAP_SYNC_CACHE=thread2`): the thread's own, by the wraps released.
         if by_thread2() {
             let found = RING_THREAD.with_borrow_mut(|t| {
-                t.sync_now();
+                t.sync_now(Some((key, stale)));
                 t.get(key)
             });
             // mac (`VICTORY_HEAP_SYNC_TYPED=1`): a typed view's, but in half A of its halves.
@@ -998,7 +998,7 @@ mod made {
     /// Every thread lets all it keeps go before it next takes or keeps a
     /// record (`super::typed_sweep`, its step 2; with `=thread2`).
     pub(super) fn forget_all() {
-        FORGOTTEN.fetch_add(1, Ordering::AcqRel);
+        retire(0);
     }
 
     /// Tests: [`put_since`] keeps whatever it is given, to show what it is for.
@@ -1012,14 +1012,15 @@ mod made {
     pub(super) fn put_since(made: Made, since: u64) -> bool {
         #[cfg(test)]
         let since = if TEST_KEEP_STALE.load(Ordering::Relaxed) { 0 } else { since };
-        if since == 0 || !by_thread2() {
+        if !by_thread2() {
             put(made);
             return true;
         }
-        let kept = RING_THREAD.with_borrow_mut(|t| {
-            t.sync_now();
-            (t.forgotten == since).then(|| t.put(made))
-        });
+        keep_in_ring(made, since)
+    }
+
+    fn keep_in_ring(made: Made, since: u64) -> bool {
+        let kept = RING_THREAD.with_borrow_mut(|t| t.put_current(made, since));
         if kept == Some(true) {
             THREAD2_SAID[4].fetch_add(1, Ordering::Relaxed);
         }
@@ -1030,13 +1031,7 @@ mod made {
     pub(super) fn put(made: Made) {
         // mac (`VICTORY_HEAP_SYNC_CACHE=thread2`): in the thread's own.
         if by_thread2() {
-            let replaced = RING_THREAD.with_borrow_mut(|t| {
-                t.sync_now();
-                t.put(made)
-            });
-            if replaced {
-                THREAD2_SAID[4].fetch_add(1, Ordering::Relaxed);
-            }
+            keep_in_ring(made, 0);
             return;
         }
         // mac (`VICTORY_HEAP_SYNC_CACHE=thread`): in the thread's own.
@@ -1115,8 +1110,9 @@ mod made {
     /// which the ring tells of by the wrap, and when a new wrap lands beside
     /// a used one, which changes what a range across the two is made of and
     /// nothing of a record made wholly inside one wrap, the only kind kept.
-    /// A view record spent ([`FORGOTTEN`]) still lets everything go: it is
-    /// rare (under one a frame).
+    /// With `VICTORY_HEAP_SYNC_RECORDS=1`, a released resource retires
+    /// its exact records. Without it, or on a sweep or missed history,
+    /// the entire table goes.
     pub(super) fn by_thread2() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         #[cfg(test)]
@@ -1191,13 +1187,79 @@ mod made {
             self.of_wrap.clear();
         }
 
+        /// A slot taken by another key, including a different generation
+        /// of the same record, survives. Keep the counts in sync with put().
+        fn retire_keys(&mut self, recent: &[u64; RELEASED], now: u64) {
+            let Some(count) = now.checked_sub(self.forgotten) else { return };
+            if self.forgotten == 0 || count > RELEASED as u64 {
+                return;
+            }
+            let keys = (self.forgotten..now).map(|seq| recent[seq as usize % RELEASED]);
+            // Zero means every cached typed view could have been swept.
+            // Keep the old generation, so sync() takes its full-clear path.
+            if keys.clone().any(|key| key == 0) {
+                return;
+            }
+            for key in keys {
+                let at = Self::place(key);
+                if self.wraps.get(at).is_some_and(|&id| id != 0) && self.records[at].key == key {
+                    let id = std::mem::take(&mut self.wraps[at]);
+                    self.untrack(id);
+                }
+            }
+            self.forgotten = now;
+        }
+
+        /// A release between lookup and insertion has already been
+        /// consumed by sync_now. Never reinsert a record it invalidated.
+        /// Normal slot writes hold BUILDING shared, so a matching sequence
+        /// needs neither a second atomic load nor a scan.
+        fn put_current(&mut self, mut made: Made, since: u64) -> Option<bool> {
+            self.sync_now(None);
+            if since != 0 && self.forgotten != since {
+                return None;
+            }
+            if made.seq != self.seen {
+                let (live, now) = wrap_there(made.wrap_id, made.seq);
+                if !live || now != self.seen {
+                    return None;
+                }
+                made.seq = now;
+            }
+            Some(self.put(made))
+        }
+
         /// Brings the table up to the releases and spent records of now.
-        fn sync_now(&mut self) {
+        fn sync_now(&mut self, lookup: Option<(u64, &mut u64)>) {
             let forgotten = FORGOTTEN.load(Ordering::Acquire);
             if released() == self.seen && forgotten == self.forgotten {
                 return;
             }
             let (gone, now) = gone_since(self.seen);
+            // Eager eviction would otherwise lose the stale-hit count.
+            // Count only the record this lookup was about to take.
+            if now != self.seen
+                && let Some((key, stale)) = lookup
+                && let Some(previous) = self.get(key)
+            {
+                let lost = match &gone {
+                    Gone::TooMany => true,
+                    Gone::Wraps(ids) => ids.contains(&previous.wrap_id),
+                };
+                *stale += u64::from(lost);
+            }
+            // Never wait for a writer under a slot stripe. If the sequence
+            // advanced again, the next writer could have reused the oldest
+            // entry. Leave the generation unchanged for a full clear.
+            if self.forgotten != forgotten
+                && record_retirement()
+                && matches!(&gone, Gone::Wraps(_))
+                && let Ok(recent) = RETIRED.try_read()
+                && recent.next == forgotten
+                && FORGOTTEN.load(Ordering::Acquire) == forgotten
+            {
+                self.retire_keys(&recent.keys, forgotten);
+            }
             let [all, removed] = self.sync(forgotten, gone, now);
             THREAD2_SAID[1].fetch_add(all, Ordering::Relaxed);
             THREAD2_SAID[2].fetch_add(removed, Ordering::Relaxed);
@@ -1252,6 +1314,16 @@ mod made {
             (*self.wraps.get(at)? != 0).then(|| self.records[at]).filter(|m| m.key == key)
         }
 
+        /// Stop counting one place, either reassigned or retired.
+        fn untrack(&mut self, id: u64) {
+            if let Some(n) = self.of_wrap.get_mut(&id) {
+                *n -= 1;
+                if *n == 0 {
+                    self.of_wrap.remove(&id);
+                }
+            }
+        }
+
         /// Keeps `made`; whether another record's place was taken.
         pub(super) fn put(&mut self, made: Made) -> bool {
             if self.wraps.is_empty() {
@@ -1262,12 +1334,7 @@ mod made {
             let was = std::mem::replace(&mut self.wraps[at], made.wrap_id);
             let replaced = was != 0 && self.records[at].key != made.key;
             if was != 0 && was != made.wrap_id {
-                if let Some(n) = self.of_wrap.get_mut(&was) {
-                    *n -= 1;
-                    if *n == 0 {
-                        self.of_wrap.remove(&was);
-                    }
-                }
+                self.untrack(was);
             }
             if was != made.wrap_id {
                 *self.of_wrap.entry(made.wrap_id).or_insert(0) += 1;
@@ -1324,8 +1391,47 @@ mod made {
         )
     }
 
-    /// View records spent so far ([`forget`]).
+    /// One past the most recent retirement. A view key is the entire
+    /// generation and index. Zero is reserved for typed-buffer sweeps.
     static FORGOTTEN: AtomicU64 = AtomicU64::new(1);
+
+    struct Retirements {
+        next: u64,
+        keys: [u64; RELEASED],
+    }
+
+    static RETIRED: std::sync::RwLock<Retirements> = std::sync::RwLock::new(Retirements { next: 1, keys: [0; RELEASED] });
+
+    fn record_retirement() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_HEAP_SYNC_RECORDS"))
+    }
+
+    fn retire(key: u64) {
+        if !record_retirement() {
+            FORGOTTEN.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        // Invalidate before touching the optional history. A release
+        // under VIEWS must not wait for a worker or another publisher.
+        // Zero is reserved for a lookup without a sweep guard.
+        let advance = |seq: u64| seq.wrapping_add(1).max(1);
+        let seq = FORGOTTEN
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| Some(advance(s)))
+            .expect("every retirement advances the sequence");
+        let next = advance(seq);
+        if let Ok(mut recent) = RETIRED.try_write()
+            && FORGOTTEN.load(Ordering::Acquire) == next
+        {
+            // A skipped publication leaves a gap. Retain the newest key,
+            // but mark every earlier position as a full invalidation.
+            if recent.next != seq {
+                recent.keys.fill(0);
+            }
+            recent.keys[seq as usize % RELEASED] = key;
+            recent.next = next;
+        }
+    }
 
     /// What a thread's kept records count under: `MOVE_EPOCH`, `UNMAP_EPOCH`, [`FORGOTTEN`].
     fn stamp() -> [u64; 3] {
@@ -1404,8 +1510,9 @@ mod made {
 
     /// The view record `key` is spent (its resource released): not kept.
     pub(super) fn forget(key: u64) {
-        // mac (`VICTORY_HEAP_SYNC_CACHE=thread`): the threads' tables see the step.
-        FORGOTTEN.fetch_add(1, Ordering::AcqRel);
+        // All thread tables observe the step. Only thread2 can retire
+        // a single record without invalidating unrelated entries.
+        retire(key);
         let mut kept = place(key).lock().unwrap_or_else(|e| e.into_inner());
         if kept.as_ref().is_some_and(|m| m.key == key) {
             *kept = None;
@@ -1652,6 +1759,179 @@ mod made {
                  (a view's resource released, or more wraps gone than are remembered); 64 records a frame went with their wrap in 3.0 walks; \
                  2 records a frame took another's place"
             );
+        }
+
+        #[test]
+        fn a_delayed_insert_cannot_restore_a_released_wrap_or_erase_its_successor() {
+            let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut t = ThreadRing::new();
+            let mut stale = 0;
+            let key = 0xffec_0000_0000_0101;
+            let old = made(key, 0xffec_0000_0000_0201);
+            let other = made(key + 1, old.wrap_id + 1);
+            let since = let_go();
+            wrap_gone(old.wrap_id);
+            assert_eq!(t.put_current(old, 0), None);
+            assert_eq!(t.put_current(Made { typed: true, ..old }, since), None);
+            assert!(t.get(key).is_none() && t.of_wrap.is_empty());
+
+            // An intervening release of a different wrap is harmless.
+            assert_eq!(t.put_current(other, 0), Some(false));
+            assert_eq!(t.get(other.key).unwrap().seq, t.seen);
+            let successor = made(key, old.wrap_id);
+            assert_eq!(t.put_current(successor, 0), Some(false));
+            assert_eq!(t.put_current(old, 0), None);
+            assert_eq!(t.get(key).unwrap().wrap_id, successor.wrap_id);
+            assert_eq!(t.of_wrap[&successor.wrap_id], 1);
+
+            wrap_gone(other.wrap_id);
+            t.sync_now(Some((key, &mut stale)));
+            assert_eq!(stale, 0);
+            assert!(t.get(other.key).is_none());
+            wrap_gone(successor.wrap_id);
+            t.sync_now(Some((key, &mut stale)));
+            assert_eq!(stale, 1);
+            assert!(t.get(key).is_none());
+            t.sync_now(Some((key, &mut stale)));
+            assert_eq!(stale, 1);
+            assert!(t.of_wrap.is_empty());
+
+            let aged = made(key, other.wrap_id + 2);
+            for id in 0..=RELEASED as u64 {
+                wrap_gone(0xffec_0000_0100_0000 + id);
+            }
+            assert_eq!(t.put_current(aged, 0), None);
+            assert!(t.get(key).is_none());
+        }
+
+        #[test]
+        fn record_retirements_match_full_keys_and_preserve_wrap_counts() {
+            let mut t = ThreadRing::new();
+            let mut recent = [0u64; RELEASED];
+            let first = RELEASED as u64 - 2;
+            t.sync(first, Gone::Wraps(Vec::new()), 0);
+            // Same title index, different generations. Two owners of the
+            // same span. A previous occupant of a colliding index.
+            let a = (7u64 << 32) | 17;
+            let new_a = (8u64 << 32) | 17;
+            let b = (3u64 << 32) | 19;
+            let c = (9u64 << 32) | 21;
+            let mut used = [a, new_a, b, c].map(ThreadRing::place);
+            used.sort_unstable();
+            assert!(used.windows(2).all(|p| p[0] != p[1]));
+            let other = (c + 1..).find(|&k| ThreadRing::place(k) == ThreadRing::place(c)).unwrap();
+            t.put(made(a, 11));
+            t.put(made(new_a, 12));
+            t.put(made(b, 11));
+            t.put(made(c, 11));
+            assert!(t.put(made(other, 12)));
+            for (i, key) in [a, c, a, b + 1].into_iter().enumerate() {
+                recent[(first as usize + i) % RELEASED] = key;
+            }
+            let now = first + 4;
+            t.retire_keys(&recent, now);
+            assert_eq!(t.sync(now, Gone::Wraps(Vec::new()), 0), [0, 0]);
+            assert_eq!(t.get(a), None);
+            assert_eq!(t.get(c), None);
+            assert_eq!(t.get(other).unwrap().wrap_id, 12);
+            assert_eq!(t.get(new_a).unwrap().wrap_id, 12);
+            assert_eq!(t.get(b).unwrap().wrap_id, 11);
+            assert_eq!(t.of_wrap[&11], 1);
+            assert_eq!(t.of_wrap[&12], 2);
+            // Removing b by its wrap must leave new_a and other alone.
+            assert_eq!(t.sync(now, Gone::Wraps(vec![11]), 1), [0, 1]);
+            assert_eq!(t.get(b), None);
+            assert_eq!(t.sync(now, Gone::Wraps(vec![12]), 2), [0, 2]);
+            assert!(t.of_wrap.is_empty());
+        }
+
+        #[test]
+        fn record_retirements_sweeps_and_missing_history_clear_everything() {
+            let mut t = ThreadRing::new();
+            let mut recent = [17u64; RELEASED];
+            let mut from = 9;
+            t.sync(from, Gone::Wraps(Vec::new()), 1);
+            t.put(made(17, 2));
+            t.put(made(19, 5));
+            // Exactly the last RELEASED entries are still available.
+            let now = from + RELEASED as u64;
+            t.retire_keys(&recent, now);
+            assert_eq!(t.sync(now, Gone::Wraps(Vec::new()), 1), [0, 0]);
+            assert_eq!(t.get(17), None);
+            assert!(t.get(19).is_some());
+            assert_eq!(t.of_wrap.len(), 1);
+            assert!(!t.of_wrap.contains_key(&2));
+            from = now;
+            for n in [RELEASED + 1, 3] {
+                t.put(made(17, 2));
+                t.put(made(19, 5));
+                if n == 3 {
+                    recent[(from as usize + 1) % RELEASED] = 0;
+                }
+                let until = from + n as u64;
+                t.retire_keys(&recent, until);
+                assert_eq!(t.forgotten, from);
+                assert_eq!(t.sync(until, Gone::Wraps(Vec::new()), 1), [1, 0]);
+                assert_eq!((t.get(17), t.get(19)), (None, None));
+                assert!(t.of_wrap.is_empty());
+                from = until;
+            }
+        }
+
+        #[test]
+        fn record_retirements_match_a_reference_table_under_collisions() {
+            let mut t = ThreadRing::new();
+            let mut keep = vec![None; RING_SLOTS];
+            let mut recent = [0u64; RELEASED];
+            let mut seq = 1;
+            let mut state = 0xABCD_3589_u64;
+            let mut rand = || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                state ^ (state >> 32)
+            };
+            t.sync(seq, Gone::Wraps(Vec::new()), 0);
+            for turn in 0..64 {
+                let mut seen = Vec::new();
+                for _ in 0..768 {
+                    let key = rand().max(1);
+                    let wrap = 1 + (rand() % 173);
+                    let at = ThreadRing::place(key);
+                    assert_eq!(t.put(made(key, wrap)), keep[at].is_some_and(|(old, _)| old != key));
+                    keep[at] = Some((key, wrap));
+                    seen.push(key);
+                }
+                for _ in 0..(1 + rand() as usize % RELEASED) {
+                    let key = seen[rand() as usize % seen.len()];
+                    recent[seq as usize % RELEASED] = key;
+                    seq += 1;
+                    let prev = &mut keep[ThreadRing::place(key)];
+                    if prev.is_some_and(|(old, _)| old == key) {
+                        *prev = None;
+                    }
+                }
+                t.retire_keys(&recent, seq);
+                let gone = 1 + (rand() % 173);
+                let mut removed = 0;
+                let mut counts = std::collections::HashMap::with_hasher(crate::fast_keys::Keys);
+                for slot in &mut keep {
+                    if let Some((_, wrap)) = *slot {
+                        if wrap == gone {
+                            *slot = None;
+                            removed += 1;
+                        } else {
+                            *counts.entry(wrap).or_insert(0) += 1;
+                        }
+                    }
+                }
+                assert_eq!(t.sync(seq, Gone::Wraps(vec![gone]), turn + 1), [0, removed]);
+                assert_eq!(t.of_wrap, counts);
+                for (i, slot) in keep.iter().enumerate() {
+                    assert_eq!(t.wraps[i], slot.map_or(0, |(_, wrap)| wrap));
+                    if let Some((key, wrap)) = slot {
+                        assert_eq!(t.get(*key).map(|r| r.wrap_id), Some(*wrap));
+                    }
+                }
+            }
         }
 
         #[test]
