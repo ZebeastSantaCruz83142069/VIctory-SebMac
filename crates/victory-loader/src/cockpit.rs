@@ -192,7 +192,9 @@ mod windows {
             unsafe { field.write_unaligned(mode) };
             t.changes = t.changes.saturating_add(1);
         }
-        if want && (before == FIRST_PERSON || desired == Some(FIRST_PERSON)) {
+        // A first-person view already owned by the title (e.g. the phone)
+        // is not confirmation of the pending cockpit request.
+        if want && t.view.saved.is_some() && (before == FIRST_PERSON || desired == Some(FIRST_PERSON)) {
             TAKEN.fetch_add(1, Ordering::Release);
         }
         RESTORE.store(t.view.saved.is_some(), Ordering::Release);
@@ -357,6 +359,24 @@ mod windows {
                     .enumerate()
                     .all(|(i, &x)| x == if i == idx { 1 } else { 0x1234_5678 })
             );
+            // A phone view is neither ours to restore nor evidence that
+            // the camera has taken up a new cockpit request.
+            let after = taken();
+            field[idx] = FIRST_PERSON;
+            request(true);
+            check(FIRST_PERSON as usize);
+            check(FIRST_PERSON as usize);
+            assert_eq!(taken(), after);
+            assert!(!RESTORE.load(Ordering::Acquire));
+            request(false);
+            check(FIRST_PERSON as usize);
+            request(true);
+            field[idx] = 0;
+            check(FIRST_PERSON as usize);
+            assert_eq!(taken(), after + 1);
+            request(false);
+            check(0);
+            assert!(!RESTORE.load(Ordering::Acquire));
             MOCK.store(0, Ordering::Relaxed);
             INSTALLED.store(false, Ordering::Release);
             GET_STATE.store(0, Ordering::Release);
