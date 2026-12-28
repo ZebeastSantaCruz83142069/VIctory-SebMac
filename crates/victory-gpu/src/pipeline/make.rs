@@ -98,6 +98,7 @@ impl Pending {
         skip_hashes: &[String],
     ) -> Pending {
         let key = key(&shaders, graphics.as_deref());
+        #[cfg(feature = "diagnostics")]
         log("created", &key, || {
             let state = graphics.as_ref().map(|g| g.describe()).unwrap_or_default();
             format!("{shaders:?}\t{state}")
@@ -331,7 +332,7 @@ pub(crate) fn log_built(key: &str) {
 /// drawn or dispatched with (`used`), and its host pipeline's library name
 /// once made or loaded (`built`, also from the pre-build), to compare what
 /// a run creates with what the pre-build makes.
-// The private state comparison needs only creation records.
+#[cfg(feature = "diagnostics")]
 fn log(what: &str, key: &str, rest: impl FnOnce() -> String) {
     use std::collections::HashSet;
     use std::io::Write;
@@ -342,12 +343,7 @@ fn log(what: &str, key: &str, rest: impl FnOnce() -> String) {
     };
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     if log.is_none() {
-        let file = if cfg!(feature = "diagnostics") {
-            std::fs::File::create(path)
-        } else {
-            std::fs::File::create_new(path)
-        };
-        *log = file.ok().map(|f| (f, HashSet::new()));
+        *log = std::fs::File::create(path).ok().map(|f| (f, HashSet::new()));
     }
     let Some((file, seen)) = log.as_mut() else { return };
     if seen.insert(format!("{what} {key}")) {
