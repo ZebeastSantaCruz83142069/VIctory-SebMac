@@ -69,7 +69,7 @@ g() { git -C "$R" "$@"; }
 with_sources() {
     k=$1; shift
     case "$k" in
-        exe) "$@" crates apps Cargo.toml Cargo.lock ':(exclude,glob)crates/*/examples/**' ;;
+        exe) "$@" crates apps Cargo.toml Cargo.lock launcher/app/Resources/first-pipelines.txt ':(exclude,glob)crates/*/examples/**' ;;
         *) "$@" tools/macos/metal-bridge.sh tools/macos/metal-bridge-mach.sh tools/macos/metal-contact-rays.sh tools/macos/gnullvm-cc.sh ;;
     esac
 }

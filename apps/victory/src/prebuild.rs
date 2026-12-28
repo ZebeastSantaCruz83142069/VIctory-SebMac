@@ -219,6 +219,13 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
     let lines: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let todo: Mutex<Vec<(usize, Job)>> = Mutex::new(Vec::new());
     let (listed, left) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    // An older R7 launcher seeds a shorter list. Preserve its order and
+    // all learned entries, filling only missing keys from this runtime.
+    let supplement = if require_list && std::env::var("VICTORY_METAL_PREPARE_R7").as_deref() == Ok("1") {
+        r7_supplement()
+    } else {
+        HashMap::new()
+    };
     each(&jobs, threads, |job| match prepare(job) {
         Ok(p) if keys_only.is_some() => {
             lock(&lines).push(format!("{}\t{job:?}\t{}", p.key(), p.describe()))
@@ -226,7 +233,7 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
         // Only Direct3D has a pipeline library. A matching entry there
         // would say nothing about a Metal archive.
         Ok(p) if !metal && pipeline::prebuilt(&p.key()) => drop(listed.fetch_add(1, Ordering::Relaxed)),
-        Ok(p) => match pipeline::early_place(&p.key()) {
+        Ok(p) => match listed_place(&p.key(), &supplement, pipeline::early_place) {
             None if listed_only => drop(left.fetch_add(1, Ordering::Relaxed)),
             place => lock(&todo).push((place.unwrap_or(usize::MAX), job)),
         },
@@ -242,6 +249,9 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
         std::fs::write(file, lock(&lines).join("\n"))?;
     }
     let mut todo = todo.into_inner().unwrap_or_else(|e| e.into_inner());
+    if require_list && !supplement.is_empty() && !todo.iter().any(|&(rank, _)| rank < SUPPLEMENT) {
+        anyhow::bail!("no listed Metal pipelines matched the shader pack");
+    }
     todo.sort_by_key(|&(place, _)| place);
     // Records with one key are one pipeline.
     todo.dedup_by(|a, b| a.0 == b.0 && a.0 != usize::MAX);
@@ -312,6 +322,21 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
     Ok(())
 }
 
+// Leave the low ranks to the on-disk list, and usize::MAX to unlisted jobs.
+const SUPPLEMENT: usize = usize::MAX / 2;
+
+fn r7_supplement() -> HashMap<&'static str, usize> {
+    include_str!("../../../launcher/app/Resources/first-pipelines.txt")
+        .lines()
+        .enumerate()
+        .map(|(i, key)| (key, SUPPLEMENT + i))
+        .collect()
+}
+
+fn listed_place(key: &str, extra: &HashMap<&str, usize>, lookup: impl FnOnce(&str) -> Option<usize>) -> Option<usize> {
+    lookup(key).or_else(|| extra.get(key).copied())
+}
+
 /// The launcher marks preparation complete only on success. Entries that
 /// cannot be matched to this pack are expected, but an empty match or a
 /// failed build must leave the next launch free to retry.
@@ -357,6 +382,19 @@ fn program_ids(bytes: &[u8]) -> Vec<([u8; 24], HwStage)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn r7_retains_learned_order_and_distinct_fallback_keys() {
+        let extra = super::r7_supplement();
+        let mut keys = extra.keys();
+        let (a, b) = (keys.next().unwrap(), keys.next().unwrap());
+        assert_eq!(super::listed_place(a, &extra, |_| Some(19)), Some(19));
+        let fallback = |key| super::listed_place(key, &extra, |_| None);
+        assert!(fallback(a).unwrap() >= super::SUPPLEMENT);
+        assert_ne!(fallback(a), fallback(b));
+        assert_eq!(fallback("unknown"), None);
+        assert_eq!(super::listed_place(a, &Default::default(), |_| None), None);
+    }
+
     #[test]
     fn listed_preparation_requires_a_nonempty_completed_batch() {
         assert!(super::check_listed(0, 0).is_err());

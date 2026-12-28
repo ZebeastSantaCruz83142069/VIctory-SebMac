@@ -81,7 +81,10 @@ def staged_build(src, runtime, env):
     assert regular != optional
     wine_stamp.write_text(regular)
     (src / "Cargo.lock").write_text("# fixture\n")
-    git("add", ".gitignore", "tools", "Cargo.lock")
+    seed = src / "launcher/app/Resources/first-pipelines.txt"
+    seed.parent.mkdir(parents=True, exist_ok=True)
+    seed.write_text("0" * 32 + "\n")
+    git("add", ".gitignore", "tools", "Cargo.lock", "launcher/app/Resources/first-pipelines.txt")
     git("commit", "-qm", "fixture")
     original = git("rev-parse", "HEAD")
     refused("build-manifest.txt")
@@ -98,6 +101,7 @@ def staged_build(src, runtime, env):
     # An early runtime with the right release name and fresh checksums must
     # never advertise controls it does not implement.
     for name, missing in ((pack["BINARY"], "VICTORY_MOD_MENU"),
+                          (pack["BINARY"], "VICTORY_METAL_PREPARE_R7"),
                           (pack["BINARIES"][2], "VICTORY_METAL_CONTACT_RAYS"),
                           (pack["BINARIES"][2], "VICTORY_METAL_UPSCALE_QHD"),
                           (pack["BINARIES"][2], "VICTORY_FRAMEGEN_ORDER"),
@@ -144,6 +148,15 @@ def staged_build(src, runtime, env):
     revised = git("rev-parse", "HEAD")
     refused("wrong checkout revision")
     stamp(revised, original)
+    refused("Executable sources changed")
+    stamp(revised)
+
+    # The seed embedded in the runtime must match even on a bridge-only build.
+    seed.write_text("1" * 32 + "\n")
+    refused("uncommitted changes")
+    git("commit", "-qam", "change embedded preparation seed")
+    previous, revised = revised, git("rev-parse", "HEAD")
+    stamp(revised, previous)
     refused("Executable sources changed")
     stamp(revised)
 
@@ -200,7 +213,7 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
         if rel.startswith("tools/"):
             shutil.copy2(ROOT / rel, p)
         elif rel == pack["BINARY"]:
-            p.write_text("synthetic VICTORY_MOD_MENU\n")
+            p.write_text("synthetic VICTORY_MOD_MENU VICTORY_METAL_PREPARE_R7\n")
         elif rel == pack["BINARIES"][2]:
             p.write_text("synthetic Victory-SebMac Mod Menu VICTORY_FRAMEGEN_HAND VICTORY_FRAMEGEN_ORDER "
                          "VICTORY_FRAMEGEN_CABIN VICTORY_FRAMEGEN_TRAFFIC "

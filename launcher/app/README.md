@@ -36,7 +36,7 @@ python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v0.1.7"
 
 - **Skip** continues to the game. **Cancel** stops this launch. Completed cache entries remain available. The next start retries unfinished preparation.
 - After an upgrade, expect a preparation pass even with existing caches. Changes to the runtime, Metal bridge, Apple converter, macOS, game files, pipeline list or relevant settings may trigger another pass. Starting with V1.05, a missing or changed Metal segment from an earlier preparation triggers a retry. New segments saved during play do not invalidate the cache.
-- The launcher seeds `pipelines/early-pipelines.txt` from `first-pipelines.txt`, a list of 4,691 hashes. It keeps valid recent entries first when repairing a short or damaged list. The runtime updates the list as you play. Which pipelines can be built depends on the local files.
+- The launcher seeds `pipelines/early-pipelines.txt` from `first-pipelines.txt`, a list of 4,694 hashes. It keeps valid recent entries first when repairing a short or damaged list. The runtime updates the list as you play. Which pipelines can be built depends on the local files.
 - If preparation fails, the launcher warns you and can continue to the game. Check `prepare-shaders.log` beside `prepared.txt` in the build’s translation cache. For a new build the default is `~/Library/Caches/VIctory-SebMac/translated-dev-r7`. A failed or interrupted pass does not receive a completion marker. Missing game inputs, a failed runtime check or an unsafe save location stop the launch.
 
 ## Build the launcher

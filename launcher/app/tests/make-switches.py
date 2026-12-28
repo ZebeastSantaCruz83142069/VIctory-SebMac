@@ -173,6 +173,7 @@ STARTUP_REPORT | 1;0 | Notes in the log what a start waits for when it stands st
 QOS | 1;app;0 | Starts the game with the system's highest priority. |
 METAL_HIGH_PRIORITY | 0;1;2;submit | The threads that hand work to the GPU go first (1), and those that prepare textures as well (2). submit puts the one that sends the work before all others. |
 METAL_QOS | 1;0 | Threads that hand over or show pictures stay on the fast processor cores. |
+METAL_PREPARE_R7 | 1;0 | Prepare missing R7 pipelines before play when using an older launcher. | Keeps the order of the local list. A valid list is still required.
 PIPELINE_WAIT_MS | milliseconds | How long a frame waits for a program that is not translated yet. Longer: fewer gaps in the picture, more jerks. |
 PIPELINE_WAITED_FAST | 1;0 | Programs that a frame waits for are translated first. |
 DISPATCH_WAIT | 1;0 | Calculations wait for their program and are never left out. That prevents damage that would stay in the picture. |
