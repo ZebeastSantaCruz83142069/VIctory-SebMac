@@ -28,7 +28,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
@@ -40,7 +40,7 @@ use super::screen;
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
-    queued: AtomicBool,
+    queued: Once,
     /// Whether it went into the queue of pipelines a draw waits for, and
     /// whether a worker took it (it may be in both queues).
     now: AtomicBool,
@@ -110,7 +110,7 @@ impl Pending {
             key,
             shaders,
             graphics,
-            queued: AtomicBool::new(false),
+            queued: Once::new(),
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             made,
@@ -466,7 +466,13 @@ pub(crate) fn note_left_out(p: &Pending) {
                 if p.compute {
                     tracing::warn!(key = %p.key, shaders = ?p.shaders, "a dispatch was left out: its pipeline is not made yet");
                 } else {
-                    tracing::warn!(key = %p.key, "a draw was left out: its pipeline is not made yet");
+                    tracing::warn!(
+                        key = %p.key, taken = p.taken.load(Ordering::Relaxed),
+                        base_ready = p.metal.get().is_some_and(Option::is_some),
+                        pull_ready = p.pull.get().is_some_and(Option::is_some),
+                        waited_us = p.waited_us.load(Ordering::Relaxed), pending = waiting(),
+                        "a draw was left out: its pipeline is not made yet"
+                    );
                 }
             }
         }
@@ -493,13 +499,22 @@ fn start(p: &Arc<Pending>, now: bool) {
 
 /// Which queue `p` goes into now (true: the one draws wait for), if any.
 fn enqueue(p: &Pending, now: bool) -> Option<bool> {
-    let first = !p.queued.swap(true, Ordering::Relaxed);
-    if first {
+    enqueue_after_accounting(p, now, || {
         PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         if p.screen {
             screen::queued();
         }
-    }
+    })
+}
+
+// A racing draw may promote an early entry and finish it before the
+// first thread submits it. Publish both counters before either can run.
+fn enqueue_after_accounting(p: &Pending, now: bool, count: impl FnOnce()) -> Option<bool> {
+    let mut first = false;
+    p.queued.call_once(|| {
+        count();
+        first = true;
+    });
     let ahead = now && !p.now.swap(true, Ordering::Relaxed);
     (first || ahead && !p.taken.load(Ordering::Relaxed)).then_some(ahead)
 }
@@ -539,7 +554,7 @@ fn wait_within(p: &Pending, frame: u64, allowed: Duration, frames: &FrameWait) -
         return Duration::ZERO;
     }
     let started = Instant::now();
-    let Some(left) = frames.enter(frame, started, allowed) else {
+    let Some((frame, left)) = frames.enter_current(frame, started, allowed) else {
         return Duration::ZERO;
     };
     let left = left.min(own);
@@ -814,6 +829,30 @@ fn drained() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn promotion_waits_for_initial_accounting() {
+        use std::sync::Barrier;
+        let p = Pending::new(Vec::new(), None, &[]);
+        let start = Barrier::new(2);
+        let counted = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let demand = scope.spawn(|| {
+                start.wait();
+                let place = enqueue_after_accounting(&p, true, || panic!("counted twice"));
+                assert!(counted.load(Ordering::Relaxed));
+                place
+            });
+            let early = enqueue_after_accounting(&p, false, || {
+                start.wait();
+                assert!(!p.queued.is_completed());
+                std::thread::yield_now();
+                counted.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(early, Some(false));
+            assert_eq!(demand.join().unwrap(), Some(true));
+        });
+    }
+
     /// An early start is queued once; a draw waiting for it puts it ahead,
     /// once, unless a worker has taken it.
     #[test]
@@ -884,7 +923,7 @@ mod tests {
             &[],
         ));
         assert!(ready(&p).is_none());
-        assert!(p.queued.load(Ordering::Relaxed));
+        assert!(p.queued.is_completed());
         let started = Instant::now();
         while p.made.get().is_none() && started.elapsed() < Duration::from_secs(10) {
             std::thread::yield_now();
@@ -1007,8 +1046,8 @@ mod tests {
         early(&warm);
         assert_eq!(
             (
-                cold.queued.load(Ordering::Relaxed),
-                warm.queued.load(Ordering::Relaxed)
+                cold.queued.is_completed(),
+                warm.queued.is_completed()
             ),
             (false, false)
         );

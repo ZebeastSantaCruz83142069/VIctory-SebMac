@@ -37,8 +37,18 @@ impl FrameWait {
     /// A thread is about to wait in frame `frame` at `now`, where a frame
     /// may wait `allowed` in all: how long it may wait, `None` if nothing is
     /// left. A wait that is given must be ended with [`FrameWait::leave`].
+    #[cfg(test)]
     pub(super) fn enter(&self, frame: u64, now: Instant, allowed: Duration) -> Option<Duration> {
+        self.enter_current(frame, now, allowed).map(|(_, left)| left)
+    }
+
+    /// A caller arriving with an older frame can share the time still
+    /// left on the current one. Return the frame to pass to leave.
+    pub(super) fn enter_current(&self, frame: u64, now: Instant, allowed: Duration) -> Option<(u64, Duration)> {
         let mut f = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // The counter is monotone. A caller preempted before taking this
+        // lock must not replace a newer frame and renew its allowance.
+        let frame = if f.frame == u64::MAX { frame } else { frame.max(f.frame) };
         if f.frame != frame {
             // (Threads still waiting in the frame before leave without being counted.)
             *f = Frame { frame, spent: Duration::ZERO, waiters: 0, since: None };
@@ -52,10 +62,10 @@ impl FrameWait {
             f.since = Some(now);
         }
         f.waiters += 1;
-        Some(left)
+        Some((frame, left))
     }
 
-    /// The wait [`FrameWait::enter`] gave in frame `frame` ends at `now`.
+    /// The wait [`FrameWait::enter_current`] gave in frame `frame` ends at `now`.
     /// With the last thread waiting, the time the frame was held up since
     /// the first of them began (for the frame line); `None` while another
     /// still waits, or once a later frame has begun.
@@ -79,6 +89,21 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn late_arrival_does_not_reopen_the_next_frames_budget() {
+        let (w, t) = (FrameWait::new(), Instant::now());
+        assert_eq!(w.enter(7, t, 50 * MS), Some(50 * MS));
+        assert_eq!(w.enter(8, t + MS, 50 * MS), Some(50 * MS));
+        let (live, left) = w.enter_current(7, t + 47 * MS, 50 * MS).unwrap();
+        assert_eq!((live, left), (8, 4 * MS));
+        assert_eq!(w.leave(live, t + 48 * MS), None);
+        assert_eq!(w.leave(7, t + 48 * MS), None);
+        assert_eq!(w.enter(8, t + 49 * MS, 50 * MS), Some(2 * MS));
+        assert_eq!(w.leave(8, t + 50 * MS), None);
+        assert_eq!(w.leave(8, t + 51 * MS), Some(50 * MS));
+        assert_eq!(w.enter_current(7, t + 52 * MS, 50 * MS), None);
+    }
 
     /// Waits one after another on one thread: each gets what the ones
     /// before left, and the next frame the whole allowance again.

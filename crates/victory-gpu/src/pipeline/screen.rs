@@ -85,7 +85,9 @@ impl Waits {
     /// long waits share; the first one starts it.
     fn window_left(&mut self, presents: u64, now: Instant, budget: Duration) -> Option<Duration> {
         let end = match self.window {
-            Some((p, end)) if p == presents => end,
+            // A late waiter can share the running deadline but must
+            // never renew it by arriving with an older present count.
+            Some((p, end)) if p >= presents => end,
             _ => {
                 self.window = Some((presents, now + budget));
                 now + budget
@@ -177,6 +179,18 @@ mod tests {
             total: 0,
             late: false,
         }
+    }
+
+    #[test]
+    fn stale_present_cannot_restart_the_watchdog() {
+        let (mut w, t) = (new(), Instant::now());
+        let budget = Duration::from_secs(15);
+        assert_eq!(w.window_left(7, t, budget), Some(budget));
+        let next = t + budget;
+        assert_eq!(w.window_left(8, next, budget), Some(budget));
+        let last = next + Duration::from_secs(14);
+        assert_eq!(w.window_left(7, last, budget), Some(Duration::from_secs(1)));
+        assert_eq!(w.window_left(8, next + budget, budget), None);
     }
 
     /// Unset or unreadable is the default, `0` is off, and no value goes
