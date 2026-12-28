@@ -7,13 +7,19 @@
 //! vehicle (48 bytes, in its fifth word), and which vehicle by the draw's own
 //! record. The light meter found brake lamps lit in every second frame of the
 //! title's; the line of a frame says where the tables were, whether the
-//! heap's own copy names them there, which lamps changed since the frame
-//! before, and where the light tables of the two frames differ.
+//! heap's own copy names them there, every lamp's strength as it was when
+//! the list was recorded, and which lights differ from the frame before.
+//!
+//! The lamp's light is then scaled by the exposure, which a program of the
+//! title's writes on the GPU (its register 104, 16 bytes). The GPU reads the
+//! light table and the exposure later than the list was recorded, in the
+//! title's own memory. A thread of ours looks at both every half a
+//! millisecond and says each change with its time.
 
 // Reached from the Metal lists, which only the Windows build has.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
 const NAME: &str = "VICTORY_LAMP_LOG";
@@ -23,10 +29,11 @@ const PROGRAMS: [&str; 2] = ["06299eb2cb91ad6f", "50a325a709584876"];
 /// A light's bytes, and how many of a table are compared.
 pub(crate) const LIGHT: usize = 24;
 pub(crate) const LIGHTS: usize = 4096;
-/// The most lamps a line names.
-const NAMED: usize = 14;
-/// Every so many frames a line has every lamp.
-const ALL: u64 = 128;
+/// The most different lamps a line names.
+const NAMED: usize = 48;
+/// How often the table is looked at, and the most changes a line names.
+const LOOK: std::time::Duration = std::time::Duration::from_micros(500);
+const CHANGES: usize = 12;
 
 /// Whether the switch is on, read once.
 pub(crate) fn on() -> bool {
@@ -52,6 +59,8 @@ pub(crate) struct Lamp {
     pub(crate) strength: [f32; 3],
     /// The draw's record: its pictures by index.
     pub(crate) pictures: [u32; 8],
+    /// The exposure's words.
+    pub(crate) exposure: [u32; 4],
 }
 
 impl Lamp {
@@ -61,36 +70,12 @@ impl Lamp {
         let own = if night < 0.0 { day } else { day + (night - day) * dark };
         own * f32::from_bits(self.light[0])
     }
-
-    fn text(&self, before: Option<&Self>) -> String {
-        let mut s = format!("{}/{} {:.3}", self.object, self.entry, self.shines());
-        let Some(b) = before else { return s };
-        s += &format!(" was {}/{} {:.3}", b.object, b.entry, b.shines());
-        for (name, now, was) in [
-            ("record", &self.record[..], &b.record[..]),
-            ("light", &self.light[..], &b.light[..]),
-            ("pictures", &self.pictures[..], &b.pictures[..]),
-        ] {
-            let words: Vec<String> = (now.iter().zip(was).enumerate())
-                .filter(|(_, (n, w))| n != w)
-                .take(3)
-                .map(|(i, (n, w))| format!("{i}:{w:x}>{n:x}"))
-                .collect();
-            if !words.is_empty() {
-                s += &format!(" {name} {}", words.join(" "));
-            }
-        }
-        if self.strength != b.strength {
-            s += &format!(" strength {:?}>{:?}", b.strength, self.strength);
-        }
-        s
-    }
 }
 
 /// Where a table lies: address and bytes.
 pub(crate) type Table = (u64, u64);
 
-/// The tables of a draw: lights, objects, the draws' pictures, the draw's record.
+/// The tables of a draw: lights, objects, the draws' pictures, the exposure.
 pub(crate) type Tables = [Table; 4];
 
 /// How the heap's own copy names a table.
@@ -131,10 +116,11 @@ struct Log {
     before: Tables,
     lights: Vec<u8>,
     lights_before: Vec<u8>,
-    /// Every lamp by its object and material, as last seen.
-    lamps: HashMap<(u32, u64), (u64, Lamp)>,
-    changed: Vec<String>,
-    changes: u64,
+    /// The lamps drawn, by material, light and strength, and how often.
+    lamps: BTreeMap<(u32, u32, u32), u32>,
+    /// The exposure of the frame's first lamp, and how many draws had another.
+    exposure: Option<(u64, [u32; 4])>,
+    others: u64,
     /// Copies the title's lists make into the tables: which, where, how much.
     copies: Vec<(usize, u64, u64)>,
     copied: u64,
@@ -148,18 +134,18 @@ impl Log {
         }
         let line = (self.draws + self.unread != 0).then(|| {
             let hex = |t: Table| format!("{:x}+{:x}", t.0, t.1);
-            let lights = if self.lights_before.is_empty() || self.tables[0].0 == self.before[0].0 {
-                "same table".to_owned()
+            let lights = if self.lights_before.is_empty() {
+                "first".to_owned()
             } else {
                 let (n, first) = differing(&self.lights_before, &self.lights);
                 let first: Vec<String> = first
                     .iter()
                     .map(|(i, a, b)| format!("{i}:{:.3},{:x}>{:.3},{:x}", f32::from_bits(a[0]), a[1], f32::from_bits(b[0]), b[1]))
                     .collect();
-                format!("{n} differ {}", first.join(" "))
+                format!("{} {n} differ {}", if self.tables[0].0 == self.before[0].0 { "same table" } else { "another table" }, first.join(" "))
             };
             format!(
-                "lamp log: frame {} draws {} unread {}; named there {} waits {} elsewhere {}; lights {} objects {} pictures {}; {lights}; copies {} {:x?}; changed {}: {}",
+                "lamp log: frame {} draws {} unread {}; named there {} waits {} elsewhere {}; lights {} objects {} pictures {}; {lights}; copies {} {:x?}; exposure {:x} {:?} others {}; lamps {}",
                 self.frame,
                 self.draws,
                 self.unread,
@@ -171,8 +157,13 @@ impl Log {
                 hex(self.tables[2]),
                 self.copied,
                 self.copies,
-                self.changes,
-                self.changed.join(" | "),
+                self.exposure.map_or(0, |e| e.0),
+                self.exposure.map_or([0.0; 4], |e| e.1.map(f32::from_bits)),
+                self.others,
+                (self.lamps.iter().take(NAMED))
+                    .map(|((m, e, s), n)| format!("{m:x}/{e}/{}{}", f32::from_bits(*s), if *n > 1 { format!("x{n}") } else { String::new() }))
+                    .collect::<Vec<_>>()
+                    .join(" "),
             )
         });
         let old = std::mem::take(self);
@@ -181,24 +172,16 @@ impl Log {
             before: old.tables,
             tables: old.tables,
             lights_before: old.lights,
-            lamps: old.lamps,
             ..Self::default()
         };
-        if self.lamps.len() > 4096 {
-            self.lamps.retain(|_, (seen, _)| *seen + 64 > frame);
-        }
         line
     }
 
     fn lamp(&mut self, material: u64, lamp: Lamp) {
         self.draws += 1;
-        let before = self.lamps.insert((lamp.object, material), (self.frame, lamp));
-        let all = self.frame.is_multiple_of(ALL);
-        let changed = matches!(before, Some((_, b)) if b != lamp);
-        self.changes += u64::from(changed);
-        if (changed || all) && self.changed.len() < if all { 4 * NAMED } else { NAMED } {
-            self.changed.push(lamp.text(before.as_ref().filter(|_| changed).map(|(_, b)| b)));
-        }
+        *self.lamps.entry((material as u32, lamp.entry, lamp.shines().to_bits())).or_default() += 1;
+        let exposure = (self.tables[3].0, lamp.exposure);
+        self.others += u64::from(*self.exposure.get_or_insert(exposure) != exposure);
     }
 
     /// A list's copy to `at`.
@@ -230,12 +213,86 @@ pub(crate) fn drawn(tables: Tables, named: Named, lamp: Option<Lamp>, material: 
     if l.draws == 0 {
         l.tables = tables;
         l.lights = lights();
+        watch(tables[0]);
     }
+    seen(tables[3].0);
+    l.tables[3] = tables[3];
     l.named[named as usize] += 1;
     match lamp {
         Some(lamp) => l.lamp(material, lamp),
         None => l.unread += 1,
     }
+}
+
+/// Where exposures were read from, the first eight places.
+static EXPOSURES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+fn seen(place: u64) {
+    let mut places = EXPOSURES.lock().unwrap_or_else(|e| e.into_inner());
+    if place != 0 && places.len() < 8 && !places.contains(&place) {
+        places.push(place);
+    }
+}
+
+/// Starts the thread that looks at the light table, once.
+fn watch((at, bytes): Table) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let bytes = (bytes as usize).min(LIGHT * LIGHTS) / LIGHT * LIGHT;
+    if at == 0 || bytes == 0 {
+        return;
+    }
+    STARTED.call_once(|| {
+        let looks = move || {
+            let began = std::time::Instant::now();
+            let mut before = look(at, bytes);
+            let mut exposures: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+            loop {
+                std::thread::sleep(LOOK);
+                let places = EXPOSURES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                for place in places {
+                    let now = look(place, 16);
+                    if exposures.insert(place, now.clone()).is_none_or(|before| before != now) {
+                        let words: Vec<f32> = now.chunks_exact(4).map(|w| f32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+                        tracing::info!("lamp log: exposure {place:x} at {:.2} ms, frame {}: {words:?}", began.elapsed().as_secs_f64() * 1e3, crate::frame::current());
+                    }
+                }
+                let now = look(at, bytes);
+                if let Some(text) = changes(&before, &now) {
+                    tracing::info!("lamp log: table at {:.2} ms, frame {}: {text}", began.elapsed().as_secs_f64() * 1e3, crate::frame::current());
+                }
+                before = now;
+            }
+        };
+        let _ = std::thread::Builder::new().name("lamp log".to_owned()).spawn(looks);
+    });
+}
+
+/// The table's bytes now (empty: not to be read).
+fn look(at: u64, bytes: usize) -> Vec<u8> {
+    if !crate::texture::committed(at as *const u8, bytes) {
+        return Vec::new();
+    }
+    // SAFETY: committed bytes of title memory; the title may be writing them, and any mix of old and new is told as it is.
+    (0..bytes).map(|i| unsafe { (at as *const u8).add(i).read_volatile() }).collect()
+}
+
+/// The strengths and colours that changed, by light.
+fn changes(before: &[u8], now: &[u8]) -> Option<String> {
+    if before == now {
+        return None;
+    }
+    let word = |l: &[u8], i: usize| u32::from_le_bytes([l[i], l[i + 1], l[i + 2], l[i + 3]]);
+    let mut n = 0;
+    let mut text = Vec::new();
+    for (i, (b, l)) in before.chunks_exact(LIGHT).zip(now.chunks_exact(LIGHT)).enumerate() {
+        if b != l {
+            n += 1;
+            if text.len() < CHANGES {
+                text.push(format!("{i}:{}>{}", f32::from_bits(word(b, 0)), f32::from_bits(word(l, 0))));
+            }
+        }
+    }
+    Some(format!("{n} lights {}", text.join(" ")))
 }
 
 /// A list copies `len` bytes to `at` in title memory.
@@ -254,17 +311,26 @@ mod tests {
     }
 
     #[test]
-    fn a_line_names_the_lamps_that_changed_since_the_frame_before() {
+    fn a_line_names_every_lamp_of_the_frame_with_its_strength() {
         let mut l = Log::default();
         assert_eq!(l.turn(1), None, "nothing drawn yet");
-        l.lamp(7, lamp(5, 1.0));
-        l.lamp(7, lamp(6, 1.0));
-        let line = l.turn(2).expect("two draws");
-        assert!(line.contains("frame 1 draws 2") && line.contains("changed 0"), "{line}");
-        l.lamp(7, lamp(5, 4.0));
-        l.lamp(7, lamp(6, 1.0));
-        let line = l.turn(3).expect("two draws");
-        assert!(line.contains("changed 1: 5/3 8.000 was 5/3 2.000 light 0:3f800000>40800000"), "{line}");
+        l.lamp(0x7, lamp(5, 1.0));
+        l.lamp(0x7, lamp(6, 1.0));
+        l.lamp(0x9, lamp(6, 4.0));
+        let line = l.turn(2).expect("three draws");
+        assert!(line.contains("frame 1 draws 3") && line.ends_with("lamps 7/3/2x2 9/3/8"), "{line}");
+        l.lamp(0x7, lamp(5, 4.0));
+        let line = l.turn(3).expect("a draw");
+        assert!(line.ends_with("lamps 7/3/8"), "{line}");
+    }
+
+    #[test]
+    fn a_change_of_the_table_is_told_by_light() {
+        let mut a = vec![0u8; LIGHT * 3];
+        let b = a.clone();
+        assert_eq!(changes(&a, &b), None);
+        a[LIGHT..LIGHT + 4].copy_from_slice(&1.5f32.to_le_bytes());
+        assert_eq!(changes(&a, &b).as_deref(), Some("1 lights 1:1.5>0"));
     }
 
     #[test]

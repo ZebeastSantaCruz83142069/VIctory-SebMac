@@ -2714,6 +2714,7 @@ impl Recording {
         let (lights, objects) = (lies(lights_at), lies(handle(ResourceType::Srv, 0, 14)));
         let (pictures, frame) = (lies(handle(ResourceType::Srv, 0, 26)), lies(handle(ResourceType::Srv, 0, 20)));
         let (own, material) = (lies(handle(ResourceType::Srv, 1, 16)), lies(handle(ResourceType::Cbv, 2, 4)));
+        let exposed = lies(handle(ResourceType::Srv, 0, 104));
         let given = || {
             let object = words::<1>(&read(own, 0x14, 4)?)[0];
             let record = words::<12>(&read(objects, u64::from(object) * 48, 48)?);
@@ -2723,7 +2724,8 @@ impl Recording {
             let dark = f32::from_bits(words::<1>(&read(frame, 0x628, 4)?)[0]);
             let Some(Root::Constants(c)) = self.roots[0].get(4) else { return None };
             let pictures = words::<8>(&read(pictures, u64::from(*c.get(1)?), 32)?);
-            Some(Lamp { object, record, entry, light, strength: [day, night, dark], pictures })
+            let exposure = words::<4>(&read(exposed, 0, 16)?);
+            Some(Lamp { object, record, entry, light, strength: [day, night, dark], pictures, exposure })
         };
         let named = || {
             let at = lights_at?;
@@ -2737,7 +2739,7 @@ impl Recording {
             Some(if twin.gpu_at(index) == Some(there) { Named::There } else { Named::Elsewhere })
         };
         let table = || read(lights, 0, (lights.1 as usize).min(lamps::LIGHT * lamps::LIGHTS)).unwrap_or_default();
-        lamps::drawn([lights, objects, pictures, own], named().unwrap_or(Named::Elsewhere), given(), material.0, table);
+        lamps::drawn([lights, objects, pictures, exposed], named().unwrap_or(Named::Elsewhere), given(), material.0, table);
     }
 
     /// Copies the dword of title memory at `va` to `to` on the GPU.
