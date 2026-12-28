@@ -2654,35 +2654,67 @@ impl Recording {
         if which != 0 || groups.is_some_and(|v| v.contains(&0)) || self.current.mask_read.is_some() {
             return;
         }
-        let Some(&Root::Table(table)) = self.roots[1].get(1) else { return };
-        let Some((begin, end, step, _)) = self.heap_spans[0] else { return };
-        let Some(at) = table.checked_add(0xe0) else { return };
+        use victory_shader::native::ResourceType;
+        let Some(tr) = shader.translated() else { return };
+        let mut srvs = tr.used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table && u.lower_bound == 247);
+        let Some(u) = srvs.next() else {
+            if ordinal <= 3 {
+                tracing::info!("glass mask: classifier register absent");
+            }
+            return;
+        };
+        if srvs.next().is_some() || u.stride != 0 {
+            if ordinal <= 3 {
+                tracing::info!(stride = u.stride, "glass mask: ambiguous or indexed register");
+            }
+            return;
+        }
+        let Some(&Root::Table(table)) = self.roots[1].get(usize::from(u.slot)) else { return };
+        let Some((begin, end, step, heap)) = self.heap_spans[0] else { return };
+        let Some(at) = table.checked_add(u64::from(u.table_offset_dwords) * 4) else { return };
         if table == 0 || table < begin || step == 0
             || !(table - begin).is_multiple_of(step) || !(at - begin).is_multiple_of(step)
             || at.checked_add(step).is_none_or(|next| next > end) {
             return;
         }
-        let Some(pin) = crate::descriptor::view(at) else { return };
-        let resource = match &*pin {
-            crate::descriptor::View::Shader(resource, _) if *resource != 0 => *resource as This,
+        let Ok(index) = u32::try_from((at - begin) / step) else { return };
+        let Some((pin, key)) = crate::descriptor::view_and_key(at) else { return };
+        let (resource, dxgi) = match &*pin {
+            crate::descriptor::View::Shader(resource, desc) if *resource != 0 => (*resource as This, desc.map_or(0, |d| d[0])),
             crate::descriptor::View::Placed(false, resource, desc) => {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 if resource[0] == 1 || address == 0 || crate::mips::is_handle(address) {
                     return;
                 }
                 let Some(Some(found)) = crate::resource::texture_found_at(address, resource) else { return };
-                found
+                (found, desc[0])
             }
             _ => return,
         };
-        let Some(t) = crate::metal::texture::existing_shadow_mask(resource) else {
-            if ordinal <= 3 {
-                tracing::info!("glass mask: no matching 320x180 backing");
-            }
+        let Some((_, desc)) = crate::resource::texture_memory(resource) else { return };
+        let made = crate::metal::texture::texture_made(resource, dxgi).flatten();
+        let id = heap.settled_view(index, key);
+        if ordinal <= 3 || ordinal.is_multiple_of(610) {
+            tracing::info!(width = desc.width, height = desc.height, base = desc.format, dxgi,
+                made = made.is_some(), settled = id.is_some(), "glass mask: classifier input");
+        }
+        let (Some(t), Some(id)) = (made, id) else { return };
+        let t = t.promoted().unwrap_or(t);
+        let Some((format, level, slice)) = crate::metal::texture::shadow_view(&t, id) else { return };
+        let width = (t.width >> level).max(1);
+        let height = (t.height >> level).max(1);
+        if ordinal <= 3 || ordinal.is_multiple_of(610) {
+            tracing::info!(width, height, level, slice, format, "glass mask: effective view");
+        }
+        if (width, height) != (320, 180) {
             return;
+        }
+        let bytes = match format {
+            format::mtl::R8_UINT => 1usize,
+            format::mtl::R32_UINT => 4usize,
+            _ => return,
         };
         let Some(m) = crate::metal::metal() else { return };
-        let bytes = if t.format == format::mtl::R32_UINT { 4usize } else { 1 };
         let pitch = (320 * bytes).next_multiple_of(256);
         let Some(buf) = m.new_buffer(pitch * 180) else { return };
         let storage = TempBuffer(buf.handle);
@@ -2691,7 +2723,7 @@ impl Recording {
         }
         let stream = &mut self.current.stream;
         stream.barrier();
-        stream.download(t.handle, 0, 0, [0; 3], [320, 180, 1], buf.handle, 0, pitch as u64, (pitch * 180) as u64);
+        stream.download(t.handle, level, slice, [0; 3], [320, 180, 1], buf.handle, 0, pitch as u64, (pitch * 180) as u64);
         stream.barrier();
         self.current.mask_read = Some(Box::new(MaskRead {
             base: buf.cpu,

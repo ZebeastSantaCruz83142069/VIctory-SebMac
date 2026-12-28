@@ -2154,6 +2154,26 @@ impl MetalHeap {
         slot_key(tag, i, generation) != self.keys[index as usize].load(Ordering::Acquire)
     }
 
+    /// Return the existing GPU view only for a completely mirrored slot
+    /// with this generation. Never force the mirror or wait on its writer.
+    pub(crate) fn settled_view(&self, index: u32, key: u64) -> Option<u64> {
+        if self.sampler || index >= self.count || matches!(key, 0 | FORGOTTEN_KEY) {
+            return None;
+        }
+        let i = index as usize;
+        let _building = crate::metal::memory::BUILDING.try_read().ok()?;
+        let _slot = self.slot_locks[(i >> 8) & (SLOT_LOCKS - 1)].try_lock().ok()?;
+        if self.keys[i].load(Ordering::Acquire) != key
+            || self.late_bits[i >> 6].load(Ordering::Acquire) & (1u64 << (i & 63)) != 0
+        {
+            return None;
+        }
+        // SAFETY: in bounds, with the entry's stripe and resource read guard
+        // held, late writes excluded. No pointer escapes these guards.
+        let view = unsafe { std::ptr::addr_of!((*self.entries.add(i)).view).read_volatile() };
+        (view != 0).then_some(view)
+    }
+
     /// Mirrors a batch of changed `(index, handle)` slots, sorting by slot index
     /// so adjacent slots in the same stripe share one stripe lock, one `VIEWS`
     /// read lock, one `WrapCacheGuard`, and one sharded `USES` update.
@@ -7614,6 +7634,34 @@ mod tests {
         }
         assert_eq!(h.keys[4].load(Ordering::Acquire), 0, "nothing in the way: made at Close");
         assert!(h.put_off.lock().unwrap().is_empty());
+    }
+
+    /// Sampling a typed mip of a typeless texture can use an existing
+    /// integer view. A missing, stale or cleared entry is not that view.
+    #[test]
+    fn glass_resolves_the_mirrored_integer_mip() {
+        use crate::metal::{format::mtl, texture};
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED glass_resolves_the_mirrored_integer_mip: no Metal bridge");
+            return;
+        };
+        let _alone = BUILDING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let resource = crate::resource::test_texture_written_mips(640, 360, 60, 2);
+        let desc = [62u32, 4, 0x1688, 0, 1, 1, 0, 0, 0, 0];
+        let mut slot = [0u32; 8];
+        let at = slot.as_mut_ptr() as u64;
+        crate::descriptor::create_srv(std::ptr::null(), resource, &desc, at);
+        let (_pin, key) = crate::descriptor::view_and_key(at).unwrap();
+        assert_eq!(h.settled_view(2, key), None);
+        h.mirror(2, at);
+        let id = h.settled_view(2, key).expect("settled");
+        let tex = texture::texture_made(resource, 62).flatten().expect("existing backing");
+        assert_eq!(texture::shadow_view(&tex, id), Some((mtl::R8_UINT, 1, 0)));
+        assert_eq!(texture::shadow_view(&tex, 0), None);
+        assert_eq!(h.settled_view(2, key ^ 1), None);
+        assert_eq!(h.settled_view(8, key), None);
+        h.mirror(2, [0u32; 8].as_ptr() as u64);
+        assert_eq!(h.settled_view(2, key), None);
     }
 
     /// mac (`VICTORY_METAL_CPU_PICTURES=1`, `crate::metal::cpu_pictures`): a

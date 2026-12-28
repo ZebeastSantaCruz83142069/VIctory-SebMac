@@ -1935,13 +1935,23 @@ fn pixel(desc: &ResourceDesc) -> u64 {
     format::pixel(host)
 }
 
-/// Inspect an already-backed mask without creating a new texture.
-pub(crate) fn existing_shadow_mask(resource: This) -> Option<Arc<MetalTexture>> {
-    let (memory, desc) = crate::resource::texture_memory(resource)?;
-    let t = made_of(memory as usize, &desc)??;
-    (matches!(t.format, mtl::R8_UINT | mtl::R32_UINT)
-        && (t.width, t.height, t.samples, t.depth_or_layers, t.mips) == (320, 180, 1, 1, 1)
-        && t.kind == kind::TWO).then_some(t)
+/// The base can be normalized or typeless even when the sampled view
+/// is integer. Only an existing view may identify the plane to observe.
+pub(crate) fn shadow_view(t: &MetalTexture, id: u64) -> Option<(u64, u32, u32)> {
+    if id == 0 || t.samples != 1 || t.drop != 0 || t.kind != kind::TWO {
+        return None;
+    }
+    let (format, kind, level, _, slice, _, swizzle) = if id == t.resource_id {
+        (t.format, t.kind, 0, t.mips, 0, t.depth_or_layers, 0)
+    } else {
+        t.views.try_read().ok()?.iter().find_map(|(k, v)| (v.resource_id == id).then_some(*k))?
+    };
+    if kind != kind::TWO || level >= t.mips || level >= u32::BITS || slice >= t.depth_or_layers
+        || (swizzle != 0 && swizzle & 0xff != 2)
+    {
+        return None;
+    }
+    Some((format, level, slice))
 }
 
 /// An existing depth target that has a writable side or permits one. The
@@ -5975,6 +5985,8 @@ mod tests {
             let t = unordered(w, h, 0, 62);
             FORCED.set(previous);
             assert_eq!(t.wide_r8(), wide);
+            let physical = if wide { mtl::R32_UINT } else { mtl::R8_UINT };
+            assert_eq!(super::shadow_view(&t, t.resource_id), Some((physical, 0, 0)));
             let mark = crate::descriptor::metal::mask_mark_for_test(t.clone(), w, h);
             let bytes = if wide { 4 } else { 1 };
             let (data, _) = after_a_dispatch(&t, bytes, &[], &host, groups, mark);
