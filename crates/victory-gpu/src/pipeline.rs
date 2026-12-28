@@ -1246,6 +1246,9 @@ pub(crate) fn metal_pull<'a>(this: This) -> Option<&'a metal::PullPipeline> {
 #[cfg(windows)]
 pub(crate) struct Pulled {
     pub(crate) compute: Arc<Shader>,
+    /// Only sibling states using this exact translation may share the
+    /// compute pipeline. Never extend the lifetime of a Metal handle.
+    plain: Mutex<std::sync::Weak<metal::MetalPipeline>>,
     /// The vertex program's container (no root signature yet) and the bytes
     /// of a vertex in the scratch ring.
     pub(crate) vertex: Vec<u8>,
@@ -1293,7 +1296,7 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
             match made {
                 Ok((t, vertex, stride)) => {
                     tracing::debug!(mesh = %ms.hash, from_cache, stride, "mesh pull: compute form translated");
-                    Some(Arc::new(Pulled { compute: ms.with_translation(t), vertex, stride }))
+                    Some(Arc::new(Pulled { compute: ms.with_translation(t), plain: Mutex::default(), vertex, stride }))
                 }
                 Err(e) => {
                     tracing::info!(mesh = %ms.hash, error = %e, "mesh pull: compute form not translated; no pull variant");
@@ -1302,8 +1305,14 @@ pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
             }
         }
     };
-    PULL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, result.clone());
-    result
+    // Workers may translate the same mesh concurrently. Keep the first
+    // successful publication, including its weak cache of the live PSO.
+    let mut forms = PULL.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = forms.get_or_insert_with(HashMap::new).entry(key).or_default();
+    if entry.is_none() {
+        *entry = result;
+    }
+    entry.clone()
 }
 
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs

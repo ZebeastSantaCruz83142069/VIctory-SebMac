@@ -573,7 +573,7 @@ pub(crate) struct PullPipeline {
     /// The mesh program as a compute pipeline, with its own layout (one
     /// stage, visible to all; its arguments are made from the graphics
     /// roots, as the mesh stage's are).
-    pub(crate) compute: MetalPipeline,
+    pub(crate) compute: Arc<MetalPipeline>,
     /// The vertex program that reads the ring (its one root argument, the
     /// ring's address, is the bridge's to bind) with the title pipeline's
     /// pixel program (its container and arguments unchanged) and targets.
@@ -766,6 +766,25 @@ fn unlinked_pixel<'a>(shaders: &'a [Arc<Shader>], ms: &Arc<Shader>, base: &Metal
     (layout(&hosts, false, true) == base.layout).then_some(ps)
 }
 
+/// Share only while another graphics pipeline still needs this exact
+/// compute program. No translation table lock is held during creation.
+/// Failure and incomplete static bindings must be retryable.
+fn live_compute<T>(
+    slot: Option<&std::sync::Mutex<std::sync::Weak<T>>>,
+    build: impl FnOnce() -> Option<(T, bool)>,
+) -> Option<Arc<T>> {
+    let mut slot = slot.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(hit) = slot.as_deref().and_then(std::sync::Weak::upgrade) {
+        return Some(hit);
+    }
+    let (value, complete) = build()?;
+    let made = Arc::new(value);
+    if complete && let Some(slot) = slot.as_deref_mut() {
+        *slot = Arc::downgrade(&made);
+    }
+    Some(made)
+}
+
 impl PullPipeline {
     /// The pull variant of mesh pipeline `base` (made from `shaders` and
     /// `g`); `None` for a mesh program whose outputs have no compute form
@@ -836,44 +855,59 @@ impl PullPipeline {
             tracing::warn!(?shaders, "metal: mesh pull: the compute form binds no record or ring");
             return none(NONE_OTHER);
         };
-        let container = match with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "metal: mesh pull: the compute form would not take its root signature");
-                return none(NONE_OTHER);
-            }
-        };
-        let compute = match m.compute_pipeline(&container) {
-            Ok(p) => p,
-            Err(e) => {
-                PULL_MADE[1].fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(error = %e, ?shaders, "metal: mesh pull: compute pipeline refused");
-                return None;
-            }
-        };
-        note_compute(&ms.hash, compute.handle, &container, compute.threads);
-        let static_samplers = {
-            let s = layout.root.for_stage(Visibility::All).samplers;
-            vec![if s.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&s).unwrap_or(0) }]
-        };
-        let compute = MetalPipeline {
-            compute: true,
-            mesh: false,
-            handle: compute.handle,
-            threads: compute.threads,
-            depth: 0,
-            raster: Raster::default(),
-            layout,
-            stages: vec![(pull, Visibility::All)],
-            plans: crate::list::metal::plan::unplanned(1),
-            geometry: None,
-            grid_plain: 0,
-            rect_vertex: None,
-            vertex_slots: 0,
-            rect_inputs: Vec::new(),
-            static_samplers,
-            barrier_after: false,
-        };
+        static SHARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let share = *SHARE.get_or_init(|| {
+            crate::switch::on("VICTORY_METAL_PULL_SHARE") && !super::pull_merge()
+                && !crate::switch::on("VICTORY_METAL_MESH_PULL_SORT")
+        });
+        // An allocated sampler table may still have a missing entry. Keep
+        // any translation with static samplers out of this optimization.
+        let share = share && layout.root.for_stage(Visibility::All).samplers.is_empty();
+        let compute = live_compute(share.then_some(&pulled.plain), || {
+            let container = match with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "metal: mesh pull: the compute form would not take its root signature");
+                    let _ = none(NONE_OTHER);
+                    return None;
+                }
+            };
+            let compute = match m.compute_pipeline(&container) {
+                Ok(p) => p,
+                Err(e) => {
+                    PULL_MADE[1].fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(error = %e, ?shaders, "metal: mesh pull: compute pipeline refused");
+                    return None;
+                }
+            };
+            note_compute(&ms.hash, compute.handle, &container, compute.threads);
+            let mut complete = true;
+            let static_samplers = {
+                let s = layout.root.for_stage(Visibility::All).samplers;
+                let address = if s.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&s).unwrap_or(0) };
+                if !s.is_empty() && address == 0 { complete = false; }
+                vec![address]
+            };
+            let compute = MetalPipeline {
+                compute: true,
+                mesh: false,
+                handle: compute.handle,
+                threads: compute.threads,
+                depth: 0,
+                raster: Raster::default(),
+                layout,
+                stages: vec![(pull.clone(), Visibility::All)],
+                plans: crate::list::metal::plan::unplanned(1),
+                geometry: None,
+                grid_plain: 0,
+                rect_vertex: None,
+                vertex_slots: 0,
+                rect_inputs: Vec::new(),
+                static_samplers,
+                barrier_after: false,
+            };
+            Some((compute, complete))
+        })?;
         let merged = if super::pull_merge() { merged_pull(ms, &pulled, &compute, m) } else { None };
         // The title pipeline's pixel program as that pipeline has it; of a
         // linked pair, the title's own instead, with the pipeline's root
@@ -888,7 +922,7 @@ impl PullPipeline {
         let (mut targets, ..) = graphics(g).ok()?;
         // Triangles, whatever the mesh pipeline's state names.
         targets.topology = 3;
-        let made = |render: Handle, touched: bool, compute: MetalPipeline, merged: Option<MetalPipeline>| {
+        let made = |render: Handle, touched: bool, compute: Arc<MetalPipeline>, merged: Option<MetalPipeline>| {
             PULL_MADE[0].fetch_add(1, Ordering::Relaxed);
             note_graphics(shaders, render, if touched { "mesh pull, conservative" } else { "mesh pull" }, false);
             Some(PullPipeline { compute, render, record_at, ring_at, stride: u64::from(pulled.stride), merged, user, touched })
@@ -1153,6 +1187,38 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_reuse_is_per_translation_and_only_while_alive() {
+        use std::sync::{Barrier, Mutex, Weak};
+        let slot = Mutex::<Weak<u32>>::default();
+        let other = Mutex::<Weak<u32>>::default();
+        assert!(live_compute(Some(&slot), || None).is_none());
+        let incomplete = live_compute(Some(&slot), || Some((11, false))).unwrap();
+        let start = Barrier::new(4);
+        let fresh = AtomicU64::new(0);
+        let builds = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..4).map(|_| scope.spawn(|| {
+                start.wait();
+                live_compute(Some(&slot), || {
+                    fresh.fetch_add(1, Ordering::Relaxed);
+                    Some((12, true))
+                }).unwrap()
+            })).collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(fresh.load(Ordering::Relaxed), 1);
+        assert_eq!(*incomplete, 11);
+        assert!(builds.iter().all(|p| Arc::ptr_eq(p, &builds[0]) && **p == 12));
+        let separate = live_compute(Some(&other), || Some((12, true))).unwrap();
+        assert!(!Arc::ptr_eq(&separate, &builds[0]));
+        let survivor = builds[0].clone();
+        drop(builds);
+        assert!(slot.lock().unwrap().upgrade().is_some());
+        drop(survivor);
+        assert!(slot.lock().unwrap().upgrade().is_none());
+        assert_eq!(*live_compute(Some(&slot), || Some((13, true))).unwrap(), 13);
+    }
 
     #[test]
     fn a_refused_optimization_does_not_cost_the_dispatch() {
