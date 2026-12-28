@@ -464,7 +464,7 @@ impl PendingClear {
     /// Whether it clears any of these `slices` slices of `t` from `slice`.
     fn meets(&self, t: &Arc<MetalTexture>, level: u16, slice: u16, slices: u32) -> bool {
         let (from, own) = (u32::from(slice), u32::from(self.a.slice));
-        Arc::ptr_eq(t, &self.tex) && level == self.a.level && from < own + self.slice_count && own < from + slices
+        level == self.a.level && from < own + self.slice_count && own < from + slices && t.same_target(&self.tex)
     }
 
     /// Whether the clear may wait past a pass that draws to `drawn`
@@ -1035,13 +1035,8 @@ impl Recording {
                 };
                 let (v_slice, v_slices) = if kind == crate::metal::texture::kind::THREE { (0, 1) } else { (u32::from(first), slice_count) };
                 if let Some(v) = t.view((view_format, kind, u32::from(a.level), 1, v_slice, v_slices, 0)) {
-                    let base = match kind {
-                        crate::metal::texture::kind::TWO_ARRAY => 4,
-                        crate::metal::texture::kind::THREE => 7,
-                        _ => 1,
-                    };
                     let vals = clear_words(colour, int_kind);
-                    let base = base + int_kind;
+                    let base = clear_texture_mode(kind, u32::from(first), int_kind);
                     for rc in rects {
                         let x0 = rc.left.max(0) as u32;
                         let y0 = rc.top.max(0) as u32;
@@ -1391,7 +1386,9 @@ impl Recording {
             stencil: Option<(Attachment, u8)>,
             size: (u32, u32),
             samples: u32,
-            held: Vec<(Handle, u16, u16)>,
+            // Indices into the segment's keep list remain stable as it
+            // grows and let us compare both ends of a promotion.
+            held: Vec<(usize, u16, u16)>,
         }
         fn close(stream: &mut crate::metal::Stream, g: &mut Group) -> u64 {
             if g.colors.is_empty() && g.depth.is_none() {
@@ -1408,11 +1405,22 @@ impl Recording {
         // subresources do not depend on each other's order.
         let mut groups: Vec<Group> = Vec::new();
         for c in clears {
+            let conflict = |g: &Group| {
+                g.held.iter().any(|&(at, level, slice)| c.meets(&self.current.keep[at], level, slice, 1))
+            };
             if c.slice_count != 1 {
+                // A layered clear must follow older single-slice clears
+                // still held by a batch, even through another format view.
+                for g in &mut groups {
+                    if g.size == c.size && g.samples == c.tex.samples && conflict(g) {
+                        passes += close(&mut self.current.stream, g);
+                        g.size = c.size;
+                        g.samples = c.tex.samples;
+                    }
+                }
                 passes += self.emit_clear(c);
                 continue;
             }
-            let key = (c.a.texture, c.a.level, c.a.slice);
             let at = match groups.iter().position(|g| g.size == c.size && g.samples == c.tex.samples) {
                 Some(at) => at,
                 None => {
@@ -1422,12 +1430,12 @@ impl Recording {
             };
             let g = &mut groups[at];
             let full = if c.depth { g.depth.is_some() } else { g.colors.len() == 8 };
-            if full || g.held.contains(&key) {
+            if full || conflict(g) {
                 passes += close(&mut self.current.stream, g);
                 g.size = c.size;
                 g.samples = c.tex.samples;
             }
-            g.held.push(key);
+            g.held.push((self.current.keep.len(), c.a.level, c.a.slice));
             if c.depth {
                 let d = Attachment { load: if c.flags & 1 != 0 { 1 } else { 0 }, ..c.a };
                 let st = Attachment { load: if c.flags & 2 != 0 { 1 } else { 0 }, ..c.a };
@@ -1513,15 +1521,23 @@ impl Recording {
         self.emit_clears(pending, why);
     }
 
-    /// Flushes the clears of `resource`; with [`clear_past_pass`], those of
-    /// every target in some of its memory (another resource of the title's
-    /// may name the same texture).
+    /// A different resource of the title can name the very same texture.
+    /// Flush clears at that base even on the path that keeps no spans.
+    /// With clear_past_pass, include all overlapping memory as before.
     fn flush_clears_for(&mut self, resource: This, why: ClearWhy) {
         if self.pending_clears.is_empty() {
             return;
         }
-        let memory = self.clear_memory(resource);
-        self.flush_clears_where(|c| c.resource == resource || share(c.memory, memory), why);
+        if self.clears_past_passes() {
+            let memory = self.clear_memory(resource);
+            self.flush_clears_where(|c| c.resource == resource || share(c.memory, memory), why);
+        } else {
+            // Use only the current call's live resource. Pending resource
+            // pointers are identities, and their retained Metal texels
+            // already tell us their original address. No view lookup.
+            let base = crate::resource::texture_memory(resource).map(|(p, _)| p as usize);
+            self.flush_clears_where(|c| c.resource == resource || Some(c.tex.memory) == base, why);
+        }
     }
 
     fn flush_clears_where(&mut self, own: impl Fn(&PendingClear) -> bool, why: ClearWhy) {
@@ -1541,6 +1557,15 @@ impl Recording {
         let (flush, keep): (Vec<_>, Vec<_>) = pending.into_iter().partition(&own);
         self.pending_clears = keep;
         self.emit_clears(flush, why);
+    }
+
+    /// Only the newest overlapping clear may be folded into a load
+    /// action or merged with another clear. An older exact match could
+    /// otherwise cross a later write to some of its slices.
+    fn latest_clear(&self, t: &Arc<MetalTexture>, a: &Attachment, slices: u32, depth: bool) -> Option<usize> {
+        let i = self.pending_clears.iter().rposition(|c| c.meets(t, a.level, a.slice, slices))?;
+        let c = &self.pending_clears[i];
+        (c.depth == depth && c.a.texture == a.texture && c.a.slice == a.slice && c.slice_count == slices).then_some(i)
     }
 
     /// Before a new clear of `slices` slices of `t` at `a`: the clears of
@@ -2146,12 +2171,14 @@ impl Recording {
         for res in back_colors {
             self.note_texback(res);
         }
+        // DSV read-only flags and clear flags both use bit zero for
+        // depth and bit one for stencil. No description means writable.
+        let read_only = key.depth.map_or(0, |(_, words)| if words[0] != 0 { words[3] & 3 } else { 0 });
         let depth = self.depth.and_then(|r| {
-            let (_, words) = r.key();
             let (a, t, dims, slice_count, view_format) = attachment(&r, true)?;
             let has_stencil = format::has_stencil(t.format);
-            let read_only = words[0] != 0 && (words[3] & 1 != 0) && (!has_stencil || (words[3] & 2 != 0));
-            Some((a, t, dims, slice_count, view_format, has_stencil, !read_only))
+            let writes = read_only & 1 == 0 || (has_stencil && read_only & 2 == 0);
+            Some((a, t, dims, slice_count, view_format, has_stencil, writes))
         });
         if let Some((_, ref t, _, _, _, _, writes)) = depth {
             self.use_depth_twin(t, crate::metal::texture::DEPTH, writes);
@@ -2188,33 +2215,41 @@ impl Recording {
         } else {
             Vec::new()
         };
+        // A nonzero start of a layered pass needs a view with that slice
+        // at zero. If even the last view fails, the pass can cover only one
+        // slice. Resolve all of them before taking any pending clears, so a
+        // clear of several slices still runs separately in that case.
+        let mut rebased = [0; 9]; // up to eight colours, then depth/stencil
+        if layers > 1 {
+            let colours = color_meta.iter().enumerate().filter_map(|(slot, entry)| {
+                let (a, t, _, format) = entry.as_ref()?;
+                Some((slot, a, t, *format))
+            });
+            let d = depth.as_ref().map(|(a, t, format, _)| (8, a, t, *format));
+            for (slot, a, t, format) in colours.chain(d) {
+                if a.slice > 0 {
+                    let Some(v) = t.view((format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0)) else {
+                        layers = 1;
+                        break;
+                    };
+                    rebased[slot] = v.handle;
+                }
+            }
+        }
         let mut colors = Vec::with_capacity(color_meta.len());
-        for entry in color_meta {
+        for (slot, entry) in color_meta.into_iter().enumerate() {
             let (a, clear_color) = match entry {
-                Some((mut a, t, slice_count, view_format)) => {
-                    let orig_tex = a.texture;
-                    let orig_slice = a.slice;
+                Some((mut a, t, slice_count, _)) => {
                     let mut cval = [0.0; 4];
-                    if let Some(pos) = self.pending_clears.iter().position(|c| {
-                        !c.depth
-                            && c.a.texture == orig_tex
-                            && c.a.level == a.level
-                            && c.a.slice == orig_slice
-                            && c.slice_count == slice_count
-                            && slice_count == layers
-                    }) {
+                    if slice_count == layers && let Some(pos) = self.latest_clear(&t, &a, layers, false) {
                         let c = self.pending_clears.remove(pos);
                         crate::metal::clear_stats::taken(usize::from(past_passes), c.past_pass);
                         a.load = 1;
                         cval = c.color;
                     }
                     if layers > 1 && a.slice > 0 {
-                        if let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0)) {
-                            a.texture = v.handle;
-                            a.slice = 0;
-                        } else {
-                            layers = 1;
-                        }
+                        a.texture = rebased[slot];
+                        a.slice = 0;
                     }
                     self.current.keep.push(t);
                     (a, cval)
@@ -2223,20 +2258,17 @@ impl Recording {
             };
             colors.push((a, clear_color));
         }
-        let depth = depth.take().map(|(mut a, t, view_format, stencil)| {
-            let orig_tex = a.texture;
-            let orig_slice = a.slice;
+        let depth = depth.take().map(|(mut a, t, _, stencil)| {
             let mut d_load = 0u8;
             let mut s_load = 0u8;
             let mut dval = 1.0f32;
             let mut sval = 0u8;
-            if let Some(pos) = self.pending_clears.iter().position(|c| {
-                c.depth
-                    && c.a.texture == orig_tex
-                    && c.a.level == a.level
-                    && c.a.slice == orig_slice
-                    && c.slice_count == layers
-            }) {
+            // A read-only aspect may also be sampled as a texture.
+            // A load-action clear updates the tile, not the texture the
+            // shader reads. Store those clears before this encoder starts.
+            if let Some(pos) = self.latest_clear(&t, &a, layers, true)
+                && self.pending_clears[pos].flags & read_only == 0
+            {
                 let c = self.pending_clears.remove(pos);
                 crate::metal::clear_stats::taken(usize::from(past_passes), c.past_pass);
                 if c.flags & 1 != 0 {
@@ -2249,12 +2281,8 @@ impl Recording {
                 }
             }
             if layers > 1 && a.slice > 0 {
-                if let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0)) {
-                    a.texture = v.handle;
-                    a.slice = 0;
-                } else {
-                    layers = 1;
-                }
+                a.texture = rebased[8];
+                a.slice = 0;
             }
             self.current.keep.push(t);
             let d = Attachment { load: d_load, ..a };
@@ -2313,13 +2341,11 @@ impl Recording {
         // mac (VICTORY_METAL_MERGE_PASSES, read by the bridge): a depth view
         // with D3D12_DSV_FLAG_READ_ONLY_DEPTH, whose pass may sample the
         // depth it is bound to.
-        if depth.is_some()
-            && self.depth.is_some_and(|r| {
-                let (_, words) = r.key();
-                words[0] != 0 && words[3] & 1 != 0
-            })
-        {
+        if depth.is_some() && read_only & 1 != 0 {
             self.current.stream.pass_reads_depth();
+        }
+        if read_only & 2 != 0 && depth.as_ref().is_some_and(|(_, _, stencil)| stencil.is_some()) {
+            self.current.stream.pass_reads_stencil();
         }
         self.pass = Some(key);
         self.reset_pass_state();
@@ -3092,7 +3118,6 @@ impl Recording {
     /// Clears or scales the 3D ray-traced alpha-light volume right after
     /// `CS_SpatialFilterAlpha` (`VICTORY_ALPHA_LIGHT`, matching `draw::State::alpha_light`).
     fn alpha_light(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
-        use crate::descriptor::View;
         use victory_shader::native::ResourceType;
         if !crate::pipeline::alpha_light(self.pipeline as This) {
             return;
@@ -3111,21 +3136,58 @@ impl Recording {
         let Some(at) = self.lighting_slot(*table, u64::from(offset) * 4) else { return };
         let Some(pin) = crate::descriptor::view(at) else { return };
         let placed = crate::descriptor::host::placed_texture(&pin);
-        let volume = match placed.as_ref().unwrap_or(&pin) {
-            &View::Unordered(r, ..) if r != 0 => r as This,
-            _ => return,
-        };
+        self.alpha_volume(placed.as_ref().unwrap_or(&pin), mode);
+    }
+
+    fn alpha_volume(&mut self, view: &crate::descriptor::View, mode: crate::alpha_light_set::Mode) {
+        use crate::alpha_light_set::FORMAT;
+        let &crate::descriptor::View::Unordered(r, _, desc) = view else { return };
+        let volume = r as This;
         let Some(t) = crate::metal::texture::texture(volume) else { return };
-        if t.kind != crate::metal::texture::kind::THREE || !format::shader_writable(t.format) {
+        if t.kind != crate::metal::texture::kind::THREE || t.drop != 0 || !format::shader_writable(t.format) {
             return;
         }
+        // This override intentionally processes the whole base level.
+        // Do not redirect a subset, another output, or a changed layout
+        // to that level. The packed radiance can be addressed as R32_UINT.
+        if let Some([dxgi, dim, mip, first, count, ..]) = desc
+            && (!matches!(dxgi, 0 | FORMAT | 42)
+                || !matches!(dim, 0 | 8)
+                || mip != 0
+                || first != 0
+                || (count != 0 && count < t.depth_or_layers))
+        {
+            return;
+        }
+        let radiance = format::mtl::RG11B10_FLOAT;
+        if t.format != radiance {
+            // The underlying Metal texture can have another layout if a
+            // different resource named this memory first. A float kernel
+            // must see the typed view, never an integer texture handle.
+            let Some((_, d)) = crate::resource::texture_memory(volume) else { return };
+            if (d.format != FORMAT && !desc.is_some_and(|v| v[0] == FORMAT))
+                || crate::resource::element(d.format) != Some((4, 1))
+            {
+                return;
+            }
+        }
+        let t = crate::metal::texture::with_shader_write(t);
+        if t.usage & 2 == 0 {
+            return;
+        }
+        let handle = if t.format == radiance {
+            t.handle
+        } else {
+            let Some(typed) = t.view((radiance, t.kind, 0, 1, 0, 1, 0)) else { return };
+            typed.handle
+        };
         let (op_mode, values) = match mode {
             crate::alpha_light_set::Mode::Clear => (7u64, [0u32; 4]),
             crate::alpha_light_set::Mode::Scale(s) => (10u64, [s.to_bits(), 0, 0, 0]),
         };
         self.current.stream.clear_uav(
             op_mode,
-            t.handle,
+            handle,
             0,
             u64::from(t.width) | (u64::from(t.height) << 32),
             u64::from(t.depth_or_layers.max(1)),
@@ -3188,7 +3250,7 @@ fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTextur
     // Probe level first so 3D depth-plane count uses that mip's depth.
     let (level_probe, _, _) = view_subresources(&words, depth, 1);
     let slices = if t.kind == crate::metal::texture::kind::THREE {
-        (t.depth_or_layers >> level_probe).max(1)
+        t.depth_or_layers.checked_shr(level_probe).unwrap_or(0).max(1)
     } else {
         t.depth_or_layers.max(1)
     };
@@ -3766,6 +3828,18 @@ fn clear_words(colour: [f32; 4], kind: u64) -> [u32; 4] {
     }
 }
 
+/// A texture array view already starts at its requested slice. A 3D
+/// view starts at plane zero, so carry the origin with the kernel mode.
+/// Older readers reject an unknown mode before encoding any writes.
+fn clear_texture_mode(kind: u64, first: u32, component: u64) -> u64 {
+    use crate::metal::texture::kind;
+    match kind {
+        kind::THREE => (7 + component) | (u64::from(first) << 32),
+        kind::TWO_ARRAY => 4 + component,
+        _ => 1 + component,
+    }
+}
+
 extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
     super::count_dispatch();
     dispatch_with(this, [x, y, z], 0);
@@ -4004,9 +4078,8 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
             let memory = r.clear_memory(record.resource);
             // Merge with an existing pending clear on the exact same DSV subresource
             // (e.g. separate depth clear followed by stencil clear).
-            if let Some(prev) = r.pending_clears.iter_mut().find(|c| {
-                c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count
-            }) {
+            if let Some(i) = r.latest_clear(&t, &a, slice_count, true) {
+                let prev = &mut r.pending_clears[i];
                 prev.flags |= flags;
                 if flags & 1 != 0 {
                     prev.dval = depth;
@@ -5030,10 +5103,16 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             };
             (t.clone(), vf, ik)
         };
-        let level = level.min(dst_tex.mips.saturating_sub(1));
         let is_3d = dst_tex.kind == crate::metal::texture::kind::THREE;
+        if is_3d && level >= dst_tex.mips.max(1) {
+            return;
+        }
+        let level = level.min(dst_tex.mips.saturating_sub(1));
         let max_slices = if is_3d { (dst_tex.depth_or_layers >> level).max(1) } else { dst_tex.depth_or_layers.max(1) };
-        let first_slice = if is_3d { 0 } else { first_slice.min(max_slices.saturating_sub(1)) };
+        if is_3d && first_slice >= max_slices {
+            return;
+        }
+        let first_slice = first_slice.min(max_slices.saturating_sub(1));
         let avail_slices = max_slices.saturating_sub(first_slice).max(1);
         let view_kind = if is_3d {
             crate::metal::texture::kind::THREE
@@ -5047,11 +5126,6 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         let Some(v) = dst_tex.view((view_format, view_kind, level, 1, v_sl, v_cnt, 0)) else { return };
         let mip_w = (dst_tex.width >> level).max(1);
         let mip_h = (dst_tex.height >> level).max(1);
-        let base = match view_kind {
-            crate::metal::texture::kind::TWO_ARRAY => 4,
-            crate::metal::texture::kind::THREE => 7,
-            _ => 1,
-        };
         let type_off = match int_kind {
             None => 0,
             Some(false) => 1,
@@ -5067,10 +5141,13 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         } else {
             vals
         };
-        let z = if is_3d { max_slices } else { view_slices };
+        let mode = clear_texture_mode(view_kind, first_slice, type_off);
+        // An implicit UAV names every plane of mip zero. An explicit
+        // 3D UAV names only WSize planes, clipped to the selected mip.
+        let z = if is_3d && desc.is_none() { max_slices } else { view_slices };
         if rects.is_empty() {
             r.current.stream.clear_uav(
-                base + type_off,
+                mode,
                 v.handle,
                 0,
                 u64::from(mip_w) | (u64::from(mip_h) << 32),
@@ -5085,7 +5162,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                 let y1 = (rc.bottom.max(0) as u32).min(mip_h);
                 if x1 > x0 && y1 > y0 {
                     r.current.stream.clear_uav(
-                        base + type_off,
+                        mode,
                         v.handle,
                         u64::from(x0) | (u64::from(y0) << 32),
                         u64::from(x1 - x0) | (u64::from(y1 - y0) << 32),
@@ -5637,6 +5714,170 @@ mod tests {
     }
 
     #[test]
+    fn alpha_light_touches_only_its_radiance_volume() {
+        use crate::alpha_light_set::Mode;
+        use crate::descriptor::View;
+        use crate::metal::texture::texture;
+        use crate::resource::test_uav_volume;
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED alpha_light_touches_only_its_radiance_volume: no Metal bridge");
+            return;
+        };
+        let light = test_uav_volume(26);
+        let other = test_uav_volume(28); // second output of the same size
+        let uint = test_uav_volume(42);
+        let tiny = test_uav_volume(61);
+        let desc = |format, mip, first, count| [format, 8, mip, first, count, 0, 0, 0, 0, 0];
+        let record = |res: This, d, mode| {
+            let mut r = Recording::default();
+            r.alpha_volume(&View::Unordered(res as usize, 0, d), mode);
+            r
+        };
+        let t = texture(light).expect("radiance");
+        for mode in [Mode::Clear, Mode::Scale(0.5)] {
+            for (res, d) in [
+                (other, None), (other, Some(desc(28, 0, 0, 64))),
+                (uint, None), (uint, Some(desc(42, 0, 0, 64))),
+                (tiny, Some(desc(26, 0, 0, 64))),
+                (light, Some(desc(28, 0, 0, 64))), (light, Some(desc(26, 1, 0, 32))),
+                (light, Some(desc(26, 0, 4, u32::MAX))), (light, Some(desc(26, 0, 0, 63))),
+                (light, Some([26, 5, 0, 0, 64, 0, 0, 0, 0, 0])),
+            ] {
+                let r = record(res, d, mode);
+                assert!(r.current.stream.words().is_empty() && r.current.keep.is_empty(), "{d:?}");
+            }
+            for d in [
+                None, Some(desc(26, 0, 0, 64)), Some(desc(42, 0, 0, 64)), Some(desc(0, 0, 0, 0)),
+                Some(desc(26, 0, 0, 4095)), Some(desc(26, 0, 0, u32::MAX)),
+            ] {
+                let r = record(light, d, mode);
+                let w = r.current.stream.words();
+                assert_eq!(w.len(), 8, "{d:?}");
+                assert_eq!(w[2], t.handle);
+                assert_eq!((w[3], w[4], w[5]), (0, 32 | (16 << 32), 64));
+                assert_eq!(r.current.keep.len(), 1);
+            }
+        }
+        let packed = |exponent: u32| (exponent << 6) | (exponent << 17) | (exponent << 27);
+        let out = m.new_buffer(256 * 16 * 64).expect("readback");
+        for res in [light, uint] {
+            let base = texture(res).unwrap();
+            let radiance = base.view((format::mtl::RG11B10_FLOAT, base.kind, 0, 1, 0, 1, 0)).expect("RG11B10 view");
+            for (mode, want) in [(Mode::Clear, 0), (Mode::Scale(0.5), packed(14))] {
+                let mut r = Recording::default();
+                r.current.stream.clear_uav(7, radiance.handle, 0, 32 | (16 << 32), 64, [1.0f32.to_bits(); 4]);
+                r.current.stream.barrier();
+                r.alpha_volume(&View::Unordered(res as usize, 0, Some(desc(26, 0, 0, 64))), mode);
+                let s = &mut r.current.stream;
+                s.barrier();
+                s.download(base.handle, 0, 0, [0; 3], [32, 16, 64], out.handle, 0, 256, 4096);
+                let serial = m.submit(s).expect("submit");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+                assert_eq!(m.errors(), 0);
+                for y in 0..16 * 64 {
+                    // SAFETY: complete GPU copy, 32 texels per row, 256-byte pitch.
+                    let row = unsafe { std::slice::from_raw_parts((out.cpu + 256 * y) as *const u32, 32) };
+                    assert!(row.iter().all(|&v| v == want), "{mode:?} row {y}: {:08x}", row[0]);
+                }
+            }
+        }
+        m.release(out.handle);
+    }
+
+    /// Real title descriptors and both mips, through the bridge's three
+    /// 3D clear kernels. Read every texel, including untouched neighbours.
+    #[test]
+    fn volume_clears_stay_inside_the_requested_depth_planes() {
+        use super::super::{ALLOCATOR_IIDS, LIST_IIDS, Rect, allocator_release, create_allocator, create_list, list_release};
+        use crate::metal::texture::texture;
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED volume_clears_stay_inside_the_requested_depth_planes: no Metal bridge");
+            return;
+        };
+        let null: This = std::ptr::null();
+        let out = m.new_buffer(2 * 64 * 4096).expect("readback");
+        let clip = RECT { left: -4, top: 1, right: 5, bottom: 6 };
+        // mode, DXGI format, clear component, its expected byte
+        for (mode, dxgi, word, byte) in [(7, 28, 1.0f32.to_bits(), 255u8), (8, 30, 127, 127), (9, 32, -64i32 as u32, 192)] {
+            let res = crate::resource::test_target_volume(dxgi);
+            let t = texture(res).expect("volume");
+            let shape = |level: u32| [32u32 >> level, 16u32 >> level, 64u32 >> level];
+            // 0 default, 1 explicit UAV, 2 RTV.
+            for (op, level, first, n, clipped) in [
+                (0, 0, 0, 64, false),
+                (1, 1, 0, 1, false),
+                (1, 1, 13, 3, false),
+                (1, 1, 31, 1, true),
+                (1, 1, 29, u32::MAX, true),
+                (1, 1, 23, 0, false),
+                (1, 1, 32, 1, false),
+                (1, 0, 7, 3, true),
+                (2, 1, 11, 2, true),
+                (2, 1, 30, 4095, true),
+            ] {
+                if op == 2 && mode != 7 {
+                    continue;
+                }
+                let (mut alloc, mut list) = (null, null);
+                assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut alloc), 0);
+                assert_eq!(create_list(null, 0, 0, alloc, null, &LIST_IIDS[0], &mut list), 0);
+                with_state(list, |r| {
+                    for mip in 0..2 {
+                        let v = t.view((t.format, t.kind, mip, 1, 0, 1, 0)).unwrap();
+                        let [w, h, z] = shape(mip).map(u64::from);
+                        r.current.stream.clear_uav(mode, v.handle, 0, w | (h << 32), z, [0; 4]);
+                    }
+                    r.current.stream.barrier();
+                });
+                let mut slot = [0u64; 14];
+                let cpu = slot.as_mut_ptr() as u64;
+                if op == 2 {
+                    crate::descriptor::create_rtv(null, res, &[dxgi, 8, level, first, n, 0], cpu);
+                    let target = crate::descriptor::rtv_record(cpu).unwrap();
+                    let rc = Rect { left: clip.left, top: clip.top, right: clip.right, bottom: clip.bottom };
+                    with_state(list, |r| r.clear_target(&target, [1.0; 4], &[rc]));
+                } else {
+                    let d = [dxgi, 8, level, first, n, 0, 0, 0, 0, 0];
+                    let desc: *const [u32; 10] = if op == 0 { std::ptr::null() } else { &d };
+                    crate::descriptor::create_uav(null, res, null, desc, cpu);
+                    clear_unordered(list, cpu, &[word; 4], mode == 7, u32::from(clipped), &clip);
+                }
+                with_state(list, |r| {
+                    r.flush_pending_clears(ClearWhy::Close);
+                    let s = &mut r.current.stream;
+                    s.barrier();
+                    for mip in 0..2 {
+                        let at = u64::from(mip) * 64 * 4096;
+                        s.download(t.handle, mip, 0, [0; 3], shape(mip), out.handle, at, 256, 4096);
+                    }
+                    let serial = m.submit(s).expect("submit");
+                    assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+                    assert_eq!(m.errors(), 0);
+                });
+                for mip in 0..2 {
+                    let [w, h, planes] = shape(mip);
+                    for z in 0..planes {
+                        let selected = mip == level && z >= first && (n == 0 || z - first < n);
+                        for y in 0..h {
+                            let addr = out.cpu + ((mip * 64 + z) * 4096 + y * 256) as usize;
+                            // SAFETY: completed 3D readback, 256 bytes per row and 4096 per image.
+                            let row = unsafe { std::slice::from_raw_parts(addr as *const u8, 4 * w as usize) };
+                            for (x, pixel) in row.chunks_exact(4).enumerate() {
+                                let inside = !clipped || (x < 5 && (1..6).contains(&y));
+                                let want = if selected && inside { byte } else { 0 };
+                                assert_eq!(pixel, [want; 4], "mode={mode} op={op} first={first} n={n} mip={mip} x={x} y={y} z={z}");
+                            }
+                        }
+                    }
+                }
+                list_release(list);
+                allocator_release(alloc);
+            }
+        }
+        m.release(out.handle);
+    }
+
+    #[test]
     fn an_integer_clear_saturates_as_d3d_converts_it() {
         let c = [f32::INFINITY, -3.7, f32::NAN, 5.9];
         assert_eq!(clear_words(c, 1), [u32::MAX, 0, 0, 5]);
@@ -5922,6 +6163,58 @@ mod tests {
         m.release(out.handle);
     }
 
+    /// An unnamed barrier can leave a clear for an upcoming load action.
+    /// On the first pass that could sample the same aspect, it must instead
+    /// have been stored already. A writable aspect can still take its clear.
+    #[test]
+    fn read_only_views_see_earlier_clears_in_texture_memory() {
+        use super::super::{ALLOCATOR_IIDS, LIST_IIDS, allocator_release, create_allocator, create_list, list_release};
+        use crate::metal::stream::Kind;
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED read_only_views_see_earlier_clears_in_texture_memory: no Metal bridge");
+            return;
+        }
+        let null: This = std::ptr::null();
+        let (mut allocator, mut list) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), 0);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[0], &mut list), 0);
+        let plain = crate::resource::test_texture_depth(16, 16);
+        let both = crate::resource::test_texture_shaped(16, 16, 45, 1, 2, 1, 1);
+        let mut slot = [0u64; 14];
+        let cpu = slot.as_mut_ptr() as u64;
+        for (target, format, aspects) in [(plain, 40, 1), (both, 45, 3)] {
+            for wait in [true, false] {
+                for clear in 1..=aspects {
+                    for read in 0..=aspects {
+                        with_state(list, |r| {
+                            *r = Recording { past_pass: Some(false), past_barrier_test: Some(wait), ..Recording::default() };
+                        });
+                        crate::descriptor::create_dsv(null, target, &[format, 3, 0, 0, 0, 0], cpu);
+                        clear_dsv(list, cpu, clear, 0.125, 57, 0, std::ptr::null());
+                        crate::descriptor::create_dsv(null, target, &[format, 3, read, 0, 0, 0], cpu);
+                        with_state(list, |r| {
+                            r.barrier_recorded(true, true, &[], Vec::new());
+                            r.depth = Some(crate::descriptor::dsv_record(cpu).unwrap());
+                            assert!(r.pass());
+                            let separate = !wait || clear & read != 0;
+                            assert_eq!(told(r), if separate { "PCEBP" } else { "BPC" },
+                                "format={format}, wait={wait}, clear={clear}, read={read}");
+                            let last = commands(r.current.stream.words()).last().unwrap();
+                            assert_eq!(last.0, Kind::Pass as u64);
+                            assert_eq!(last.1[42] & Stream::PASS_DEPTH_READ_ONLY_BIT != 0, read & 1 != 0);
+                            assert_eq!(last.1[46] & Stream::PASS_DEPTH_READ_ONLY_BIT != 0, read & 2 != 0);
+                            assert_eq!(last.1[42] & 255, u64::from(!separate && clear & 1 != 0));
+                            assert_eq!(last.1[46] & 255, u64::from(!separate && clear & 2 != 0));
+                            r.end_pass();
+                        });
+                    }
+                }
+            }
+        }
+        list_release(list);
+        allocator_release(allocator);
+    }
+
     /// Whole numbers cleared into a normalized texture: each channel's bits.
     #[test]
     fn whole_numbers_clear_a_normalized_texture_by_its_channels_bits() {
@@ -5974,6 +6267,102 @@ mod tests {
             }
             recorded.push(r);
         }
+    }
+
+    /// A slice in a shadow array also belongs to the layered view. Check
+    /// actual D16 and RGBA8 values after batching, a matching load action
+    /// and a repeated clear, with and without waiting past unrelated passes.
+    #[test]
+    fn overlapping_shadow_and_color_clears_keep_the_latest_value() {
+        use super::super::{ALLOCATOR_IIDS, LIST_IIDS, allocator_release, create_allocator, create_list, list_release};
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED overlapping_shadow_and_color_clears_keep_the_latest_value: no Metal bridge");
+            return;
+        };
+        let null: This = std::ptr::null();
+        let (mut allocator, mut list) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), 0);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[0], &mut list), 0);
+        let depth = crate::resource::test_texture_shaped(16, 16, 55, 1, 6, 4, 2);
+        let color = crate::resource::test_target_array(16, 16, 28, 4, 2);
+        let d = crate::metal::texture::texture(depth).unwrap();
+        let c = crate::metal::texture::texture(color).unwrap();
+        let plane = &d.depth_twin().unwrap().planes[0];
+        let mut slot = [0u64; 14];
+        let cpu = slot.as_mut_ptr() as u64;
+        // First slice, number of slices, clear value. Read mip one from
+        // every slice so a correction cannot silently erase its neighbors.
+        let one = (1, 1, 0.0f32);
+        let all = (0, 4, 1.0f32);
+        let cases: &[(&[(u32, u32, f32)], bool, bool)] = &[
+            (&[one, all], false, true),
+            (&[all, one], true, false),
+            (&[all, one, all], false, true),
+            (&[all, one], false, false),
+        ];
+        let out = m.new_buffer(2 * cases.len() * 4 * 4096).unwrap();
+        for (i, &(changes, draw, _)) in cases.iter().cycle().take(2 * cases.len()).enumerate() {
+            with_state(list, |r| r.past_pass = Some(i >= cases.len()));
+            for &(first, count, value) in changes {
+                crate::descriptor::create_dsv(null, depth, &[55, 4, 0, 1, first, count], cpu);
+                clear_dsv(list, cpu, 1, value, 0, 0, std::ptr::null());
+                with_state(list, |r| {
+                    let view = RtvRecord::slices(color, 28, 1, first, count);
+                    r.clear_target(&view, [value; 4], &[]);
+                });
+            }
+            crate::descriptor::create_dsv(null, depth, &[55, 4, 0, 1, 0, 4], cpu);
+            with_state(list, |r| {
+                if draw {
+                    r.depth = Some(crate::descriptor::dsv_record(cpu).unwrap());
+                    r.colors = vec![Some(RtvRecord::slices(color, 28, 1, 0, 4))];
+                    assert!(r.pass());
+                    r.end_pass();
+                    r.depth = None;
+                    r.colors.clear();
+                } else {
+                    r.flush_pending_clears(ClearWhy::Dispatch);
+                }
+                assert!(r.pending_clears.is_empty());
+                let s = &mut r.current.stream;
+                s.barrier();
+                assert!(d.record_twin_sync(false, s));
+                s.barrier();
+                for layer in 0..4 {
+                    let at = (4 * i as u64 + u64::from(layer)) * 4096;
+                    s.download(plane.handle, 1, layer, [0; 3], [8, 8, 1], out.handle, at, 256, 2048);
+                    s.download(c.handle, 1, layer, [0; 3], [8, 8, 1], out.handle, at + 2048, 256, 2048);
+                }
+                s.barrier();
+            });
+        }
+        with_state(list, |r| {
+            let serial = m.submit(&mut r.current.stream).unwrap();
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        });
+        assert_eq!(m.errors(), 0);
+        let mut wrong = Vec::new();
+        for (i, &(_, _, all_white)) in cases.iter().cycle().take(2 * cases.len()).enumerate() {
+            for layer in 0..4 {
+                let want = if all_white || layer != 1 { 255u8 } else { 0 };
+                for (offset, bytes) in [(0, 16), (2048, 32)] {
+                    let start = out.cpu + (4 * i + layer) * 4096 + offset;
+                    for y in 0..8 {
+                        // SAFETY: each completed download holds 8 rows of
+                        // at most 32 bytes, spaced 256 bytes apart.
+                        let row = unsafe { std::slice::from_raw_parts((start + y * 256) as *const u8, bytes) };
+                        if row.iter().any(|&v| v != want) {
+                            wrong.push((i, layer, bytes, y));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        m.release(out.handle);
+        list_release(list);
+        allocator_release(allocator);
+        assert!(wrong.is_empty(), "case/layer/row bytes/first wrong row: {wrong:?}");
     }
 
     /// `VICTORY_METAL_AB=clearpass`: the halves by frames, and the setting.
@@ -6073,6 +6462,60 @@ mod tests {
         assert_eq!(both(false, &|r| { depth_clear(r); pass(r, whole(b)); to_depth(r); }), ["PEPC", "PCEPEP"]);
     }
 
+    /// The default path need not keep clears past unrelated passes to
+    /// encounter aliases. A copy can name the same texture by a different
+    /// resource before any draw, as either its source or its destination.
+    #[test]
+    fn copies_see_the_last_clear_through_a_second_resource() {
+        use crate::metal::texture::texture;
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED copies_see_the_last_clear_through_a_second_resource: no Metal bridge");
+            return;
+        };
+        let [a, same, inside] = crate::resource::test_targets_in_one_memory(256, 256, 28);
+        let other = crate::resource::test_target(256, 256, 28);
+        let t = texture(a).expect("target");
+        let u = texture(other).expect("other");
+        assert!(Arc::ptr_eq(&t, &texture(same).unwrap()));
+        assert_ne!(t.memory, texture(inside).unwrap().memory);
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let black = [0.0, 0.0, 0.0, 1.0];
+        let out = m.new_buffer(4 * 256).expect("readback");
+        for past in [false, true] {
+            for as_source in [true, false] {
+                let mut r = Recording { past_pass: Some(past), ..Recording::default() };
+                r.clear_target(&RtvRecord::whole(a), black, &[]);
+                r.clear_target(&RtvRecord::whole(other), red, &[]);
+                r.flush_pending_clears(ClearWhy::Dispatch);
+                r.clear_target(&RtvRecord::whole(a), if as_source { red } else { black }, &[]);
+                if !past {
+                    // A different base does not share this texture.
+                    r.flush_clears_for(inside, ClearWhy::Copy);
+                    assert_eq!(r.pending_clears.len(), 1);
+                }
+                let (dst, src, dest) = if as_source { (other, same, &u) } else { (same, other, &t) };
+                assert!(r.copy_whole(dst, src));
+                r.flush_pending_clears(ClearWhy::Close);
+                let s = &mut r.current.stream;
+                s.barrier();
+                s.download(dest.handle, 0, 0, [8, 8, 0], [4, 4, 1], out.handle, 0, 256, 1024);
+                let serial = m.submit(s).expect("submit");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+                assert_eq!(m.errors(), 0);
+                for y in 0..4 {
+                    // SAFETY: completed readback with four 16-byte rows pitched at 256.
+                    let row = unsafe { std::slice::from_raw_parts((out.cpu + 256 * y) as *const u8, 16) };
+                    assert!(row.chunks_exact(4).all(|v| v == [255u8, 0, 0, 255]), "past={past} as_source={as_source} y={y}");
+                }
+            }
+            let mut r = Recording { past_pass: Some(past), ..Recording::default() };
+            r.clear_target(&RtvRecord::whole(a), red, &[]);
+            r.barrier_recorded(false, true, &[same], Vec::new());
+            assert_eq!(told(&r), "PCEB", "past={past}");
+        }
+        m.release(out.handle);
+    }
+
     /// Two resources of the title's in one memory are one texture here, and a
     /// third in some of it another: what is done to one finds the clear of
     /// the other that waited past a pass.
@@ -6118,6 +6561,50 @@ mod tests {
         assert_eq!(on(&|r| r.flush_clears_for(b, ClearWhy::Copy)), "P");
     }
 
+    /// Metal redirects recorded handles of promoted render targets. Two
+    /// clears from opposite sides of that change still name one subresource.
+    #[test]
+    fn pending_clears_follow_render_target_promotion() {
+        use crate::metal::texture::{TEST_LAZY, note_unordered, texture};
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED pending_clears_follow_render_target_promotion: no Metal bridge");
+            return;
+        };
+        for (first, count) in [(1, 1), (0, 4), (1, 2), (2, 2)] {
+            let prev = TEST_LAZY.replace(true);
+            let resource = crate::resource::test_target_array(16, 16, 28, 4, 2);
+            let old = texture(resource);
+            TEST_LAZY.set(prev);
+            let old = old.expect("lazy texture");
+            let mut r = Recording { past_pass: Some(false), ..Recording::default() };
+            let one = RtvRecord::slices(resource, 28, 1, 1, 1);
+            let range = RtvRecord::slices(resource, 28, 1, first, count);
+            r.clear_target(&one, [0.0; 4], &[]);
+            note_unordered(&old);
+            let new = old.promoted().expect("promoted");
+            assert_ne!(old.handle, new.handle);
+            assert!(Arc::ptr_eq(&new, &texture(resource).unwrap()));
+            r.clear_target(&range, [1.0; 4], &[]);
+            r.flush_pending_clears(ClearWhy::Dispatch);
+            // Never submit one pass with the same slice twice, even on a broken build.
+            assert_eq!(told(&r), "PCEPCE", "first={first} count={count}");
+            let out = m.new_buffer(2048).expect("readback");
+            let s = &mut r.current.stream;
+            s.barrier();
+            s.download(new.handle, 1, 1, [0; 3], [8, 8, 1], out.handle, 0, 256, 2048);
+            let serial = m.submit(s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            assert_eq!(m.errors(), 0);
+            let value = if first > 1 { 0u8 } else { 255u8 };
+            for y in 0..8 {
+                // SAFETY: the completed download spans eight rows of 32 bytes, pitched at 256.
+                let row = unsafe { std::slice::from_raw_parts((out.cpu + y * 256) as *const u8, 32) };
+                assert_eq!(row, &[value; 32], "first={first} count={count} row={y}");
+            }
+            m.release(out.handle);
+        }
+    }
+
     /// A depth target's clear that waits goes before a copy of what a
     /// program wrote into its twin.
     #[test]
@@ -6146,6 +6633,82 @@ mod tests {
         let sync = kinds.iter().position(|&k| k == Kind::SyncDepth as u64).expect("a copy to the twin");
         assert_eq!(kinds[..sync].iter().filter(|&&k| k == Kind::Pass as u64).count(), 2, "{name}: {kinds:?}");
         assert!(r.pending_clears.is_empty());
+    }
+
+    /// Refuse first the colour subrange and then the depth subrange of
+    /// a layered pass. Either reduces the whole pass to one slice, but
+    /// the clears recorded before it still span both of their slices.
+    #[test]
+    fn layered_clears_survive_a_refused_pass_view() {
+        use super::super::{ALLOCATOR_IIDS, LIST_IIDS, allocator_release, create_allocator, create_list, list_release};
+        use crate::metal::texture::{REFUSE_DEPTH_VIEW, texture};
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED layered_clears_survive_a_refused_pass_view: no Metal bridge");
+            return;
+        };
+        let null: This = std::ptr::null();
+        let (mut allocator, mut list) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), 0);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[0], &mut list), 0);
+        let depth = crate::resource::test_texture_shaped(16, 16, 55, 1, 6, 4, 2);
+        let color = crate::resource::test_target_array(16, 16, 28, 4, 2);
+        let (d, c) = (texture(depth).unwrap(), texture(color).unwrap());
+        let plane = &d.depth_twin().unwrap().planes[0];
+        let mut slot = [0u64; 14];
+        let cpu = slot.as_mut_ptr() as u64;
+        let out = m.new_buffer(4 * 4096).expect("readback");
+        for refuse in [None, Some(c.handle), Some(d.handle)] {
+            // Start every case from black in all layers, then clear only
+            // the middle two to white and begin a pass on those two.
+            for (first, count, value) in [(0, 4, 0.0), (1, 2, 1.0)] {
+                crate::descriptor::create_dsv(null, depth, &[55, 4, 0, 1, first, count], cpu);
+                clear_dsv(list, cpu, 1, value, 0, 0, std::ptr::null());
+                with_state(list, |r| {
+                    let view = RtvRecord::slices(color, 28, 1, first, count);
+                    r.clear_target(&view, [value; 4], &[]);
+                    if first == 0 {
+                        r.flush_pending_clears(ClearWhy::Dispatch);
+                    } else {
+                        r.colors = vec![Some(view)];
+                        r.depth = Some(crate::descriptor::dsv_record(cpu).unwrap());
+                    }
+                });
+            }
+            with_state(list, |r| {
+                REFUSE_DEPTH_VIEW.set(refuse.map(|t| (t, 1)));
+                assert!(r.pass());
+                assert_eq!(REFUSE_DEPTH_VIEW.take(), None);
+                r.end_pass();
+                assert!(r.pending_clears.is_empty());
+                let s = &mut r.current.stream;
+                s.barrier();
+                assert!(d.record_twin_sync(false, s));
+                s.barrier();
+                for layer in 0..4 {
+                    let at = u64::from(layer) * 4096;
+                    s.download(plane.handle, 1, layer, [0; 3], [8, 8, 1], out.handle, at, 256, 2048);
+                    s.download(c.handle, 1, layer, [0; 3], [8, 8, 1], out.handle, at + 2048, 256, 2048);
+                }
+                let serial = m.submit(s).expect("submit");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+                assert_eq!(m.errors(), 0);
+                *s = Stream::default();
+            });
+            for layer in 0..4 {
+                let want = if layer == 1 || layer == 2 { 255u8 } else { 0 };
+                for (offset, bytes) in [(0, 16), (2048, 32)] {
+                    for y in 0..8 {
+                        let start = out.cpu + layer * 4096 + offset + y * 256;
+                        // SAFETY: completed readback, 8 rows at a pitch of 256.
+                        let row = unsafe { std::slice::from_raw_parts(start as *const u8, bytes) };
+                        assert!(row.iter().all(|&n| n == want), "refuse={refuse:?} layer={layer} bytes={bytes} y={y}");
+                    }
+                }
+            }
+        }
+        m.release(out.handle);
+        list_release(list);
+        allocator_release(allocator);
     }
 
     /// The commands of `r` for the table above.

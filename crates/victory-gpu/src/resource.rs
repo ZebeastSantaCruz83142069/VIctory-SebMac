@@ -3410,6 +3410,23 @@ pub(crate) fn test_texture_flags(width: u64, height: u32, format: u32, layout: u
 
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture_shaped(width: u64, height: u32, format: u32, layout: u32, flags: u32, slices: u16, mips: u16) -> This {
+    test_texture_family(width, height, format, layout, flags, (3, slices), mips)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_uav_volume(format: u32) -> This {
+    test_texture_family(32, 16, format, 1, UNORDERED, (TEXTURE_3D, 64), 2)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_target_volume(format: u32) -> This {
+    test_texture_family(32, 16, format, 1, RENDER_TARGET | UNORDERED, (TEXTURE_3D, 64), 2)
+}
+
+#[cfg(all(test, windows))]
+fn test_texture_family(
+    width: u64, height: u32, format: u32, layout: u32, flags: u32, (dimension, slices): (u32, u16), mips: u16,
+) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -3418,7 +3435,7 @@ pub(crate) fn test_texture_shaped(width: u64, height: u32, format: u32, layout: 
         visible_nodes: 0,
     };
     let desc = ResourceDesc {
-        dimension: 3,
+        dimension,
         alignment: 0,
         width,
         height,

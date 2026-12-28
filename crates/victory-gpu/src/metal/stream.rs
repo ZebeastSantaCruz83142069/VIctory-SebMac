@@ -498,6 +498,13 @@ impl Stream {
         self.words[self.last_op + 42] |= Self::PASS_DEPTH_READ_ONLY_BIT;
     }
 
+    /// Stencil can become read-only independently. Its action word has
+    /// the same spare bit as depth, so neither load nor store changes.
+    pub(crate) fn pass_reads_stencil(&mut self) {
+        debug_assert_eq!(self.words[self.last_op - 1] & 0xffff, Kind::Pass as u64);
+        self.words[self.last_op + 46] |= Self::PASS_DEPTH_READ_ONLY_BIT;
+    }
+
     pub(crate) fn end_pass(&mut self) {
         self.push(Kind::EndPass, &[]);
     }

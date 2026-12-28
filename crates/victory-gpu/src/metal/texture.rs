@@ -181,7 +181,7 @@ pub(crate) struct MetalTexture {
 #[cfg(test)]
 thread_local! {
     /// Tests make lazy render targets on their own thread without the switch.
-    static TEST_LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static TEST_LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests leave out mip levels on their own thread without `VICTORY_METAL_TEX_MIP_DROP`.
     static TEST_DROP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -3390,6 +3390,16 @@ impl MetalTexture {
         views.insert(key, v);
         super::streaming::tick(super::streaming::C::ViewMade);
         Some(v)
+    }
+
+    /// A promotion redirects the old texture's handle and all its views
+    /// at submit time. Its successor cannot itself be promoted. Compare
+    /// the recorded targets directly, even if promotion happened while
+    /// a batch was being gathered. No cloned Arc or map lookup is needed.
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        self.handle == other.handle
+            || self.successor.get().is_some_and(|n| n.handle == other.handle)
+            || other.successor.get().is_some_and(|n| n.handle == self.handle)
     }
 
     /// The texture it was promoted to, if it was (`VICTORY_METAL_RT_LAZY_USAGE`).

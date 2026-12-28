@@ -11595,8 +11595,8 @@ enum {
                      // (texture, level | slice << 16, load | store << 8, clear depth bits), stencil
                      // (texture, level | slice << 16, load | store << 8, clear value), width,
                      // height, samples, layers. Load: 0 load, 1 clear, 2 don't care. Store: 0
-                     // store, 1 don't care. Bit 16 of the depth's actions (K_PASS_DEPTH_READ_ONLY): the
-                     // title's depth view is read-only (read by VICTORY_METAL_MERGE_PASSES alone).
+                     // store, 1 don't care. Bit 16 of the depth and stencil action words
+                     // marks that aspect read-only (read by VICTORY_METAL_MERGE_PASSES alone).
     K_END_PASS = 6,  // (nothing)
     K_RENDER_PIPELINE = 7, // pipeline, depth-stencil state (0: none)
     K_RASTER = 8,    // cull, winding, fill, depth bias, slope, clamp (float bits), depth clip mode
@@ -11662,12 +11662,12 @@ static const u64 K_BARRIER_TEXTURES = 1ull << 33, K_BARRIER_BUFFERS = 1ull << 34
 //   went before the run this pass is in, VICTORY_METAL_PULL_BATCH=2);
 // - a pass whose first draw would inherit a viewport or scissor set in the open encoder (a new encoder starts with
 //   the whole target; the recording sets both anew in every pass when the title has set any);
-// - a pass whose depth view is read-only (K_PASS_DEPTH_READ_ONLY) after one that may write depth: such a pass may
-//   sample the depth the pass before wrote, which is in the texture only once that pass's encoder has ended (a
+// - a pass whose depth or stencil becomes read-only (K_PASS_DEPTH_READ_ONLY in that aspect's actions): such a
+//   pass may sample what the pass before wrote, which is in the texture only once that pass's encoder has ended (a
 //   memory barrier in a render pass is not one for its targets on Apple GPUs). 2 merges these too, as the other
 //   fork does (a measurement: wrong where the pass does sample that depth).
 // Counted per 5 s on the VICTORY_METAL_CPU_TIMES line, or on a line of its own without it (`mp_say`).
-static const u64 K_PASS_DEPTH_READ_ONLY = 1ull << 16; // in a K_PASS's depth actions (victory-gpu `Stream::pass_reads_depth`)
+static const u64 K_PASS_DEPTH_READ_ONLY = 1ull << 16; // in each aspect's own K_PASS actions (depth 42, stencil 46)
 static const u64 K_PASS_HALF_B = 1ull << 17; // there too, with a depth target or not: VICTORY_METAL_AB=clearpass, half B (`Stream::pass`)
 static _Atomic u64 mp_merged, mp_prep, mp_store, mp_state, mp_depth, mp_said_ns;
 // VICTORY_METAL_PULL_BATCH, with the counters above: runs of passes prepared at once, their passes with a prep, and the
@@ -11707,7 +11707,8 @@ static int mp_continues(const u64 *w, u64 words, u64 at, const u64 *cur, int vp_
         const int i = q < 8 ? 5 * q : q == 8 ? 40 : 44;
         if (o[i] && ((o[i + 2] >> 8) & 0xff) % 2 != ((cur[i + 2] >> 8) & 0xff) % 2) { atomic_fetch_add(&mp_store, 1); return 0; }
     }
-    if (level < 2 && o[40] && (o[42] & K_PASS_DEPTH_READ_ONLY) && !(cur[42] & K_PASS_DEPTH_READ_ONLY)) {
+    if (level < 2 && ((o[40] && (o[42] & ~cur[42] & K_PASS_DEPTH_READ_ONLY)) ||
+                      (o[44] && (o[46] & ~cur[46] & K_PASS_DEPTH_READ_ONLY)))) {
         atomic_fetch_add(&mp_depth, 1);
         return 0;
     }
@@ -11914,9 +11915,9 @@ static id<MTLBuffer> rect_expand_scratch_buf(u64 bytes)
 static const char *CLEAR_UAV_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
-    "struct ClearUavArgs { uint4 v; uint x0; uint y0; uint w; uint h; uint slices; uint channels; };\n"
+    "struct ClearUavArgs { uint4 v; uint x0; uint y0; uint w; uint h; uint slices; uint channels_or_z; };\n"
     "kernel void clear_buf_u32(device uint *dst [[buffer(0)]], constant ClearUavArgs &a [[buffer(1)]], uint id [[thread_position_in_grid]]) {\n"
-    "    if (id < a.w) { uint ch = max(a.channels, 1u); dst[id] = a.v[id % ch]; }\n"
+    "    if (id < a.w) { uint ch = max(a.channels_or_z, 1u); dst[id] = a.v[id % ch]; }\n"
     "}\n"
     "kernel void clear_tex2d_f(texture2d<float, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
     "    if (p.x < a.w && p.y < a.h) d.write(as_type<float4>(a.v), uint2(a.x0 + p.x, a.y0 + p.y));\n"
@@ -11937,19 +11938,19 @@ static const char *CLEAR_UAV_SOURCE =
     "    if (p.x < a.w && p.y < a.h && p.z < a.slices) d.write(as_type<int4>(a.v), uint2(a.x0 + p.x, a.y0 + p.y), p.z);\n"
     "}\n"
     "kernel void clear_tex3d_f(texture3d<float, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint3 p [[thread_position_in_grid]]) {\n"
-    "    if (p.x < a.w && p.y < a.h && p.z < a.slices) d.write(as_type<float4>(a.v), uint3(a.x0 + p.x, a.y0 + p.y, p.z));\n"
+    "    if (p.x < a.w && p.y < a.h && p.z < a.slices) d.write(as_type<float4>(a.v), uint3(a.x0 + p.x, a.y0 + p.y, a.channels_or_z + p.z));\n"
     "}\n"
     "kernel void clear_tex3d_u(texture3d<uint, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint3 p [[thread_position_in_grid]]) {\n"
-    "    if (p.x < a.w && p.y < a.h && p.z < a.slices) d.write(a.v, uint3(a.x0 + p.x, a.y0 + p.y, p.z));\n"
+    "    if (p.x < a.w && p.y < a.h && p.z < a.slices) d.write(a.v, uint3(a.x0 + p.x, a.y0 + p.y, a.channels_or_z + p.z));\n"
     "}\n"
     "kernel void clear_tex3d_i(texture3d<int, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint3 p [[thread_position_in_grid]]) {\n"
-    "    if (p.x < a.w && p.y < a.h && p.z < a.slices) d.write(as_type<int4>(a.v), uint3(a.x0 + p.x, a.y0 + p.y, p.z));\n"
+    "    if (p.x < a.w && p.y < a.h && p.z < a.slices) d.write(as_type<int4>(a.v), uint3(a.x0 + p.x, a.y0 + p.y, a.channels_or_z + p.z));\n"
     "}\n"
     "kernel void scale_tex3d_f(texture3d<float, access::read_write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint3 p [[thread_position_in_grid]]) {\n"
     "    if (p.x < a.w && p.y < a.h && p.z < a.slices) { uint3 c = uint3(a.x0 + p.x, a.y0 + p.y, p.z); d.write(d.read(c) * as_type<float>(a.v.x), c); }\n"
     "}\n";
 
-struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels; };
+struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels_or_z; };
 
 static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
 {
@@ -17940,7 +17941,11 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
             case K_CLEAR_UAV: {
                 atomic_fetch_add(&cmd_clearuav, 1);
                 if (len != 8) { ok = 0; break; }
-                u64 mode = o[0];
+                // The high word is the first depth plane only for 3D clears.
+                // Legacy writers set it to zero. Preserve all buffer modes.
+                u64 mode = (uint32_t)o[0];
+                uint32_t first_z = (uint32_t)(o[0] >> 32);
+                if (first_z && (mode < 7 || mode > 9 || o[4] > UINT32_MAX - first_z)) break;
                 __unsafe_unretained id<MTLComputePipelineState> cp = clear_uav_pipeline(mode);
                 if (!cp || !o[1]) break;
                 struct clear_uav_args ca = {
@@ -17950,7 +17955,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                     .w = (uint32_t)o[3],
                     .h = (uint32_t)(o[3] >> 32),
                     .slices = (uint32_t)o[4],
-                    .channels = (uint32_t)(o[3] >> 32),
+                    .channels_or_z = mode == 0 ? (uint32_t)(o[3] >> 32) : first_z,
                 };
                 if (mode == 0) {
                     if (!ca.w) break;
