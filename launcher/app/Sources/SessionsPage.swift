@@ -138,6 +138,12 @@ struct SessionDetail: View {
                 Figure(value: SessionText.length(session.duration), label: "Play time")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if let pacing = SessionText.pacing(session) {
+                Label(pacing, systemImage: "waveform.path.ecg")
+                    .font(.system(size: 12)).monospacedDigit().foregroundStyle(Theme.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help("Time between displayed frames, including generated frames. A hidden window can interrupt display timestamps. Times are approximate.")
+            }
             if session.points.count > 1 {
                 Card("Real FPS over time") {
                     VStack(alignment: .leading, spacing: 10) {
@@ -264,6 +270,12 @@ struct SessionChart: View {
     private func reading(_ point: Session.Point) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("\(SessionText.rate(point.fps)) FPS").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+            if let reading = point.delivery {
+                Text("\(SessionText.rate(reading.shown)) displayed FPS").font(.system(size: 11)).foregroundStyle(Theme.dim)
+                if let longest = reading.longest {
+                    Text("Longest gap \(SessionText.rate(longest)) ms").font(.system(size: 11)).foregroundStyle(Theme.dim)
+                }
+            }
             Text("\(SessionText.clock(point.second)) into the session").font(.system(size: 11)).foregroundStyle(Theme.dim)
         }
         .monospacedDigit()
@@ -289,7 +301,8 @@ struct SessionChart: View {
 
     /// Whole minutes for the axis, at most eight.
     static func minutes(_ end: Double) -> [Double] {
-        let step = [1, 2, 5, 10, 15, 20, 30, 60, 120, 240].first { end / $0 <= 7 } ?? 480
+        let step = [1, 2, 5, 10, 15, 20, 30, 60, 120, 240].first { end / $0 <= 7 }
+            ?? max(480, (end / 7).rounded(.up))
         return Array(stride(from: 0, through: end, by: step))
     }
 
@@ -388,11 +401,42 @@ enum SessionText {
     }
 
     static func short(_ session: Session) -> String {
-        "\(length(session.duration)), " + (session.typical.map { "\(rate($0)) FPS" } ?? "menus only")
+        "\(length(session.duration)), " + (session.typical.map { "\(rate($0)) FPS" } ?? "No gameplay samples")
+    }
+
+    /// Count only windows that have both a delivery report and a world sample.
+    /// The bridge and the renderer report independently, so the time is approximate.
+    static func pacing(_ session: Session) -> String? {
+        var samples = 0, gaps = 0, missing = 0, visible = 0
+        var peak: (ms: Double, second: Double)?
+        for point in session.points {
+            guard let reading = point.delivery else { continue }
+            samples += 1
+            gaps += reading.gaps
+            missing += reading.unshown
+            if reading.shown > 0 { visible += 1 }
+            if let ms = reading.longest, ms > (peak?.ms ?? 0) { peak = (ms, point.second) }
+        }
+        guard samples > 0 else { return nil }
+        var parts: [String] = []
+        if visible > 0 {
+            let count = gaps == 1 ? "1 gap" : "\(gaps) gaps"
+            parts.append("\(count) ≥90 ms in \(samples) \(samples == 1 ? "sample" : "samples")")
+            if let peak { parts.append("Longest \(rate(peak.ms)) ms near \(clock(peak.second))") }
+        }
+        if visible < samples {
+            let dark = samples - visible
+            parts.append("\(dark) \(dark == 1 ? "sample" : "samples") without displayed frames")
+        }
+        if missing > 0 {
+            parts.append("\(missing) missing \(missing == 1 ? "timestamp" : "timestamps")")
+        }
+        return parts.joined(separator: " · ")
     }
 
     static func spoken(_ session: Session) -> String {
         "Typical \(rate(session.typical)), slowest half minute \(rate(session.slowest)), length \(length(session.duration))"
+            + (pacing(session).map { ". \($0)" } ?? "")
     }
 
     /// For a message to somebody else: figures, build and settings. No folder names, so no user name.
@@ -402,6 +446,7 @@ enum SessionText {
             "Real frames a second: typical \(rate(session.typical)), slowest half minute \(rate(session.slowest))",
         ]
         if let shown = session.shown { lines.append("Shown with generated frames: \(rate(shown)) a second") }
+        if let pacing = pacing(session) { lines.append(pacing) }
         if let gpu = Sessions.median(session.points.map(\.gpu)) { lines.append("Graphics chip: \(rate(gpu)) ms a frame") }
         if !session.manifest.isEmpty { lines.append("Build: \(session.build) (\(session.manifest))") }
         if !session.profile.isEmpty { lines.append("Profile: \(session.profile)") }

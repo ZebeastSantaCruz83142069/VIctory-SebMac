@@ -139,8 +139,18 @@ enum Builds {
             build.supportsModMenu = build.requiresWineBus && identity.menu
             build.supportsMaxVisuals = build.requiresWineBus && identity.maxVisuals
             // The packer produces unique manifests for local builds. A renamed folder alone cannot establish a version.
-            build.title = suffix.isEmpty || suffix == release || suffix.hasPrefix("before-") ? "\(release) · \(identifier)" : suffix
-            build.about = "Built from \(release) source. Prepares Metal pipelines before play."
+            if build.requiresSelection, suffix.hasSuffix(".noindex"), !suffix.hasPrefix("before-") {
+                // The folder identifies a local copy. Only its provenance
+                // names the runtime and source. Keep the full path for selection.
+                let name = suffix.dropLast(".noindex".count)
+                let label = name.wholeMatch(of: #/[A-Za-z0-9][A-Za-z0-9_.-]{0,79}/#) == nil ? identifier : String(name)
+                let revision = build.commit.isEmpty ? "ID \(build.manifest)" : "source \(build.commit)"
+                build.title = "Local · \(label)"
+                build.about = "Local build · \(release) runtime · \(revision). Prepares Metal pipelines before play."
+            } else {
+                build.title = suffix.isEmpty || suffix == release || suffix.hasPrefix("before-") ? "\(release) · \(identifier)" : suffix
+                build.about = "Built from \(release) source. Prepares Metal pipelines before play."
+            }
         } else {
             build.title = suffix.isEmpty || suffix.hasPrefix("before-")
                 ? "Build \(day) · \(identifier)" : suffix

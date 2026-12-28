@@ -12,6 +12,15 @@ struct Session: Identifiable, Codable {
         var fps: Double
         /// What the graphics chip worked for one of them, in milliseconds.
         var gpu: Double
+        /// Delivery counts belong to the last complete report since the previous summary.
+        var delivery: Delivery?
+    }
+
+    struct Delivery: Hashable, Codable {
+        var gaps: Int
+        var unshown: Int, shown: Double
+        /// Time between successive display timestamps, including generated frames. Absent on older builds.
+        var longest: Double?
     }
 
     var log: URL
@@ -131,7 +140,6 @@ enum Sessions {
         let deliveries = text.places("victory_metal: delivery ")
         var shown: [Double] = []
         var delivery = 0
-        var before = 0
         for place in summaries {
             let whole = text.line(place)
             // The last line of a log can be cut off inside a number.
@@ -139,17 +147,26 @@ enum Sessions {
             let line = text.plain(whole, limit: 2000)
             let deliveryBefore = delivery
             while delivery < deliveries.count, deliveries[delivery] < place { delivery += 1 }
-            defer { before = place }
             guard let time = stamp(line), let fps = number(" fps=", line), let gpu = number(" gpu_ms=", line) else { continue }
-            session.gpuErrors = max(session.gpuErrors, Int(number(" gpu_errors=", line) ?? 0))
+            if let count = count(" gpu_errors=", line) { session.gpuErrors = max(session.gpuErrors, count) }
             // Menus and loading screens cost the graphics chip next to nothing; the world never took under 20 ms.
             guard gpu >= 20, fps > 0 else { continue }
-            session.points.append(.init(second: time - start.timeIntervalSince1970, fps: fps, gpu: gpu))
-            if delivery > deliveryBefore, deliveries[delivery - 1] > before,
-                let all = number(" visible_fps ", text.plain(text.line(deliveries[delivery - 1]), limit: 400))
-            {
-                shown.append(all)
+            // A corrected wall clock can run backwards. The chart searches
+            // ordered samples and a slow stretch requires an ascending range.
+            let second = time - start.timeIntervalSince1970
+            guard second >= 0, second > (session.points.last?.second ?? -1) else { continue }
+            var point = Session.Point(second: second, fps: fps, gpu: gpu)
+            if delivery > deliveryBefore {
+                let record = text.plain(text.line(deliveries[delivery - 1]), limit: 400)
+                if let all = number(" visible_fps ", record) {
+                    shown.append(all)
+                    if let gaps = count(" gaps90 ", record), let unshown = count(" unshown ", record) {
+                        let longest = number(" longest_ms ", record).flatMap { $0 > 0 ? $0 : nil }
+                        point.delivery = .init(gaps: gaps, unshown: unshown, shown: all, longest: longest)
+                    }
+                }
             }
+            session.points.append(point)
         }
         session.typical = median(session.points.map(\.fps))
         session.shown = median(shown)
@@ -160,7 +177,7 @@ enum Sessions {
         // "first-chance exception" lines are normal: the title handles those itself.
         session.crashed = !text.places("VIctory: unhandled exception", most: 1).isEmpty
         let end = lastStamp(text).map { Date(timeIntervalSince1970: $0) } ?? changed ?? start
-        session.duration = max(0, end.timeIntervalSince(start))
+        session.duration = max(session.points.last?.second ?? 0, end.timeIntervalSince(start))
         return session
     }
 
@@ -250,7 +267,17 @@ enum Sessions {
     /// The number after a name.
     private static func number(_ name: String, _ line: String) -> Double? {
         guard let range = line.range(of: name) else { return nil }
-        return Double(line[range.upperBound...].prefix { $0.isNumber || $0 == "." })
+        let field = line[range.upperBound...].prefix { !$0.isWhitespace }
+        // The chart converts rate labels to Int. Even a finite exponent
+        // can overflow those labels or the scale above the highest rate.
+        guard let value = Double(field), value.isFinite, value >= 0, value <= Double(UInt32.max) else { return nil }
+        return value
+    }
+
+    /// Only whole counters can be added to other reports.
+    private static func count(_ name: String, _ line: String) -> Int? {
+        guard let value = number(name, line) else { return nil }
+        return Int(exactly: value)
     }
 
     /// The log's bytes, searched in place: a log has up to 40 MB.
@@ -310,7 +337,7 @@ enum Sessions {
         /// Raised when a session is read in another way.
         var version = Cache.current
         var entries: [String: Entry] = [:]
-        static let current = 1
+        static let current = 2
         static var file: URL { Paths.support / "sessions.json" }
 
         /// Size and date: a log only grows.

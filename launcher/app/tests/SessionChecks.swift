@@ -75,6 +75,58 @@ private struct InventedLog {
     }
     if seen.count == 2 { t.equal(seen[0].points, seen[1].points, "colours change nothing") }
 
+    // The two clocks drift. Count the last delivery before each world sample, once.
+    var cadence = InventedLog()
+    func delivery(_ gaps: String, _ missing: Int, _ shown: Int, _ longest: String = "") -> String {
+        "victory_metal: delivery 5.000 s: real 75 generated 75 unshown \(missing) gaps90 \(gaps) visible_fps \(shown)\(longest)\n"
+    }
+    cadence.text += delivery("8", 3, 30, " longest_ms 905")
+    cadence.summary(20, fps: 30, gpu: 2) // menu
+    cadence.summary(25, fps: 15, gpu: 60) // no new report
+    cadence.text += delivery("7", 2, 27, " longest_ms 630")
+    cadence.text += delivery("1", 1, 29, " longest_ms 120.5")
+    cadence.summary(30, fps: 15, gpu: 60)
+    cadence.text += delivery("2", 0, 30) // older build
+    cadence.summary(35, fps: 15, gpu: 60)
+    cadence.text += delivery("0", 4, 0, " longest_ms 0")
+    cadence.summary(40, fps: 15, gpu: 60)
+    cadence.text += delivery("1.5", 0, 31)
+    cadence.summary(45, fps: 15, gpu: 60)
+    cadence.text += delivery("100000000000000000000000", 0, 31)
+    cadence.summary(50, fps: 15, gpu: 60)
+    cadence.text += delivery("4", 2, 25, " longest_ms 520")
+    if let session = cadence.parsed() {
+        t.equal(session.points.map(\.delivery?.gaps), [nil, 1, 2, 0, nil, nil], "gaps matched to complete world summaries")
+        t.equal(session.points.compactMap(\.delivery?.longest), [120.5], "a zero gap or missing maximum has no time")
+        let report = SessionText.pacing(session) ?? ""
+        t.expect(report.contains("3 gaps ≥90 ms in 3 samples") && report.contains("near 00:30"), "gap count and peak location")
+        t.expect(report.contains("1 sample without displayed frames") && report.contains("5 missing timestamps"), "missing display data stays separate")
+        t.expect(SessionText.report(session).contains(report) && SessionText.spoken(session).contains(report), "shared and accessible pacing summary")
+    } else { t.expect(false, "pacing log parses") }
+
+    var hidden = InventedLog()
+    hidden.text += delivery("0", 3, 0, " longest_ms 0.00")
+    hidden.summary(25, fps: 16, gpu: 60)
+    t.equal(hidden.parsed().flatMap(SessionText.pacing), "1 sample without displayed frames · 3 missing timestamps", "no smoothness claim with no displayed frames")
+    var older = InventedLog()
+    older.text += "victory_metal: delivery 5.000 s: visible_fps 31.20\n"
+    older.summary(25, fps: 16, gpu: 60)
+    t.equal(older.parsed()?.shown, 31.2, "old displayed rate survives")
+    t.equal(older.parsed().flatMap(SessionText.pacing), nil, "no gap data stays unknown")
+
+    var damaged = InventedLog(coloured: false)
+    damaged.line(20, "metal frame summary fps=1e100 gpu_ms=60 gpu_errors=0")
+    damaged.text += delivery("1", 0, 30, " longest_ms 1e100")
+    damaged.summary(25, fps: 15, gpu: 60)
+    t.equal(damaged.parsed()?.points.map(\.fps), [15], "a finite exponent cannot overflow chart tick labels")
+    t.equal(damaged.parsed()?.points.first?.delivery?.longest, nil, "an invalid maximum stays unknown")
+
+    var rewound = InventedLog()
+    for i in 0..<5 { rewound.summary(40 - Double(i) * 5, fps: 15, gpu: 60) }
+    t.equal(rewound.parsed()?.points.map(\.second), [40], "a backwards clock cannot reverse a chart range")
+    t.equal(rewound.parsed()?.duration, 40, "duration includes the last accepted sample")
+    t.expect(SessionChart.minutes(100_000).count <= 8, "a large clock jump cannot flood the axis")
+
     // One stop of five seconds is not the slowest half minute by itself.
     var stop = InventedLog()
     for i in 0..<20 { stop.summary(30 + Double(i) * 5, fps: i == 10 ? 3 : 15, gpu: 60) }
@@ -100,6 +152,9 @@ private struct InventedLog {
     var menus = InventedLog()
     for i in 0..<5 { menus.summary(20 + Double(i) * 5, fps: 34, gpu: 1.5) }
     t.equal(menus.parsed()?.typical, nil, "menus only")
+    if let menu = menus.parsed() {
+        t.expect(SessionText.short(menu).contains("No gameplay samples"), "no gameplay inference from missing samples")
+    }
     t.equal(menus.parsed()?.points.count, 0, "menus have no line")
     t.equal(menus.parsed()?.duration, 40, "menus have a length")
     var cut = InventedLog(coloured: false)
@@ -233,6 +288,17 @@ private struct InventedLog {
     } else {
         t.expect(false, "read review copy for selection test")
     }
+
+    let localName = Builds.installedName + "-Next-Visual1.noindex"
+    let localFolder = try make(localName, "Checkout at staging 0123456789abcdef0123456789abcdef01234567 clean\nRuntime release v0.1.8\nRuntime feature mod-menu-v1\n", day: 9)
+    if let candidate = Builds.read(localFolder) {
+        t.equal(candidate.name, localName, "preview identity includes the actual folder suffix")
+        t.equal(candidate.title, "Local · Next-Visual1", "a local preview has a short display name")
+        t.expect(candidate.about.contains("v0.1.8 runtime · source 0123456789ab"), "the runtime and revision come from provenance")
+        t.expect(candidate.requiresSelection && candidate.currentRelease && candidate.requiresWineBus && candidate.supportsModMenu
+                 && !candidate.supportsMaxVisuals, "local title leaves selection and release capabilities alone")
+    } else { t.expect(false, "the preview is readable") }
+    try files.removeItem(at: localFolder)
 
     // The older runtime keeps its name, selection and shader preparation.
     let before = try make(Builds.installedName + "-v0.1.4", "Runtime release v0.1.4\n", day: 3)
