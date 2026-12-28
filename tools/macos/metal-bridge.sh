@@ -132,7 +132,8 @@ static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
 // segments; the lock is for that pointer alone). What they build is added and saved on `archive_save_queue`, one
 // after the other, and no build waits for it. With one lock for all of it, every build waited while a save wrote
 // its segment: 1.45 s for one of 98 MB on an M1 Max, and one first run made 37 saves of up to 84 MB (24 December).
-static id<MTLBinaryArchive> binary_archive;
+static id<MTLBinaryArchive> binary_archive; // mutable only on the writer queue after init
+static int archive_enabled; // fixed before pipeline workers start
 static pthread_rwlock_t archive_lock = PTHREAD_RWLOCK_INITIALIZER;
 static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count, archive_save_scheduled, archive_save_soon;
@@ -201,11 +202,14 @@ static uint64_t msc_compat_flags(void)
     return flags;
 }
 
-static u64 arc_loaded, arc_size, arc_run_done;
-static int arc_segs, arc_loaded_n, arc_kept, arc_seg_adds;
+static u64 arc_loaded, arc_size;
+static int arc_loaded_n, arc_seg_adds;
+// Pipeline workers may print the counters while the queue adds or rotates.
+static _Atomic int arc_segs, arc_kept;
+static _Atomic u64 arc_saved;
 static int arc_seg_draws; // whether a render or mesh pipeline was added to this segment
 static NSArray *arc_all;
-static u64 arc_add_ns, arc_save_ns; // spent on the queue
+static _Atomic u64 arc_add_ns, arc_save_ns; // spent on the queue
 static NSString *arc_root;
 static NSMutableArray *arc_pending, *arc_seg_list;
 static int arc_new_segment(void);
@@ -283,8 +287,12 @@ static void init_cache(void)
     arc_root = root;
     arc_pending = [NSMutableArray new];
     if (arc_new_segment()) {
+        archive_enabled = !getenv("MTL_SHADER_VALIDATION");
         atexit(save_archive_at_exit); archive_saved_at_exit = 1;
         arc_say(1);
+    } else {
+        // An older archive in this directory cannot certify a new warmup.
+        fprintf(stderr, "victory_metal: pipeline archive: saves 0, failed 1 (no writable segment)\n");
     }
 }
 
@@ -307,8 +315,10 @@ static NSArray *arc_lookup(void)
 static int arc_new_segment(void)
 {
     id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil];
-    if (!a) return 0;
+    // The previous writer may already be published in arc_all. Even if
+    // allocation fails, never append to it or overwrite its file again.
     binary_archive = a;
+    if (!a) { archive_path = nil; return 0; }
     archive_path = [arc_root stringByAppendingPathComponent:[NSString stringWithFormat:@"pipelines-%llx-%d-%d.metallib",
                     (unsigned long long)time(NULL), (int)getpid(), arc_segs++]];
     arc_size = 0;
@@ -328,7 +338,7 @@ static void arc_say(int now)
             "beside the builds: adds %.1f s, saves %.1f s\n",
             arc_loaded_n, arc_loaded / 1e6, arc_segs, atomic_load(&arc_n[0]), atomic_load(&arc_n[1]), atomic_load(&arc_n[2]), atomic_load(&arc_n[3]),
             arc_add_err[0] ? arc_add_err : "-", atomic_load(&arc_n[4]), atomic_load(&arc_n[5]), arc_save_err[0] ? arc_save_err : "-", arc_kept,
-            (arc_run_done + arc_size) / 1e6, atomic_load(&arc_n[6]), arc_add_ns / 1e9, arc_save_ns / 1e9);
+            atomic_load(&arc_saved) / 1e6, atomic_load(&arc_n[6]), arc_add_ns / 1e9, arc_save_ns / 1e9);
     os_unfair_lock_unlock(&arc_err_lock);
 }
 static void arc_note(int i, NSError *e)
@@ -343,12 +353,41 @@ static void arc_note(int i, NSError *e)
     if (i < 4) arc_say(0);
 }
 
-// On the queue.
+// On the queue. A failed save can lose the writer's contents. Keep
+// unsaved descriptors until every one has made it into a new segment.
+static BOOL arc_insert(id d, NSError **err)
+{
+    if ([d isKindOfClass:[MTLComputePipelineDescriptor class]])
+        return [binary_archive addComputePipelineFunctionsWithDescriptor:d error:err];
+    if ([d isKindOfClass:[MTLRenderPipelineDescriptor class]])
+        return [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:err];
+    return [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:err];
+}
+static BOOL arc_writable(void)
+{
+    if (binary_archive) return YES;
+    if (!arc_new_segment()) {
+        arc_note(3, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOMEM userInfo:nil]);
+        return NO;
+    }
+    for (id d in arc_pending) {
+        NSError *err = nil;
+        if (!arc_insert(d, &err)) {
+            arc_note(3, err);
+            binary_archive = nil; // retry the whole set, never save a prefix
+            archive_path = nil;
+            return NO;
+        }
+        arc_seg_draws |= ![d isKindOfClass:[MTLComputePipelineDescriptor class]];
+    }
+    arc_seg_adds = (int)arc_pending.count;
+    [arc_seg_list addObjectsFromArray:arc_pending];
+    return YES;
+}
 static void save_archive_now(void)
 {
-    if (!binary_archive || !archive_path) return;
-    u64 dirty = atomic_exchange(&archive_dirty_count, 0);
-    if (!dirty) return;
+    if (!atomic_load(&archive_dirty_count) || !arc_writable()) return;
+    atomic_store(&archive_dirty_count, 0);
     u64 began = now_ns();
     static _Atomic u64 seq;
     NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d.%llu", archive_path, (int)getpid(), atomic_fetch_add(&seq, 1)];
@@ -374,6 +413,7 @@ static void save_archive_now(void)
         err = [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:nil];
     }
     if (ok) {
+        atomic_fetch_add(&arc_saved, size - arc_size);
         arc_size = size;
         [arc_pending removeAllObjects];
         // 512 adds (about 120 MB of the game's) or 128 MB a segment: a save writes the whole segment again, and builds
@@ -383,7 +423,6 @@ static void save_archive_now(void)
         // the 347 later saves of a segment in the game's logs failed, none of the 227 first ones). Compute
         // pipelines do not.
         if (arc_seg_draws || arc_seg_adds >= 512 || size >= 128000000ull) {
-            arc_run_done += size;
             pthread_rwlock_wrlock(&archive_lock);
             arc_all = [arc_all arrayByAddingObject:binary_archive];
             pthread_rwlock_unlock(&archive_lock);
@@ -393,7 +432,7 @@ static void save_archive_now(void)
         unlink(tmp.UTF8String);
         // The pipeline the error names ("pipeline no. 'N'"), as added to this segment (N and N + 1, which of
         // them it counts from is not known).
-        NSRange at = [err.localizedDescription rangeOfString:@"pipeline no. '"];
+        NSRange at = err ? [err.localizedDescription rangeOfString:@"pipeline no. '"] : NSMakeRange(NSNotFound, 0);
         for (int j = 0; at.location != NSNotFound && j < 2; j++) {
             NSUInteger n = (NSUInteger)[[err.localizedDescription substringFromIndex:NSMaxRange(at)] integerValue] + j;
             if (n >= arc_seg_list.count) break;
@@ -403,18 +442,10 @@ static void save_archive_now(void)
         }
         // A failed save leaves the archive without what it held: the adds since the last good save go
         // again into a new segment, to be saved at the next save.
-        arc_run_done += arc_size;
-        if (arc_new_segment() && arc_pending.count) {
-            for (id d in arc_pending) {
-                if ([d isKindOfClass:[MTLComputePipelineDescriptor class]]) [binary_archive addComputePipelineFunctionsWithDescriptor:d error:nil];
-                else if ([d isKindOfClass:[MTLRenderPipelineDescriptor class]]) [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:nil];
-                else [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
-                arc_seg_draws |= ![d isKindOfClass:[MTLComputePipelineDescriptor class]];
-            }
-            atomic_fetch_add(&archive_dirty_count, arc_pending.count);
-            arc_seg_adds = (int)arc_pending.count;
-            [arc_seg_list addObjectsFromArray:arc_pending];
-        }
+        binary_archive = nil;
+        archive_path = nil;
+        atomic_store(&archive_dirty_count, arc_pending.count);
+        arc_writable(); // on allocation or replay failure, the next add or save retries
     }
     arc_save_ns += now_ns() - began;
     arc_note(ok ? 4 : 5, err);
@@ -459,9 +490,8 @@ static void arc_add(id d)
         @autoreleasepool {
             NSError *e = nil;
             u64 t = now_ns();
-            BOOL ok = [d isKindOfClass:[MTLComputePipelineDescriptor class]] ? [binary_archive addComputePipelineFunctionsWithDescriptor:d error:&e]
-                    : [d isKindOfClass:[MTLRenderPipelineDescriptor class]] ? [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:&e]
-                    : [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:&e];
+            if (!arc_writable()) return;
+            BOOL ok = arc_insert(d, &e);
             arc_add_ns += now_ns() - t;
             arc_added(ok, e, d);
         }
@@ -10507,9 +10537,8 @@ static int arc_with(id<MTLFunction> fragment)
 }
 static int use_binary_archive(void)
 {
-    static int on = -1;
-    if (on < 0) on = !getenv("MTL_SHADER_VALIDATION");
-    return on && binary_archive != nil;
+    // A writer rotation must not race a load of the mutable ObjC object.
+    return archive_enabled;
 }
 
 // VICTORY_METAL_CONCURRENT_PIPES=<fnv,fnv,...> (the FNV-1a hashes `VICTORY_METAL_GPU_TIMES=1` logs for each
