@@ -168,6 +168,11 @@ private struct InventedLog {
         return folder
     }
     t.equal(Builds.find().count, 0, "no builds in an empty home")
+    let upgraded = ["next"] + Builds.releases
+    t.expect(Builds.usesFeatureMarkers("v0.1.7", in: upgraded) && Builds.usesFeatureMarkers("next", in: upgraded),
+             "adding a release retains the rollback driver and feature markers")
+    t.expect(!Builds.usesFeatureMarkers("v0.1.6", in: upgraded) && !Builds.usesFeatureMarkers("unknown", in: upgraded),
+             "older and unknown releases do not gain features")
     let installed = try make("VIctory-SebMac-1.0.0-R7", "Local candidate\nBase commit 0123456789abcdef0123456789abcdef01234567; more\n", day: 1)
     let older = try make("VIctory-SebMac-1.0.0-R7-before-a", "Checkout at staging fedcba9876543210fedcba9876543210fedcba98 clean\n", day: 2)
     _ = try make("VIctory-SebMac-1.0.0-R7-before-b", "no commit in here\n", day: 3)
@@ -287,6 +292,12 @@ private struct InventedLog {
     let duplicate = try make(Builds.installedName + "-duplicate", "Runtime release v0.1.7\nRuntime feature max-visuals-v1\nRuntime feature max-visuals-v1\n", day: 4)
     t.expect(Builds.read(duplicate) == nil, "ambiguous feature metadata is never offered")
     try files.removeItem(at: duplicate)
+    let taggedOld = try make(Builds.installedName + "-old-marked", "Runtime release v0.1.6\nRuntime feature mod-menu-v1\nRuntime feature max-visuals-v1\n", day: 3)
+    t.expect(Builds.read(taggedOld)?.supportsModMenu == false && Builds.read(taggedOld)?.supportsMaxVisuals == false,
+             "feature claims on a legacy runtime do not grant support")
+    try files.removeItem(at: taggedOld)
+    t.expect(Builds.read(release)?.supportsModMenu == true && Builds.read(release)?.supportsMaxVisuals == true,
+             "v0.1.7 retains its declared overlay and display capabilities")
     let renamed = try make(Builds.installedName + "-v1.0.3-test1", "Older runtime\n", day: 3)
     t.expect(Builds.read(release)?.title.hasPrefix("v0.1.7 · ") == true, "release name from the packer")
     t.equal(Builds.read(rebuilt)?.title, "My copy", "a custom build keeps its name")
@@ -298,11 +309,22 @@ private struct InventedLog {
     }
     t.equal(await Builds.check(current), .whole(files: Builds.required.count + 2), "current runtime includes the controller driver")
     t.equal(await Builds.check(prior), .whole(files: Builds.required.count + 1), "pre-upgrade layout still verifies")
+    let oldList = last / "RELEASE.sha256"
+    let oldGood = try Data(contentsOf: oldList)
+    let unlisted = String(decoding: oldGood, as: UTF8.self).split(separator: "\n").filter { !$0.hasSuffix("PROVENANCE.txt") }
+    try Data(unlisted.joined(separator: "\n").utf8).write(to: oldList)
+    t.equal(await Builds.check(prior), .damaged(["PROVENANCE.txt"]), "runtime metadata must be covered whenever present")
+    try oldGood.write(to: oldList)
+    var rollbackCheck = current
+    rollbackCheck.currentRelease = false
+    t.expect(rollbackCheck.requiresWineBus, "the rollback package still requires its controller driver")
     let newList = release / "RELEASE.sha256"
     let good = try String(contentsOf: newList, encoding: .utf8)
     try Data(good.split(separator: "\n").filter { !$0.hasSuffix(Builds.wineBus) }.joined(separator: "\n").utf8).write(to: newList)
     try files.removeItem(at: release / Builds.wineBus)
     t.equal(await Builds.check(current), .damaged([Builds.wineBus]), "missing controller driver and entry do not cancel each other")
+    try Data("Runtime release v0.1.6\n".utf8).write(to: release / "PROVENANCE.txt")
+    t.equal(await Builds.check(rollbackCheck), .damaged([Builds.wineBus]), "editing rollback metadata cannot drop the driver check")
     try Data("Runtime release v0.1.6\nRuntime release v0.1.7\n".utf8).write(to: release / "PROVENANCE.txt")
     t.expect(Builds.read(release) == nil, "reject conflicting releases even if one is current")
     t.equal(await Builds.check(current), .unreadable, "reject changed identity after discovery")
