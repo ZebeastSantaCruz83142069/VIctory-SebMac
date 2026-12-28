@@ -4,7 +4,7 @@
 
 ## Open it
 
-1. For this guide, use **Builds → Refresh** in VIctory Launcher 1.1.10 and select the separate local **v0.1.8-PreRelease.noindex** runtime. Confirm its **Selected** badge. The launcher lists only builds already present on your Mac. Quit the game normally before changing builds. To roll back, select your previous build and relaunch. The local **v0.1.7-F7-Cockpit.noindex** supports first person through the View page, while **F6**, camera status and controller navigation in the panel require the new preview. The standard v0.1.7 prerelease opens the earlier single-list menu.
+1. For this guide, use **Builds → Refresh** in VIctory Launcher 1.1.10 and select the separate local **v0.1.8** runtime. Confirm its **Selected** badge. The launcher lists only builds already present on your Mac. Quit the game normally before changing builds. To roll back, select your previous build and relaunch. The local **v0.1.7-F7-Cockpit.noindex** supports first person through the View page, while **F6**, camera status and controller navigation in the panel require the new preview. The standard v0.1.7 prerelease opens the earlier single-list menu.
 2. Under **Controls → In-game overlay**, leave **Victory-SebMac Mod Menu** on. The switch is on by default. If you added a custom `VICTORY_MOD_MENU` line in **All switches**, that line takes precedence. Remove it to use the toggle.
 3. Press **Play**. Once the game is in front and has drawn a picture, tap **F7**. **⌘ Shift M** is an alternative when Wine forwards the Command key. Opening the panel takes the keyboard. Once it is open, a controller works it too.
 
@@ -58,7 +58,7 @@ Other combinations show **Custom**. Selecting a preset replaces all seven Drive 
 
 The camera starts off at every launch. The cockpit build asks the game’s own camera selector for the view from the character’s eyes. The same switch applies on foot. Steering, acceleration and right-stick look keep their current mappings. No phone, zoom or special driving input is needed. The title controls transitions and can choose a different view for scripted scenes. Changing cameras can briefly darken the picture. Turn the setting off before a mission or cutscene if the view behaves unexpectedly.
 
-**Pending** appears in the panel during the first second of a camera request. **Waiting** means the choice was made more than a second ago and the game’s camera code has not picked it up yet, as in a load or a scripted scene. **On** means it has. The game can still show another view of its own after that.
+**Pending** appears in the panel during the first second of a camera request. **Waiting** means the choice was made more than a second ago and the game’s camera code has not picked it up yet, as in a load or a scripted scene. **On** means the game has accepted the request. A phone view already active when you press F6 does not count. The game can still show another view of its own after that.
 
 This local option requires native Metal and the exact supported Series 1.0.2.1 build. The loader checks compatibility at launch. **Unavailable** means the check failed or the camera module was disabled. Normal driving and the other View controls are still available. The camera changes only this session.
 

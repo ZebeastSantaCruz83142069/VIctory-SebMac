@@ -243,7 +243,8 @@ METAL_MESH_PULL_MORE | clip,linked | Two rarer kinds of geometry take the short 
 METAL_PULL_SIMD | 1;0 | A faster way to read that geometry. |
 METAL_CULL_CUT | 0;1 | Tests a separate submission for the mesh visibility pass. | The daytime test still showed alternating lamps with this enabled.
 GLASS_LOG | 0;1 | Reports shadow dispatches and a sample of tile counts. | Diagnostics only. The extra copy can affect timing.
-LAMP_COVERAGE | 0;1 | Counts samples that passed visibility tests on vehicle lights. | Diagnostic only. Requires blink meter level 2. Changes timing.
+LAMP_COVERAGE | 0;1 | Measures visible vehicle lights and material changes in the surface pass. | Diagnostic only. Requires blink meter level 2. Changes timing.
+LAMP_PHASE | 0;1 | Reorders camera samples to check alternating lights. | Diagnostic only. Requires blink meter level 2. Off in normal play.
 LAMP_MATH | 0;1;quad | Checks arithmetic on vehicle lamps. | Test 1 for exact legacy multiplication or quad for native pixel swaps. Each selects a separate shader variant.
 FRAMEGEN_MIRROR | 1;0 | Tracks reflected headlights in generated pictures. | Requires glass tracking. Set to 0 to compare with cabin motion alone.
 FRAMEGEN_GLASS | 1;0 | Tracks thin windshield reflections during camera motion. | Requires cabin tracking and a reliable estimate from nearby surfaces. Set to 0 to compare against world motion alone.
@@ -530,7 +531,7 @@ def stands_alone(text):
 LAB = re.compile(r"_CHILD$|^VICTORY_(PROFILE|RECORD|STACKS|XMA_|WIDE_|REF_|PAIRS|PC_DXC|P10|P20|INFLATE_|MESH_PROBE|METAL_SEQUENCE|METAL_SPLIT_FNV|METAL_LABELS|"
                  r"METAL_PAD$|METAL_SPY|SAVE_|RELAUNCHED_FROM|METAL_ARCHIVE_FAIL|METAL_DIRTY_WHY|METAL_ERROR_DETAIL|METAL_GPU_BY_PASS|METAL_UPLOAD_REPEATS|METAL_CPU_WRITES|"
                  r"METAL_BOX|MEMORY_KINDS|HOT_PAGES|PHYSICAL_RUNS|MIRROR_COVER|WHOLE_CHANGED|PEEK|PRESENT_TARGET|BCPACK_CASES|COPY_MODE|CONSOLE_DXC|DXIL|REQUIRE_MSC|FRAMEGEN_OFF|"
-                 r"SHADER_SOURCE_HASH|SHADER_CLEAN_TESTS|AUDIO_CAPTURE|PILOT|RENDER_SIZE_LOG|MERGE_MESH_ROWS|OPENED_FAULTS|FAST_KEYS)")
+                 r"SHADER_SOURCE_HASH|SHADER_CLEAN_TESTS|AUDIO_CAPTURE|PILOT|RENDER_SIZE_LOG|MERGE_MESH_ROWS|OPENED_FAULTS|LAMP_COVERAGE|LAMP_PHASE|LAMP_MATH|FAST_KEYS)")
 
 TESTS = re.compile(
     r"(_LOG|_REPORT|_STATS|_TRACE|_DUMP|_PROBE|_SHOT|_SHOTS|_COUNT|_WATCH|_CAPTURE|_TIMES|_CHECK|_CHECKS|_VERIFY|_DEBUG|_AB|_BENCH|_AUDIT|_DRY_RUN|_TIMELINE|_MEMLOG|_SAVE|_FIND|_EVERY|_SPLIT|_ONLY|_CENSUS|_REPLAY|_BREAKPOINTS|_DELAY_US|_WARP|_GBV|_DRED)$"

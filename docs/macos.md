@@ -129,6 +129,13 @@ R7 keeps the v0.1.7 settings below and adds these switches.
 - `VICTORY_METALFX_REACTIVE=1` tells the upscaler where light moves over the picture, so that it keeps less of the frames before there. `=0` brings the behavior of v0.1.7 back.
 - `VICTORY_METAL_UPSCALER_SHARPEN=0.6` and `VICTORY_METAL_PRESENT_STRENGTH=1.0` keep more of the fine detail. `0.4` for both brings the behavior of v0.1.7 back.
 - `VICTORY_FRAMEGEN_ORDER=0` keeps the pacing of v0.1.7. `=1` lets two real frames wait their turn, which delays them.
+- `VICTORY_FRAMEGEN_GLASS` defaults on with cabin tracking. It compares fine ridges in both real pictures against nearby moving scenery. `=0` disables the windshield and reflection corrections and retains the camera estimator.
+- `VICTORY_FRAMEGEN_MIRROR` defaults on with glass tracking. When depth follows a nearby mirror housing, two independently matched bright features can supply a shared horizontal displacement. Discontinuities, unsupported views and isolated flashes keep the normal interpolation. `=0` disables this part alone.
+- `VICTORY_METAL_CULL_CUT=0` keeps the normal command boundaries. `=1` can now identify the meshlet visibility pipeline by the original program identifier. In daylight trials it did not stop the lamp alternation.
+- `VICTORY_METAL_PREPARE_R7=1` supplements a valid older launcher preparation list with missing R7 pipelines. The runtime uses the same additional keys for early scheduling.
+- `VICTORY_METAL_UPSCALE_QHD=1` is optional. After MetalFX, the higher-resolution path fits the 1920 × 1080 picture to a viewport of at least 2560 × 1440 before the HUD. On M1 Max, use **Standard** and the separate **Display** option to retain the ordinary effects.
+
+For local measurements, use `VICTORY_METAL_BLINK_METER=2` and `VICTORY_LAMP_COVERAGE=1`. The counters track material changes across color passes and affect timing. Adding `VICTORY_LAMP_PHASE=1` changes the sequence of camera offsets while keeping each position once per cycle. All three switches stay off in normal play.
 
 ### R7 defaults in v0.1.7
 

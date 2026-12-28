@@ -1,40 +1,41 @@
 # VIctory-SebMac v0.1.8
 
-A local candidate, not published. It uses VIctory Launcher 1.1.10 and the R7 Visual profile. v0.1.7 F7 Cockpit stays the build to go back to. The candidate still names itself v0.1.7 to the launcher, which checks that text.
+This local test build works with VIctory Launcher 1.1.10 and the R7 Visual profile. The launcher still reads the v0.1.7 compatibility marker. Publication and final driver approval are pending.
 
 ## Start and rollback
 
-Keep the Cockpit runtime, the previous launcher and a save backup. Leave the two runtimes in separate folders. In **Builds**, refresh, select the new folder and choose **Verify files**. To go back, quit the game, select the Cockpit folder and verify it. Both use the same play prefix and leave game progress in place.
+Keep the Cockpit runtime, the previous launcher and a save backup. Keep the runtimes in separate folders. In **Builds**, choose **Refresh**, select the new folder and choose **Verify files**. To go back, quit the game, select **v0.1.7-F7-Cockpit** and verify it. Normal play uses the same prefix and saves with both builds.
 
-If you changed **Sharpening** in the launcher before, set it to 0.60 once. A saved value wins over the new default.
+Use **Standard** to retain smoke and dust shadows on an M1 Max. If you previously chose a sharpening setting, it takes priority. Set it to **0.60** to match the new default.
 
 ## The picture in motion
 
-About every second picture on the screen is generated from two real ones. These changes are all in the generated pictures. A fault that both real pictures have stays.
+The frame generator makes a picture between two real ones. The following changes affect these intermediate pictures.
 
-- **The road behind your car.** At speed at night the car's shadow and the red of its tail lamps ran away with the road in every generated picture, a trail that blinked. They now stay with the car, also while it passes a street lamp and its shadow swings round it.
-- **Other cars** appear where they were at that time. An oncoming car ran ahead of itself. Its shadow and the light of its lamps go along with it, and a headlight behind a window pillar no longer goes out.
-- **First person.** From the driver's seat the dashboard could pass for the world, and the camera's movement was not found. It is worked out from the road and what stands beside it now.
-- **The road between street lamps and under trees** moves with the car's speed. Most of it stood still.
+- The road uncovered by a moving car draws on both real pictures. The aim is to keep the car’s shadow, reflected red light and the road moving at their own speeds.
+- The camera follows the road and the scenery even when the dashboard takes up much of the screen. A cut clears the old car bounds. Oncoming vehicles, their shadows and their lights get separate motion estimates.
+- Fine windshield streaks can move with the cabin while the scenery moves behind them. The check looks at both real pictures and rejects repeating patterns that also match the world motion.
+- In first person, bright pairs moving sideways in a reflection can slide across the mirror while its housing stays still. Both lights must move together and lie at the expected depth. Isolated or ambiguous lights keep the ordinary interpolation.
+- `VICTORY_FRAMEGEN_MIRROR=0` disables the reflection correction. `VICTORY_FRAMEGEN_GLASS=0` disables both glass corrections. See [the R7 settings](macos.md#r7-defaults-in-v018) for the individual controls.
 
-`VICTORY_FRAMEGEN_LAMP=1`, `_TRAFFIC=0`, `_CABIN=0` and `_SHADE=1` bring the behavior of v0.1.7 back one by one.
+## Light and detail
 
-## The real picture
+- Fixed the address calculation for the widened transparency mask used by the shadow pass. Two previously skipped screen-space shadow variants can now run. Correct reads of the mask and of changing depth maps have been checked in controlled GPU tests.
+- The upscaler gives less weight to stale detail beside a moving car or a changing shadow. The sharpeners preserve more fine detail. The exposure and color settings stay the same.
+- For a higher-resolution screen, try **Display → 1440p and higher upscaling** with **Smooth** and **1920 × 1080** output. It applies a bounded cubic filter to the finished 1080p picture before drawing the HUD. The title still renders at 1280 × 720. Smaller viewports and the Pixel Art lens bypass the extra step. It remains optional on the M1 Max.
 
-- The upscaler keeps less of the frames before where light moves over the picture (`VICTORY_METALFX_REACTIVE=1`), so a car and its shadow leave less of a trail.
-- Both sharpening steps were too weak for a large screen and are stronger (`VICTORY_METAL_UPSCALER_SHARPEN=0.6`, `VICTORY_METAL_PRESENT_STRENGTH=1.0`). Brightness, contrast and colors are unchanged.
-- 78 more of the title's programs are prepared before play. Two of them once stopped the game for 2.5 seconds.
+## First person and F7
 
-## First person, F7 and the race readout
+Park the car and press **F6**, or **Fn + F6** on a keyboard with media keys. Press it again to return. **F7 → 3 View** shows **Pending**, then **Waiting** if the game has yet to accept the camera. **First person on** confirms acceptance. A phone view already active when you press F6 no longer confirms the request. Each session starts with first person off.
 
-- Park and press **F6** for the native first-person camera, and again to return. Use **Fn** with it on keyboards whose top row controls media. **F7 → 3 View** shows the state. **Waiting** means the game has not confirmed it yet. First person starts off for each session.
-- The F7 panel and the race readout are redrawn. A controller works inside the panel: D-pad to move, LB and RB for the pages, A to choose, X to reset a row, B to close. The game goes on while it is open. See [the menu](mod-menu.md).
-- A short interruption of the picture no longer clears what you chose in F7.
+The redesigned panel supports controller navigation. Use the D-pad to move, LB and RB to change pages, A to choose, X to reset a row and B to close. The game continues while the panel is open. Brief interruptions keep the menu settings. Held lap keys stay suppressed until release if the panel loses its picture. See [the menu guide](mod-menu.md).
 
-## Pacing
+## Startup and pacing
 
-The pacing of v0.1.7 stays. A different order of real and generated pictures (`VICTORY_FRAMEGEN_ORDER=1`) was tried in a pre-release and made the controls 8 to 9 ms slower in the median. It is off.
+A draw that needs a queued pipeline can now raise its priority only after the queue has counted the work. Late requests share the remaining wait time for the current frame. The startup list includes 79 additional pipelines. The runtime can supplement a valid older launcher list, including car-paint work that previously caused a long pause. An option that increased median control delay by 8–9 ms in earlier testing stays off. Standard keeps `VICTORY_FRAMEGEN_ORDER=0`.
 
-## What was checked
+## What has been checked
 
-See [the settings](macos.md#r7-defaults-in-v018) for each change and how it was measured. The picture tests use drawn scenes with a known true picture in the middle, seen from behind the car and from the driver's seat, by day and by night. They show what the generator does, not how the title looks. [The checklist](r7-validation.md) covers what a drive has to show.
+Drawn scenes provide a known true middle picture. In four moving mirror cases, 83–90% of the reflected lamp pixels were wrong by over 24 color levels with cabin motion alone. With the reflection correction this fell to 11–28%. In seven controls, including alternating lights, the images were byte-identical with the correction on or off. The windshield tests include a stationary cabin and camera sway. In the latter, mean error on a bright streak fell from 95.60 to 13.30 levels.
+
+These figures measure the test scenes. For the remaining checks in the title, see [the validation guide](r7-validation.md).
