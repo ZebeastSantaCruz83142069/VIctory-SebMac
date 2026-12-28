@@ -74,8 +74,26 @@ int main(void) {
         v.f = 1; c[6] = c[7] = c[9] = v.u; v.f = 0; c[4] = c[5] = c[10] = v.u;
         u64 set[] = { HEADER(K_UPSCALE, 8), hand_out(color), hand_out(depth), hand_out(motion), 0, hand_out(out), (u64)c, sizeof c };
         memcpy(words, set, sizeof set);
-        for (int i = 0; i < 600 && up_state != 2; i++) { frame(0, 1); usleep(50000); assert(up_state != 3); }
-        assert(up_state == 2);
+        // Cold MetalFX compilation is asynchronous. Do not submit hundreds of
+        // fallback frames or sample the state outside the publishing lock.
+        const u64 began = now_ns();
+        frame(0, 1);
+        for (;;) {
+            os_unfair_lock_lock(&up_lock);
+            int scaler = up_state;
+            u64 ticket = up_ticket;
+            os_unfair_lock_unlock(&up_lock);
+            int tidy = upscale_tidy_on() ? atomic_load(&up_tidy_state) : 2;
+            if (scaler == 2 && tidy == 2) break;
+            if (scaler == 3 || tidy == 3 || now_ns() - began > 60000000000ull) {
+                fprintf(stderr, "MetalFX initialization failed after %.3f s, scaler %d ticket %llu tidy %d\n",
+                        (now_ns() - began) * 1e-9, scaler, ticket, tidy);
+                return 1;
+            }
+            if (scaler == 2 && !tidy) frame(0, 1);
+            usleep(20000);
+        }
+        frame(0, 1); // Exercise the requested paths together before scoring.
         static float clean[OW * OH * 4], hit[OW * OH * 4];
         run(0, clean); run(1, hit);
         int odd = 0, off = 0; float worst = 0;

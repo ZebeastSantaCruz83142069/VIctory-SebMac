@@ -214,7 +214,31 @@ static struct hit seen(const struct moment *m, const struct eye *e, float x, flo
     if (best < 1e8f) h.z = best*sqrtf(e->n);
     return h;
 }
-static struct hit shown(const struct moment *m, const struct eye *e, float x, float y) { struct hit h = seen(m, e, x, y); if ((m->extra & GLOW) && h.id != CABIN && h.id != WHEEL) glow(m, e, x, y, h.c); return h; }
+// Translucent detail laid over the scene without changing its depth or
+// motion. FG_SEAT_GLASS=1 fixed, 2 swaying, 3 world, 4 repeating scenery.
+// The controls use drive 3 in seat view. The spacing of 4 matches one camera step.
+static int pane;
+static float glass_x(const struct moment *m, const struct eye *e, float x, float y) {
+    float u = x;
+    if (pane == 2) { u -= m->sway[0]; y -= m->sway[1]; }
+    if (pane >= 3) {
+        const float dx = e->ahead[0] + e->right[0]*x*SL + e->down[0]*y*SL;
+        const float dz = e->ahead[2] + e->right[2]*x*SL + e->down[2]*y*SL;
+        if (pane==4) return remainderf(atan2f(dx,dz)-.014f,.5f*(float)M_PI/180.f)*.5f*OW/SL;
+        y = (e->ahead[1]+e->down[1]*y*SL) / (dz*SL);
+        u = dx / (dz*SL) - 0.38f;
+    }
+    return (u + 0.36f - 0.18f*(y+0.24f))*0.5f*OW;
+}
+static struct hit shown(const struct moment *m, const struct eye *e, float x, float y) {
+    struct hit h = seen(m, e, x, y);
+    if ((m->extra & GLOW) && h.id != CABIN && h.id != WHEEL) glow(m, e, x, y, h.c);
+    const float glass_y = y - (pane==2 ? m->sway[1] : 0);
+    if (pane && m->seat && h.id!=CABIN && h.id!=WHEEL && glass_y > -0.34f && glass_y < -0.14f
+        && (pane < 3 || h.id==SKY) && (pane!=4 || (x>-.50f && x<-.25f)) && fabsf(glass_x(m,e,x,y)) < 1.4f)
+        for (int j=0; j<3; j++) h.c[j] = 0.45f*h.c[j] + 0.55f*(j==2 ? 0.90f : 0.72f);
+    return h;
+}
 #define UX(p, size) (((p) - 0.5f*(size))/(0.5f*OW))
 static uint8_t *draw(const struct moment *m) { // four samples a pixel, as the screen gets it
     uint8_t *p = malloc(OW*OH*4); assert(p); const struct eye e = eye_of(m);
@@ -252,8 +276,8 @@ static struct shot shoot(id<MTLDevice> dev, const struct moment *b, const struct
     const struct shot o = { texture(dev, OW, OH, MTLPixelFormatRGBA8Unorm, picture_, 4), texture(dev, DW, DH, MTLPixelFormatR32Float, depth, 4), texture(dev, DW, DH, MTLPixelFormatRG32Float, move, 8) };
     free(depth); free(move); return o;
 }
-enum { R_ROAD, R_LIGHT, R_STANDS, R_CARS, R_AROUND, R_OWN, R_CABIN, R_BESIDE, R_GLOW, R_BEHIND, R_ALL, REGIONS };
-static const char *names_[REGIONS] = { "road nearer than 25 m", "edges of light on it", "rails, posts, lamps", "the other cars", "just beside a car", "the camera's own car", "the cabin", "just beside the cabin", "lamps and their glow", "road behind the own car", "the whole picture" };
+enum { R_ROAD, R_LIGHT, R_STANDS, R_CARS, R_AROUND, R_OWN, R_CABIN, R_BESIDE, R_GLOW, R_BEHIND, R_ALL, R_GLASS, R_TRAIL, R_SHOULDER, REGIONS };
+static const char *names_[REGIONS] = { "road nearer than 25 m", "edges of light on it", "rails, posts, lamps", "the other cars", "just beside a car", "the camera's own car", "the cabin", "just beside the cabin", "lamps and their glow", "road behind the own car", "the whole picture", "thin pane detail", "pane halo", "detail shoulders" };
 static uint16_t *regions_(const struct moment *m) { // of the true middle, a bit for each region
     uint8_t *id = malloc(OW*OH); float *lit = malloc(OW*OH*4), *far_ = malloc(OW*OH*4); uint16_t *o = calloc(OW*OH, 2); assert(id && lit && far_ && o); const struct eye e = eye_of(m);
     dispatch_apply(OH, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t y) { for (int x = 0; x < OW; ++x) { const struct hit h = seen(m, &e, UX(x+0.5f, OW), UX((float)y+0.5f, OH)); const size_t i = y*OW+x; id[i] = (uint8_t)h.id; lit[i] = h.lit; far_[i] = h.z; } });
@@ -270,6 +294,14 @@ static uint16_t *regions_(const struct moment *m) { // of the true middle, a bit
             const float P[3] = { m->car[0].x, 0, m->car[0].z }; float cx, cy; if (project_(&e, P, &cx, &cy) && fabsf(UX(x+0.5f, OW)-cx) < 0.95f/((e.at[1]*-1)/fmaxf(UX((float)y+0.5f, OH)*SL + (m->extra ? 0.15f : 0.0875f), 0.05f)*SL) && UX((float)y+0.5f, OH) > cy) b |= 1 << R_BEHIND;
         }
         if (m->extra & GLOW) { float c[3] = {0}; glow(m, &e, UX(x+0.5f, OW), UX((float)y+0.5f, OH), c); if (c[0] > 0.06f && !in_) b |= 1 << R_GLOW; }
+        if (pane && m->seat && !in_) {
+            const float xx=UX(x+0.5f,OW), yy=UX(y+0.5f,OH);
+            if (yy>-.335f && yy<-.145f && (pane<3 || own==SKY) && (pane!=4 || (xx>-.48f && xx<-.27f))) {
+                const float u=fabsf(glass_x(m,&e,xx,yy));
+                if (u<=1.4f) b |= 1 << R_GLASS;
+                else if (u<3) b |= 1 << R_SHOULDER; else if (u<=12) b |= 1 << R_TRAIL;
+            }
+        }
         o[i] = b;
     } });
     free(id); free(lit); free(far_); return o;
@@ -313,7 +345,15 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
             for (int on = 0; on < 2; ++on) {
                 uint8_t *q = make(&m[on], a, b, 513); if (!q) return NO;
                 const uint32_t *w = (const uint32_t *)m[on].keys.contents + 4*DW*DH + 4; // CAM_AT
-                step[on][n] = ((const float *)w)[11]; if (scored) { found[on] += (w[36] & 2u) != 0; ground[on] += (*(const uint32_t *)m[on].held[m[on].now].contents & 1u) != 0; add(&off[on], q, want, where); }
+                step[on][n] = ((const float *)w)[11]; if (scored) { found[on] += (w[36] & 2u) != 0; ground[on] += (*(const uint32_t *)m[on].held[m[on].now].contents & 1u) != 0; add(&off[on], q, want, where);
+                    if (pane && on) {
+                        struct score pair={0}; add(&pair,q,want,where);
+                        printf("pair %d near %08x",n,w[39]);
+                        for (int r=R_GLASS; r<REGIONS; r++)
+                            printf("  %.2f/%5.1f%%",pair.sum[r]/fmax(pair.n[r],1),100.0*pair.wrong[r]/fmax(pair.n[r],1));
+                        printf("\n");
+                    }
+                }
                 if (folder && n == frames-1) keep(folder, d, seat, on ? "now" : "before", q);
                 free(q);
             }
@@ -331,6 +371,15 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
         const double e[3] = { off[0].sum[r]/n, off[1].sum[r]/n, off[2].sum[r]/n }, w[3] = { 100*off[0].wrong[r]/n, 100*off[1].wrong[r]/n, 100*off[2].wrong[r]/n };
         const BOOL fine = !HAS_CABIN || (e[1] <= e[0] + 0.5 && w[1] <= w[0] + 1.0 && (r != R_BEHIND || e[1] <= e[2] + 0.3)); ok &= fine; // (behind the own car never worse than the newer frame held still)
         printf("  %-24s %8ld  %6.2f %5.1f%%  %6.2f %5.1f%%", names_[r], off[0].n[r]/last, e[2], w[2], e[0], w[0]); if (HAS_CABIN) printf("  %6.2f %5.1f%%  %s", e[1], w[1], fine ? "ok" : "WORSE"); printf("\n");
+    }
+    if (pane && seat) {
+        if (off[1].n[R_GLASS]<400 || off[1].n[R_TRAIL]<400 || off[1].n[R_SHOULDER]<400) return NO;
+        // A very thin line barely changes whole-frame MAE. Require both
+        // recall on the line and suppression of displaced copies separately.
+        const double miss = (double)off[1].wrong[R_GLASS]/off[1].n[R_GLASS];
+        const double copy = (double)off[1].wrong[R_TRAIL]/off[1].n[R_TRAIL];
+        ok &= miss < (pane==1 ? 0.05 : pane==2 ? 0.30 : 0.28);
+        ok &= copy < (pane<3 ? 0.02 : 0.01);
     }
     if (HAS_CABIN) { // The step itself has to be right, and from the seat the whole picture nearer to the truth for it.
         const BOOL right = found[1] == last && fabsf(step[1][frames-1] - drives[d].step) < 0.02f*drives[d].step + 0.004f, nearer = !seat || off[1].sum[R_ALL] < off[0].sum[R_ALL];
@@ -353,6 +402,10 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
 }
 int main(int count, char **args) { @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> queue = [dev newCommandQueue]; if (!queue || count < 3) return 2;
+    pane = getenv("FG_SEAT_GLASS") ? atoi(getenv("FG_SEAT_GLASS")) : 0;
+    if (pane && (pane<1 || pane>4 || atoi(args[1])!=3 || strcmp(args[2], "seat"))) {
+        fprintf(stderr,"FG_SEAT_GLASS=1..4 needs --drive 3 --view seat\n"); return 2;
+    }
     const BOOL ok = run(dev, queue, atoi(args[1]), !strcmp(args[2], "seat"), count > 3 ? args[3] : NULL); printf("  %s\n", !HAS_CABIN ? "measured only" : ok ? "passed" : "FAILED"); return !ok;
 } }
 OBJC

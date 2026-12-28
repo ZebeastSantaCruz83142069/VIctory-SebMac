@@ -2270,7 +2270,16 @@ impl Recording {
         // VICTORY_METAL_CONSERVATIVE_GRID: a draw that is no triangle list goes
         // without the grid's geometry program, as `geometry_draw` has it.
         let plain = (p.grid_plain != 0 && !matches!(self.geometry_draw(), Ok(Some(_)))).then_some(p.grid_plain);
-        let pull = if pullable && p.mesh { self.pull_variant(lod.and_then(|pair| pair.1.as_ref())) } else { None };
+        let mut pull = if pullable && p.mesh { self.pull_variant(lod.and_then(|pair| pair.1.as_ref())) } else { None };
+        // Isolate vertex attributes on the lamp surface while keeping
+        // depth and unrelated mesh draws on the same path.
+        if pull.is_some() && crate::pipeline::pull_scope() == 3
+            && p.stages.iter().any(|(s, v)| *v == Visibility::Pixel && crate::lamp_log::follows(&s.hash))
+        {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::info!("vehicle lamp draw moved from pull to native mesh"));
+            pull = None;
+        }
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();

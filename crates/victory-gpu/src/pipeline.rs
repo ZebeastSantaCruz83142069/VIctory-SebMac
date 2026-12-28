@@ -679,7 +679,11 @@ impl Shader {
 fn with_bits(options: victory_shader::emit::Options, ps: Option<&Shader>) -> victory_shader::emit::Options {
     let narrow_or = crate::mac_switches::narrow_or()
         && ps.is_some_and(|p| victory_shader::emit::sets_bits_in_pictures(&p.console_container()));
-    victory_shader::emit::Options { narrow_or, ..options }
+    let mut options = victory_shader::emit::Options { narrow_or, ..options };
+    if let Some(p) = ps {
+        crate::lamp_log::material_options(&p.hash, &mut options);
+    }
+    options
 }
 
 /// Re-translates a mesh shader together with its paired pixel shader (if any)
@@ -1053,12 +1057,12 @@ pub(crate) fn mesh_pull() -> bool {
     })
 }
 
-/// `VICTORY_METAL_MESH_PULL_SCOPE=all|depth|color` (a diagnostic, default
+/// `VICTORY_METAL_MESH_PULL_SCOPE=all|depth|color|except-lamps` (a diagnostic, default
 /// `all`): which passes' mesh draws are pulled: every pass's, only those of
 /// passes without a colour target (depth pre-passes, shadow maps), or only
 /// those of passes with one. For telling a wrong depth from wrong
 /// attributes where a picture is wrong with the pull on. 0 all, 1 depth, 2
-/// colour.
+/// colour, 3 all except vehicle emissive passes.
 #[cfg(windows)]
 pub(crate) fn pull_scope() -> u8 {
     static SCOPE: OnceLock<u8> = OnceLock::new();
@@ -1066,10 +1070,11 @@ pub(crate) fn pull_scope() -> u8 {
         let scope = match std::env::var("VICTORY_METAL_MESH_PULL_SCOPE").ok().as_deref().map(str::trim) {
             Some("depth") => 1,
             Some("color" | "colour") => 2,
+            Some("except-lamps") => 3,
             _ => 0,
         };
         if scope != 0 && mesh_pull() {
-            tracing::info!(scope = ["all", "depth", "color"][usize::from(scope)], "VICTORY_METAL_MESH_PULL_SCOPE: only these passes' mesh draws are pulled");
+            tracing::info!(scope = ["all", "depth", "color", "except-lamps"][usize::from(scope)], "VICTORY_METAL_MESH_PULL_SCOPE: only these passes' mesh draws are pulled");
         }
         scope
     })

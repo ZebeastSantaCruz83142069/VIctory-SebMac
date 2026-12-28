@@ -5701,6 +5701,12 @@ mod tests {
     /// the pictures in `near` changed. All are filled with zeros first. `mark` is
     /// dword 0 of the view's address (`emit`, "View addresses").
     fn after_a_dispatch(t: &MetalTexture, bytes: usize, near: &[Arc<MetalTexture>], host: &victory_shader::emit::HostShader, groups: [u32; 3], mark: u32) -> (Vec<u8>, usize) {
+        dispatch_picture(t, bytes, near, host, groups, mark, None)
+    }
+
+    /// Optionally bind an existing shader-readable picture before the UAV.
+    /// Only the output and adjacent guard pictures are cleared.
+    fn dispatch_picture(t: &MetalTexture, bytes: usize, near: &[Arc<MetalTexture>], host: &victory_shader::emit::HostShader, groups: [u32; 3], mark: u32, input: Option<(&MetalTexture, bool)>) -> (Vec<u8>, usize) {
         use victory_shader::emit::root::{ParamKind, Visibility, with_root_signature};
         const ROOM: usize = 1 << 20;
         let m = super::super::metal().expect("the bridge");
@@ -5712,12 +5718,21 @@ mod tests {
         };
         let layout = crate::pipeline::layout::layout(&[(host, Visibility::All)], true, true);
         let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).expect("root signature");
-        let pipeline = m.compute_pipeline(&container).expect("pipeline");
+        let pipeline = match input {
+            Some((_, true)) => m.compute_pipeline_unchecked(&container),
+            _ => m.compute_pipeline(&container),
+        }.expect("pipeline");
         let [heap, ours, zeros] = [alloc(), alloc(), alloc()];
-        // SAFETY: the heap's second entry, and the same slot's address in every table of ours.
+        // SAFETY: entries 1 and 2, and their corresponding marks, fit in ROOM.
         unsafe {
-            (heap as *mut crate::descriptor::metal::Entry).add(1).write(crate::descriptor::metal::Entry { gpu: 0, view: t.resource_id, metadata: 0 });
-            (ours as *mut [u32; 4]).add(1).write([mark, 0, 0, 0]);
+            use crate::descriptor::metal::Entry;
+            let heap = heap as *mut Entry;
+            let slot = if let Some((src, _)) = input {
+                heap.add(1).write(Entry { gpu: 0, view: src.resource_id, metadata: 0 });
+                2
+            } else { 1 };
+            heap.add(slot).write(Entry { gpu: 0, view: t.resource_id, metadata: 0 });
+            (ours as *mut [u32; 4]).add(slot).write([mark, 0, 0, 0]);
         }
         let wrap = |at: usize| m.wrap(at as *const u8, ROOM).expect("wrap");
         let [heap, ours, zeros] = [heap, ours, zeros].map(wrap);
@@ -5806,6 +5821,43 @@ mod tests {
         assert_eq!(wrong, 0, "of {} texels", N * N * N);
     }
 
+    /// A translated image_load on the UINT view, followed by a bit test as
+    /// in shadow tile classification. A CPU readback alone misses conversion
+    /// to float or an incorrect resource type in the consuming shader.
+    fn mask_bit_reader() -> victory_shader::emit::HostShader {
+        use victory_shader::emit::{Options, emit_with};
+        use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, StageIo};
+        use victory_shader::{Container, ResourceType, RootType, UsedResource, io, ir, resource, structure};
+        let code: &[u32] = &[
+            0xBE86_0300, 0xBE87_0380, // table in s[6:7]
+            0xF40C_0203, 0xFA00_0000, // SRV s[8:15]
+            0xF40C_0403, 0xFA00_0020, // UAV s[16:23]
+            0x8F01_8301, 0x8F02_8202, // group origin, 8 by 4
+            0x4A00_0001, 0x4A02_0202, // global x and y
+            0xBF8C_C07F, // wait for descriptors
+            0xF000_1108, 0x0002_0200, // image_load v2
+            0xBF8C_3F70, // wait for v2
+            0x3604_0482, // v_and_b32 v2, 2, v2
+            0xF064_1108, 0x0004_0200, // image_atomic_or v2
+            0xBF81_0000,
+        ];
+        let entry = |kind, table_offset_dwords| UsedResource {
+            kind, root: RootType::Table, table_offset_dwords, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot: 0,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs, wave64: false, vgprs: 8,
+            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 }],
+            used: vec![entry(ResourceType::Srv, 0), entry(ResourceType::Uav, 8)],
+            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 1 | 1 << 7 | 1 << 8 | 1 << 11, threads: [8, 4, 1] }),
+            code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        emit_with(&Container { parts: Vec::new() }, &native, &p, &st, &io, &res, Options::default()).unwrap()
+    }
+
     /// R7 enables both NARROW_OR and R8_ATOMICS. The view still says R8
     /// after widening, but each mask bit must then land in its own dword.
     #[test]
@@ -5818,6 +5870,7 @@ mod tests {
         let host = test_programs::set_mask_bits(Options { narrow_or: true, ..Options::default() }).expect("translated");
         let (w, h) = (320u32, 180u32);
         let groups = [w.div_ceil(test_programs::MASK_THREADS), h.div_ceil(test_programs::MASK_THREADS), 1];
+        let reader = mask_bit_reader();
         for wide in [false, true] {
             let previous = FORCED.replace(Some(wide));
             let t = unordered(w, h, 0, 62);
@@ -5834,6 +5887,16 @@ mod tests {
             println!("transparency mask: {wrong} of {} wrong, wide={wide}, mark={mark:#x}", w * h);
             assert_eq!(wrong, 0);
             assert_eq!(mark == 0, wide);
+            for unchecked in [false, true] {
+                let dest = unordered(w, h, 0, 42);
+                let (out, _) = dispatch_picture(&dest, 4, &[], &reader, [w / 8, h / 4, 1], 0, Some((&t, unchecked)));
+                let wrong = out.chunks_exact(4).enumerate().filter(|(i, pixel)| {
+                    let expected = if (i % w as usize + i / w as usize) & 7 == 1 { 2u32 } else { 0 };
+                    **pixel != expected.to_le_bytes()
+                }).count();
+                println!("transparent shadow bit: {wrong} wrong, wide={wide}, unchecked={unchecked}");
+                assert_eq!(wrong, 0);
+            }
         }
     }
 

@@ -241,7 +241,10 @@ METAL_MESH_PULL | 1;0 | Draws the game's geometry in a way that suits the M1, wh
 METAL_MESH_PULL_AHEAD | 1;0 | Prepares that geometry ahead. |
 METAL_MESH_PULL_MORE | clip,linked | Two rarer kinds of geometry take the short way of VICTORY_METAL_MESH_PULL too. |
 METAL_PULL_SIMD | 1;0 | A faster way to read that geometry. |
-METAL_CULL_CUT | 1;0 | Counts of visible geometry are finished before they are used. |
+METAL_CULL_CUT | 0;1 | Tests a separate submission for the mesh visibility pass. | The daytime test still showed alternating lamps with this enabled.
+LAMP_MATH | 0;1;quad | Checks arithmetic on vehicle lamps. | Test 1 for exact legacy multiplication or quad for native pixel swaps. Each selects a separate shader variant.
+FRAMEGEN_GLASS | 1;0 | Tracks thin windshield reflections during camera motion. | Requires cabin tracking and a reliable estimate from nearby surfaces. Set to 0 to compare against world motion alone.
+METAL_MESH_PULL_SCOPE | all;depth;color;except-lamps | Selects which draws use the mesh optimization. | Diagnostic. The last option uses native mesh draws for vehicle lamp surfaces.
 METAL_MERGE_PASSES | 1;0 | Drawing steps into the same picture are joined. |
 METAL_RR_FRAG_WAIT | 0;1;2;3 | How early a drawing step may start while the one before still runs. |
 METAL_CLAMP_NO_SPLIT | 1;0 | Fewer breaks between calculations. |

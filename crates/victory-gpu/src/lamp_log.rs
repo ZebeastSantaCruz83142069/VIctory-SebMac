@@ -43,6 +43,30 @@ const HELD_LAMPS: u32 = 3;
 /// A lamp that shines, not one that is out (a brake lamp has 3000).
 const LIT: f32 = 100.0;
 
+/// VICTORY_LAMP_MATH=1 isolates the two lamp materials where taking a
+/// logarithm of zero before a legacy multiply can feed nonfinite light
+/// into a coverage quad. Use the ordinary exact zero test. Both settings
+/// already participate in shader and linked-pair cache keys.
+pub(crate) fn material_options(hash: &str, options: &mut victory_shader::emit::Options) {
+    if !follows(hash) {
+        return;
+    }
+    static MODE: OnceLock<String> = OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("VICTORY_LAMP_MATH").unwrap_or_default());
+    if mode == "quad" {
+        // Compare native horizontal/vertical quad swaps to lane-index
+        // selection for helper pixels. Independent of legacy multiply.
+        static REPORT: std::sync::Once = std::sync::Once::new();
+        REPORT.call_once(|| tracing::info!("vehicle lamps use native quad permutations"));
+        options.quad_swap = true;
+    } else if mode == "1" {
+        static REPORT: std::sync::Once = std::sync::Once::new();
+        REPORT.call_once(|| tracing::info!("vehicle lamps use the exact legacy product"));
+        options.plain_legacy_mul = false;
+        options.min_legacy_mul = false;
+    }
+}
+
 /// Whether the switch is on, read once.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

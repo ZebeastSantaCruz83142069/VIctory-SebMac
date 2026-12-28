@@ -143,6 +143,52 @@ static void through(int first) {
     struct wait_args w = { .serial = s.serial, .timeout_ms = 5000 };
     wait_serial(&w); assert(w.done >= s.serial && !atomic_load(&errors));
 }
+// The closest tap owns motion on a silhouette. On coplanar surfaces
+// the center must win, including when it reports no valid motion.
+static int react_test(void) {
+    enum { RW=64, RH=8, Y=4 };
+    id<MTLComputePipelineState> pipe = upscale_react_pipeline();
+    if (!pipe || !own_queue) return 2;
+    id<MTLTexture> z = tex(MTLPixelFormatDepth32Float,RW,RH,MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget);
+    id<MTLTexture> flow = tex(MTLPixelFormatRG16Float,RW,RH,MTLTextureUsageShaderRead);
+    id<MTLTexture> mask = tex(MTLPixelFormatR8Unorm,RW,RH,MTLTextureUsageShaderWrite);
+    id<MTLBuffer> buf = [device newBufferWithLength:RW*RH*4 options:MTLResourceStorageModeShared];
+    if (!buf || !flow || !z || !mask) return 2;
+    float *d = buf.contents;
+    const int want[] = {204,102,204,0,0};
+    int bad = 0;
+    for (uint32_t inv=0; inv<2; inv++) {
+        const struct { uint32_t w,h; float sx,sy,from,to,most; uint32_t inverted; } k = {RW,RH,1,1,2,8,0.8f,inv};
+        __fp16 vectors[RW*RH][2] = {{0}};
+        uint8_t got[RW*RH];
+        for (int i=0; i<RW*RH; i++) d[i] = 0.5f;
+        for (int j=0; j<5; j++) {
+            int at = Y*RW+4+8*j;
+            vectors[at][0] = j==3 ? 0 : j==4 ? 65504 : 8;
+            vectors[at+1][0] = 5;
+            if (j==1 || j==2) d[at+(j==1)] = inv ? 0.75f : 0.25f;
+        }
+        [flow replaceRegion:MTLRegionMake2D(0,0,RW,RH) mipmapLevel:0 withBytes:vectors bytesPerRow:4*RW];
+        id<MTLCommandBuffer> cb = [own_queue commandBuffer];
+        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromBuffer:buf sourceOffset:0 sourceBytesPerRow:4*RW sourceBytesPerImage:4*RW*RH
+            sourceSize:MTLSizeMake(RW,RH,1) toTexture:z destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+        [b endEncoding];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:pipe]; [e setBytes:&k length:sizeof k atIndex:0];
+        [e setTexture:flow atIndex:0]; [e setTexture:z atIndex:1]; [e setTexture:mask atIndex:2];
+        [e dispatchThreadgroups:MTLSizeMake(RW/8,RH/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+        [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status!=MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); return 2; }
+        [mask getBytes:got bytesPerRow:RW fromRegion:MTLRegionMake2D(0,0,RW,RH) mipmapLevel:0];
+        for (int j=0; j<5; j++) {
+            int v = got[Y*RW+4+8*j];
+            if (abs(v-want[j])>1) { fprintf(stderr,"reactive inverted=%u case=%d expected=%d got=%d\n",inv,j,want[j],v); bad++; }
+        }
+    }
+    printf("Reactive mask passed %d of 10 depth and motion checks\n",10-bad);
+    return bad != 0;
+}
 int main(int argc, char **argv) { @autoreleasepool {
     const int d = atoi(argv[1]), seat = !strcmp(argv[2], "seat"); const char *folder = argc > 4 ? argv[4] : NULL;
     const char *js = getenv("TRAIL_JITTER"), *ls = getenv("TRAIL_LIGHT"); const int alone = getenv("TRAIL_ALONE") != NULL;
@@ -150,6 +196,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     struct init_args setup = { .abi = ABI, .completion = (u64)&done, .errors = (u64)&errors, .gpu_ns = (u64)&ns };
     init(&setup); if (!setup.ok) { fprintf(stderr, "%s\n", setup.err); return 1; }
     own_queue = [device newCommandQueue];
+    if (!strcmp(argv[3], "selftest")) return react_test();
     color = tex(MTLPixelFormatRGBA16Float, W, H, MTLTextureUsageShaderRead);
     depth = tex(MTLPixelFormatDepth32Float, W, H, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
     motion = tex(MTLPixelFormatRG16Float, W, H, MTLTextureUsageShaderRead);
@@ -162,9 +209,26 @@ int main(int argc, char **argv) { @autoreleasepool {
     const char *sharp = getenv("TRAIL_SHARP"); v.f = 1; c[6] = c[7] = c[9] = v.u; v.f = sharp ? atof(sharp) : 0.4f; c[10] = v.u; v.f = 10000; c[16] = v.u; v.f = 0.1f; c[17] = v.u; v.f = 0.75f; c[18] = v.u; v.f = 62; c[19] = v.u;
     u64 set[] = { HEADER(K_UPSCALE, 8), hand_out(color), hand_out(depth), hand_out(motion), 0, hand_out(picture), (u64)c, sizeof c };
     memcpy(words, set, sizeof set);
-    for (int i = 0; i < 600 && up_state != 2; i++) { through(1); usleep(20000); assert(up_state != 3); } // (it is made on a thread of its own)
-    assert(up_state == 2);
-    for (int i = 0; i < 40; i++) { through(1); usleep(5000); } // (and so are the passes before it)
+    // Cold MetalFX compilation is asynchronous. Do not submit hundreds of
+    // fallback frames or sample the state outside the publishing lock.
+    const u64 began = now_ns();
+    through(1);
+    for (;;) {
+        os_unfair_lock_lock(&up_lock);
+        int scaler = up_state;
+        u64 ticket = up_ticket;
+        os_unfair_lock_unlock(&up_lock);
+        int tidy = upscale_tidy_on() ? atomic_load(&up_tidy_state) : 2;
+        if (scaler == 2 && tidy == 2) break;
+        if (scaler == 3 || tidy == 3 || now_ns() - began > 60000000000ull) {
+            fprintf(stderr, "MetalFX initialization failed after %.3f s, scaler %d ticket %llu tidy %d\n",
+                    (now_ns() - began) * 1e-9, scaler, ticket, tidy);
+            return 1;
+        }
+        if (scaler == 2 && !tidy) through(1);
+        usleep(20000);
+    }
+    through(1); // Exercise the requested paths together before scoring.
     const int frames = trail_frames(d); double sum[PARTS] = {0}, tone[PARTS] = {0}, fine[PARTS] = {0}, fine0[PARTS] = {0}; long count[PARTS] = {0}, wrong[PARTS] = {0}; double lamps[SCORED] = {0};
     // Every frame is drawn first, then all go through one after another as in play, then the last ones are judged.
     __fp16 *pxs[64], *mvs[64]; float *zs[64], js2[64][2]; assert(frames <= 64);
@@ -212,6 +276,8 @@ sdk=$(sed -n '/| \/usr\/bin\/clang -arch x86_64 -mmacosx-version-min=15.0/,$p' "
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wno-everything -c "$tmp/t.m" -o "$tmp/t.o" & b=$!
 wait "$a"; wait "$b"
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 "$tmp/t.o" "$tmp/scene.o" $sdk -framework Foundation -o "$tmp/t"
+VICTORY_METAL_CACHE="$tmp" "$tmp/t" 0 seat selftest
+[ -z "${TRAIL_REACT_SELFTEST:-}" ] || exit 0
 run() { name=$1; shift; env VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1 VICTORY_METAL_SHARPEN_LIMIT=1 VICTORY_METAL_CACHE="$tmp" VICTORY_METAL_UPSCALER=metalfx "$@" "$tmp/t" "$d" "$view" "$name" ${out:+"$out"} > "$tmp/$name.txt" 2> "$tmp/$name.err" || { tail -5 "$tmp/$name.err" >&2; exit 1; }; }
 bad=0
 for d in $drives; do

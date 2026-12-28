@@ -28,9 +28,8 @@ export VICTORY_LEGACY_MUL=plain
 export VICTORY_HOST_DAZ=1
 export VICTORY_HALVES_GROUP_SKIP=1
 export VICTORY_METAL_CLAMP_NO_SPLIT=1
-# Keep meshlet visibility counts in order before and after the cull.
-# Other dispatches retain the normal batched path.
-export VICTORY_METAL_CULL_CUT=1
+# Diagnostic only. Splitting visibility work did not resolve lamp flicker.
+export VICTORY_METAL_CULL_CUT=0
 export VICTORY_METAL_RR_FRAG_WAIT=3
 export VICTORY_METAL_HOLD_RELEASE=1
 export VICTORY_METAL_STREAM_FAST=1
