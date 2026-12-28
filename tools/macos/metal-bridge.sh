@@ -10315,32 +10315,53 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual, int nobound
     return [NSString stringWithUTF8String:hex];
 }
 
-static void on_big_stack(void (^body)(void));
+static int on_big_stack(void (^body)(void));
 
-// Converts one DXIL container (carrying its root signature) to a Metal
-// function; with `json`, the converter's reflection as text. The emulated
-// programs are specialized with the vertex program's output size,
-// `*vertex_output` (the vertex program sets it). A pixel program for
-// dual-source blending (`dual`) writes its second target as the first
-// target's second source. `nobounds`: without bounds checks (VICTORY_METAL_NOBOUNDS). Uses an in-memory and on-disk IR cache; only
-// cache misses invoke `libmetalirconverter` (on a big stack).
-static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_output, int dual, int nobounds, char *err, size_t errlen, NSString **json)
+// Multiple pipeline states can ask for the same program concurrently.
+// Keep one owner for a disk read or conversion per IR key. Only the
+// dictionary operations hold the global lock. Refusals stay retryable.
+static NSArray *cached_ir(NSString *key, NSArray *(^build)(void))
+{
+    // Callers keep a gate alive through the last waiter. The map only
+    // keeps a weak reference to it, and a refusal can be retried.
+    static NSMapTable<NSString *, NSObject *> *busy;
+    os_unfair_lock_lock(&ir_cache_lock);
+    NSArray *module = ir_cache[key];
+    NSObject *gate = nil;
+    if (!module) {
+        if (!busy) busy = [NSMapTable strongToWeakObjectsMapTable];
+        gate = [busy objectForKey:key];
+        if (!gate) {
+            gate = [NSObject new];
+            [busy setObject:gate forKey:key];
+        }
+    }
+    os_unfair_lock_unlock(&ir_cache_lock);
+    if (module) return module;
+    @synchronized (gate) {
+        os_unfair_lock_lock(&ir_cache_lock);
+        module = ir_cache[key];
+        os_unfair_lock_unlock(&ir_cache_lock);
+        if (!module) {
+            module = build();
+            if (module) {
+                os_unfair_lock_lock(&ir_cache_lock);
+                ir_cache[key] = module;
+                [busy removeObjectForKey:key];
+                os_unfair_lock_unlock(&ir_cache_lock);
+            }
+        }
+    }
+    return module;
+}
+
+// All geometry specialization constants are applied after the cached
+// library lookup. A geometry program can have multiple vertex partners.
+static NSArray *load_ir(NSString *key, u64 dxil, u64 len, int mode, int dual, int nobounds, char *err, size_t errlen)
 {
     static const uint32_t IR_MAGIC = 0x564D4952u; // "VMIR"
-    NSString *key = ir_cache_key(dxil, len, mode, dual, nobounds);
     id<MTLLibrary> library = nil;
     NSString *entry = nil, *reflected = nil;
-
-    // 1. In-memory IR cache lookup.
-    os_unfair_lock_lock(&ir_cache_lock);
-    NSArray *cached = ir_cache[key];
-    os_unfair_lock_unlock(&ir_cache_lock);
-    if (cached) {
-        library = cached[0];
-        entry = cached[1];
-        NSString *r = cached[2];
-        reflected = r.length ? r : nil;
-    }
 
     // 2. On-disk IR cache lookup.
     NSString *file_path = (!library && ir_cache_dir) ? [ir_cache_dir stringByAppendingPathComponent:[key stringByAppendingString:@".ir"]] : nil;
@@ -10360,9 +10381,6 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
                     library = lib;
                     entry = e_str;
                     reflected = j_str;
-                    os_unfair_lock_lock(&ir_cache_lock);
-                    ir_cache[key] = @[library, entry, reflected ?: @""];
-                    os_unfair_lock_unlock(&ir_cache_lock);
                 }
             }
         }
@@ -10372,6 +10390,10 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
         IRCompiler *compiler = ir.CompilerCreate();
+        if (!compiler) {
+            snprintf(err, errlen, "cannot create converter for ir_key=%.24s", key.UTF8String ?: "");
+            return nil;
+        }
         configure(compiler, dxil, len, mode == PLAIN, nobounds);
         if (dual) {
             if (!ir.DualSource) {
@@ -10398,15 +10420,24 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
         IRObject *in = ir.ObjectCreateFromDXIL((const uint8_t *)(uintptr_t)dxil, len, 0);
         __block IRError *e = NULL;
         __block IRObject *out = NULL;
+        int launch = 0;
         if (in) {
-            on_big_stack(^{
+            launch = on_big_stack(^{
                 out = ir.CompileAndLink(compiler, NULL, in, &e);
             });
         }
         if (!out) {
-            // Both stages share this error buffer. Name the exact input that failed.
-            snprintf(err, errlen, "the converter refused it (error %u) dxil_kind=%d bytes=%llu ir_key=%.24s",
-                     e ? ir.ErrorCode(e) : 0, dxil_kind(dxil, len), (unsigned long long)len, key.UTF8String ?: "");
+            // Keep host thread failures distinct from rejected DXIL.
+            if (launch) {
+                snprintf(err, errlen, "converter thread failed (%d) dxil_kind=%d bytes=%llu ir_key=%.24s",
+                         launch, dxil_kind(dxil, len), (unsigned long long)len, key.UTF8String ?: "");
+            } else if (!in) {
+                snprintf(err, errlen, "cannot create converter input dxil_kind=%d bytes=%llu ir_key=%.24s",
+                         dxil_kind(dxil, len), (unsigned long long)len, key.UTF8String ?: "");
+            } else {
+                snprintf(err, errlen, "the converter refused it (error %u) dxil_kind=%d bytes=%llu ir_key=%.24s",
+                         e ? ir.ErrorCode(e) : 0, dxil_kind(dxil, len), (unsigned long long)len, key.UTF8String ?: "");
+            }
             if (e) ir.ErrorDestroy(e);
             if (in) ir.ObjectDestroy(in);
             ir.CompilerDestroy(compiler);
@@ -10446,9 +10477,6 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             snprintf(err, errlen, "newLibraryWithData: %s", lib_err.localizedDescription.UTF8String ?: "?");
             return nil;
         }
-        os_unfair_lock_lock(&ir_cache_lock);
-        ir_cache[key] = @[library, entry, reflected ?: @""];
-        os_unfair_lock_unlock(&ir_cache_lock);
         if (file_path) {
             NSData *e_data = [entry dataUsingEncoding:NSUTF8StringEncoding];
             NSData *j_data = reflected ? [reflected dataUsingEncoding:NSUTF8StringEncoding] : [NSData data];
@@ -10465,6 +10493,27 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
         }
     }
 
+    return @[library, entry, reflected ?: @""];
+}
+
+// Converts one DXIL container (carrying its root signature) to a Metal
+// function; with `json`, the converter's reflection as text. The emulated
+// programs are specialized with the vertex program's output size,
+// `*vertex_output` (the vertex program sets it). A pixel program for
+// dual-source blending (`dual`) writes its second target as the first
+// target's second source. `nobounds`: without bounds checks (VICTORY_METAL_NOBOUNDS). Uses an in-memory and on-disk IR cache; only
+// cache misses invoke `libmetalirconverter` (on a big stack).
+static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_output, int dual, int nobounds, char *err, size_t errlen, NSString **json)
+{
+    NSString *key = ir_cache_key(dxil, len, mode, dual, nobounds);
+    NSArray *module = cached_ir(key, ^NSArray *{
+        return load_ir(key, dxil, len, mode, dual, nobounds, err, errlen);
+    });
+    if (!module) return nil;
+    id<MTLLibrary> library = module[0];
+    NSString *entry = module[1];
+    NSString *reflected = module[2];
+    if (!reflected.length) reflected = nil;
     if (json) *json = reflected;
     NSError *error = nil;
     if (mode == PLAIN) {
@@ -10514,13 +10563,17 @@ static void *run_block(void *p)
     body();
     return NULL;
 }
-static void on_big_stack(void (^body)(void))
+static int on_big_stack(void (^body)(void))
 {
     pthread_attr_t attr;
     pthread_t thread;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 16 << 20);
-    if (pthread_create(&thread, &attr, run_block, (__bridge void *)body) == 0) pthread_join(thread, NULL);
+    int rc = pthread_attr_init(&attr);
+    if (rc) return rc;
+    rc = pthread_attr_setstacksize(&attr, 16 << 20);
+    if (!rc) rc = pthread_create(&thread, &attr, run_block, (__bridge void *)body);
+    pthread_attr_destroy(&attr);
+    if (!rc) pthread_join(thread, NULL);
+    return rc;
 }
 
 // 6: a compute pipeline from a DXIL container that carries its root
