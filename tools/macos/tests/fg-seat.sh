@@ -6,7 +6,11 @@
 # Requires macOS with Metal; no game. The CPU draws every picture, the one
 # half way between two of them too, so what a generated frame should show is known exactly. The last four pictures count, in the fast
 # drives all of those from one street lamp to the next: as the car passes one its own shadow swings around it.
-# FG_SEAT_GLASS=1..7 and FG_SEAT_MIRROR=1..16 are separate tests with --drive 3 --view seat.
+# FG_SEAT_GLASS=1..7 and FG_SEAT_MIRROR=1..21 are separate tests with --drive 3 --view seat.
+# FG_SEAT_RED=1 reruns the same checks for saturated red taillights.
+# Modes 17..21 require FG_SEAT_RED=1 and byte equality. A broad panel,
+# unrelated red/white lights, a dim prior companion, switching LEDs and
+# distinct red/amber lights must not be treated as a moving taillight pair.
 # Mirrors 1..4 move in either direction with and without cabin sway. 5..9 are
 # stationary, blinking, repeated, alternating and far-depth controls.
 # Modes 5..12 and 15..16 must remain byte-identical with tracking on and off.
@@ -79,7 +83,7 @@ enum { SCORED = 4, BAND = 12 };
 // How many of the last pictures count: where the car is fast all of those from one street lamp to the next, because its shadow swings around it as it passes one.
 static int scored_(int d) { return drives[d].step < 2 ? SCORED : (int)ceilf(LAMP_EVERY/drives[d].step); }
 struct pose { float x, z, yaw; };
-static int mirror;
+static int mirror, red_lights;
 struct moment { struct pose car[3]; float n; float wheel, sway[2]; BOOL night, seat; int extra; }; // car[0]: the camera's own
 struct eye { float at[3], right[3], ahead[3], down[3], n; };
 enum { SKY, ROAD_, STANDS, CABIN, OWN, AHEAD, ONCOMING, WHEEL };
@@ -186,6 +190,24 @@ static int reflection(const struct moment *m, float x, float y, float *rgb) {
         lamp=phase && ((fabsf(u-offset)<4.f && b<.19f*scale) ||
                        (fabsf(u-27.f-offset)<4.f && b<.75f));
     }
+    if (mirror>=17) {
+        // The lamps line up in A and B. A four-step LED sequence holds
+        // no reliable pair one step earlier. The fourth step is blank.
+        const int phase=(int)m->n%4;
+        const float d=u-10.f*(phase-1), x=fabsf(fabsf(d)-13.f);
+        const float halfwidth=mirror==17 ? 11.f : 4.f;
+        const BOOL on=phase!=3 && !(mirror==20 && phase==0);
+        lamp=on && x<halfwidth && b<4.f;
+        if (rgb) {
+            rgb[0]=lamp ? 1.f : .09f; rgb[1]=lamp ? .10f : .09f; rgb[2]=lamp ? .065f : .1035f;
+            if (lamp && d>0) {
+                if (mirror==18) { rgb[1]=.94f; rgb[2]=.80f; }
+                if (mirror==19 && phase==0) rgb[0]=.425f;
+                if (mirror==21) rgb[1]=.49f;
+            }
+        }
+        return lamp ? 1 : b<4.f && x<halfwidth+8.f ? 2 : 0;
+    }
     // Continuous narrow reflections. In the overlap-free part, neither
     // unwarped endpoint is bright. Score the center separately as mode 14.
     if (mirror==13 || mirror==14) {
@@ -193,7 +215,7 @@ static int reflection(const struct moment *m, float x, float y, float *rgb) {
         const float dx = fabsf(fabsf(u-mid)-13.0f);
         lamp = dx<3.0f && b<4.0f;
         if (rgb) {
-            rgb[0]=lamp?1.0f:.09f; rgb[1]=lamp?.94f:.09f; rgb[2]=lamp?.80f:.1035f;
+            rgb[0]=lamp?1.0f:.09f; rgb[1]=lamp?(red_lights?.10f:.94f):.09f; rgb[2]=lamp?(red_lights?.065f:.80f):.1035f;
         }
         if (lamp) return mirror==14 && dx>1.5f ? 0 : 1;
         return b<4.0f && dx>3.5f && dx<9.5f ? 2 : 0;
@@ -202,7 +224,7 @@ static int reflection(const struct moment *m, float x, float y, float *rgb) {
     if (rgb) {
         const float k=(fabsf(X)<.95f && Y>=.16f && Y<1.08f) ? .14f :
             (fabsf(X)<.72f && Y>=1.08f && Y<1.38f) ? .07f : v>0 ? .09f : .035f;
-        rgb[0]=lamp ? 1.0f : k; rgb[1]=lamp ? .94f : k; rgb[2]=lamp ? .80f : k*1.15f;
+        rgb[0]=lamp ? 1.0f : k; rgb[1]=lamp ? (red_lights ? .10f : .94f) : k; rgb[2]=lamp ? (red_lights ? .065f : .80f) : k*1.15f;
     }
     if (lamp) return 1;
     if (mirror==8 || mirror>=10) return b<.19f*scale && fabsf(u)<20 ? 2 : 0;
@@ -431,7 +453,7 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
         const struct moment ref=moment_of(d,frames-1.5f,seat);
         cross_eye=eye_of(&ref);
     }
-    const BOOL control=(mirror>=5 && mirror<=12) || mirror==15 || mirror==16;
+    const BOOL control=(mirror>=5 && mirror<=12) || mirror>=15;
     uint8_t *base = control ? malloc(OW*OH*4) : NULL;
     if (control && !base) return NO;
     for (int on = 0; on < 2; ++on) {
@@ -585,8 +607,13 @@ int main(int count, char **args) { @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> queue = [dev newCommandQueue]; if (!queue || count < 3) return 2;
     pane = getenv("FG_SEAT_GLASS") ? atoi(getenv("FG_SEAT_GLASS")) : 0;
     mirror = getenv("FG_SEAT_MIRROR") ? atoi(getenv("FG_SEAT_MIRROR")) : 0;
-    if (mirror && (mirror<1 || mirror>16 || !HAS_CABIN || pane || atoi(args[1])!=3 || strcmp(args[2],"seat"))) {
-        fprintf(stderr,"FG_SEAT_MIRROR=1..16 needs --drive 3 --view seat and a compatible bridge\n"); return 2;
+    if (getenv("FG_SEAT_RED")) {
+        if (strcmp(getenv("FG_SEAT_RED"),"1") || !mirror) { fprintf(stderr,"FG_SEAT_RED=1 needs a mirror case\n"); return 2; }
+        red_lights=1;
+        puts("Red reflection, moving or blinking with the selected mirror pattern");
+    }
+    if (mirror && (mirror<1 || mirror>21 || (mirror>=17 && !red_lights) || !HAS_CABIN || pane || atoi(args[1])!=3 || strcmp(args[2],"seat"))) {
+        fprintf(stderr,"FG_SEAT_MIRROR=1..21 needs --drive 3 --view seat and a compatible bridge (17..21 also need FG_SEAT_RED=1)\n"); return 2;
     }
     if (pane && (pane<1 || pane>7 || (pane>=5 && !HAS_CABIN) || atoi(args[1])!=3 || strcmp(args[2], "seat"))) {
         fprintf(stderr,"FG_SEAT_GLASS=1..7 needs --drive 3 --view seat\n"); return 2;
