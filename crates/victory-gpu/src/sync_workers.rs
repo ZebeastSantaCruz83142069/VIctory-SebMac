@@ -91,14 +91,21 @@ fn at_priority(level: u8) -> Option<rayon::ThreadPool> {
     }
 }
 
+/// One dedicated pool for both blocking and caller-assisted heap syncs.
+/// Choose the configured side once per batch. Fall back to Rayon if unavailable.
+#[cfg(windows)]
+pub(crate) fn selected_pool() -> Option<&'static rayon::ThreadPool> {
+    static OWN: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    let level = level();
+    (level > 0).then(|| OWN.get_or_init(|| at_priority(level)).as_ref()).flatten()
+}
+
 /// Makes `f` of every one of `parts`, a share of a heap sync each, on rayon's
 /// workers or the sync's own ([`parse`]); returns when all are made.
 #[cfg(windows)]
 pub(crate) fn share<T: Sync>(parts: &[T], f: impl Fn(&T) + Sync) {
     use rayon::prelude::*;
-    static OWN: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    let level = level();
-    match (level > 0).then(|| OWN.get_or_init(|| at_priority(level)).as_ref()).flatten() {
+    match selected_pool() {
         Some(own) => own.install(|| parts.par_iter().for_each(&f)),
         None => parts.par_iter().for_each(&f),
     }

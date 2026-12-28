@@ -204,7 +204,16 @@ pub(crate) fn run_with<F: Fn(usize) + Sync>(count: usize, helpers: usize, spawn:
 /// [`run_with`] with rayon's workers as the helpers.
 #[cfg(windows)]
 pub(crate) fn run<F: Fn(usize) + Sync>(count: usize, helpers: usize, job: F) -> Done {
-    run_with(count, helpers, |help| rayon::spawn(help), job)
+    run_on(crate::sync_workers::selected_pool(), count, helpers, job)
+}
+
+#[cfg(windows)]
+fn run_on<F: Fn(usize) + Sync>(pool: Option<&rayon::ThreadPool>, count: usize, helpers: usize, job: F) -> Done {
+    // Keep the submitter on its own thread. Only helpers use the pool.
+    run_with(count, helpers, |help| match pool {
+        Some(own) => own.spawn(help),
+        None => rayon::spawn(help),
+    }, job)
 }
 
 mod n {
@@ -265,6 +274,29 @@ mod tests {
 
     fn keep(kept: &Kept) -> impl Fn(Box<dyn FnOnce() + Send>) + '_ {
         move |help| kept.lock().unwrap().push(help)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn assisted_sync_keeps_helpers_in_the_selected_pool() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let caller = std::thread::current().id();
+        let (sent, got) = std::sync::mpsc::channel();
+        let got = Mutex::new(got);
+        let seen = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        let done = run_on(Some(&pool), 2, 1, |i| {
+            seen[i].fetch_add(1, Relaxed);
+            if std::thread::current().id() == caller {
+                // Ensure the helper runs, even if the caller won the first share.
+                got.lock().unwrap().recv_timeout(Duration::from_secs(5)).expect("helper");
+            } else {
+                assert!(pool.current_thread_index().is_some());
+                sent.send(()).unwrap();
+            }
+        });
+        assert!(done.helped > 0);
+        assert_eq!(done.own + done.helped, 2);
+        assert!(seen.iter().all(|n| n.load(Relaxed) == 1));
     }
 
     /// No helper ever runs: the caller does every share, once each, and waits for nothing.
