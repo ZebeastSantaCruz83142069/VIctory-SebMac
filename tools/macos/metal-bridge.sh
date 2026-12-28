@@ -735,7 +735,7 @@ enum { AB_FRAMES = 64 }; // presents a half lasts at a time (`ab_by_frames`)
 // everything as it is (stop 0), then one stop after the other changed: the title's programs it names by 16-digit hashes with + between them,
 // whose dispatches and draws are then not encoded (the barriers around them stay), or a word: `ambient` (our own soft light is not made),
 // `reactive` (VICTORY_METALFX_REACTIVE marks nothing), `barriers` (a barrier before every dispatch of the title's). One drive so tells which of
-// them makes a light blink (VICTORY_METAL_BLINK_METER counts by stop), and what each costs the GPU ("tour" line, every 5 s).
+// them makes a light blink (VICTORY_METAL_BLINK_METER counts by stop), and what each costs the GPU ("tour" line, every 30 s).
 enum { TOUR_STOPS = 8, TOUR_PIPES = 512, TOUR_SETTLE = 8 };
 static _Atomic int tour_at, tour_since, tour_pipe_n; // the stop it is at, for how many presents, and the pipelines named
 static char tour_names[TOUR_STOPS][20];
@@ -1695,7 +1695,11 @@ static NSString *const PRESENT_SOURCE = @
     "    return float4(plane.read(at).rgb, 1);\n"
     "}\n"
     // The picture scaled to the drawable with a filter (VICTORY_METAL_PRESENT_SHARP, on unless 0): bilinear,
-    // then sharpened against its four neighbours and held within their range so edges do not ring.
+    // then sharpened against its four neighbours and held within their range so edges do not ring
+    // (SHARPNESS: VICTORY_METAL_PRESENT_STRENGTH).
+    "#ifndef SHARPNESS\n"
+    "#define SHARPNESS 0.4f\n"
+    "#endif\n"
     "fragment float4 present_sharp_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
     "    float2 t = 1.0 / float2(plane.get_width(), plane.get_height());\n"
@@ -1703,7 +1707,7 @@ static NSString *const PRESENT_SOURCE = @
     "    float3 n = plane.sample(lin, v.uv + float2(0, -t.y)).rgb, s = plane.sample(lin, v.uv + float2(0, t.y)).rgb;\n"
     "    float3 w = plane.sample(lin, v.uv + float2(-t.x, 0)).rgb, e = plane.sample(lin, v.uv + float2(t.x, 0)).rgb;\n"
     "    float3 lo = min(c, min(min(n, s), min(w, e))), hi = max(c, max(max(n, s), max(w, e)));\n"
-    "    float3 r = clamp(c + 0.4 * (4.0 * c - n - s - w - e) * 0.25, lo, hi);\n"
+    "    float3 r = clamp(c + SHARPNESS * (4.0f * c - n - s - w - e) * 0.25f, lo, hi);\n"
     "    return float4(r, 1);\n"
     "}\n"
     "fragment float4 overlay_linear_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
@@ -1920,11 +1924,27 @@ static BOOL prepare_fps_hud(struct fps_hud_uniform *hud, u64 state, float target
     return YES;
 }
 
+// VICTORY_METAL_PRESENT_STRENGTH=<0 to 2>: how strongly the picture fitted to the screen is sharpened (0.4 when it is not
+// set). On a 1920 x 1080 picture shown at 4112 x 2313, against the same scene drawn at that size: 0.4 is 4.09 levels off and
+// keeps 50 % of the fine detail, 1.0 3.59 and 59 %, at the same cost (27 December 2026).
+static MTLCompileOptions *fitted_sharpness(void)
+{
+    const char *strength = getenv("VICTORY_METAL_PRESENT_STRENGTH");
+    char *end = NULL;
+    const float wanted = strength ? strtof(strength, &end) : 0.4f;
+    if (!strength || end == strength || *end || !(wanted >= 0 && wanted <= 2)) return nil;
+    static _Atomic int told;
+    if (!atomic_exchange(&told, 1))
+        fprintf(stderr, "victory_metal: the picture fitted to the screen is sharpened by %.2f (0.40 is the standard)\n", wanted);
+    MTLCompileOptions *how = [MTLCompileOptions new];
+    how.preprocessorMacros = @{ @"SHARPNESS": [NSString stringWithFormat:@"%.3ff", wanted] };
+    return how;
+}
 static id<MTLRenderPipelineState> make_present_pipeline(void)
 {
     if (present_pipeline) return present_pipeline;
     NSError *e = nil;
-    id<MTLLibrary> library = [device newLibraryWithSource:PRESENT_SOURCE options:nil error:&e];
+    id<MTLLibrary> library = [device newLibraryWithSource:PRESENT_SOURCE options:fitted_sharpness() error:&e];
     if (!library) {
         fprintf(stderr, "victory_metal: present shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         return nil;
@@ -2034,6 +2054,9 @@ static NSString *const MOD_SOURCE =
     "    float2 uv = float2((id << 1) & 2, id & 2);\n"
     "    return V{float4(uv * float2(2, -2) + float2(-1, 1), 0, 1), uv};\n"
     "}\n"
+    "#ifndef SHARPNESS\n"
+    "#define SHARPNESS 0.4f\n"
+    "#endif\n"
     "struct Look { uint settings, blend, sharp, qhd; float2 output; };\n"
     "// A bounded cubic reconstruction. Four center samples provide exact\n"
     "// channel limits. Pair the two positive weights for each outer tap.\n"
@@ -2084,7 +2107,7 @@ static NSString *const MOD_SOURCE =
     "    float3 s = p.sample(linearClamp, uv + float2(0, t.y)).rgb;\n"
     "    float3 w = p.sample(linearClamp, uv - float2(t.x, 0)).rgb;\n"
     "    float3 e = p.sample(linearClamp, uv + float2(t.x, 0)).rgb;\n"
-    "    return clamp(c + 0.1f * (4 * c - n - s - w - e),\n"
+    "    return clamp(c + 0.25f * SHARPNESS * (4 * c - n - s - w - e),\n"
     "                 min(c, min(min(n,s), min(w,e))), max(c, max(max(n,s), max(w,e))));\n"
     "}\n"
     "fragment float4 mod_fragment(V v [[stage_in]], texture2d<float> a [[texture(0)]],\n"
@@ -2152,7 +2175,7 @@ static id<MTLRenderPipelineState> mod_pipeline(void)
     static id<MTLRenderPipelineState> result;
     dispatch_once(&once, ^{
         NSError *err = nil;
-        id<MTLLibrary> lib = [device newLibraryWithSource:MOD_SOURCE options:nil error:&err];
+        id<MTLLibrary> lib = [device newLibraryWithSource:MOD_SOURCE options:fitted_sharpness() error:&err];
         if (lib) {
             MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
             p.vertexFunction = [lib newFunctionWithName:@"mod_vertex"];

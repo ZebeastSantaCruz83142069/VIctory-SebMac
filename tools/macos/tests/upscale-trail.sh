@@ -7,7 +7,7 @@
 # Usage: sh tools/macos/tests/upscale-trail.sh [--bridge FILE] [--drive 0..6] [--view seat|chase] [--set NAME=VALUE]... [--out FOLDER] [--measure]
 # --set: a switch for the second run ("with"); without one it is VICTORY_METALFX_REACTIVE=1. The first run ("without") has it off.
 # TRAIL_JITTER=-1,-1 tells the upscaler the opposite shift; TRAIL_ALONE=1 gives it no history; TRAIL_BLINK=0.7 dims the lamps in every other frame; TRAIL_LIGHT=0.02 a darker scene; TRAIL_NOISE=0.2 grain that
-# changes from frame to frame, by that share of the light, as the title's half-drawn shades leave it.
+# changes from frame to frame, by that share of the light, as the title's half-drawn shades leave it; TRAIL_SHARP=0.6 the strength of the sharpening (0.4 without it).
 # Requires macOS with Metal and MetalFX; no game. --out: pictures of the last frame as PPM. Drawings, nothing of a game.
 set -eu
 umask 077
@@ -159,7 +159,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     px = calloc(W * H, 8); mv = calloc(W * H, 4); uint8_t *want = malloc(OW * OH * 4), *got = malloc(OW * OH * 4); uint16_t *where = malloc(OW * OH * 2);
     union { float f; uint32_t u; } v;
     c[0] = W; c[1] = H; c[2] = OW; c[3] = OH; c[11] = 1; c[12] = W; c[13] = H; c[14] = OW; c[15] = OH;
-    v.f = 1; c[6] = c[7] = c[9] = v.u; v.f = 0.4f; c[10] = v.u; v.f = 10000; c[16] = v.u; v.f = 0.1f; c[17] = v.u; v.f = 0.75f; c[18] = v.u; v.f = 62; c[19] = v.u;
+    const char *sharp = getenv("TRAIL_SHARP"); v.f = 1; c[6] = c[7] = c[9] = v.u; v.f = sharp ? atof(sharp) : 0.4f; c[10] = v.u; v.f = 10000; c[16] = v.u; v.f = 0.1f; c[17] = v.u; v.f = 0.75f; c[18] = v.u; v.f = 62; c[19] = v.u;
     u64 set[] = { HEADER(K_UPSCALE, 8), hand_out(color), hand_out(depth), hand_out(motion), 0, hand_out(picture), (u64)c, sizeof c };
     memcpy(words, set, sizeof set);
     for (int i = 0; i < 600 && up_state != 2; i++) { through(1); usleep(20000); assert(up_state != 3); } // (it is made on a thread of its own)

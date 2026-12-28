@@ -174,6 +174,8 @@ pub mod mips;
 mod fast_keys;
 // mac: a probe of the frame's path (`VICTORY_DEBUG_DELAY_US`); plain std.
 mod debug_delay;
+// mac: the title's next frame begins later where its work would wait for the GPU (`VICTORY_FRAME_LATE`); plain std.
+mod late;
 // mac: the frames' times by half for the runtime's own `VICTORY_METAL_AB` names; a line.
 mod ab_frames;
 // mac: slots mirrored while recording and the waits for BUILDING (`VICTORY_MIRROR_COVER=1`); counts only.

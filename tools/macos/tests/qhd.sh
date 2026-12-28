@@ -33,7 +33,7 @@ static u64 now_ns(void) { return clock_ns; }
 static double fg_real_fps(void) { return 30.0; }
 OBJC
     # Only extract source. The bridge shell program is never sourced or run.
-    sed -n '/^static id<MTLRenderPipelineState> present_pipeline,/p; /^static NSString \*const PRESENT_SOURCE = @/,/^    ".*";$/p; /^static id<MTLRenderPipelineState> make_present_pipeline(void)$/,/^}$/p' "$src"
+    sed -n '/^static id<MTLRenderPipelineState> present_pipeline,/p; /^static NSString \*const PRESENT_SOURCE = @/,/^    ".*";$/p; /^static MTLCompileOptions \*fitted_sharpness(void)$/,/^}$/p; /^static id<MTLRenderPipelineState> make_present_pipeline(void)$/,/^}$/p' "$src"
     sed -n '/^struct fps_hud_uniform {/,/^};$/p; /^static int fps_overlay_enabled(/,/^}$/p; /^static uint8_t hud_char_code(/,/^}$/p; /^static BOOL prepare_fps_hud(/,/^}$/p' "$src"
     sed -n '/^static int present_fit(void)$/,/^}$/p; /^static BOOL present_viewport(/,/^}$/p; /^\/\/ MOD_MENU_BEGIN/,/^\/\/ MOD_MENU_END/p' "$src"
     cat <<'OBJC'

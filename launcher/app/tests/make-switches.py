@@ -43,12 +43,14 @@ METAL_UPSCALER_JITTER | x,y | What the small shift of each frame is multiplied b
 METALFX_FAST_PACK | 1;0 | A shorter way to hand the picture to MetalFX and take it back. |
 METALFX_WIRES | 1;0 | Wires and thin masts are drawn as lines before MetalFX takes the picture, not as strings of beads. |
 METALFX_DITHER | 1;0 | The dots at the edges of shadows are evened out before MetalFX takes the picture. |
+METALFX_REACTIVE | 1;0 | Road that a car or its shadow has just left keeps no trail of them, and what moves fast keeps more of its detail. |
 METALFX_CLEAN_INPUT | 1;0 | Broken pixels (negative or endless brightness) are cleaned before MetalFX takes the picture, so that they do not spread. | Shares the wire or dither pass when available. Otherwise it adds one pass per frame.
 METAL_SHARPEN_LIMIT | 1;0 | Keeps the sharpening from drawing bright or dark rims at hard edges. |
 METAL_SHARPEN_TILE | 1;0 | The sharpening reads each pixel once for a whole tile. The same picture, faster. |
 METAL_UPSCALE_QHD | 0;1 | Requests a bounded cubic filter on the 1080p scene before the HUD. | Experimental. Needs Smooth scaling and a fitted picture of at least 2560 × 1440. Pixel Art and blended frames bypass the filter.
 METAL_CONTACT_RAYS | 0;1 | Requests short Metal rays against visible surfaces only. | Experimental. Requires Apple GPU family 9 support, Metal ray tracing and fresh depth data from the R7 lighting estimate.
 METAL_PRESENT_SHARP | 1;0 | How the finished picture is fitted to the display: smooth and slightly sharpened (1, also when not set) or pixel by pixel (0). |
+METAL_PRESENT_STRENGTH | 0 to 2 | How strongly the finished picture is sharpened where it is fitted to the display. 0.4 when it is not set. | It has no effect with VICTORY_METAL_PRESENT_SHARP=0.
 METAL_PRESENT_ASPECT | fit | Keeps the picture in 16:9 with black bars. Without it the picture is stretched to the whole display. |
 METAL_FULLSCREEN | 1;0 | The game goes to full screen with its first picture. |
 METAL_RETINA | 1;0 | The game's window has all the pixels of the display, not half of them in each direction. |
@@ -68,6 +70,7 @@ FRAMEGEN_FREE | 1;0 | Finished frames are handed to the display without waiting 
 FRAMEGEN_FIRST | 1;0 | The thread that hands frames to the display goes before all others, so that none comes late. |
 MOD_MENU | 1;0 | Press F7 in the game to change the view and controls for this session. | Requires the v0.1.7 R7 runtime. On a media keyboard use Fn+F7.
 FRAMEGEN_HAND | 1;0 | Limit the wait for a generated frame when the display takes too long to report it. | Uses 14–35 ms with _PAIR=1, _QUEUE=1 and _PACE=seen.
+FRAME_LATE | 1;log;2 to 40 | The game begins its next frame a little later where it would only wait for the GPU, so that the picture follows the controls sooner. A number is how many milliseconds of work the GPU keeps in hand (10). |
 FRAMEGEN_ORDER | 0;1 | With 1, two real frames may wait their turn while the game is ahead of the GPU. They reach the screen a little later. | Needs _PAIR=1, _QUEUE=1 and _PACE=seen.
 FRAMEGEN_LIGHT | 1;0 | Keeps your car's own shadow whole in generated frames. | It needs _CAMERA and _PLANE. Faint outlines remain.
 FRAMEGEN_UNCOVER | 1;0 | Reduce streaks behind fast-moving poles when both frames show the same background. | Needs _ROAD. Set to 0 for the earlier behavior.

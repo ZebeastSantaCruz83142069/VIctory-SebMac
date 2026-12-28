@@ -235,7 +235,7 @@ enum Catalogue {
         Setting(
             id: "display.sharpen", page: .display, group: "Resolution and scaling", title: "Sharpening",
             help: "Increase edge contrast after upscaling. High values can make edges look harsh.",
-            kind: .slider(0...1, step: 0.05, unit: ""), standard: "0.20", needs: ("display.upscaler", ["metalfx"]),
+            kind: .slider(0...1, step: 0.05, unit: ""), standard: "0.60", needs: ("display.upscaler", ["metalfx"]),
             emit: env("VICTORY_METAL_UPSCALER_SHARPEN")),
         Setting(
             id: "display.fullscreen", page: .display, group: "Window and screen", title: "Full screen",

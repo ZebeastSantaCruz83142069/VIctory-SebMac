@@ -111,6 +111,7 @@ export VICTORY_SHADER_CLEAN=0  # experimental on Apple family 7
 export VICTORY_ROAD_NORMAL_BIAS=0  # optional softer bridge deck normals
 export VICTORY_SKIP_INTRO=1  # the studio's film ends with its first frame: straight on to the loading screen
 export VICTORY_METAL_PRESENT_ASPECT=fit
+export VICTORY_METAL_PRESENT_STRENGTH=1.0  # the picture fitted to the screen keeps more of its fine detail
 
 # Only the observed transition programs need the quad mask. Keep full
 # coverage for screen passes, lighting, UI and unrecognised masks.
@@ -166,6 +167,8 @@ export VICTORY_FRAMEGEN_SHADE=2  # generated frames: road under trees and betwee
 export VICTORY_FRAMEGEN_LAMP=1  # generated frames: light that stands still on the screen stays where it is at night
 export VICTORY_METALFX_WIRES=1  # wires and thin masts reach MetalFX as lines, not as strings of beads
 export VICTORY_METALFX_DITHER=1  # the dots at the edges of shadows are evened out before MetalFX
+export VICTORY_METAL_UPSCALER_SHARPEN=0.6  # drawn drives keep 2 to 5 % more of the detail than with 0.4 and edges stay clean; the launcher's slider wins
+export VICTORY_METALFX_REACTIVE=1  # road that a car or its shadow has just left keeps no trail of them
 export VICTORY_FRAMEGEN_QUEUE=1
 export VICTORY_FRAMEGEN_PACE=seen
 # Allow 14–35 ms for the display callback after the generated frame is ready and due.

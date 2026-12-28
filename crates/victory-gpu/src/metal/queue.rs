@@ -48,6 +48,8 @@ struct Owed {
 pub(crate) struct Since {
     pub(crate) prepared: Option<std::time::Instant>,
     pub(crate) queued: Option<std::time::Instant>,
+    /// The title's frame it is of (`VICTORY_FRAME_LATE`; 0: not said).
+    pub(crate) frame: u64,
 }
 
 thread_local! {
@@ -279,6 +281,7 @@ fn record_committed_token(seq: u64, serial: u64) {
 pub(crate) fn advance_finished_tokens() {
     let Some(m) = super::metal() else { return };
     let done = m.completed();
+    crate::late::finished(done);
     let mut advanced = 0u64;
     {
         let mut map = COMMITTED_MAP.lock().unwrap_or_else(|e| e.into_inner());
@@ -606,7 +609,7 @@ fn pump(s: &mut State) {
             let token = pending_token() + 1;
             o.segments.iter().for_each(|s| s.trail_writes(token));
         }
-        o.since = Since { prepared: EXECUTING.get(), queued: Some(std::time::Instant::now()) };
+        o.since = Since { prepared: EXECUTING.get(), queued: Some(std::time::Instant::now()), frame: crate::late::frame_here() };
         enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
@@ -1085,10 +1088,12 @@ fn workers() {
                             }
                             continue;
                         }
+                        let (frame, finished) = (owed.since.frame, m.completed());
                         let res = m.submit_words_since(&words, owed.since);
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {
+                                crate::late::committed(frame, serial, finished);
                                 if sync() {
                                     m.wait(serial, Duration::from_secs(2));
                                 }
