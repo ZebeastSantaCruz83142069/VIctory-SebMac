@@ -68,7 +68,7 @@ FRAMEGEN_PAIR | 1;0 | Real and generated frame are handed to the display as a pa
 FRAMEGEN_QUEUE | 1;0 | Frames go to the display by a queue of their own, so that none is left out. | It cannot be compared by GPU time, only by real frames a second.
 FRAMEGEN_FREE | 1;0 | Finished frames are handed to the display without waiting for the thread that sends the game's work to the GPU. | It needs _QUEUE.
 FRAMEGEN_FIRST | 1;0 | The thread that hands frames to the display goes before all others, so that none comes late. |
-MOD_MENU | 1;0 | Press F7 in the game to change the view and controls for this session. | Requires the v0.1.7 R7 runtime. On a media keyboard use Fn+F7.
+MOD_MENU | 1;0 | Press F7 in the game to change the view and controls for this session. | Requires R7 v0.1.7 or later with the Mod Menu. On a media keyboard use Fn+F7.
 FRAMEGEN_HAND | 1;0 | Limit the wait for a generated frame when the display takes too long to report it. | Uses 14–35 ms with _PAIR=1, _QUEUE=1 and _PACE=seen.
 FRAME_LATE | 1;log;2 to 40 | The game begins its next frame a little later where it would only wait for the GPU, so that the picture follows the controls sooner. A number is how many milliseconds of work the GPU keeps in hand (10). |
 FRAMEGEN_ORDER | 0;1 | With 1, two real frames may wait their turn while the game is ahead of the GPU. They reach the screen a little later. | Needs _PAIR=1, _QUEUE=1 and _PACE=seen.

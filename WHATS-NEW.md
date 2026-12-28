@@ -1,5 +1,15 @@
 # VIctory-SebMac release history
 
+## v0.1.8 · R7 Visual and VIctory Launcher 1.1.11
+
+**[Download the stable release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.8)** · [Launcher and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip.sha256) · [Setup](docs/sebmac-setup.md)
+
+Press **F6** to switch first person on or off while parked. Open **F7** to navigate the new Race, Drive, View, Tools and Image pages. The renderer checks motion at vehicle edges, separates windshield streaks from moving scenery and corrects shadow-mask reads. Optional 1440p upscaling handles both Frame Blend inputs consistently.
+
+Brake lights can still flicker. Interpolation trails and uneven frame times remain possible. Night and long driving sessions need more coverage. [v0.1.6 is available for rollback](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.6).
+
+[Changes, tests and limitations](docs/changes-v0.1.8.md) · [Menu controls](docs/mod-menu.md)
+
 ## v0.1.7 · R7 Visual and VIctory Launcher 1.1.10
 
 **[Download the prerelease](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.7)** · [ZIP checksum](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.7/VIctory-SebMac-v0.1.7-macOS-arm64.zip.sha256) · [Stable v0.1.6](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.6)

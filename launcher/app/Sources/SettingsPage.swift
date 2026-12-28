@@ -94,7 +94,7 @@ struct SettingRow: View {
                 if launch.hasModMenuOverride {
                     Text("A line in All switches controls the overlay. Remove it to use the toggle.").foregroundStyle(Theme.warn)
                 } else {
-                    Text("This switch applies at the next launch. It’s on by default in R7 v0.1.7.").foregroundStyle(Theme.dim)
+                    Text("This switch applies at the next launch. It’s on by default in supported R7 builds starting with v0.1.7.").foregroundStyle(Theme.dim)
                 }
                 if launch.modMenu == .enabled {
                     Text(setting.help).foregroundStyle(Theme.dim)
@@ -119,7 +119,7 @@ struct SettingRow: View {
         // The row shows what a start will use, which can differ from what was chosen.
         let value = LookWords.used(setting, values)
         let unavailable = app.unavailable(setting)
-        let idle = unavailable ? "Requires a compatible R7 v0.1.7 runtime" : LookWords.idle(setting, values)
+        let idle = unavailable ? "Requires a compatible R7 runtime, v0.1.7 or later" : LookWords.idle(setting, values)
         let options = Catalogue.options(setting, values)
         return HStack(alignment: .center, spacing: 32) {
             VStack(alignment: .leading, spacing: 5) {

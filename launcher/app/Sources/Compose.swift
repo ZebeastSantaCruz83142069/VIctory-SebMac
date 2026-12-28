@@ -43,7 +43,7 @@ enum Compose {
                 result.overridden.subtract(["display.qhd", "graphics.contactRays"])
             }
             if requested {
-                result.notes.append("This build skips 1440p presentation and contact rays. Select a compatible R7 v0.1.7 build to use them.")
+                result.notes.append("This build skips 1440p presentation and contact rays. Select a compatible R7 build, v0.1.7 or later, to use them.")
             }
         } else {
             noteVisualRequirements(menuAvailable: ModMenu.available(in: build), result: &result)

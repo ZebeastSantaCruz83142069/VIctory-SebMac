@@ -289,11 +289,11 @@ struct PlayPage: View {
                         if let visual {
                             row(setting.title, visual.detail, visual.value)
                         } else if app.unavailable(setting) {
-                            row(setting.title, "Saved for R7 v0.1.7", "Unavailable")
+                            row(setting.title, "Saved for R7 v0.1.7+", "Unavailable")
                         } else if overridden {
                             row(setting.title, "\(setting.page.title) · profile value \(chosen)", "Override in All switches")
                         } else if setting.id == ModMenu.id {
-                            row(setting.title, "Controls · On by default in R7 v0.1.7", chosen)
+                            row(setting.title, "Controls · On by default in R7 v0.1.7+", chosen)
                         } else {
                             row(setting.title, "\(setting.page.title) · tested with \(LookWords.label(setting, setting.standard, values))", chosen)
                         }

@@ -153,7 +153,9 @@ private struct InventedLog {
         try Data(provenance.utf8).write(to: folder / "PROVENANCE.txt")
         try Data("profile of \(name)\n".utf8).write(to: folder / "tools/macos/zver-r7.sh")
         var inputs = Builds.required
-        if provenance.contains("Runtime release v0.1.7") { inputs.insert(Builds.wineBus) }
+        if provenance.contains("Runtime release v0.1.7") || provenance.contains("Runtime release v0.1.8") {
+            inputs.insert(Builds.wineBus)
+        }
         for path in inputs where path != "tools/macos/zver-r7.sh" {
             let file = folder / path
             try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -191,19 +193,19 @@ private struct InventedLog {
     t.expect(builds[1].title != builds[2].title, "older builds have distinct IDs")
     try files.removeItem(at: testBuild)
 
-    // v0.1.7 follows v0.1.6, V1.05 and v0.1.4. A refresh respects the saved folder even when a newer package appears.
+    // v0.1.8 follows v0.1.7, v0.1.6, V1.05 and v0.1.4. A refresh respects the saved folder even when a newer package appears.
     let previous = try make(Builds.installedName + "-v1.0.2", "Previous release\n", day: 3)
     let selection = AppModel()
     selection.builds = Builds.find()
     selection.preferences.build = previous.lastPathComponent
     t.expect(!selection.otherReleaseAvailable, "no release notice without a staged update")
-    let release = try make(Builds.installedName + "-v0.1.7", "Runtime release v0.1.7\nRuntime feature mod-menu-v1\nRuntime feature max-visuals-v1\n", day: 4)
+    let release = try make(Builds.installedName + "-v0.1.8", "Runtime release v0.1.8\nRuntime feature mod-menu-v1\nRuntime feature max-visuals-v1\n", day: 4)
     selection.builds = Builds.find()
-    t.equal(selection.build?.name, previous.lastPathComponent, "staging v0.1.7 keeps the selected v1.0.2")
+    t.equal(selection.build?.name, previous.lastPathComponent, "staging v0.1.8 keeps the selected v1.0.2")
     t.expect(selection.otherReleaseAvailable, "show the staged update when the older build stays selected")
     selection.preferences.build = release.lastPathComponent
     t.expect(!selection.otherReleaseAvailable, "hide the notice after switching")
-    t.equal(selection.build?.name, release.lastPathComponent, "select v0.1.7 alongside v1.0.2")
+    t.equal(selection.build?.name, release.lastPathComponent, "select v0.1.8 alongside v1.0.2")
     selection.preferences.build = previous.lastPathComponent
     t.equal(selection.build?.name, previous.lastPathComponent, "switch back to v1.0.2")
     selection.preferences.build = Builds.installedName + "-missing"
@@ -211,11 +213,11 @@ private struct InventedLog {
     selection.builds.removeAll { $0.installed }
     t.equal(selection.build?.name, release.lastPathComponent, "a missing selection falls back by package date")
     selection.preferences.build = ""
-    t.equal(selection.build?.name, release.lastPathComponent, "without Installed or a choice, v0.1.7 is newer than v1.0.2")
+    t.equal(selection.build?.name, release.lastPathComponent, "without Installed or a choice, v0.1.8 is newer than v1.0.2")
 
     // Review copies are discoverable, but a missing choice must never opt into them.
-    if let candidate = Builds.read(try make(Builds.installedName + "-v0.1.7-Review",
-                                              "Runtime release v0.1.7\n", day: 9)) {
+    if let candidate = Builds.read(try make(Builds.installedName + "-v0.1.8-Review",
+                                              "Runtime release v0.1.8\n", day: 9)) {
         let available = selection.builds
         selection.builds.insert(candidate, at: 0)
         t.equal(selection.build?.name, release.lastPathComponent, "a newer review copy cannot displace a numbered release")
@@ -232,28 +234,44 @@ private struct InventedLog {
         t.expect(false, "read review copy for selection test")
     }
 
-    // The release before this one keeps its name, its selection and what it can do.
+    // The older runtime keeps its name, selection and shader preparation.
     let before = try make(Builds.installedName + "-v0.1.4", "Runtime release v0.1.4\n", day: 3)
     selection.builds = Builds.find()
     selection.preferences.build = before.lastPathComponent
-    t.equal(selection.build?.name, before.lastPathComponent, "staging v0.1.7 keeps the selected v0.1.4")
-    t.expect(selection.otherReleaseAvailable, "with v0.1.4 selected, v0.1.7 is offered")
+    t.equal(selection.build?.name, before.lastPathComponent, "staging v0.1.8 keeps the selected v0.1.4")
+    t.expect(selection.otherReleaseAvailable, "with v0.1.4 selected, v0.1.8 is offered")
     selection.preferences.build = release.lastPathComponent
-    t.expect(!selection.otherReleaseAvailable, "with v0.1.7 selected, v0.1.4 is not")
+    t.expect(!selection.otherReleaseAvailable, "with v0.1.8 selected, v0.1.4 is not")
     t.expect(Builds.read(before)?.title.hasPrefix("v0.1.4 · ") == true, "the older release keeps its name")
     t.expect(Builds.read(before)?.about.contains("Built from v0.1.4 source. Prepares Metal pipelines") == true, "and what it can do")
 
-    // The one that was the newest until now: still there, still chosen, and one press away after an upgrade.
+    // A v0.1.7 rollback keeps the same feature markers and controller requirements.
+    let earlier = try make(Builds.installedName + "-v0.1.7", "Runtime release v0.1.7\nRuntime feature mod-menu-v1\nRuntime feature max-visuals-v1\n", day: 3)
+    selection.preferences.build = earlier.lastPathComponent
+    selection.builds = Builds.find()
+    guard let rollbackCheck = selection.build else { return t.expect(false, "missing v0.1.7 rollback fixture") }
+    t.equal(rollbackCheck.name, earlier.lastPathComponent, "a refresh preserves the selected v0.1.7")
+    t.expect(!rollbackCheck.currentRelease && selection.otherReleaseAvailable, "v0.1.8 is offered with v0.1.7 selected")
+    t.expect(rollbackCheck.title.hasPrefix("v0.1.7 · ") && rollbackCheck.requiresWineBus, "the previous release keeps its name and driver checks")
+    t.expect(rollbackCheck.supportsModMenu && rollbackCheck.supportsMaxVisuals, "v0.1.7 retains its declared capabilities")
+    t.equal(await Builds.check(rollbackCheck), .whole(files: Builds.required.count + 2), "the previous runtime verifies with its driver")
+    selection.profile.values[ModMenu.id] = "0"
+    t.expect(selection.nextLaunch.modMenu == .disabled, "v0.1.7 preserves the saved overlay choice")
+    selection.preferences.build = release.lastPathComponent
+    t.expect(selection.nextLaunch.modMenu == .disabled && !selection.otherReleaseAvailable, "v0.1.8 keeps the same choice across the upgrade")
+    selection.profile.values.removeValue(forKey: ModMenu.id)
+
+    // Older releases without these markers still load and leave newer features dormant.
     let last = try make(Builds.installedName + "-v0.1.6", "Runtime release v0.1.6\n", day: 3)
     selection.builds = Builds.find()
     selection.preferences.build = last.lastPathComponent
-    t.equal(selection.build?.name, last.lastPathComponent, "staging v0.1.7 keeps the selected v0.1.6")
+    t.equal(selection.build?.name, last.lastPathComponent, "staging v0.1.8 keeps the selected v0.1.6")
     t.expect(!selection.modMenuAvailable && selection.nextLaunch.modMenu == .unavailable, "staging alone cannot activate the overlay on v0.1.6")
     selection.profile.values[ModMenu.id] = "0"
-    t.expect(selection.otherReleaseAvailable, "with v0.1.6 selected, v0.1.7 is offered")
+    t.expect(selection.otherReleaseAvailable, "with v0.1.6 selected, v0.1.8 is offered")
     selection.preferences.build = release.lastPathComponent
-    t.expect(selection.modMenuAvailable && selection.nextLaunch.modMenu == .disabled, "v0.1.7 honours the saved overlay choice")
-    t.expect(!selection.otherReleaseAvailable, "with v0.1.7 selected, v0.1.6 is not")
+    t.expect(selection.modMenuAvailable && selection.nextLaunch.modMenu == .disabled, "v0.1.8 honours the saved overlay choice")
+    t.expect(!selection.otherReleaseAvailable, "with v0.1.8 selected, v0.1.6 is not")
     selection.preferences.build = last.lastPathComponent
     t.expect(selection.nextLaunch.changes.isEmpty && selection.profile.values[ModMenu.id] == "0", "rollback leaves the choice dormant and intact")
     selection.profile.values.removeValue(forKey: ModMenu.id)
@@ -264,15 +282,15 @@ private struct InventedLog {
     let rollback = try make(Builds.installedName + "-V1.05", "Runtime release V1.05\n", day: 3)
     selection.preferences.build = rollback.lastPathComponent
     selection.builds = Builds.find()
-    t.equal(selection.build?.name, rollback.lastPathComponent, "installing v0.1.7 keeps a V1.05 selection")
-    t.expect(selection.otherReleaseAvailable, "v0.1.7 is offered with V1.05 selected")
+    t.equal(selection.build?.name, rollback.lastPathComponent, "installing v0.1.8 keeps a V1.05 selection")
+    t.expect(selection.otherReleaseAvailable, "v0.1.8 is offered with V1.05 selected")
     t.expect(selection.build?.title.hasPrefix("V1.05 · ") == true, "V1.05 keeps its release label")
 
-    let preview = try make(Builds.installedName + "-preview", "Runtime release v0.1.7\n", day: 4)
+    let preview = try make(Builds.installedName + "-preview", "Runtime release v0.1.8\n", day: 4)
     t.expect(Builds.read(preview)?.currentRelease == true && !ModMenu.available(in: Builds.read(preview)),
-             "the menu requires feature provenance even on a locally built v0.1.7")
+             "the menu requires feature provenance even on a locally built v0.1.8")
     try files.removeItem(at: preview)
-    let rebuilt = try make(Builds.installedName + "-My copy", "Runtime release v0.1.7\nRuntime feature mod-menu-v1\n", day: 4)
+    let rebuilt = try make(Builds.installedName + "-My copy", "Runtime release v0.1.8\nRuntime feature mod-menu-v1\n", day: 4)
     for name in ["M3 Max", "M4 Max", "M5 Max"] {
         guard let model = Presets.chips.first(where: { $0.name == name }) else {
             t.expect(false, "\(name) must remain available")
@@ -289,7 +307,7 @@ private struct InventedLog {
             t.equal(Compose.gameFile(limited), Compose.gameFile(available), "compatible graphics choices survive rollback")
         }
     }
-    let duplicate = try make(Builds.installedName + "-duplicate", "Runtime release v0.1.7\nRuntime feature max-visuals-v1\nRuntime feature max-visuals-v1\n", day: 4)
+    let duplicate = try make(Builds.installedName + "-duplicate", "Runtime release v0.1.8\nRuntime feature max-visuals-v1\nRuntime feature max-visuals-v1\n", day: 4)
     t.expect(Builds.read(duplicate) == nil, "ambiguous feature metadata is never offered")
     try files.removeItem(at: duplicate)
     let taggedOld = try make(Builds.installedName + "-old-marked", "Runtime release v0.1.6\nRuntime feature mod-menu-v1\nRuntime feature max-visuals-v1\n", day: 3)
@@ -297,9 +315,9 @@ private struct InventedLog {
              "feature claims on a legacy runtime do not grant support")
     try files.removeItem(at: taggedOld)
     t.expect(Builds.read(release)?.supportsModMenu == true && Builds.read(release)?.supportsMaxVisuals == true,
-             "v0.1.7 retains its declared overlay and display capabilities")
+             "v0.1.8 retains its declared overlay and display capabilities")
     let renamed = try make(Builds.installedName + "-v1.0.3-test1", "Older runtime\n", day: 3)
-    t.expect(Builds.read(release)?.title.hasPrefix("v0.1.7 · ") == true, "release name from the packer")
+    t.expect(Builds.read(release)?.title.hasPrefix("v0.1.8 · ") == true, "release name from the packer")
     t.equal(Builds.read(rebuilt)?.title, "My copy", "a custom build keeps its name")
     t.expect(ModMenu.available(in: Builds.read(rebuilt)) && !ModMenu.available(in: Builds.read(renamed)), "overlay support follows runtime provenance")
     t.expect(Builds.read(rebuilt)?.about.contains("Metal pipelines") == true, "the description identifies the new runtime")
@@ -315,17 +333,19 @@ private struct InventedLog {
     try Data(unlisted.joined(separator: "\n").utf8).write(to: oldList)
     t.equal(await Builds.check(prior), .damaged(["PROVENANCE.txt"]), "runtime metadata must be covered whenever present")
     try oldGood.write(to: oldList)
-    var rollbackCheck = current
-    rollbackCheck.currentRelease = false
-    t.expect(rollbackCheck.requiresWineBus, "the rollback package still requires its controller driver")
     let newList = release / "RELEASE.sha256"
     let good = try String(contentsOf: newList, encoding: .utf8)
     try Data(good.split(separator: "\n").filter { !$0.hasSuffix(Builds.wineBus) }.joined(separator: "\n").utf8).write(to: newList)
     try files.removeItem(at: release / Builds.wineBus)
     t.equal(await Builds.check(current), .damaged([Builds.wineBus]), "missing controller driver and entry do not cancel each other")
-    try Data("Runtime release v0.1.6\n".utf8).write(to: release / "PROVENANCE.txt")
+    let rollbackList = earlier / "RELEASE.sha256"
+    let rollbackGood = try String(contentsOf: rollbackList, encoding: .utf8)
+    try Data(rollbackGood.split(separator: "\n").filter { !$0.hasSuffix(Builds.wineBus) }.joined(separator: "\n").utf8).write(to: rollbackList)
+    try files.removeItem(at: earlier / Builds.wineBus)
+    t.equal(await Builds.check(rollbackCheck), .damaged([Builds.wineBus]), "missing v0.1.7 controller driver is detected")
+    try Data("Runtime release v0.1.6\n".utf8).write(to: earlier / "PROVENANCE.txt")
     t.equal(await Builds.check(rollbackCheck), .damaged([Builds.wineBus]), "editing rollback metadata cannot drop the driver check")
-    try Data("Runtime release v0.1.6\nRuntime release v0.1.7\n".utf8).write(to: release / "PROVENANCE.txt")
+    try Data("Runtime release v0.1.6\nRuntime release v0.1.8\n".utf8).write(to: release / "PROVENANCE.txt")
     t.expect(Builds.read(release) == nil, "reject conflicting releases even if one is current")
     t.equal(await Builds.check(current), .unreadable, "reject changed identity after discovery")
     let alias = try make(Builds.installedName + "-before-test", "Runtime release v1.0.6\n", day: 3)
@@ -335,7 +355,7 @@ private struct InventedLog {
     try files.moveItem(at: bin, to: moved)
     try files.createSymbolicLink(at: bin, withDestinationURL: moved)
     t.equal(await Builds.check(redirected), .damaged(["target/wine-cx/bin/wine", "target/wine-cx/bin/wineserver"]), "reject redirected launch dependencies")
-    for url in [previous, before, last, rollback, release, rebuilt, renamed] { try files.removeItem(at: url) }
+    for url in [previous, before, last, earlier, rollback, release, rebuilt, renamed] { try files.removeItem(at: url) }
 
     t.equal(await Builds.check(builds[0]), .whole(files: Builds.required.count + 1), "an untouched build is whole")
     t.equal(await Builds.verify(builds[0]), true, "and verified")

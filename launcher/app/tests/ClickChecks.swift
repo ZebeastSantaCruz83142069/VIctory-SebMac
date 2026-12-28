@@ -381,7 +381,7 @@ final class Hand {
     t.expect(hand.find("Search settings", "AXTextField") != nil, "search stays accessible in a compact window")
     t.expect(hand.find("Review changes", "AXButton") == nil, "a clean profile needs no review action")
     let menuTitle = "Victory-SebMac Mod Menu"
-    t.expect(hand.find("Mod Menu settings", "AXButton")?.value.contains("Requires R7 v0.1.7") == true, "an unidentified build shows the requirement")
+    t.expect(hand.find("Mod Menu settings", "AXButton")?.value.contains("Requires R7 v0.1.7 or later") == true, "an unidentified build shows the requirement")
     t.expect(await hand.press("Mod Menu settings", "AXButton"), "the tip opens Controls")
     t.expect(app.page == .controls && LookState.shared.target == ModMenu.id, "the tip targets the overlay setting")
     t.expect(hand.find(menuTitle, "AXCheckBox") == nil, "older builds have no active overlay toggle")
@@ -401,7 +401,7 @@ final class Hand {
     app.builds = []
     await hand.settle(250)
     t.expect(hand.find("Mod Menu settings", "AXButton") == nil, "setup does not promise a live menu without a runtime")
-    let guide = "https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.7/docs/sebmac-setup.md"
+    let guide = "https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.8/docs/sebmac-setup.md"
     t.expect(hand.openedURLs.isEmpty, "an empty installation opens no site by itself")
     t.expect(await hand.press("Setup guide", "AXButton"), "the empty Play page offers setup")
     t.equal(hand.openedURLs.map(\.absoluteString), [guide], "the guide matches the release tag")

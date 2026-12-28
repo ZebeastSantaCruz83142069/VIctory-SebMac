@@ -1,10 +1,12 @@
 # VIctory-SebMac v0.1.8
 
-This local test build works with VIctory Launcher 1.1.10 and the R7 Visual profile. The launcher still reads the v0.1.7 compatibility marker. Publication and final driver approval are pending.
+R7 Visual and VIctory Launcher 1.1.11, build 15. [Download the stable release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.8) or read the [setup guide](sebmac-setup.md).
+
+The ZIP contains the Apple silicon launcher, corresponding source, documentation and notices. Build the runtime locally from a clone of the v0.1.8 tag. You supply the game files, an authorized texture table and the local dependencies.
 
 ## Start and rollback
 
-Keep the Cockpit runtime, the previous launcher and a save backup. Keep the runtimes in separate folders. In **Builds**, choose **Refresh**, select the new folder and choose **Verify files**. To go back, quit the game, select **v0.1.7-F7-Cockpit** and verify it. Normal play uses the same prefix and saves with both builds.
+Keep the previous runtime, launcher and a save backup. Keep the runtimes in separate folders. In **Builds**, choose **Refresh**, select the new folder and choose **Verify files**. To go back, quit the game, select your previous runtime and verify it. R7 builds share the same play prefix and saves. The launcher checks for the controller driver and respects supported menu and display options when you switch back to v0.1.7.
 
 Use **Standard** to retain smoke and dust shadows on an M1 Max. If you previously chose a sharpening setting, it takes priority. Set it to **0.60** to match the new default.
 
@@ -47,4 +49,6 @@ These figures measure the test scenes. For the remaining checks in the title, se
 
 ## Open issues
 
-Some driving scenes still show interpolation trails and uneven frame delivery. The brake lights can alternate between bright and dim in real frames before interpolation. Night driving and a sustained speed comparison with Cockpit are still being checked. There is no confirmed FPS gain yet.
+Some driving scenes still show interpolation trails and uneven frame delivery. Earlier daytime tests found brake lights that alternated between bright and dim in real frames before interpolation. That issue remains open. Window shadows and night lighting still need in-game confirmation. The final build has not completed repeated matched foreground drives, a sustained driving comparison or a physical controller reconnection test. Hardware checks so far cover a 64 GB M1 Max.
+
+There is no confirmed FPS gain yet.

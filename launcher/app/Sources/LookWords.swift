@@ -31,7 +31,7 @@ enum LookWords {
         case .enabled: "In-game Mod Menu · Press F7 or Fn+F7 with the game frontmost"
         case .disabled: "In-game Mod Menu · Off for the next launch"
         case .custom: "In-game Mod Menu · Custom value in All switches"
-        case .unavailable: "In-game Mod Menu · Requires R7 v0.1.7"
+        case .unavailable: "In-game Mod Menu · Requires R7 v0.1.7 or later"
         }
     }
 

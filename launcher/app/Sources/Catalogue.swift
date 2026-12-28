@@ -14,14 +14,14 @@
 
 import Foundation
 
-/// Only the v0.1.7 R7 runtime supplies the overlay and enables it by default.
+/// R7 builds supporting the overlay enable it by default starting in v0.1.7.
 /// Use the feature recorded in the manifest-covered provenance. Early local builds may share the tag.
 enum ModMenu: Equatable {
     case enabled, disabled, custom, unavailable
 
     static let id = "controls.modMenu"
     static let name = "VICTORY_MOD_MENU"
-    static let requirement = "Choose an R7 v0.1.7 build that includes the Mod Menu. Earlier builds don’t include it."
+    static let requirement = "Choose R7 v0.1.7 or later with the Mod Menu."
 
     static func available(in build: Build?) -> Bool { build?.supportsModMenu == true }
 
