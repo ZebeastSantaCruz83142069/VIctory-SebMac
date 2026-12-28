@@ -29,6 +29,29 @@ const NAME: &str = "VICTORY_LAMP_LOG";
 /// The lamps' pixel programs, of skinned and of still meshes, as `shader
 /// translated` lines print them.
 const PROGRAMS: [&str; 2] = ["06299eb2cb91ad6f", "50a325a709584876"];
+// Console shader pairs with repeated material-4 changes during motion.
+// Keep these separate from PROGRAMS. They do not share its lamp tables.
+const SURFACES: [(&str, &str); 3] = [
+    ("34e0f5531559039d", "632920c79f26d5cc"),
+    ("3225bca27ebe64b1", "95a280f62e6feedf"),
+    ("076da542c20f01b2", "86b7d1912899c047"),
+];
+
+pub(crate) fn surface_pair(a: &str, b: &str) -> bool {
+    let key = if a <= b { (a, b) } else { (b, a) };
+    SURFACES.contains(&key)
+}
+
+#[cfg(test)]
+#[test]
+fn vehicle_surface_pairs_are_exact_and_order_independent() {
+    for (a, b) in SURFACES {
+        assert!(surface_pair(a, b) && surface_pair(b, a));
+        assert!(!surface_pair(a, a) && !surface_pair(b, b));
+        assert!(!follows(a) && !follows(b));
+    }
+}
+
 /// A light's bytes, and how many of a table are compared.
 pub(crate) const LIGHT: usize = 24;
 pub(crate) const LIGHTS: usize = 4096;

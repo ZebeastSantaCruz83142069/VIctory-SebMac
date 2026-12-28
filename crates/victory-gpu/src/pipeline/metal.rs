@@ -1159,6 +1159,14 @@ fn note_graphics(shaders: &[Arc<Shader>], handle: Handle, kind: &str, merged: bo
     {
         m.lamp_coverage(handle);
     }
+    if COVERAGE.get().copied().unwrap_or(false)
+        && let [a, b] = shaders
+        && crate::lamp_log::surface_pair(&a.hash, &b.hash)
+        && crate::switch::on("VICTORY_LAMP_WRITERS")
+        && let Some(m) = crate::metal::metal()
+    {
+        m.surface_coverage(handle);
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // (And for the brightness meter, which names the stages of a frame by pipeline.)
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_METAL_GPU_TIMES").is_some() || std::env::var("VICTORY_METAL_BLINK_METER").is_ok_and(|v| v == "2")) {

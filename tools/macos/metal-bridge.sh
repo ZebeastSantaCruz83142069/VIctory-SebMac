@@ -8375,7 +8375,11 @@ static const char *BLINK_SOURCE =
     "    return float4(float2((i<<1)&2,i&2)*2.0f-1.0f,0.5f,1.0f);\n"
     "}\n"
     "fragment void lc_mark(float4 p [[position]], float4 c [[color(0)]], device atomic_uint *n [[buffer(3)]]) {\n"
-    "    if ((uint(round(c.a*255.0f))&31u)==4u)\n"
+    "    const float code = round(c.a*255.0f);\n"
+    "    const uint where = atomic_load_explicit(n+4,memory_order_relaxed);\n"
+    "    if (where && code >= 0.0f && code <= 255.0f)\n"
+    "        atomic_fetch_add_explicit(n+where+uint(code),1u,memory_order_relaxed);\n"
+    "    if ((uint(code)&31u)==4u)\n"
     "        atomic_fetch_add_explicit(n+((uint(p.x)&1u)|((uint(p.y)&1u)<<1)),1u,memory_order_relaxed);\n"
     "}\n"
     "kernel void blink_surface(texture2d<float,access::read> surface [[texture(0)]],\n"
@@ -10574,9 +10578,10 @@ static NTSTATUS skip_test(void *p)
 // VICTORY_LAMP_COVERAGE=1, with the blink meter. The occlusion
 // counter measures surviving samples, independently of G-buffer values.
 // Pipeline registration and retirement can be concurrent with submission.
-enum { LC_PIPES = 128, LC_RUNS = 512, LC_BINDS = 1536 };
+enum { LC_PIPES = 128, LC_RUNS = 512, LC_BINDS = 1536, LC_CODES = 32 };
 static os_unfair_lock lc_lock = OS_UNFAIR_LOCK_INIT;
 static u64 lc_pipes[LC_PIPES];
+static uint8_t lc_types[LC_PIPES];
 static _Atomic unsigned lc_n;
 static int lc_on(void)
 {
@@ -10596,29 +10601,38 @@ static void lc_change(u64 handle, int add)
     while (i < n && lc_pipes[i] != handle) ++i;
     if (add && i == n) {
         if (n == LC_PIPES) fprintf(stderr, "victory_metal: lamp coverage registry full\n");
-        else { lc_pipes[n] = handle; atomic_store(&lc_n, n + 1); }
+        else { lc_pipes[n] = handle; lc_types[n] = add; atomic_store(&lc_n, n + 1); }
     } else if (!add && i < n) {
         lc_pipes[i] = lc_pipes[n - 1];
+        lc_types[i] = lc_types[n - 1];
         atomic_store(&lc_n, n - 1);
     }
     os_unfair_lock_unlock(&lc_lock);
 }
-static int lc_has(u64 handle)
+static int lc_role(u64 handle)
 {
     os_unfair_lock_lock(&lc_lock);
     const unsigned n = atomic_load(&lc_n);
     unsigned i = 0;
     while (i < n && lc_pipes[i] != handle) ++i;
+    const int role = i<n ? lc_types[i] : 0;
     os_unfair_lock_unlock(&lc_lock);
-    return i < n;
+    return role;
 }
+// Only role 1 has emissive draw records. A material writer participates
+// exclusively in the framebuffer observations on either side of a group.
+static int lc_has(u64 handle) { return lc_role(handle)==1; }
 struct lc_report {
     u64 results[LC_BINDS];
     u64 pipeline[LC_BINDS];
     uint32_t count[2], ordinal, skipped, merged, n, target, usage, attachment;
     uint8_t type[LC_BINDS];
     uint32_t probes, through[LC_BINDS];
-    _Alignas(16) uint32_t bins[LC_BINDS][4];
+    uint32_t used, overflow;
+    // First four counters are the exact parity totals. The fifth word
+    // points forward to a private histogram or is zero for ordinary binds.
+    _Alignas(16) uint32_t bins[LC_BINDS+1][8];
+    _Alignas(16) uint32_t codes[LC_CODES][256];
 };
 // Optional material checkpoints inside a single encoder. The before and
 // after texture reads are independent controls for the framebuffer fetch.
@@ -10663,18 +10677,29 @@ static id<MTLRenderPipelineState> lc_program(MTLRenderPassDescriptor *pass)
     return cache[slot];
 }
 static int lc_checkpoint(id<MTLRenderCommandEncoder> enc, struct lc_probe *p, struct lc_report *r,
-                         id<MTLBuffer> storage, id<MTLDepthStencilState> depth)
+                         id<MTLBuffer> storage, id<MTLDepthStencilState> depth, u64 incoming)
 {
-    if (!p->pipe || !r->n || r->skipped || r->probes==LC_BINDS || !depth) return 0;
-    unsigned at=r->probes++;
-    r->through[at]=r->n;
+    if (!p->pipe || r->skipped || r->probes==LC_BINDS || !depth) return 0;
+    // If the first draw is a target, fetch its baseline separately.
+    // This is not a completed draw interval and does not consume a bind.
+    const int starts = incoming && lc_role(incoming)==2;
+    if (!r->n && (!starts || r->bins[LC_BINDS][4])) return 0;
+    const unsigned at=r->n ? r->probes++ : LC_BINDS;
+    if (r->n) r->through[at]=r->n;
+    const size_t offset = offsetof(struct lc_report,bins) + at*sizeof r->bins[0];
+    if (starts || (r->n && r->type[r->n-1]==2)) {
+        if (r->used < LC_CODES) {
+            const size_t target = offsetof(struct lc_report,codes) + r->used++*sizeof r->codes[0];
+            r->bins[at][4] = (uint32_t)((target-offset)/sizeof(uint32_t));
+        } else ++r->overflow;
+    }
     [enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
     [enc setRenderPipelineState:p->pipe]; [enc setDepthStencilState:depth];
     [enc setTriangleFillMode:MTLTriangleFillModeFill]; [enc setCullMode:MTLCullModeNone];
     [enc setDepthBias:0 slopeScale:0 clamp:0];
     [enc setViewport:(MTLViewport){0,0,1280,720,0,1}];
     [enc setScissorRect:(MTLScissorRect){384,288,512,396}];
-    [enc setFragmentBuffer:storage offset:offsetof(struct lc_report,bins)+at*16 atIndex:3];
+    [enc setFragmentBuffer:storage offset:offset atIndex:3];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc setFragmentBuffer:nil offset:0 atIndex:3];
     return 1;
@@ -10682,14 +10707,14 @@ static int lc_checkpoint(id<MTLRenderCommandEncoder> enc, struct lc_probe *p, st
 static void lc_begin(id<MTLRenderCommandEncoder> render, struct lc_report *r, u64 pipeline)
 {
     // A fresh counter for each bind, also for passes with no lamp shader.
-    const int lamp = lc_has(pipeline);
+    const int role = lc_role(pipeline);
     if (r->n == LC_BINDS) {
         ++r->skipped;
         [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
         return;
     }
     const unsigned at = r->n++;
-    r->type[at] = lamp;
+    r->type[at] = role;
     r->pipeline[at] = pipeline;
     [render setVisibilityResultMode:MTLVisibilityResultModeCounting offset:at * sizeof(u64)];
 }
@@ -10732,6 +10757,17 @@ static void lc_finish(id<MTLBuffer> storage, id<MTLBuffer> scratch, id<MTLComman
 }
 // Before/after counts are ordered by encoder creation on the submission
 // thread. No texture data leaves the GPU. An absent measurement is unknown.
+// One append per record. Multiple producers share the diagnostic log,
+// and a long stdio conversion can be split between two other writers.
+// A partial record must be rejected, never silently counted as complete.
+static int lc_line(int fd, char *line, size_t cap, int len)
+{
+    if (len <= 0 || (size_t)len >= cap) return 0;
+    line[len++] = '\n';
+    ssize_t wrote;
+    do { wrote = write(fd, line, (size_t)len); } while (wrote < 0 && errno == EINTR);
+    return wrote == len;
+}
 static void lc_sample(id<MTLCommandBuffer> commands, id<MTLFence> fence, id<MTLTexture> tex, id<MTLBuffer> dst, unsigned after)
 {
     if (!tex || !dst || !bm_pipe[3]) return;
@@ -10754,6 +10790,64 @@ static void lc_sample(id<MTLCommandBuffer> commands, id<MTLFence> fence, id<MTLT
     [c dispatchThreads:MTLSizeMake(tex.width*2/5,tex.height*11/20,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
     [c updateFence:fence];
     [c endEncoding];
+}
+static const uint32_t *lc_histogram(const struct lc_report *r, unsigned j)
+{
+    if ((j>=r->probes && j!=LC_BINDS) || !r->bins[j][4]) return NULL;
+    const size_t offset=offsetof(struct lc_report,bins)+j*sizeof r->bins[0];
+    const size_t address=offset+(size_t)r->bins[j][4]*sizeof(uint32_t);
+    if (address<offsetof(struct lc_report,codes)) return NULL;
+    const size_t relative=address - offsetof(struct lc_report,codes);
+    const unsigned index=(unsigned)(relative/sizeof r->codes[0]);
+    if (relative%sizeof r->codes[0] || index>=LC_CODES || index>=r->used) return NULL;
+    const uint32_t *row=r->codes[index], *bins=r->bins[j];
+    u64 pixels=0, marked=0;
+    for (unsigned i=0;i<256;i++) {
+        pixels+=row[i];
+        if ((i&31u)==4u) marked+=row[i];
+    }
+    if (j==LC_BINDS && marked!=r->count[0]) return NULL;
+    return pixels==512u*396u && marked==bins[0]+bins[1]+bins[2]+bins[3] ? row : NULL;
+}
+static void lc_deltas(const struct lc_report *r,u64 frame)
+{
+    if (r->overflow) {
+        fprintf(stderr,"victory_metal: material delta unavailable %llu overflow %u\n",frame,r->overflow);
+        return;
+    }
+    unsigned first=0;
+    for (unsigned j=0; j<r->probes; j++) {
+        const unsigned begin=first,end=r->through[j];
+        first=end;
+        if (begin>=end || end>r->n || end>LC_BINDS) continue;
+        if (!memchr(r->type+begin,2,end-begin)) continue;
+        const u64 handle=r->pipeline[begin];
+        u64 samples=0;
+        int valid=!r->overflow && !r->skipped && !r->merged;
+        for (unsigned i=begin; i<end; i++) {
+            if (r->pipeline[i]!=handle || r->type[i]!=2) valid=0;
+            samples+=r->results[i];
+        }
+        const uint32_t *a=lc_histogram(r,j ? j-1 : LC_BINDS), *b=lc_histogram(r,j);
+        if (!valid || !a || !b) {
+            fprintf(stderr,"victory_metal: material delta unavailable %llu %u-%u\n",frame,begin,end);
+            continue;
+        }
+        char line[4096];
+        int len=snprintf(line,sizeof line,"victory_metal: material delta %llu %u-%u %llx %llu:",frame,begin,end,handle,samples);
+        unsigned changed=0;
+        for (unsigned i=0;i<256 && len>0;i++) if (a[i]!=b[i]) {
+            const int diff=(int)b[i]-(int)a[i];
+            const int n=snprintf(line+len,sizeof line-(size_t)len," %u/%d",i,diff);
+            if (n<=0 || (size_t)n>=sizeof line-(size_t)len) { len=0; break; }
+            len+=n;
+            if (diff>0) changed+=(unsigned)diff;
+        }
+        // The histogram gives a lower bound on distinct writes. It cannot
+        // distinguish an unchanged write from a pixel the draw missed.
+        if (changed>samples || !lc_line(STDERR_FILENO,line,sizeof line,len))
+            fprintf(stderr,"\nvictory_metal: material delta incomplete %llu %u-%u\n",frame,begin,end);
+    }
 }
 static struct lc_report *lc_attach(MTLRenderPassDescriptor *pass, id<MTLCommandBuffer> commands, u64 frame, id<MTLBuffer> __strong *storage)
 {
@@ -10781,7 +10875,7 @@ static struct lc_report *lc_attach(MTLRenderPassDescriptor *pass, id<MTLCommandB
             u64 samples = 0, control = 0;
             unsigned lampRuns = 0, visible = 0;
             for (unsigned i=0; i<r->n && i<LC_BINDS; ++i) {
-                if (r->type[i]) {
+                if (r->type[i]==1) {
                     ++lampRuns;
                     samples += r->results[i];
                     visible += r->results[i] != 0;
@@ -10790,6 +10884,7 @@ static struct lc_report *lc_attach(MTLRenderPassDescriptor *pass, id<MTLCommandB
             fprintf(stderr,"victory_metal: lamp coverage %llu runs %u visible %u samples %llu control %llu overflow %u mixed %u format %u ordinal %u\n",
                         frame,lampRuns,visible,samples,control,r->skipped,r->merged,pixel,r->ordinal);
             if (r->probes) {
+                lc_deltas(r,frame);
                 unsigned prev=0, changed=0;
                 uint32_t sum=0, old[4]={0};
                 for (unsigned j=0;j<r->probes;j++) {
@@ -10813,9 +10908,14 @@ static struct lc_report *lc_attach(MTLRenderPassDescriptor *pass, id<MTLCommandB
             const unsigned n = (r->ordinal<=4 || r->count[0] || r->count[1]) ? r->n : 0;
             char line[192 + LC_BINDS*40];
             int len = snprintf(line,sizeof line,"victory_metal: surface writers %llu %u m4 %u %u fmt %u use %u slot %u n %u skipped %u:",frame,r->ordinal,r->count[0],r->count[1],r->target,r->usage,r->attachment,n,r->skipped);
-            for (unsigned i=0; i<n && len>0 && len<(int)sizeof line-40; ++i)
-                len += snprintf(line+len,sizeof line-(size_t)len," %llx/%llu",r->pipeline[i],r->results[i]);
-            fprintf(stderr,"%s\n",line);
+            unsigned i = 0;
+            for (; i<n && i<LC_BINDS && len>0 && len<(int)sizeof line-40; ++i) {
+                const int size = snprintf(line+len,sizeof line-(size_t)len," %llx/%llu",r->pipeline[i],r->results[i]);
+                if (size <= 0 || (size_t)size >= sizeof line-(size_t)len) break;
+                len += size;
+            }
+            if (i!=n || !lc_line(STDERR_FILENO,line,sizeof line,len))
+                fprintf(stderr,"\nvictory_metal: surface writers incomplete %llu %u\n",frame,r->ordinal);
         });
     }];
     return buffer.contents;
@@ -10964,8 +11064,8 @@ static NTSTATUS make_pipeline(void *p)
         a->ok = 1;
         return 0;
     }
-    if (a->kind == 0x600 && a->threads_y == 2) {
-        if (lc_on()) lc_change(a->handle, 1);
+    if (a->kind == 0x600 && (a->threads_y == 2 || a->threads_y == 3)) {
+        if (lc_on()) lc_change(a->handle, a->threads_y==3 ? 2 : 1);
         a->ok = 1;
         return 0;
     }
@@ -15423,7 +15523,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
             else { [compute updateFence:fence]; if (g3) [compute updateFence:gfence]; after_gonly = 0; } \
             prep_gonly = 0; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { last_enc = 2; after_gonly = 0; [blit updateFence:fence]; if (g3) [blit updateFence:gfence]; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { if (lc && probe.pipe) { lc_checkpoint(render,&probe,lc,lc_storage,default_depth); probe.pipe=nil; } last_enc = 3; after_gonly = 0; if (pull_pass) { [render updateFence:pfence[pull_slot] afterStages:MTLRenderStageVertex]; pfence_armed[pull_slot] = 1; pull_pass = 0; } [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; if (lc) { lc_sample(commands, fence, lc_surface, lc_storage, 1); lc = NULL; lc_storage = nil; lc_surface = nil; } render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define END_RENDER if (render) { if (lc && probe.pipe) { lc_checkpoint(render,&probe,lc,lc_storage,default_depth,0); probe.pipe=nil; } last_enc = 3; after_gonly = 0; if (pull_pass) { [render updateFence:pfence[pull_slot] afterStages:MTLRenderStageVertex]; pfence_armed[pull_slot] = 1; pull_pass = 0; } [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; if (lc) { lc_sample(commands, fence, lc_surface, lc_storage, 1); lc = NULL; lc_storage = nil; lc_surface = nil; } render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE OPEN_COMPUTE(0)
 #define OPEN_COMPUTE(after_fx_) if (compute && compute_conc != want_conc) { END_COMPUTE } \
         if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; compute_opened = compute_cause; atomic_fetch_add(&enc_compute, 1); enc_named = 0; \
@@ -17091,7 +17191,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 if (len != 3 || !render) { ok = 0; break; }
                 if (gt_cur && gt_cur->kind == 1 && !gt_cur->pipe) gt_cur->pipe = o[0];
                 if (gt_cur && gt_cur->kind == 1 && gt_cur->lastp != o[0]) { gt_cur->pchg++; gt_cur->lastp = o[0]; }
-                if (lc && cur_rpipe != o[0] && lc_checkpoint(render,&probe,lc,lc_storage,default_depth)) {
+                if (lc && (cur_rpipe != o[0] || cur_rdstate != o[1]) && lc_checkpoint(render,&probe,lc,lc_storage,default_depth,o[0])) {
                     // The incoming title state and visibility slot are bound immediately below.
                     cur_rpipe=0; cur_rdstate=~0ull;
                     if (cur_has_raster) {

@@ -1057,12 +1057,13 @@ pub(crate) fn mesh_pull() -> bool {
     })
 }
 
-/// `VICTORY_METAL_MESH_PULL_SCOPE=all|depth|color|except-lamps` (a diagnostic, default
+/// `VICTORY_METAL_MESH_PULL_SCOPE=all|depth|color|except-lamps|except-surfaces` (a diagnostic, default
 /// `all`): which passes' mesh draws are pulled: every pass's, only those of
 /// passes without a colour target (depth pre-passes, shadow maps), or only
 /// those of passes with one. For telling a wrong depth from wrong
 /// attributes where a picture is wrong with the pull on. 0 all, 1 depth, 2
-/// colour, 3 all except vehicle emissive passes.
+/// colour, 3 all except vehicle emissive passes, 4 all except the
+/// observed deferred material writers.
 #[cfg(windows)]
 pub(crate) fn pull_scope() -> u8 {
     static SCOPE: OnceLock<u8> = OnceLock::new();
@@ -1071,10 +1072,11 @@ pub(crate) fn pull_scope() -> u8 {
             Some("depth") => 1,
             Some("color" | "colour") => 2,
             Some("except-lamps") => 3,
+            Some("except-surfaces") => 4,
             _ => 0,
         };
         if scope != 0 && mesh_pull() {
-            tracing::info!(scope = ["all", "depth", "color", "except-lamps"][usize::from(scope)], "VICTORY_METAL_MESH_PULL_SCOPE: only these passes' mesh draws are pulled");
+            tracing::info!(scope = ["all", "depth", "color", "except-lamps", "except-surfaces"][usize::from(scope)], "VICTORY_METAL_MESH_PULL_SCOPE: only these passes' mesh draws are pulled");
         }
         scope
     })

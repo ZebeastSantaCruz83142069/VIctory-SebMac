@@ -13,14 +13,25 @@ def part(a,b):return s[s.index(a):s.index(b,s.index(a))]
 m="""#import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <stddef.h>
+#include <errno.h>
+#include <unistd.h>
 typedef unsigned long long u64;
 static id<MTLDevice> device;
 static id<MTLComputePipelineState> bm_pipe[4];
 static dispatch_queue_t bm_queue;
-""" + part('static const char *BLINK_SOURCE =','static int blink_on(void)\n{') + part('enum { LC_PIPES', 'static os_unfair_lock lc_lock') + 'static int lc_has(u64 h) {return h==1;}\n' + part('struct lc_report {','struct lc_draw') + part('static void lc_sample(', '    return buffer.contents;\n}') + r"""
+""" + part('static const char *BLINK_SOURCE =','static int blink_on(void)\n{') + part('enum { LC_PIPES', 'static os_unfair_lock lc_lock') + 'static int lc_role(u64 h) {return h==1 ? 1 : (h==2 || h==3) ? 2 : 0;}\n' + part('struct lc_report {','struct lc_draw') + part('static int lc_line(', '    return buffer.contents;\n}') + r"""
     return buffer.contents;
 }
-int main(void) { @autoreleasepool {
+int main(int argc, char **argv) { @autoreleasepool {
+  const unsigned starts=argc>1;
+  // Cover the capacity check, a full-size record and the terminal newline.
+  char line[192 + LC_BINDS*40];
+  memset(line,'a',sizeof line);
+  FILE *f = tmpfile();
+  if (!f || lc_line(fileno(f),line,sizeof line,sizeof line) || lc_line(fileno(f),line,sizeof line,-1)) return 12;
+  if (!lc_line(fileno(f),line,sizeof line,sizeof line-1)) return 13;
+  if (lseek(fileno(f),0,SEEK_END)!=sizeof line || line[sizeof line-1]!='\n') return 14;
+  fclose(f);
   device=MTLCreateSystemDefaultDevice(); NSError *e=nil;
   bm_queue=dispatch_queue_create("counter",DISPATCH_QUEUE_SERIAL);
   NSString *src=[[NSString stringWithUTF8String:BLINK_SOURCE] stringByAppendingString:
@@ -52,18 +63,22 @@ int main(void) { @autoreleasepool {
   pass.colorAttachments[0].loadAction=MTLLoadActionLoad;
   id<MTLBuffer> holder=nil;
   struct lc_report *report=lc_attach(pass,commands,8,&holder);
+  if (!report || !holder) return 18;
+  __attribute__((objc_precise_lifetime)) NSArray *resources = @[holder, depth, pipe, fence, tex];
+  if (resources.count!=5) return 19;
   struct lc_probe test={0};
   test.pipe=lc_program(pass);
   if(!test.pipe || !depth) return 7;
   lc_sample(commands,fence,tex,holder,0);
   r=[commands renderCommandEncoderWithDescriptor:pass];
   [r waitForFence:fence beforeStages:MTLRenderStageVertex]; [r setRenderPipelineState:pipe];
+  if (lc_checkpoint(r,&test,report,holder,depth,1+starts)!=(int)starts || report->probes) return 21;
   for (int b=0;b<2;b++){
     [r setRenderPipelineState:pipe]; [r setDepthStencilState:depth];
-    lc_begin(r,report,b+1);
+    lc_begin(r,report,b+1+starts);
     [r setScissorRect:(MTLScissorRect){b*640u,0,640,720}];
     [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    if(!lc_checkpoint(r,&test,report,holder,depth)) return 8;
+    if(!lc_checkpoint(r,&test,report,holder,depth,b==0 ? 2+starts : 0)) return 8;
   }
   [r updateFence:fence afterStages:MTLRenderStageFragment];[r endEncoding];
   lc_sample(commands,fence,tex,holder,1);
@@ -73,12 +88,19 @@ int main(void) { @autoreleasepool {
   if(report->probes!=2 || report->through[0]!=1 || report->through[1]!=2) return 9;
   for(unsigned j=0;j<2;j++)for(unsigned i=0;i<4;i++)
     if(report->bins[j][i]!=25344u*(j+1)){printf("bad bin %u %u %u\n",j,i,report->bins[j][i]);return 10;}
+  const uint32_t *before=lc_histogram(report,0), *after=lc_histogram(report,1);
+  const uint32_t *initial=lc_histogram(report,LC_BINDS);
+  if (starts ? (!initial || initial[0]!=202752 || initial[4]!=0) : initial!=NULL) return 22;
+  if (!before || !after || report->overflow || report->used!=2+starts) return 15;
+  if (before[0]!=101376 || before[4]!=101376 || after[4]!=202752) return 16;
+  if (lc_histogram(report,2)) return 17;
+  printf("alpha delta 0/-101376 4/101376, both grids complete\n");
   uint32_t *pixels=calloc(1280*720,4);
   [tex getBytes:pixels bytesPerRow:1280*4 fromRegion:MTLRegionMake2D(0,0,1280,720) mipmapLevel:0];
   for(unsigned i=0;i<1280*720;i++) if(pixels[i]!=0x04000000) return 11;
   free(pixels);
   printf("all 921600 pixels exact, 4 bins each 25344 -> 50688\n");
-  if (report->count[0] || report->count[1]!=202752 || report->n!=2 || report->results[0]!=460800 || report->results[1]!=460800 || report->pipeline[1]!=2) return 6;
+  if (report->count[0] || report->count[1]!=202752 || report->n!=2 || report->results[0]!=460800 || report->results[1]!=460800 || report->pipeline[0]!=1+starts || report->pipeline[1]!=2+starts) return 6;
   return 0;
 } }
 """
@@ -86,3 +108,4 @@ Path(sys.argv[2]).write_text(m)
 PYTHON
 xcrun clang -O2 -fobjc-arc -framework Metal -framework Foundation "$tmp/test.m" -o "$tmp/test"
 VICTORY_LAMP_WRITERS=1 "$tmp/test"
+VICTORY_LAMP_WRITERS=1 "$tmp/test" first

@@ -2156,12 +2156,14 @@ impl MetalHeap {
 
     /// Return the existing GPU view only for a completely mirrored slot
     /// with this generation. Never force the mirror or wait on its writer.
-    #[cfg(test)]
-    pub(crate) fn settled_view(&self, index: u32, key: u64) -> Option<u64> {
-        self.settled_picture(index, key).map(|x| x.0)
+    /// Only an existing, current GPU view. No creation or descriptor lookup.
+    pub(crate) fn glass_slot(&self, index: u32) -> Option<u64> {
+        if self.sampler || index >= self.count { return None; }
+        let key = self.keys[index as usize].load(Ordering::Acquire);
+        self.settled_view(index, key)
     }
 
-    pub(crate) fn settled_picture(&self, index: u32, key: u64) -> Option<(u64, Option<u32>)> {
+    fn settled_view(&self, index: u32, key: u64) -> Option<u64> {
         if self.sampler || index >= self.count || matches!(key, 0 | FORGOTTEN_KEY) {
             return None;
         }
@@ -2176,12 +2178,7 @@ impl MetalHeap {
         // SAFETY: in bounds, with the entry's stripe and resource read guard
         // held, late writes excluded. No pointer escapes these guards.
         let view = unsafe { std::ptr::addr_of!((*self.entries.add(i)).view).read_volatile() };
-        // SAFETY: the same stripe serializes the 16-byte address entry.
-        // Only called for a typed texture. Read its packing flag, not a VA.
-        let mark = self.memory.as_ref().map(|(_, a, _)| unsafe {
-            a.at.cast::<[u32; 4]>().add(i).cast::<u32>().read()
-        });
-        (view != 0).then_some((view, mark))
+        (view != 0).then_some(view)
     }
 
     /// Mirrors a batch of changed `(index, handle)` slots, sorting by slot index
@@ -4108,6 +4105,12 @@ fn texture_entry_of(
             t = n;
         }
     }
+    let observe = |view: u64| {
+        if crate::list::metal::glass_log() {
+            crate::list::metal::glass_register(&t, view);
+        }
+        view
+    };
     meta.wide_r8 = t.wide_r8();
     if !t.target {
         meta.texture = Some(t.clone());
@@ -4183,9 +4186,9 @@ fn texture_entry_of(
         if format != t.format || swizzle != 0 {
             let slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
             let view = t.view((format, t.kind, 0, t.mips, 0, slices, swizzle))?;
-            return Some(Entry { gpu: 0, view: view.resource_id, metadata: 0 });
+            return Some(Entry { gpu: 0, view: observe(view.resource_id), metadata: 0 });
         }
-        return Some(Entry { gpu: 0, view: t.resource_id, metadata: 0 });
+        return Some(Entry { gpu: 0, view: observe(t.resource_id), metadata: 0 });
     };
     let (dxgi, dimension) = (d[0], d[1]);
     // Metal texture types by D3D12 view dimension (SRV and UAV numbering
@@ -4289,7 +4292,7 @@ fn texture_entry_of(
             0
         }
     };
-    Some(Entry { gpu: 0, view: view.resource_id, metadata: u64::from(min_lod_bits) })
+    Some(Entry { gpu: 0, view: observe(view.resource_id), metadata: u64::from(min_lod_bits) })
 }
 
 /// A buffer view's entry: `len` bytes of title memory at `at`, as view
@@ -7663,15 +7666,28 @@ mod tests {
         crate::descriptor::create_srv(std::ptr::null(), resource, &desc, at);
         let (_pin, key) = crate::descriptor::view_and_key(at).unwrap();
         assert_eq!(h.settled_view(2, key), None);
+        assert_eq!(h.glass_slot(2), None);
         h.mirror(2, at);
         let id = h.settled_view(2, key).expect("settled");
+        assert_eq!(h.glass_slot(2), Some(id));
+        assert!(h.glass_slot(8).is_none());
         let tex = texture::texture_made(resource, 62).flatten().expect("existing backing");
         assert_eq!(texture::shadow_view(&tex, id), Some((mtl::R8_UINT, 1, 0)));
+        use crate::list::metal::{glass_binding_for_test, glass_register};
+        glass_register(&tex, id);
+        let (token, width, height, bytes) = glass_binding_for_test(id).unwrap();
+        assert_eq!((width, height, bytes), (320, 180, 1));
+        assert_ne!(token, 0);
+        glass_register(&tex, id);
+        assert_eq!(glass_binding_for_test(id).unwrap().0, token);
+        assert!(glass_binding_for_test(0).is_none());
         assert_eq!(texture::shadow_view(&tex, 0), None);
         assert_eq!(h.settled_view(2, key ^ 1), None);
+        assert_eq!(h.glass_slot(2), Some(id));
         assert_eq!(h.settled_view(8, key), None);
         h.mirror(2, [0u32; 8].as_ptr() as u64);
         assert_eq!(h.settled_view(2, key), None);
+        assert_eq!(h.glass_slot(2), None);
     }
 
     /// mac (`VICTORY_METAL_CPU_PICTURES=1`, `crate::metal::cpu_pictures`): a
