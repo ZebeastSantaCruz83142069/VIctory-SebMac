@@ -1935,6 +1935,15 @@ fn pixel(desc: &ResourceDesc) -> u64 {
     format::pixel(host)
 }
 
+/// Inspect an already-backed mask without creating a new texture.
+pub(crate) fn existing_shadow_mask(resource: This) -> Option<Arc<MetalTexture>> {
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let t = made_of(memory as usize, &desc)??;
+    (matches!(t.format, mtl::R8_UINT | mtl::R32_UINT)
+        && (t.width, t.height, t.samples, t.depth_or_layers, t.mips) == (320, 180, 1, 1, 1)
+        && t.kind == kind::TWO).then_some(t)
+}
+
 /// An existing depth target that has a writable side or permits one. The
 /// consumer list can be recorded before the producer creates its first UAV.
 /// Never create or promote either texture just to inspect a barrier.
@@ -5751,6 +5760,13 @@ mod tests {
                 }
             }
         }
+        if !layout.root.samplers.is_empty() {
+            // Same final root argument as the live pipeline. Metal can
+            // materialize a comparison sampler from this table at run time.
+            let address = crate::descriptor::metal::static_sampler_table(&layout.root.samplers).expect("static samplers");
+            arguments.resize(arguments.len().next_multiple_of(8), 0);
+            arguments.extend(address.to_le_bytes());
+        }
         let size = |t: &MetalTexture| [t.width, t.height, t.depth_or_layers];
         let row = |t: &MetalTexture, bytes: usize| (t.width as usize * bytes).next_multiple_of(256) as u64;
         let backs: Vec<_> = near.iter().map(|_| alloc()).chain([alloc()]).collect();
@@ -5821,26 +5837,25 @@ mod tests {
         assert_eq!(wrong, 0, "of {} texels", N * N * N);
     }
 
-    /// A translated image_load on the UINT view, followed by a bit test as
-    /// in shadow tile classification. A CPU readback alone misses conversion
-    /// to float or an incorrect resource type in the consuming shader.
-    fn mask_bit_reader() -> victory_shader::emit::HostShader {
+    /// Load an SRV and UAV, run the probe (result in v2), and write
+    /// one result word per thread. Use the normal translation path.
+    fn translated_reader(probe: &[u32]) -> victory_shader::emit::HostShader {
         use victory_shader::emit::{Options, emit_with};
         use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, StageIo};
         use victory_shader::{Container, ResourceType, RootType, UsedResource, io, ir, resource, structure};
-        let code: &[u32] = &[
+        let mut code: Vec<u32> = vec![
             0xBE86_0300, 0xBE87_0380, // table in s[6:7]
             0xF40C_0203, 0xFA00_0000, // SRV s[8:15]
             0xF40C_0403, 0xFA00_0020, // UAV s[16:23]
             0x8F01_8301, 0x8F02_8202, // group origin, 8 by 4
             0x4A00_0001, 0x4A02_0202, // global x and y
             0xBF8C_C07F, // wait for descriptors
-            0xF000_1108, 0x0002_0200, // image_load v2
-            0xBF8C_3F70, // wait for v2
-            0x3604_0482, // v_and_b32 v2, 2, v2
+        ];
+        code.extend_from_slice(probe);
+        code.extend_from_slice(&[
             0xF064_1108, 0x0004_0200, // image_atomic_or v2
             0xBF81_0000,
-        ];
+        ]);
         let entry = |kind, table_offset_dwords| UsedResource {
             kind, root: RootType::Table, table_offset_dwords, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot: 0,
         };
@@ -5856,6 +5871,90 @@ mod tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
         emit_with(&Container { parts: Vec::new() }, &native, &p, &st, &io, &res, Options::default()).unwrap()
+    }
+
+    /// A translated image_load on the UINT view, followed by a bit test as
+    /// in shadow tile classification. A CPU readback alone misses conversion
+    /// to float or an incorrect resource type in the consuming shader.
+    fn mask_bit_reader() -> victory_shader::emit::HostShader {
+        translated_reader(&[
+            0xF000_1108, 0x0002_0200, // image_load v2
+            0xBF8C_3F70, // wait for v2
+            0x3604_0482, // v_and_b32 v2, 2, v2
+        ])
+    }
+
+    /// Match the glass shadow receiver, including the static linear
+    /// comparison sampler. Test the sampled depth texture separately
+    /// from the packed integer plane that compute actually writes.
+    #[test]
+    fn glass_shadow_comparison_reads_synced_depth_on_metal() {
+        if !converter("glass_shadow_comparison_reads_synced_depth_on_metal") {
+            return;
+        }
+        let m = super::super::metal().expect("Metal");
+        let map = texture(crate::resource::test_texture_flags(16, 16, 55, 1, 6)).expect("D16");
+        let twin = map.depth_twin().expect("writable plane");
+        let plane = &twin.planes[0];
+        let input = m.new_buffer(4096).expect("rows");
+        let dest = unordered(8, 4, 0, 42);
+        let read = |reference: f32| {
+            let shader = translated_reader(&[
+                0xBE98_03FF, 0x0000_3092, // s24..27, clamp, linear, less-equal
+                0xBE99_03FF, 0x00C0_0000,
+                0xBE9A_03FF, 0x1850_0000,
+                0xBE9B_0380,
+                0x7E06_02FF, reference.to_bits(), // v3, reference
+                0x7E08_02F0, 0x7E0A_02F0, // v4..5, UV at center
+                0xF0BC_0108, 0x00C2_0203, // image_sample_c_lz v2
+                0xBF8C_3F70, // vmcnt(0)
+            ]);
+            assert_eq!(shader.static_samplers.len(), 1);
+            assert_eq!(shader.static_samplers[0].filter, 0x95);
+            assert_eq!(shader.static_samplers[0].comparison, 4);
+            shader
+        };
+        let low = read(0.25);
+        let high = read(0.75);
+        let upload = |left: u16, right: u16| {
+            for y in 0..16 {
+                // SAFETY: the 4096-byte buffer is live through the wait.
+                // The sixteen 32-byte rows start at 256-byte intervals.
+                let row = unsafe { std::slice::from_raw_parts_mut((input.cpu + 256 * y) as *mut u16, 16) };
+                row[..8].fill(left);
+                row[8..].fill(right);
+            }
+            let mut stream = Stream::default();
+            stream.upload(input.handle, 0, 256, 4096, plane.handle, 0, 0, [0; 3], [16, 16, 1]);
+            stream.barrier();
+            assert!(map.record_twin_sync(true, &mut stream));
+            let serial = m.submit(&mut stream).expect("sync");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        };
+        let check = |shader: &victory_shader::emit::HostShader, expected: f32| {
+            for unchecked in [false, true] {
+                let (out, _) = dispatch_picture(&dest, 4, &[], shader, [1; 3], 0, Some((&map, unchecked)));
+                assert_eq!(out.len(), 8 * 4 * 4);
+                let mut bad = 0;
+                for word in out.chunks_exact(4) {
+                    let value = f32::from_le_bytes(word.try_into().unwrap());
+                    if !value.is_finite() || (value - expected).abs() > 0.001 {
+                        bad += 1;
+                    }
+                }
+                println!("glass depth comparison {expected}, unchecked={unchecked}: {bad} wrong of 32");
+                assert_eq!(bad, 0);
+            }
+        };
+        upload(0x1234, 0x1234);
+        check(&low, 0.0);
+        upload(0x7fff, 0x7fff);
+        check(&low, 1.0);
+        check(&high, 0.0);
+        upload(0x1234, 0x7fff);
+        check(&low, 0.5);
+        assert_eq!(m.errors(), 0);
+        m.release(input.handle);
     }
 
     /// R7 enables both NARROW_OR and R8_ATOMICS. The view still says R8

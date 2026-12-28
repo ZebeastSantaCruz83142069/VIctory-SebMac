@@ -8294,6 +8294,7 @@ static const char *BLINK_SOURCE =
     "    atomic_fetch_add_explicit(&out[k.at + 120 + m], 1, memory_order_relaxed);\n"
     "    const uint4 b = uint4(round(glow.read(q) * 255.0f)); const uint v = b.r | b.g << 8 | b.b << 16 | b.a << 24;\n"
     "    if (m == 4) atomic_fetch_add_explicit(&out[k.at + 156], uint(min(float(v & 511) * exp2(float(v >> 27) - 24.0f), 4096.0f) * 16.0f), memory_order_relaxed);\n"
+    "    if (m == 4) atomic_fetch_add_explicit(&out[k.at + 159], uint(min(float(v & 511) * exp2(float(v >> 27) - 12.0f), 4095.0f)), memory_order_relaxed);\n"
     "    if (m == 4 && i % 30 != 4) atomic_fetch_add_explicit(&out[k.at + 157], 1, memory_order_relaxed);\n"
     "    if (m == 4 && i % 30 != 4) atomic_store_explicit(&out[k.at + 158], i, memory_order_relaxed);\n"
     "}\n";
@@ -10457,6 +10458,132 @@ static NTSTATUS skip_test(void *p)
     a->n = (u64)atomic_load(&skip_n);
     return 0;
 }
+// VICTORY_LAMP_COVERAGE=1, with the blink meter. The occlusion
+// counter measures surviving samples, independently of G-buffer values.
+// Pipeline registration and retirement can be concurrent with submission.
+enum { LC_PIPES = 128, LC_RUNS = 512 };
+static os_unfair_lock lc_lock = OS_UNFAIR_LOCK_INIT;
+static u64 lc_pipes[LC_PIPES];
+static _Atomic unsigned lc_n;
+static int lc_on(void)
+{
+    static int enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *s = getenv("VICTORY_LAMP_COVERAGE");
+        enabled = blink_on() == 2 && s && strcmp(s, "1") == 0;
+    });
+    return enabled;
+}
+static void lc_change(u64 handle, int add)
+{
+    if (!handle) return;
+    os_unfair_lock_lock(&lc_lock);
+    unsigned i = 0, n = atomic_load(&lc_n);
+    while (i < n && lc_pipes[i] != handle) ++i;
+    if (add && i == n) {
+        if (n == LC_PIPES) fprintf(stderr, "victory_metal: lamp coverage registry full\n");
+        else { lc_pipes[n] = handle; atomic_store(&lc_n, n + 1); }
+    } else if (!add && i < n) {
+        lc_pipes[i] = lc_pipes[n - 1];
+        atomic_store(&lc_n, n - 1);
+    }
+    os_unfair_lock_unlock(&lc_lock);
+}
+static int lc_has(u64 handle)
+{
+    os_unfair_lock_lock(&lc_lock);
+    const unsigned n = atomic_load(&lc_n);
+    unsigned i = 0;
+    while (i < n && lc_pipes[i] != handle) ++i;
+    os_unfair_lock_unlock(&lc_lock);
+    return i < n;
+}
+struct lc_report {
+    u64 results[LC_RUNS];
+    unsigned n, control, skipped, merged;
+    uint8_t type[LC_RUNS];
+};
+static void lc_begin(id<MTLRenderCommandEncoder> render, struct lc_report *r, u64 pipeline)
+{
+    // A single non-lamp run serves as a positive control for the buffer.
+    const int lamp = lc_has(pipeline);
+    if ((!lamp && r->control) || r->n == LC_RUNS) {
+        if (lamp) ++r->skipped;
+        [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+        return;
+    }
+    const unsigned at = r->n++;
+    r->type[at] = lamp;
+    if (!lamp) r->control = 1;
+    [render setVisibilityResultMode:MTLVisibilityResultModeCounting offset:at * sizeof(u64)];
+}
+// Keep a private copy of the arguments actually consumed by pulled
+// draws. The submission scratch can be in use again by callback time.
+struct lc_draws {
+    u64 frame, off[LC_RUNS];
+    unsigned n, overflow;
+    uint8_t wide[LC_RUNS];
+    uint32_t record[LC_RUNS][16];
+};
+static void lc_finish(id<MTLBuffer> storage, id<MTLBuffer> scratch, id<MTLCommandBuffer> commands, id<MTLFence> fence)
+{
+    const struct lc_draws *list = storage.contents;
+    id<MTLBlitCommandEncoder> copy = [commands blitCommandEncoder];
+    if (!copy) { fprintf(stderr, "victory_metal: lamp draws copy failed\n"); return; }
+    [copy waitForFence:fence];
+    for (unsigned i=0; i<list->n; ++i) {
+        [copy copyFromBuffer:scratch sourceOffset:list->off[i] toBuffer:storage
+            destinationOffset:offsetof(struct lc_draws,record) + i*64u size:64];
+    }
+    [copy endEncoding];
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        const struct lc_draws *r = storage.contents;
+        if (done.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr,"victory_metal: lamp draws failed %llu\n",r->frame);
+            return;
+        }
+        unsigned empty = 0;
+        u64 groups = 0, slots = 0;
+        for (unsigned i=0; i<r->n; ++i) {
+            const uint32_t *a = r->record[i];
+            groups += a[4];
+            slots += r->wide[i] ? a[9] : a[8]/3;
+            empty += !a[4] || !a[8] || !a[9];
+        }
+        fprintf(stderr,"victory_metal: lamp draws %llu pulled %u empty %u groups %llu slots %llu overflow %u\n",
+                r->frame,r->n,empty,groups,slots,r->overflow);
+    }];
+}
+static struct lc_report *lc_attach(MTLRenderPassDescriptor *pass, id<MTLCommandBuffer> commands, u64 frame)
+{
+    id<MTLBuffer> buffer = [device newBufferWithLength:sizeof(struct lc_report) options:MTLResourceStorageModeShared];
+    if (!buffer) { fprintf(stderr, "victory_metal: lamp coverage allocation failed\n"); return NULL; }
+    memset(buffer.contents, 0, buffer.length);
+    pass.visibilityResultBuffer = buffer;
+    const unsigned pixel = (unsigned)pass.colorAttachments[5].texture.pixelFormat;
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        // Keep the buffer alive through GPU completion, including for
+        // command buffers made with unretained references.
+        const struct lc_report *r = buffer.contents;
+        if (done.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr,"victory_metal: lamp coverage failed %llu\n",frame);
+            return;
+        }
+        u64 samples = 0, control = 0;
+        unsigned lampRuns = 0, visible = 0;
+        for (unsigned i=0; i<r->n && i<LC_RUNS; ++i) {
+            if (r->type[i]) {
+                ++lampRuns;
+                samples += r->results[i];
+                visible += r->results[i] != 0;
+            } else control += r->results[i];
+        }
+        fprintf(stderr,"victory_metal: lamp coverage %llu runs %u visible %u samples %llu control %llu overflow %u mixed %u format %u\n",
+                    frame,lampRuns,visible,samples,control,r->skipped,r->merged,pixel);
+    }];
+    return buffer.contents;
+}
 static void conc_drop(u64 handle)
 {
     nb_drop(handle);
@@ -10466,6 +10593,7 @@ static void conc_drop(u64 handle)
     }
     skip_drop(handle);
     if (atomic_load(&tour_pipe_n)) tour_drop(handle);
+    if (atomic_load_explicit(&lc_n, memory_order_relaxed)) lc_change(handle, 0);
     if (!conc_n && !split_n) return;
     os_unfair_lock_lock(&conc_lock);
     for (int i = 0; i < conc_n; i++) if (conc_handles[i] == handle) { conc_handles[i] = conc_handles[--conc_n]; break; }
@@ -10597,6 +10725,11 @@ static NTSTATUS make_pipeline(void *p)
     // VICTORY_METAL_NOBOUNDS lists, `threads_y` the title's hash of this one).
     if (a->kind == 0x200 || a->kind == 0x300) {
         nb_chain_add(a->handle, a->kind == 0x300);
+        a->ok = 1;
+        return 0;
+    }
+    if (a->kind == 0x600 && a->threads_y == 2) {
+        if (lc_on()) lc_change(a->handle, 1);
         a->ok = 1;
         return 0;
     }
@@ -13699,6 +13832,8 @@ static void bm_marks_say(u64 number)
     for (int p = 0; p < f->n && at < (int)sizeof l - 384; p++) {
         const uint32_t *q = c + p * BM_MARKS;
         at += snprintf(l + at, sizeof l - (size_t)at, "%s surface %u/%u/%u red %.1f other %u (%u); light", p ? " |" : "", q[124], q[143], q[144], q[156] / 16.0, q[157], q[158]);
+        if (lc_on() && at >= 0 && at < (int)sizeof l - 128)
+            at += snprintf(l + at, sizeof l - (size_t)at, " low=%.4f", q[159] / 4096.0);
         for (int i = 0; i < 120 && at < (int)sizeof l - 96; i++) if (q[i]) at += snprintf(l + at, sizeof l - (size_t)at, " %d:%u", i, q[i]);
         uint32_t on = 0; for (int i = 0; i < f->pass[p].draws; i++) on += f->pass[p].of[i].on == 1;
         at += snprintf(l + at, sizeof l - (size_t)at, "; draws %d, %u run;", f->pass[p].draws, on);
@@ -14959,6 +15094,8 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
         id<MTLRenderCommandEncoder> render = nil;
+        struct lc_report *lc = NULL;
+        const int measure_lamps = blink_on() == 2 && lc_on();
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
@@ -15039,7 +15176,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
             else { [compute updateFence:fence]; if (g3) [compute updateFence:gfence]; after_gonly = 0; } \
             prep_gonly = 0; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_conc = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { last_enc = 2; after_gonly = 0; [blit updateFence:fence]; if (g3) [blit updateFence:gfence]; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { last_enc = 3; after_gonly = 0; if (pull_pass) { [render updateFence:pfence[pull_slot] afterStages:MTLRenderStageVertex]; pfence_armed[pull_slot] = 1; pull_pass = 0; } [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define END_RENDER if (render) { lc = NULL; last_enc = 3; after_gonly = 0; if (pull_pass) { [render updateFence:pfence[pull_slot] afterStages:MTLRenderStageVertex]; pfence_armed[pull_slot] = 1; pull_pass = 0; } [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE OPEN_COMPUTE(0)
 #define OPEN_COMPUTE(after_fx_) if (compute && compute_conc != want_conc) { END_COMPUTE } \
         if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; compute_opened = compute_cause; atomic_fetch_add(&enc_compute, 1); enc_named = 0; \
@@ -15143,6 +15280,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         uint32_t *pull_next = NULL; // VICTORY_METAL_MESH_PULL_SORT: per pulled draw, the next one of its compute pipeline in its pass
         u64 pull_n = 0;
         int pull_vb = 0, pargs_pending = 0;
+        id<MTLBuffer> lc_args = nil;
         float half_vp[2] = { 0, 0 }; // half the size of the open pass's first viewport, in pixels
         // The mesh draws whose groups the GPU writes into the scratch (`mq_*`): where, and the threads of a group.
         const int mq_on = mesh_count_on() && AB_ON("gpu_times");
@@ -15159,6 +15297,19 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         // draw after it finds the ring where it was.
 #define PULL_DRAW(pd) do { \
             const int wide_ = (pd)->pa[14] != 0; \
+            if (lc && lc_has(cur_rpipe)) { \
+                if (!lc_args) { \
+                    lc_args = [device newBufferWithLength:sizeof(struct lc_draws) options:MTLResourceStorageModeShared]; \
+                    if (lc_args) memset(lc_args.contents, 0, lc_args.length); \
+                } \
+                struct lc_draws *draw_ = lc_args.contents; \
+                if (!draw_) ++lc->skipped; \
+                else { \
+                    if (!draw_->n) draw_->frame = bm_number + 1; \
+                    if (draw_->n == LC_RUNS || (pd)->out_off > scratch.length || scratch.length - (pd)->out_off < 64 || draw_->frame != bm_number+1) ++draw_->overflow; \
+                    else { draw_->off[draw_->n] = (pd)->out_off; draw_->wide[draw_->n++] = wide_; } \
+                } \
+            } \
             if (!pull_vb) { \
                 [render useResource:pull_ring_buf usage:MTLResourceUsageRead stages:MTLRenderStageVertex]; \
                 [render useResource:scratch usage:MTLResourceUsageRead stages:MTLRenderStageVertex]; \
@@ -15546,6 +15697,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                                           (const void *)(uintptr_t)m[1], m[2], m[3], m[4], m[7], table);
                     }
                     [render useResource:scratch usage:MTLResourceUsageRead stages:MTLRenderStageMesh | MTLRenderStageFragment];
+                    if (lc && lc_has(cur_rpipe) != lc_has(mr->pipeline)) ++lc->merged;
                     [render setRenderPipelineState:OBJ(mr->pipeline)];
                     [render drawMeshThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:mr->args_off
                                        threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
@@ -16615,6 +16767,8 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                     if (prep_jobs) atomic_fetch_add(&bpx_one_prep, 1);
                     if (o[48] * o[49] >= 300000) atomic_fetch_add(&bpx_one_big, 1);
                 }
+                if (measure_lamps && o[0] && o[25] && atomic_load(&lc_n))
+                    lc = lc_attach(pass, commands, bm_number + 1);
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
                 if (ed) render.label = [NSString stringWithFormat:@"render %u (%llux%llu)", ed_n++, (unsigned long long)o[48], (unsigned long long)o[49]];
@@ -16662,6 +16816,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 if (gt_cur && gt_cur->kind == 1 && !gt_cur->pipe) gt_cur->pipe = o[0];
                 if (gt_cur && gt_cur->kind == 1 && gt_cur->lastp != o[0]) { gt_cur->pchg++; gt_cur->lastp = o[0]; }
                 if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; ED_POST(render, "draws", o[0]); }
+                if (lc) lc_begin(render, lc, o[0]);
                 tour_off = tour_now && tour_has(o[0], tour_now);
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
                 break;
@@ -16873,6 +17028,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                                           (const void *)(uintptr_t)m[1], m[2], m[3], m[4], m[7], table);
                     }
                     [render useResource:scratch usage:MTLResourceUsageRead stages:MTLRenderStageMesh | MTLRenderStageFragment];
+                    if (lc && lc_has(cur_rpipe) != lc_has(mr->pipeline)) ++lc->merged;
                     [render setRenderPipelineState:OBJ(mr->pipeline)];
                     if (mr->groups)
                         [render drawMeshThreadgroups:MTLSizeMake(mr->groups, 1, 1)
@@ -17359,6 +17515,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         if (!gq_buf) { free(gq); gq = NULL; gq_n = 0; }
         // The mesh draws' arguments (`mq_*`): the scratch up to the last of them, copied after all of the buffer's
         // work for the completed handler to read.
+        if (ok && lc_args && scratch) lc_finish(lc_args, scratch, commands, fence);
         id<MTLBuffer> mq_buf = nil;
         if (ok && mq_n && scratch) {
             u64 bytes = 0;

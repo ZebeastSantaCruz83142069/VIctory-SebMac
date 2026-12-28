@@ -394,6 +394,11 @@ impl Metal {
         let _ = self.pipeline_of_kind(0x600, &[], pipeline, [0, 1, 0]);
     }
 
+    /// Identify render pipelines for the opt-in lamp visibility diagnostic.
+    pub(crate) fn lamp_coverage(&self, pipeline: Handle) {
+        let _ = self.pipeline_of_kind(0x600, &[], pipeline, [0, 2, 0]);
+    }
+
     /// `VICTORY_METAL_AB=bounds`: compute encoders that begin with `pipeline`
     /// are timed as chain `chain` (0 or 1) by the bridge's "ab bounds" line.
     pub(crate) fn time_chain(&self, pipeline: Handle, chain: u64) {

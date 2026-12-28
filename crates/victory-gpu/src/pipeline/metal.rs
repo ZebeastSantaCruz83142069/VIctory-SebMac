@@ -1118,6 +1118,13 @@ fn note_compute(hash: &str, handle: Handle, container: &[u8], threads: [u64; 3])
 /// pipeline it sets); `kind` is how it draws (vertex, mesh, the geometry
 /// emulation), `merged` a merged run's variant. Log only.
 fn note_graphics(shaders: &[Arc<Shader>], handle: Handle, kind: &str, merged: bool) {
+    static COVERAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *COVERAGE.get_or_init(|| crate::switch::on("VICTORY_LAMP_COVERAGE"))
+        && shaders.iter().any(|s| s.stage == "pixel" && crate::lamp_log::follows(&s.hash))
+        && let Some(m) = crate::metal::metal()
+    {
+        m.lamp_coverage(handle);
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // (And for the brightness meter, which names the stages of a frame by pipeline.)
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_METAL_GPU_TIMES").is_some() || std::env::var("VICTORY_METAL_BLINK_METER").is_ok_and(|v| v == "2")) {

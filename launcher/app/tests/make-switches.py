@@ -242,6 +242,8 @@ METAL_MESH_PULL_AHEAD | 1;0 | Prepares that geometry ahead. |
 METAL_MESH_PULL_MORE | clip,linked | Two rarer kinds of geometry take the short way of VICTORY_METAL_MESH_PULL too. |
 METAL_PULL_SIMD | 1;0 | A faster way to read that geometry. |
 METAL_CULL_CUT | 0;1 | Tests a separate submission for the mesh visibility pass. | The daytime test still showed alternating lamps with this enabled.
+GLASS_LOG | 0;1 | Reports shadow dispatches and a sample of tile counts. | Diagnostics only. The extra copy can affect timing.
+LAMP_COVERAGE | 0;1 | Counts samples that passed visibility tests on vehicle lights. | Diagnostic only. Requires blink meter level 2. Changes timing.
 LAMP_MATH | 0;1;quad | Checks arithmetic on vehicle lamps. | Test 1 for exact legacy multiplication or quad for native pixel swaps. Each selects a separate shader variant.
 FRAMEGEN_MIRROR | 1;0 | Tracks reflected headlights in generated pictures. | Requires glass tracking. Set to 0 to compare with cabin motion alone.
 FRAMEGEN_GLASS | 1;0 | Tracks thin windshield reflections during camera motion. | Requires cabin tracking and a reliable estimate from nearby surfaces. Set to 0 to compare against world motion alone.

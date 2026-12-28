@@ -151,6 +151,45 @@ pub(crate) fn twin_submitted(first: u8, late: Option<u8>, last: Option<u8>, newe
     (copy, last.unwrap_or(start))
 }
 
+// Diagnostic for the directional shadow classifier. No pixels or
+// descriptors leave the process. Count the two independent flags and
+// combinations, without counting padding as unmarked tiles.
+struct MaskRead {
+    base: usize,
+    pitch: usize,
+    bytes: usize,
+    ordinal: u64,
+    frame: u64,
+    format: u32,
+    finished: std::sync::atomic::AtomicBool,
+    _storage: TempBuffer,
+}
+
+impl Drop for MaskRead {
+    fn drop(&mut self) {
+        // A recorded segment can be replayed. Count once at final
+        // retirement while this read's storage is still exclusively owned.
+        if self.finished.load(Ordering::Acquire) {
+            // SAFETY: the allocation covers 180 complete rows and lives
+            // through this destructor. Each GPU submission has retired.
+            let data = unsafe { std::slice::from_raw_parts(self.base as *const u8, self.pitch * 180) };
+            let counts = tile_histogram(data, self.pitch, self.bytes);
+            tracing::info!(frame = self.frame, call = self.ordinal, bytes = self.bytes, format = self.format, ?counts, "glass mask: 0, 1, 2, 3, other");
+        }
+    }
+}
+
+fn tile_histogram(data: &[u8], pitch: usize, bytes: usize) -> [u32; 5] {
+    let mut histogram = [0; 5];
+    for row in data.chunks_exact(pitch) {
+        for texel in row[..320 * bytes].chunks_exact(bytes) {
+            let value = texel.iter().rev().fold(0u32, |a, b| a << 8 | u32::from(*b));
+            histogram[value.min(4) as usize] += 1;
+        }
+    }
+    histogram
+}
+
 /// What a list has recorded and keeps until the queue has run it.
 #[derive(Default)]
 pub(crate) struct Segment {
@@ -176,6 +215,7 @@ pub(crate) struct Segment {
     buffer_uploads: Vec<BufferUpload>,
     /// Unwrapped texture-to-buffer staging downloads copied back on completion.
     buffer_downloads: Vec<BufferDownload>,
+    mask_read: Option<Box<MaskRead>>,
     /// `VICTORY_TEXTURE_BACK` GPU->CPU texture copy-backs tiled into title memory on completion.
     pub(crate) texbacks: Vec<Arc<crate::texback::MetalBack>>,
     /// Title memory ranges written directly on the GPU (`copy_memory`, `t2b`),
@@ -240,6 +280,9 @@ impl Segment {
     /// memory once the GPU has finished running this segment, and notifies
     /// `crate::watch` of any GPU writes into title memory.
     pub(crate) fn finish_downloads(&self) {
+        if let Some(read) = &self.mask_read {
+            read.finished.store(true, Ordering::Release);
+        }
         for d in &self.buffer_downloads {
             if d.len > 0 {
                 crate::crash_trail::note(crate::crash_trail::Kind::BackBuffer, d.dst_va, d.len as u64, 0, 0);
@@ -2250,6 +2293,12 @@ impl Recording {
         };
         let lod = if self.lod_excluded != 0 {
             if self.lod_excluded == 15 && crate::mask_count::all() {
+                static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *CHECK.get_or_init(|| crate::switch::on("VICTORY_LAMP_COVERAGE"))
+                    && p.stages.iter().any(|(s, v)| *v == Visibility::Pixel && crate::lamp_log::follows(&s.hash))
+                {
+                    tracing::info!(frame = crate::frame::current(), "lamp coverage: fully excluded by LOD mask");
+                }
                 return None; // no pixel of any quad is kept
             }
             let lod = crate::pipeline::lod_pipeline(self.pipeline as This);
@@ -2575,6 +2624,86 @@ impl Recording {
         self.current.gpu_writes.push((va as usize, size as usize));
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::info!(size, "metal: probe ray directions zeroed before EvaluateRayRequests"));
+    }
+
+    /// VICTORY_GLASS_LOG=1. Observe the actual input to alpha shadow
+    /// classification in a diagnostic session. A blit can change scheduling,
+    /// so the run must be kept separate from timing comparisons.
+    fn glass_mask(&mut self, p: &crate::pipeline::metal::MetalPipeline, groups: Option<[u32; 3]>) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| crate::switch::on("VICTORY_GLASS_LOG")) {
+            return;
+        }
+        let Some((shader, _)) = p.stages.first() else { return };
+        let program = shader.hash.as_str();
+        let which = match program {
+            "9991e29feaa26e3e" => 0,
+            "1b665832ef2a0ca6" => 1,
+            "eae3498e6553afa8" => 2,
+            "b8f3f7979d6bbc50" => 3,
+            "eb9a057a81d18c42" => 4,
+            "e6ac855a4cddb16d" => 5,
+            _ => return,
+        };
+        static CALLS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+        let ordinal = CALLS[which].fetch_add(1, Ordering::Relaxed) + 1;
+        if ordinal > 3 && !ordinal.is_multiple_of(61) {
+            return;
+        }
+        tracing::info!(program, ordinal, ?groups, "glass mask: recorded a shadow dispatch");
+        if which != 0 || groups.is_some_and(|v| v.contains(&0)) || self.current.mask_read.is_some() {
+            return;
+        }
+        let Some(&Root::Table(table)) = self.roots[1].get(1) else { return };
+        let Some((begin, end, step, _)) = self.heap_spans[0] else { return };
+        let Some(at) = table.checked_add(0xe0) else { return };
+        if table == 0 || table < begin || step == 0
+            || !(table - begin).is_multiple_of(step) || !(at - begin).is_multiple_of(step)
+            || at.checked_add(step).is_none_or(|next| next > end) {
+            return;
+        }
+        let Some(pin) = crate::descriptor::view(at) else { return };
+        let resource = match &*pin {
+            crate::descriptor::View::Shader(resource, _) if *resource != 0 => *resource as This,
+            crate::descriptor::View::Placed(false, resource, desc) => {
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                if resource[0] == 1 || address == 0 || crate::mips::is_handle(address) {
+                    return;
+                }
+                let Some(Some(found)) = crate::resource::texture_found_at(address, resource) else { return };
+                found
+            }
+            _ => return,
+        };
+        let Some(t) = crate::metal::texture::existing_shadow_mask(resource) else {
+            if ordinal <= 3 {
+                tracing::info!("glass mask: no matching 320x180 backing");
+            }
+            return;
+        };
+        let Some(m) = crate::metal::metal() else { return };
+        let bytes = if t.format == format::mtl::R32_UINT { 4usize } else { 1 };
+        let pitch = (320 * bytes).next_multiple_of(256);
+        let Some(buf) = m.new_buffer(pitch * 180) else { return };
+        let storage = TempBuffer(buf.handle);
+        if buf.cpu == 0 {
+            return;
+        }
+        let stream = &mut self.current.stream;
+        stream.barrier();
+        stream.download(t.handle, 0, 0, [0; 3], [320, 180, 1], buf.handle, 0, pitch as u64, (pitch * 180) as u64);
+        stream.barrier();
+        self.current.mask_read = Some(Box::new(MaskRead {
+            base: buf.cpu,
+            pitch,
+            bytes,
+            ordinal,
+            frame: crate::frame::current(),
+            format: t.console_format,
+            finished: std::sync::atomic::AtomicBool::new(false),
+            _storage: storage,
+        }));
+        self.current.keep.push(t);
     }
 
     /// `VICTORY_CULL_LOG=1` (log only, [`crate::cull_log`]): before an indirect
@@ -3396,6 +3525,7 @@ impl Recording {
         r.apply_pending_twin_uses();
         r.wave_dry_dispatch(p, &[]);
         r.init_probe_rays(p);
+        r.glass_mask(p, Some(groups));
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
         if p.barrier_after {
@@ -3839,6 +3969,7 @@ impl Recording {
             let read = [(records_va, len), (count_va.unwrap_or(0), 4)];
             self.wave_dry_dispatch(p, &read[..if count_va.is_some() { 2 } else { 1 }]);
             self.init_probe_rays(p);
+            self.glass_mask(p, None);
             self.cull_list_read(records_va);
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
@@ -5013,6 +5144,21 @@ mod tests {
         assert_eq!(ops[0], Kind::Barrier as u64);
         assert_eq!(twin_submitted(DEPTH, None, None, TWIN), (Some(true), BOTH));
         assert_eq!(twin_submitted(DEPTH, None, None, BOTH), (None, BOTH));
+    }
+
+    #[test]
+    fn glass_tile_counts_keep_both_bits_and_ignore_padding() {
+        for bytes in [1usize, 4] {
+            let pitch = (320 * bytes).next_multiple_of(256);
+            let mut tile = vec![255u8; 180 * pitch];
+            for row in tile.chunks_exact_mut(pitch) {
+                for (x, texel) in row[..320 * bytes].chunks_exact_mut(bytes).enumerate() {
+                    let values = [0u32, 1, 2, 3, if bytes == 1 { 255 } else { 0x100 }];
+                    texel.copy_from_slice(&values[x % 5].to_le_bytes()[..bytes]);
+                }
+            }
+            assert_eq!(tile_histogram(&tile, pitch, bytes), [11520; 5]);
+        }
     }
 
     /// A lamp's shadow map is written by compute. The next reader can use a
