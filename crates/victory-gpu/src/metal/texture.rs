@@ -6039,18 +6039,27 @@ mod tests {
         // The title's mask, larger ones, and one whose bytes are not all reached (no bit is set in it).
         for (w, h, format, bytes) in [(320, 180, 62, 1), (640, 360, 62, 1), (200, 100, 62, 1), (129, 129, 62, 1), (100, 200, 57, 2), (320, 180, 42, 4)] {
             let mut others = near(3);
+            // Exercise narrow_or on actual byte pictures even if the launcher
+            // enables wider backing by default. The other test exercises both.
+            let previous = super::super::wide_r8::FORCED.replace(Some(false));
             let t = unordered(w, h, 0, format);
+            super::super::wide_r8::FORCED.set(previous);
             others.extend(near(6));
             let mark = crate::descriptor::host::narrow_words(&[3, 0, 0, 0, w, 0, h, 1 | 1 << 16, format, 1, 0, 1, 4, 0], None);
             let groups = [w.div_ceil(test_programs::MASK_THREADS) + 1, h.div_ceil(test_programs::MASK_THREADS) + 1, 1];
-            let count = |host: &victory_shader::emit::HostShader, mark: u32| {
-                let (texels, changed) = after_a_dispatch(&t, bytes, &others, host, groups, mark);
+            let count = |target: &MetalTexture, bytes: usize, host: &victory_shader::emit::HostShader, mark: u32| {
+                let (w, h) = (target.width, target.height);
+                let (texels, changed) = after_a_dispatch(target, bytes, &others, host, groups, mark);
                 let at = |i: usize| texels[i * bytes..][..bytes].iter().rev().fold(0u32, |v, &b| v << 8 | u32::from(b));
                 let set = |i: usize| if mark == NARROW_PICTURE { 0 } else { 1 << ((i % w as usize + i / w as usize) & 7) };
                 ((0..(w * h) as usize).filter(|&i| at(i) != set(i)).count(), changed)
             };
-            println!("{w}x{h} format {format}: without it (texels wrong, bytes changed nearby) {:?}", count(&off, 0));
-            assert_eq!(count(&on, mark), (0, 0), "{w}x{h} format {format}: texels wrong, bytes changed nearby");
+            // An unmodified InterlockedOr on R8 or R16 can overwrite
+            // unrelated allocations on Apple7. Exercise its entire dispatch
+            // in an R32_UINT control large enough for the extra groups.
+            let control = unordered(groups[0] * test_programs::MASK_THREADS, groups[1] * test_programs::MASK_THREADS, 0, 42);
+            assert_eq!(count(&control, 4, &off, 0), (0, 0), "{w}x{h} format {format}: dword control");
+            assert_eq!(count(&t, bytes, &on, mark), (0, 0), "{w}x{h} format {format}: texels wrong, bytes changed nearby");
         }
     }
 

@@ -7085,9 +7085,9 @@ mod tests {
     /// texture's clears are those of 8 bits, as a target and through an
     /// unordered view; a copy between two such textures is made, one with a
     /// texture or a buffer of 8 bits is left out and counted; a view in
-    /// another format there is none. Without the switch the texture is made
-    /// as before (what its bits become is said: the GPU's own affair, on an
-    /// M1 Max most are lost).
+    /// another format there is none. Without the switch the textures stay R8.
+    /// Stage each OR through the existing R32 readback texture in that case:
+    /// native dword atomics on R8 write outside the allocation on Apple7.
     #[cfg(victory_dxc_metal)]
     #[test]
     fn atomic_operations_on_r8_textures_keep_their_bits_in_wide_ones() {
@@ -7126,16 +7126,20 @@ mod tests {
         let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
         let heap = m.wrap(at as *const u8, 1 << 16).expect("wrap the heap");
         let out = m.new_buffer((8 * TEXELS * 4).next_multiple_of(1 << 16)).expect("buffer");
-        // SAFETY: eight textures of 4 bytes a texel; the GPU is idle when they are looked at.
-        let got = unsafe { std::slice::from_raw_parts(out.cpu as *const u32, 8 * TEXELS) };
-        // Views of whole textures as arrays of one, which the converter's own flags read a 2D texture as.
-        let flags = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
-        let array = flags.is_none_or(|f| f & 0x200 != 0);
-        let written = |format| if array { [format, 5, 0, 0, 1, 0, 0, 0, 0, 0] } else { [format, 4, 0, 0, 0, 0, 0, 0, 0, 0] };
-        let read = |format| if array { [format, 5, 0x1688, 0, 0, 1, 0, 1, 0, 0] } else { [format, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0] };
+        // Match Texture2D and RWTexture2D in atomic-test.hlsl. An array
+        // of one has a different type even when it refers to the same texels.
+        let written = |format| [format, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+        let read = |format| [format, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
         let entry = |resource, desc: [u32; 10], unordered| crate::descriptor::metal::texture_entry_for_test(resource, &desc, unordered);
+        let mut control = None;
         for on in [false, true] {
-            FORCED.set(Some(on));
+            struct Restore(Option<bool>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    FORCED.set(self.0);
+                }
+            }
+            let _restore = Restore(FORCED.replace(Some(on)));
             // Made one after another: 1, 3 and 5 are marked, those around them keep what they were cleared to.
             let masks = [(); 7].map(|_| crate::resource::test_target_written(W.into(), H, R8_UINT));
             let kept = masks.map(|t| crate::metal::texture::texture(t).expect("a texture"));
@@ -7152,6 +7156,9 @@ mod tests {
                 set(11 + i, entry(mask, read(R8_UINT), false));
             }
             set(20, entry(read_out, written(R32_UINT), true));
+            if !on {
+                set(21, entry(read_out, read(R32_UINT), false));
+            }
             let mut r = Recording::default();
             for (i, &mask) in masks.iter().enumerate() {
                 r.clear_target(&RtvRecord::whole(mask), if i % 2 == 1 { [0.0, 0.0, 0.0, 1.0] } else { [85.0; 4] }, &[]);
@@ -7161,13 +7168,22 @@ mod tests {
             let s = &mut r.current.stream;
             s.barrier();
             let groups = [W.div_ceil(8), H.div_ceil(8), 1];
-            let run = |s: &mut Stream, which: usize, ud: [u32; 4]| {
+            let run = |s: &mut Stream, which: usize, mut ud: [u32; 4]| {
+                ud[3] = W | (H << 16);
                 let arguments: Vec<u8> = ud.iter().flat_map(|v| v.to_le_bytes()).collect();
                 s.dispatch(made[which].handle, made[which].threads, (heap.handle, 0), &arguments, groups);
                 s.barrier();
             };
             for i in [1, 3, 5] {
-                run(s, 0, [1 + i, 0, 0, 0]);
+                if on {
+                    run(s, 0, [1 + i, 0, 0, 0]);
+                } else {
+                    // Keep the same R8 SRV/UAV pairs and guard textures.
+                    // Only the atomic operation requires a dword backing.
+                    run(s, 1, [0, 11 + i, 20, 0]);
+                    run(s, 0, [20, 0, 0, 0]);
+                    run(s, 1, [0, 21, 1 + i, 0]);
+                }
             }
             let (row, image) = (u64::from(W) * 4, TEXELS as u64 * 4);
             for i in 0..7 {
@@ -7184,11 +7200,16 @@ mod tests {
                 assert_eq!(m.errors(), 0, "{name}: a command buffer ended in an error");
             };
             submit(&r);
-            let of = |i: usize| &got[i * TEXELS..][..TEXELS];
+            // SAFETY: read each completed image only while the GPU is
+            // idle, with no shared reference held across the next submit.
+            let of = |i: usize| unsafe {
+                std::slice::from_raw_parts((out.cpu + 4 * i * TEXELS) as *const u32, TEXELS)
+            };
             let lost = [1, 3, 5].map(|i| of(i).iter().enumerate().filter(|&(k, &v)| v != 1 << (k as u32 % W % 8)).count());
             let beside = [0, 2, 4, 6].map(|i| of(i).iter().filter(|&&v| v != 85).count());
             println!("{name}: switch {on}: of {TEXELS} texels wrong in the marked textures {lost:?}, changed in those beside them {beside:?}");
             if !on {
+                control = Some((lost, beside));
                 continue;
             }
             assert_eq!((lost, beside), ([0; 3], [0; 4]), "{name}");
@@ -7228,11 +7249,109 @@ mod tests {
             let after = left.map(counted);
             assert!(std::array::from_fn::<_, 4, _>(|i| after[i] - before[i]).iter().zip([2, 1, 1, 1]).all(|(&n, least)| n >= least), "{name}: {before:?} {after:?}");
         }
-        FORCED.set(None);
+        assert_eq!(control, Some(([0; 3], [0; 4])), "{name}: staged R8 control");
         for p in made {
             m.release(p.handle);
         }
         for h in [heap.handle, out.handle] {
+            m.release(h);
+        }
+    }
+
+    /// The compute shader and its views both specify a 2D array. Mark
+    /// one layer of a dword array, transfer through a byte array, and
+    /// read every layer of all three textures independently of the shader.
+    #[cfg(victory_dxc_metal)]
+    #[test]
+    fn atomic_operations_on_arrays_respect_the_view_base() {
+        use crate::descriptor::metal::texture_entry_for_test;
+        use crate::metal::texture::{kind, texture};
+        use victory_shader::emit::root::{Param, ParamKind, RootLayout, with_root_signature};
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED atomic_operations_on_arrays_respect_the_view_base: no bridge or converter");
+            return;
+        };
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        let programs: [&[u8]; 2] = [
+            include_bytes!(concat!(env!("OUT_DIR"), "/metal-atomic-mark-array.dxil")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/metal-atomic-read-array.dxil")),
+        ];
+        let made = programs.map(|p| m.compute_pipeline(&with_root_signature(p, &layout.serialize()).unwrap()).expect("array pipeline"));
+        // Both dimensions have an incomplete last group. Each row fits
+        // into a 256-byte pitch even at four bytes per pixel.
+        const W: u32 = 37;
+        const H: u32 = 19;
+        const IMAGE: usize = 256 * H as usize;
+        let formats = [42u32, 62, 42];
+        let initial = [0u32, 0x5a, 0xa5];
+        let resources = formats.map(|f| crate::resource::test_texture_shaped(W.into(), H, f, 1, 4, 4, 1));
+        let textures = resources.map(|res| texture(res).expect("four-layer texture"));
+        assert!(textures.iter().all(|t| t.kind == kind::TWO_ARRAY && t.depth_or_layers == 4 && !t.wide_r8()));
+        assert_eq!(textures.each_ref().map(|t| t.format), formats.map(format::pixel));
+        let heap = m.new_buffer(1 << 16).expect("heap");
+        let out = m.new_buffer(12 * IMAGE).expect("readback");
+        for (base, count, layer) in [([0, 0, 0], 4, 3), ([1, 0, 2], 2, 1), ([3, 2, 1], 1, 0)] {
+            let set = |slot: usize, target: usize, write: bool| {
+                let (fmt, first) = (formats[target], base[target]);
+                let desc = if write {
+                    [fmt, 5, 0, first, count, 0, 0, 0, 0, 0]
+                } else {
+                    [fmt, 5, 0x1688, 0, 0, 1, first, count, 0, 0]
+                };
+                let entry = texture_entry_for_test(resources[target], &desc, write).expect("array view");
+                // SAFETY: five entries of a 64 KiB heap. The previous submission has completed.
+                unsafe { (heap.cpu as *mut [u64; 3]).add(slot).write(entry) };
+            };
+            set(1, 0, true);
+            set(2, 0, false);
+            set(3, 1, true);
+            set(4, 1, false);
+            set(5, 2, true);
+            let mut s = Stream::default();
+            for (t, value) in textures.iter().zip(initial) {
+                s.clear_uav(5, t.handle, 0, u64::from(W) | (u64::from(H) << 32), 4, [value; 4]);
+            }
+            s.barrier();
+            let dispatch = |s: &mut Stream, p: usize, args: [u32; 4]| {
+                let arguments: Vec<u8> = args.iter().flat_map(|v| v.to_le_bytes()).collect();
+                s.dispatch(made[p].handle, made[p].threads, (heap.handle, 0), &arguments, [W.div_ceil(8), H.div_ceil(8), 1]);
+                s.barrier();
+            };
+            let extent = W | H << 16;
+            dispatch(&mut s, 0, [1, layer, 0, extent]);
+            dispatch(&mut s, 1, [layer, 2, 3, extent]);
+            dispatch(&mut s, 1, [layer, 4, 5, extent]);
+            for (index, t) in textures.iter().enumerate() {
+                for z in 0..4 {
+                    let offset = (index * 4 + z as usize) * IMAGE;
+                    s.download(t.handle, 0, z, [0; 3], [W, H, 1], out.handle, offset as u64, 256, IMAGE as u64);
+                }
+            }
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            assert_eq!(m.errors(), 0);
+            for index in 0..3 {
+                for z in 0..4 {
+                    let start = out.cpu + (index * 4 + z as usize) * IMAGE;
+                    for y in 0..H as usize {
+                        let row = start + 256 * y;
+                        for x in 0..W as usize {
+                            // SAFETY: completed copy of four layers per texture, with 256-byte rows.
+                            let got = unsafe {
+                                if index == 1 { u32::from(*(row as *const u8).add(x)) } else { *(row as *const u32).add(x) }
+                            };
+                            let want = if z == base[index] + layer { 1 << (x & 7) } else { initial[index] };
+                            assert_eq!(got, want, "array {index}, base {base:?}, count {count}, layer {layer}, ({x}, {y}, {z})");
+                        }
+                    }
+                }
+            }
+        }
+        for h in [heap.handle, out.handle, made[0].handle, made[1].handle] {
             m.release(h);
         }
     }
