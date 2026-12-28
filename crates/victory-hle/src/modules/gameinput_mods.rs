@@ -94,6 +94,14 @@ enum Act {
     Apply,
 }
 
+/// Only the input that moved the selection may keep it moving.
+/// A button on a different device can already be held at panel open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowInput {
+    Key(u8),
+    Pad { slot: usize, owner: Option<u64>, button: u32 },
+}
+
 /// The key and the pad's button for each. The first match wins, so two in one
 /// poll never change two things. A pad resets everything only by its row: no
 /// button for it that a thumb could find by accident.
@@ -337,12 +345,11 @@ pub(super) struct Menu {
     /// Whose pad a slot's was, and the buttons seen up on it since it came.
     /// Only those can be pressed afresh.
     pad_up: [(Option<u64>, u32); PADS],
-    pad_down: u32,
-    pad_fresh: u32,
+    pad_down: [u32; PADS],
+    pad_fresh: [u32; PADS],
     /// Key signs to show: 0 the keyboard's, 1 Xbox, 2 PlayStation.
-    pad_signs: u8,
     signs: u8,
-    repeat: Option<(Act, u64)>,
+    repeat: Option<(Act, RowInput, u64)>,
     last_extra: u64,
 }
 
@@ -447,7 +454,7 @@ impl Menu {
     /// them. A button held since before the panel opened, or since its pad
     /// came, is no press.
     pub(super) fn buttons(&mut self, pads: &[Option<PadState>; PADS], sources: &PadSources) {
-        (self.pad_down, self.pad_fresh) = (0, 0);
+        (self.pad_down, self.pad_fresh) = ([0; PADS], [0; PADS]);
         for (slot, pad) in pads.iter().enumerate() {
             let (owner, up) = &mut self.pad_up[slot];
             let Some(pad) = pad else {
@@ -460,14 +467,9 @@ impl Menu {
             if *owner != sources.hid[slot] {
                 (*owner, *up) = (sources.hid[slot], 0);
             }
-            let fresh = pad.buttons & *up;
-            if fresh != 0 {
-                // Only PlayStation pads are read over HID.
-                self.pad_signs = if owner.is_some() { 2 } else { 1 };
-            }
+            self.pad_down[slot] = pad.buttons;
+            self.pad_fresh[slot] = pad.buttons & *up;
             *up = !pad.buttons;
-            self.pad_down |= pad.buttons;
-            self.pad_fresh |= fresh;
         }
     }
 
@@ -549,29 +551,38 @@ impl Menu {
     /// At most one action a poll, the keyboard's before the pad's.
     fn act(&mut self, down: Keys, now: u64) -> Option<Act> {
         let key = ACTS.iter().find(|a| a.0 != 0 && down.has(a.0) && !self.previous.has(a.0));
-        let pad = ACTS.iter().find(|a| self.pad_fresh & a.1 != 0);
-        if key.is_some() {
+        let fresh = if let Some(&(vk, _, act)) = key {
             self.signs = 0;
-        } else if pad.is_some() {
-            self.signs = self.pad_signs;
+            let back = down.has(0xa0) || down.has(0xa1) || down.has(0x10);
+            Some((if act == Act::Next && back { Act::Prior } else { act }, RowInput::Key(vk)))
+        } else {
+            // Resolve action priority first, just as for a single pad.
+            ACTS.iter().find_map(|&(_, button, act)| {
+                let slot = self.pad_fresh.iter().position(|bits| bits & button != 0)?;
+                let owner = self.pad_up[slot].0;
+                self.signs = if owner.is_some() { 2 } else { 1 };
+                Some((act, RowInput::Pad { slot, owner, button }))
+            })
+        };
+        if let Some((act, source)) = fresh {
+            self.repeat = matches!(act, Act::Up | Act::Down)
+                .then(|| (act, source, now.saturating_add(REPEAT_AFTER_US)));
+            return Some(act);
         }
-        let back = down.has(0xa0) || down.has(0xa1) || down.has(0x10);
-        let act = key.or(pad).map(|a| if a.2 == Act::Next && key.is_some() && back { Act::Prior } else { a.2 });
-        match (act, self.repeat) {
-            (Some(move_ @ (Act::Up | Act::Down)), _) => self.repeat = Some((move_, now + REPEAT_AFTER_US)),
-            (Some(_), _) => self.repeat = None,
-            (None, Some((held, at))) => {
-                let still = ACTS.iter().any(|a| a.2 == held && (down.has(a.0) || self.pad_down & a.1 != 0));
-                if !still {
-                    self.repeat = None;
-                } else if now >= at {
-                    self.repeat = Some((held, now + REPEAT_US));
-                    return Some(held);
-                }
+        let (held, source, at) = self.repeat?;
+        let still = match source {
+            RowInput::Key(vk) => down.has(vk),
+            RowInput::Pad { slot, owner, button } => {
+                self.pad_up[slot].0 == owner && self.pad_down[slot] & button != 0
             }
-            (None, None) => {}
+        };
+        if !still {
+            self.repeat = None;
+        } else if now >= at {
+            self.repeat = Some((held, source, now.saturating_add(REPEAT_US)));
+            return Some(held);
         }
-        act
+        None
     }
 
     fn perform(&mut self, act: Act) {
@@ -700,7 +711,7 @@ impl Menu {
         if !focus_change && (shown || !was_open) {
             self.step(down, shown);
         }
-        self.pad_fresh = 0; // a press is good for one poll
+        self.pad_fresh = [0; PADS]; // a press is good for one poll
         if self.open {
             // Remember the chord separately so a fresh M with the same
             // modifiers still closes the panel without a second Win press.
@@ -1976,6 +1987,67 @@ mod tests {
         m.buttons(&[None; PADS], &plain);
         pad_poll(&mut m, 0, down, hid(6));
         assert_eq!(m.row, 3);
+    }
+
+    #[test]
+    fn menu_repeat_belongs_to_the_fresh_input() {
+        let d = super::super::DOWN;
+        // A pad held on connection cannot continue a keyboard tap.
+        let mut m = Menu::default();
+        pad_poll(&mut m, 0, d, PadSources::default());
+        tap(&mut m, F7);
+        consumed(&mut m, true, &[DOWN], &[]);
+        assert_eq!(m.row, 1);
+        m.last_poll = Some(REPEAT_AFTER_US);
+        pad_poll(&mut m, 0, d, PadSources::default());
+        assert_eq!((m.row, m.repeat), (1, None));
+
+        // A held key cannot resume a later, released pad movement.
+        let mut m = Menu::default();
+        tap(&mut m, F7);
+        let mut pads = [None; PADS];
+        pads[0] = Some(PadState::default());
+        m.buttons(&pads, &PadSources::default());
+        consumed(&mut m, true, &[DOWN], &[]);
+        pads[0].as_mut().unwrap().buttons = d;
+        m.buttons(&pads, &PadSources::default());
+        consumed(&mut m, true, &[DOWN], &[]);
+        assert_eq!((m.row, m.signs), (2, 1));
+        m.last_poll = Some(REPEAT_AFTER_US);
+        pads[0].as_mut().unwrap().buttons = 0;
+        m.buttons(&pads, &PadSources::default());
+        consumed(&mut m, true, &[DOWN], &[]);
+        assert_eq!((m.row, m.repeat), (2, None));
+
+        // Neither a second held slot nor a new owner of the same slot
+        // may inherit an armed repeat. A fresh press must still work.
+        for other_slot in [true, false] {
+            let mut m = Menu::default();
+            tap(&mut m, F7);
+            let mut sources = PadSources::default();
+            sources.hid[0] = Some(5);
+            let mut pads = [None; PADS];
+            pads[0] = Some(PadState::default());
+            pads[1] = Some(PadState { buttons: d, ..Default::default() });
+            m.buttons(&pads, &sources);
+            consumed(&mut m, true, &[], &[]);
+            pads[0].as_mut().unwrap().buttons = d;
+            m.buttons(&pads, &sources);
+            consumed(&mut m, true, &[], &[]);
+            assert_eq!((m.row, m.signs), (1, 2));
+            if other_slot {
+                pads[0].as_mut().unwrap().buttons = 0;
+            } else {
+                sources.hid[0] = Some(6);
+            }
+            m.last_poll = Some(REPEAT_AFTER_US);
+            m.buttons(&pads, &sources);
+            consumed(&mut m, true, &[], &[]);
+            assert_eq!((m.row, m.repeat), (1, None));
+            pad_poll(&mut m, 0, 0, sources);
+            pad_poll(&mut m, 0, d, sources);
+            assert_eq!(m.row, 2);
+        }
     }
 
     #[test]
