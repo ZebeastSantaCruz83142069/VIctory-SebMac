@@ -28,7 +28,7 @@ use std::time::Instant;
 use anyhow::Result;
 use victory_game::pipelines::{self, Named, Unnamed};
 use victory_game::{sgd5, shaderpack};
-use victory_gpu::pipeline::{self, Prebuild};
+use victory_gpu::pipeline::{self, ListedVariant, Prebuild};
 use victory_shader::{Container, FourCC, HwStage, native_programs};
 
 use crate::shader::{MAX_FILE, Source, sources};
@@ -48,10 +48,23 @@ fn source_for(candidates: &[Candidate], owner: Option<u64>) -> Option<Found> {
 }
 
 /// One pipeline to make: a graphics or compute record of the pack.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Job {
     Graphics(usize),
     Compute(usize),
+}
+
+type Scheduled = (usize, Option<ListedVariant>, Job);
+
+fn order(todo: &mut Vec<Scheduled>, r7: bool) {
+    if r7 {
+        // Listed ranks are unique per key. Prefer an ordinary pack record
+        // over an alternate at that rank, then use pack order for ties.
+        todo.sort_unstable();
+    } else {
+        todo.sort_by_key(|&(rank, _, _)| rank);
+    }
+    todo.dedup_by(|a, b| a.0 == b.0 && a.0 != usize::MAX);
 }
 
 /// `listed`: only the pipelines earlier runs drew with, in their list's order.
@@ -242,26 +255,47 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
     // pre-build put in the library is skipped, what an earlier run drew
     // with is made first, in the order of its list.
     let lines: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let todo: Mutex<Vec<(usize, Job)>> = Mutex::new(Vec::new());
+    let todo: Mutex<Vec<Scheduled>> = Mutex::new(Vec::new());
     let (listed, left) = (AtomicUsize::new(0), AtomicUsize::new(0));
     // An older R7 launcher seeds a shorter list. Preserve its order and
     // all learned entries, filling only missing keys from this runtime.
-    let supplement = if require_list && std::env::var("VICTORY_METAL_PREPARE_R7").as_deref() == Ok("1") {
+    let r7 = metal && (listed_only || keys_only.is_some())
+        && std::env::var("VICTORY_METAL_PREPARE_R7").as_deref() == Ok("1");
+    let supplement = if r7 {
         r7_supplement()
     } else {
         HashMap::new()
     };
+    let place = |p: &Prebuild| listed_place(&p.key(), &supplement, pipeline::early_place);
+    // The original is always considered independently, including when it
+    // already matched. No translation or driver work for an unlisted key.
+    let alternate = |p: Prebuild| {
+        if !r7 { return None; }
+        let (kind, other) = p.listed_alternative()?;
+        Some((place(&other)?, kind, other))
+    };
     each(&jobs, threads, |job| match prepare(job) {
         Ok(p) if keys_only.is_some() => {
-            lock(&lines).push(format!("{}\t{job:?}\t{}", p.key(), p.describe()))
+            lock(&lines).push(format!("{}\t{job:?}\t{}", p.key(), p.describe()));
+            if let Some((_, _, other)) = alternate(p) {
+                lock(&lines).push(format!("{}\t{job:?}\t{}", other.key(), other.describe()));
+            }
         }
         // Only Direct3D has a pipeline library. A matching entry there
         // would say nothing about a Metal archive.
         Ok(p) if !metal && pipeline::prebuilt(&p.key()) => drop(listed.fetch_add(1, Ordering::Relaxed)),
-        Ok(p) => match listed_place(&p.key(), &supplement, pipeline::early_place) {
-            None if listed_only => drop(left.fetch_add(1, Ordering::Relaxed)),
-            place => lock(&todo).push((place.unwrap_or(usize::MAX), job)),
-        },
+        Ok(p) => {
+            let ordinary = place(&p);
+            let extra = alternate(p);
+            if ordinary.is_some() || !listed_only {
+                lock(&todo).push((ordinary.unwrap_or(usize::MAX), None, job));
+            } else if extra.is_none() {
+                left.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some((rank, kind, _)) = extra {
+                lock(&todo).push((rank, Some(kind), job));
+            }
+        }
         Err(why) => {
             if keys_only.is_some() {
                 lock(&lines).push(format!("-\t{job:?}\t{}\t{why}", shaders_of(job)));
@@ -276,13 +310,19 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
         std::fs::write(file, rows.join("\n"))?;
     }
     let mut todo = todo.into_inner().unwrap_or_else(|e| e.into_inner());
-    if require_list && !supplement.is_empty() && !todo.iter().any(|&(rank, _)| rank < SUPPLEMENT) {
+    if require_list && !supplement.is_empty() && !todo.iter().any(|&(rank, kind, _)| kind.is_none() && rank < SUPPLEMENT) {
         anyhow::bail!("no listed Metal pipelines matched the shader pack");
     }
-    todo.sort_by_key(|&(place, _)| place);
-    // Records with one key are one pipeline.
-    todo.dedup_by(|a, b| a.0 == b.0 && a.0 != usize::MAX);
-    let todo: Vec<Job> = todo.into_iter().map(|(_, job)| job).collect();
+    order(&mut todo, r7);
+    let materialize = |(rank, variant, job): Scheduled| {
+        let p = prepare(job)?;
+        let Some(variant) = variant else { return Ok(p) };
+        // Recheck the full key's list rank on the actual build pass.
+        alternate(p)
+            .filter(|&(r, kind, _)| r == rank && kind == variant)
+            .map(|(_, _, other)| other)
+            .ok_or_else(|| "listed graphics state changed".to_owned())
+    };
 
     // How many there are, before the first of them: a launcher shows it.
     let (n, what) = (todo.len(), "pipelines to make");
@@ -307,7 +347,7 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
             .map(|_| {
                 s.spawn(|| {
                     while let Some(&job) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        match prepare(job).and_then(Prebuild::make) {
+                        match materialize(job).and_then(Prebuild::make) {
                             Ok(()) => drop(given.fetch_add(1, Ordering::Relaxed)),
                             Err(why) => skip(why),
                         }
@@ -437,6 +477,26 @@ mod tests {
             candidates.reverse();
         }
         assert_eq!(source_for(&[], None), None);
+    }
+
+    #[test]
+    fn listed_alternatives_keep_originals_and_prefer_pack_records() {
+        use super::{Job::Graphics, ListedVariant::*, order};
+        let original = (4, None, Graphics(9));
+        let dual = (7, Some(DualSource), Graphics(9));
+        let depth = (12, Some(Depth16), Graphics(3));
+        let mut rows = vec![dual, depth, original, (4, Some(DualSource), Graphics(1)),
+            (12, Some(Depth16), Graphics(5)), (4, None, Graphics(10))];
+        for _ in 0..2 {
+            let mut todo = rows.clone();
+            order(&mut todo, true);
+            assert_eq!(todo, [original, dual, depth]);
+            rows.reverse();
+        }
+        let mut all = vec![(usize::MAX, None, Graphics(3)), (usize::MAX, None, Graphics(2))];
+        order(&mut all, false);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].2, Graphics(3));
     }
 
     #[test]

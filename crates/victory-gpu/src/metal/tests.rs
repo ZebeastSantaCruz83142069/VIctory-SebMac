@@ -601,8 +601,28 @@ const DRAW_DUAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-du
 #[cfg(victory_dxc_metal)]
 #[test]
 fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
+    dual_source_pixels(
+        "a_dual_source_blend_reads_the_pixel_programs_second_target",
+        blend_word(true, [15, 0, 0], [17, 0, 0], 15),
+        [0.25, 0.5, 0.75, 1.0], [0.0; 4], [32, 64, 96, 128],
+    );
+}
+
+/// The listed variant adds the first source to the destination times the
+/// second source. Use a nonzero destination and keep alpha below saturation.
+#[cfg(victory_dxc_metal)]
+#[test]
+fn listed_dual_source_weights_the_destination() {
+    dual_source_pixels(
+        "listed_dual_source_weights_the_destination",
+        blend_word(true, [1, 15, 0], [1, 17, 0], 15),
+        [0.125, 0.25, 0.375, 0.5], [0.5; 4], [96, 128, 160, 192],
+    );
+}
+
+#[cfg(victory_dxc_metal)]
+fn dual_source_pixels(name: &str, blend: u64, colour: [f32; 4], clear: [f32; 4], want: [u8; 4]) {
     use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
-    let name = "a_dual_source_blend_reads_the_pixel_programs_second_target";
     let Some(m) = bridge(name) else { return };
     let layout = RootLayout {
         params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
@@ -612,10 +632,9 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
     let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
     let pixel = with_root_signature(DRAW_DUAL, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
     const RGBA8_UNORM: u64 = 70;
-    // MTLBlendFactorSource1Color and Source1Alpha, zero, add.
     let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
     targets.colors[0] = RGBA8_UNORM;
-    targets.blend[0] = blend_word(true, [15, 0, 0], [17, 0, 0], 15);
+    targets.blend[0] = blend;
     let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
         Ok(p) => p,
         Err(e) if e.contains("VICTORY_MSC_LIB") => {
@@ -627,11 +646,10 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
     let target = m
         .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
         .expect("target");
-    let colour = [0.25f32, 0.5, 0.75, 1.0];
     let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
     let mut s = Stream::default();
     let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
-    s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+    s.pass(&[(attachment, clear)], None, None, (64, 64), 1, 1);
     s.render_pipeline(pipeline.handle, 0);
     s.raster(0, 0, 0, [0.0; 3], 0);
     s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
@@ -644,7 +662,6 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
     assert_eq!(m.errors(), 0, "a command buffer ended in an error");
     let mut pixels = vec![0u8; 64 * 64 * 4];
     m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
-    let want = [32u8, 64, 96, 128];
     let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
     assert_eq!(wrong, 0, "{wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
     for h in [target.handle, pipeline.handle] {

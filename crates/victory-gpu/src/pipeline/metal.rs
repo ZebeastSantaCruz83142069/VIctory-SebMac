@@ -1408,6 +1408,25 @@ mod tests {
     }
 
     #[test]
+    fn listed_dual_source_factors_reach_the_first_attachment() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.blend.IndependentBlendEnable = true.into();
+        let b = &mut g.blend.RenderTarget[0];
+        b.BlendEnable = true.into();
+        b.SrcBlend = D3D12_BLEND_ONE;
+        b.DestBlend = D3D12_BLEND_SRC1_COLOR;
+        b.SrcBlendAlpha = D3D12_BLEND_ONE;
+        b.DestBlendAlpha = D3D12_BLEND_SRC1_ALPHA;
+        let (t, ..) = graphics(&g).unwrap();
+        assert_eq!(t.blend[0], blend_word(true, [1, 15, 0], [1, 17, 0], 15));
+        assert_eq!(t.colors[0], mtl::RGBA8_UNORM);
+        assert_eq!(t.colors[1..], [0; 7]);
+    }
+
+    #[test]
     fn graphics_state_becomes_targets_depth_and_raster() {
         let mut g = GraphicsState::default();
         g.targets.NumRenderTargets = 2;

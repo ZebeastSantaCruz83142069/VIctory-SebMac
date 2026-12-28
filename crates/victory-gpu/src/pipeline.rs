@@ -1944,6 +1944,15 @@ pub fn save_pipeline_cache() {
     library::save(true);
 }
 
+/// Additional graphics states seen with a pack record's programs.
+/// The prebuilder requires exact early-list membership before making one.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ListedVariant {
+    DualSource,
+    Depth16,
+}
+
 /// The pre-build: a title pipeline made ahead of a run into the pipeline
 /// library (`use_pipeline_cache`), by the code a run makes it with, so the
 /// run finds it there under the same name.
@@ -1984,6 +1993,56 @@ impl Prebuild {
             shaders: vec![Arc::new(Shader::new("compute", container))],
             graphics: None,
         }
+    }
+
+    /// A second description of the same programs for a listed Metal job.
+    /// Never mutate the title pipeline, infer a missing stage or combine edits.
+    pub fn listed_alternative(mut self) -> Option<(ListedVariant, Self)> {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let g = self.graphics.as_deref_mut()?;
+        if !self.shaders.iter().any(|s| s.stage == "pixel")
+            || g.targets.RTFormats[0] == DXGI_FORMAT_UNKNOWN
+        {
+            return None;
+        }
+        let b = &mut g.blend;
+        let t = b.RenderTarget[0];
+        if b.AlphaToCoverageEnable.as_bool() || t.LogicOpEnable.as_bool()
+            || t.RenderTargetWriteMask != 15
+            || (t.BlendOp, t.BlendOpAlpha) != (D3D12_BLEND_OP_ADD, D3D12_BLEND_OP_ADD)
+        {
+            return None;
+        }
+        if g.targets.NumRenderTargets == 1
+            && !b.IndependentBlendEnable.as_bool() && t.BlendEnable.as_bool()
+            && (t.SrcBlend, t.SrcBlendAlpha) == (D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_SRC_ALPHA)
+            && (t.DestBlend, t.DestBlendAlpha) == (D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA)
+            && b.RenderTarget[1..].iter().all(|r| r.RenderTargetWriteMask == 15)
+        {
+            b.IndependentBlendEnable = true.into();
+            let t = &mut b.RenderTarget[0];
+            t.SrcBlend = D3D12_BLEND_ONE;
+            t.DestBlend = D3D12_BLEND_SRC1_COLOR;
+            t.SrcBlendAlpha = D3D12_BLEND_ONE;
+            t.DestBlendAlpha = D3D12_BLEND_SRC1_ALPHA;
+            for r in &mut b.RenderTarget[1..] {
+                r.RenderTargetWriteMask = 0;
+            }
+            return Some((ListedVariant::DualSource, self));
+        }
+        if g.targets.NumRenderTargets == 6
+            && b.IndependentBlendEnable.as_bool() && !t.BlendEnable.as_bool()
+            && (t.SrcBlend, t.SrcBlendAlpha) == (D3D12_BLEND_ONE, D3D12_BLEND_ONE)
+            && (t.DestBlend, t.DestBlendAlpha) == (D3D12_BLEND_ZERO, D3D12_BLEND_ZERO)
+            && g.depth_format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            && g.targets.RTFormats[1..].iter().map(|f| f.0).eq([28, 28, 28, 34, 28, 0, 0])
+        {
+            g.depth_format = DXGI_FORMAT_D16_UNORM;
+            g.targets.NumRenderTargets = 1;
+            g.targets.RTFormats[1..6].fill(DXGI_FORMAT_UNKNOWN);
+            return Some((ListedVariant::Depth16, self));
+        }
+        None
     }
 
     /// What a run lists the pipeline by (its early list).
@@ -2405,6 +2464,72 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn listed_alternatives_preserve_other_state_and_programs() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let pack = || {
+            let mut g = host::GraphicsState::default();
+            g.targets.NumRenderTargets = 1;
+            g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            g.depth_format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+            g.rasterizer.DepthBias = 13;
+            let t = &mut g.blend.RenderTarget[0];
+            t.BlendEnable = true.into();
+            t.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+            t.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+            t.SrcBlendAlpha = D3D12_BLEND_SRC_ALPHA;
+            t.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+            Prebuild {
+                shaders: vec![Arc::new(Shader::new("mesh", b"m")), Arc::new(Shader::new("pixel", b"p"))],
+                graphics: Some(Box::new(g)),
+            }
+        };
+        let mut expected = pack();
+        let b = &mut expected.graphics.as_mut().unwrap().blend;
+        b.IndependentBlendEnable = true.into();
+        let t = &mut b.RenderTarget[0];
+        (t.SrcBlend, t.DestBlend) = (D3D12_BLEND(2), D3D12_BLEND(16));
+        (t.SrcBlendAlpha, t.DestBlendAlpha) = (D3D12_BLEND(2), D3D12_BLEND(18));
+        for r in &mut b.RenderTarget[1..] { r.RenderTargetWriteMask = 0; }
+        let (kind, dual) = pack().listed_alternative().unwrap();
+        assert_eq!(kind, ListedVariant::DualSource);
+        assert_ne!(dual.key(), pack().key());
+        assert_eq!(dual.describe(), expected.describe());
+        assert_eq!(dual.key(), expected.key());
+        assert!(dual.listed_alternative().is_none());
+        let mut no_ps = pack();
+        no_ps.shaders.truncate(1);
+        assert!(no_ps.listed_alternative().is_none());
+        let mut masked = pack();
+        masked.graphics.as_mut().unwrap().blend.RenderTarget[7].RenderTargetWriteMask = 0;
+        assert!(masked.listed_alternative().is_none());
+        let no_blend = || {
+            let mut m = pack();
+            let g = m.graphics.as_mut().unwrap();
+            g.blend = host::GraphicsState::default().blend;
+            g.blend.IndependentBlendEnable = true.into();
+            m
+        };
+        let multi = || {
+            let mut m = no_blend();
+            let t = &mut m.graphics.as_mut().unwrap().targets;
+            t.NumRenderTargets = 6;
+            t.RTFormats[1..6].copy_from_slice(&[28, 28, 28, 34, 28].map(DXGI_FORMAT));
+            m
+        };
+        assert!(no_blend().listed_alternative().is_none());
+        let mut other = multi();
+        other.graphics.as_mut().unwrap().targets.RTFormats[4] = DXGI_FORMAT(28);
+        assert!(other.listed_alternative().is_none());
+        let (kind, one) = multi().listed_alternative().unwrap();
+        assert_eq!(kind, ListedVariant::Depth16);
+        let mut expected = no_blend();
+        expected.graphics.as_mut().unwrap().depth_format = DXGI_FORMAT(55);
+        assert_eq!(one.describe(), expected.describe());
+        assert_eq!(one.key(), expected.key());
     }
 
     /// The pre-build reads a stream as the title's creation does: the same
