@@ -15,7 +15,7 @@ The frame generator makes a picture between two real ones. The following changes
 - The road uncovered by a moving car draws on both real pictures. The aim is to keep the car’s shadow, reflected red light and the road moving at their own speeds.
 - The camera follows the road and the scenery even when the dashboard takes up much of the screen. A cut clears the old car bounds. Oncoming vehicles, their shadows and their lights get separate motion estimates.
 - Fine windshield streaks can move with the cabin while the scenery moves behind them. The check looks at both real pictures and rejects repeating patterns that also match the world motion.
-- In first person, bright pairs moving sideways in a reflection can slide across the mirror while its housing stays still. Both lights must move together and lie at the expected depth. Isolated or ambiguous lights keep the ordinary interpolation.
+- In first person, bright pairs moving sideways in a reflection can slide across the mirror while its housing stays still. Both lights must move together and lie at the expected depth. The previous real picture helps reject alternating flashes. It supplies no color. A camera cut resets tracking.
 - `VICTORY_FRAMEGEN_MIRROR=0` disables the reflection correction. `VICTORY_FRAMEGEN_GLASS=0` disables both glass corrections. See [the R7 settings](macos.md#r7-defaults-in-v018) for the individual controls.
 
 ## Light and detail
@@ -32,10 +32,10 @@ The redesigned panel supports controller navigation. Use the D-pad to move, LB a
 
 ## Startup and pacing
 
-A draw that needs a queued pipeline can now raise its priority only after the queue has counted the work. Late requests share the remaining wait time for the current frame. The startup list includes 79 additional pipelines. The runtime can supplement a valid older launcher list, including car-paint work that previously caused a long pause. An option that increased median control delay by 8–9 ms in earlier testing stays off. Standard keeps `VICTORY_FRAMEGEN_ORDER=0`.
+A draw that needs a queued pipeline can now raise its priority only after the queue has counted the work. Late requests share the remaining wait time for the current frame. Threads waiting together for one pipeline count that time once, even across a frame boundary. The startup list includes 79 additional pipelines. The runtime can supplement a valid older launcher list, including car-paint work that previously caused a long pause. An option that increased median control delay by 8–9 ms in earlier testing stays off. Standard keeps `VICTORY_FRAMEGEN_ORDER=0`.
 
 ## What has been checked
 
-Drawn scenes provide a known true middle picture. In four moving mirror cases, 83–90% of the reflected lamp pixels were wrong by over 24 color levels with cabin motion alone. With the reflection correction this fell to 11–28%. In seven controls, including alternating lights, the images were byte-identical with the correction on or off. The windshield tests include a stationary cabin and camera sway. In the latter, mean error on a bright streak fell from 95.60 to 13.30 levels.
+Drawn scenes provide a known true middle picture. In four moving mirror cases, 83–90% of the reflected lamp pixels were wrong by over 24 color levels with cabin motion alone. With the reflection correction this fell to 11–28%. In eight controls, including alternating lights, the images were byte-identical with the correction on or off. A narrow pair of lights moving ten pixels per frame matched the reference at the measured lamp and trail samples. The windshield tests include a stationary cabin and camera sway. In the latter, mean error on a bright streak fell from 95.60 to 13.30 levels.
 
 These figures measure the test scenes. For the remaining checks in the title, see [the validation guide](r7-validation.md).

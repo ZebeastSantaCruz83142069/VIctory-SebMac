@@ -135,7 +135,9 @@ R7 keeps the v0.1.7 settings below and adds these switches.
 - `VICTORY_METAL_PREPARE_R7=1` supplements a valid older launcher preparation list with missing R7 pipelines. The runtime uses the same additional keys for early scheduling.
 - `VICTORY_METAL_UPSCALE_QHD=1` is optional. After MetalFX, the higher-resolution path fits the 1920 × 1080 picture to a viewport of at least 2560 × 1440 before the HUD. On M1 Max, use **Standard** and the separate **Display** option to retain the ordinary effects.
 
-For local measurements, use `VICTORY_METAL_BLINK_METER=2` and `VICTORY_LAMP_COVERAGE=1`. The counters track material changes across color passes and affect timing. Adding `VICTORY_LAMP_PHASE=1` changes the sequence of camera offsets while keeping each position once per cycle. All three switches stay off in normal play.
+For local measurements, use `VICTORY_METAL_BLINK_METER=2` and `VICTORY_LAMP_COVERAGE=1`. The counters track material changes across color passes and affect timing. Adding `VICTORY_LAMP_WRITERS=1` samples the material between groups of draws in the third surface pass. The `VICTORY_LAMP_PHASE=1` diagnostic reorders camera offsets only when requested through the supported jitter query. The title may supply its own sequence. These controls stay off in normal play.
+
+`VICTORY_METAL_PULL_SHARE=1` allows compatible mesh pipelines to share a live Metal compute pipeline for the same translation. It excludes sorting, merged draws and static samplers. It is off by default.
 
 ### R7 defaults in v0.1.7
 
