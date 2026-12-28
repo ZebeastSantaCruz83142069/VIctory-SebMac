@@ -47,7 +47,7 @@ METALFX_REACTIVE | 1;0 | Road that a car or its shadow has just left keeps no tr
 METALFX_CLEAN_INPUT | 1;0 | Broken pixels (negative or endless brightness) are cleaned before MetalFX takes the picture, so that they do not spread. | Shares the wire or dither pass when available. Otherwise it adds one pass per frame.
 METAL_SHARPEN_LIMIT | 1;0 | Keeps the sharpening from drawing bright or dark rims at hard edges. |
 METAL_SHARPEN_TILE | 1;0 | The sharpening reads each pixel once for a whole tile. The same picture, faster. |
-METAL_UPSCALE_QHD | 0;1 | Requests a bounded cubic filter on the 1080p scene before the HUD. | Experimental. Needs Smooth scaling and a fitted picture of at least 2560 × 1440. Pixel Art and blended frames bypass the filter.
+METAL_UPSCALE_QHD | 0;1 | Requests a bounded cubic filter on the 1080p scene before the HUD. | Experimental. Needs Smooth scaling and a fitted picture of at least 2560 × 1440. Pixel Art bypasses the filter. Frame Blend filters both matching inputs.
 METAL_CONTACT_RAYS | 0;1 | Requests short Metal rays against visible surfaces only. | Experimental. Requires Apple GPU family 9 support, Metal ray tracing and fresh depth data from the R7 lighting estimate.
 METAL_PRESENT_SHARP | 1;0 | How the finished picture is fitted to the display: smooth and slightly sharpened (1, also when not set) or pixel by pixel (0). |
 METAL_PRESENT_STRENGTH | 0 to 2 | How strongly the finished picture is sharpened where it is fitted to the display. 0.4 when it is not set. | It has no effect with VICTORY_METAL_PRESENT_SHARP=0.

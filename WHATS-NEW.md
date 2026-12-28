@@ -20,15 +20,15 @@ R7 limits the wait for a late frame-generation callback. Press **F7** in the gam
 
 Base M1 and M2, M1 Pro and M2 Pro have separate profiles. Max presets cover M1 through M5. The M3, M4 and M5 Max profiles request experimental 1440p presentation and ray-traced contact shading on visible surfaces. Check [preset requirements](launcher/app/README.md#presets-for-your-mac) before enabling them.
 
-[Measurement report](docs/benchmarks-v0.1.7.md) · [Changes and limitations](docs/changes-v0.1.7.md) · [Setup](docs/sebmac-setup.md)
+[Measurement report](docs/benchmarks-v0.1.7.md) · [Changes and limitations](docs/changes-v0.1.7.md) · [Setup](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.7/docs/sebmac-setup.md)
 
 ## v0.1.6 · R7 Visual and VIctory Launcher 1.1.9
 
-Check for releases in **Builds**. R7 skips the studio intro, hides the pointer during play and updates Metal, storage reads and Wine device handling. [Driving benchmarks](docs/benchmarks-v0.1.6.md) · [Changes and limitations](docs/changes-v0.1.6.md) · [Setup](docs/sebmac-setup.md)
+Check for releases in **Builds**. R7 skips the studio intro, hides the pointer during play and updates Metal, storage reads and Wine device handling. [Driving benchmarks](docs/benchmarks-v0.1.6.md) · [Changes and limitations](docs/changes-v0.1.6.md) · [Setup](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.6/docs/sebmac-setup.md)
 
 ## V1.05 · R7 Visual and VIctory Launcher 1.1.8
 
-V1.05 revises startup scheduling, frame waits, night lighting and voice decoding. The launcher detects missing Metal segments and retries preparation. [Playtest benchmarks](docs/changes-v1.05.md#benchmark-method) · [Changes and limitations](docs/changes-v1.05.md) · [Setup](docs/sebmac-setup.md)
+V1.05 revises startup scheduling, frame waits, night lighting and voice decoding. The launcher detects missing Metal segments and retries preparation. [Playtest benchmarks](docs/changes-v1.05.md#benchmark-method) · [Changes and limitations](docs/changes-v1.05.md) · [Setup](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/V1.05/docs/sebmac-setup.md)
 
 ## v0.1.4 · R7 Visual and VIctory Launcher 1.1.7
 

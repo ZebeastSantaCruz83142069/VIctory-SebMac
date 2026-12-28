@@ -51,4 +51,4 @@ These figures measure the test scenes. For the remaining checks in the title, se
 
 Some driving scenes still show interpolation trails and uneven frame delivery. Earlier daytime tests found brake lights that alternated between bright and dim in real frames before interpolation. That issue remains open. Window shadows and night lighting still need in-game confirmation. The final build has not completed repeated matched foreground drives, a sustained driving comparison or a physical controller reconnection test. Hardware checks so far cover a 64 GB M1 Max.
 
-There is no confirmed FPS gain yet.
+An 11-minute playtest of the release gameplay code on that Mac recorded 46 gaps of at least 90 ms between display timestamps. Eight reporting intervals had no displayed frames. The session includes loading and lacks continuous focus tracking, so it does not isolate driving performance. There is no confirmed FPS gain yet.
