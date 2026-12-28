@@ -271,6 +271,39 @@ static void equivalent(QFrame f, id<MTLTexture> image, id<MTLTexture> mix, id<MT
         free(a); free(b);
     }
 }
+// With a stationary scene, alternating real and blended frames should
+// have exactly the same edges. With movement, both filtered inputs count.
+static void blend_quality(QFrame f) {
+    @autoreleasepool {
+        id<MTLTexture> target = texture(f.width,f.height,YES);
+        id<MTLTexture> first = texture(SW,SH,NO);
+        frame(0);
+        upload(first);
+        frame(5);
+        QPixel *a = buffer(f), *b = buffer(f), *c = buffer(f), *d = buffer(f);
+        for (unsigned look=0; look<=2; ++look) {
+            u64 state = look==2 ? (5ull<<4) : look ? (1ull<<4) : 0;
+            // Alpha and HUD are independent of the two scene inputs.
+            draw(f,target,first,nil,ui,state,NO,a);
+            draw(f,target,first,first,ui,state,NO,b);
+            REQUIRE(!memcmp(a,b,bytes(f)));
+            draw(f,target,first,nil,nil,state,NO,a);
+            draw(f,target,picture,nil,nil,state,NO,b);
+            REQUIRE(memcmp(a,b,bytes(f)));
+            draw(f,target,first,picture,nil,state,NO,c);
+            draw(f,target,picture,first,nil,state,NO,d);
+            for (size_t i=0; i<(size_t)f.width*f.height; i++) {
+                for (unsigned k=0; k<4; ++k) {
+                    int delta = 2*(int)c[i].c[k] - a[i].c[k] - b[i].c[k];
+                    REQUIRE(abs(delta)<=2);
+                    REQUIRE(abs((int)d[i].c[k] - c[i].c[k])<=1);
+                }
+            }
+        }
+        free(a); free(b); free(c); free(d);
+        frame(0);
+    }
+}
 static void fitted(QFrame f) {
     @autoreleasepool {
         id<MTLTexture> target = texture(f.width,f.height,YES);
@@ -421,6 +454,7 @@ int main(int argc, char **argv) {
         if (!enabled) {
             stage = "disabled parity";
             equivalent(exact,picture,nil,ui);
+            equivalent(exact,picture,picture,ui);
             printf("QHD=%s sharp=%s: original pixels preserved\n",argv[1],argv[2]);
             return 0;
         }
@@ -442,7 +476,14 @@ int main(int argc, char **argv) {
         upload(small);
         equivalent(exact,small,nil,nil);
         stage = "blend fallback";
-        equivalent(exact,picture,ui,nil);
+        equivalent(native,picture,ui,nil);
+        equivalent(exact,picture,small,nil);
+        if (getenv("VICTORY_FRAMEGEN") && !strcmp(getenv("VICTORY_FRAMEGEN"),"1")) {
+            stage = "frame blend, stationary, moving, UI and lens";
+            blend_quality(exact);
+            blend_quality(bars);
+            puts("QHD blended midpoint matches both filtered inputs at fit and full screen");
+        } else equivalent(exact,picture,ui,nil);
         stage = "overlay only";
         equivalent(bars,nil,nil,ui);
         motion();
@@ -474,7 +515,9 @@ OBJC
     -framework Foundation -framework CoreGraphics -framework CoreText -framework Metal \
     "$tmp/qhd.m" -o "$tmp/qhd"
 # Each process starts with fresh dispatch_once state for the real switch gates.
+unset VICTORY_FRAMEGEN
 "$tmp/qhd" 0 1
 "$tmp/qhd" 1 0
 VICTORY_METAL_PRESENT_STRENGTH=0.4 "$tmp/qhd" 1 1
 VICTORY_METAL_PRESENT_STRENGTH=1.0 "$tmp/qhd" 1 1
+VICTORY_FRAMEGEN=1 VICTORY_METAL_PRESENT_STRENGTH=0.6 "$tmp/qhd" 1 1

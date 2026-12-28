@@ -22,7 +22,7 @@ The frame generator makes a picture between two real ones. The following changes
 
 - Fixed the address calculation for the widened transparency mask used by the shadow pass. Two previously skipped screen-space shadow variants can now run. Correct reads of the mask and of changing depth maps have been checked in controlled GPU tests.
 - The upscaler gives less weight to stale detail beside a moving car or a changing shadow. The sharpeners preserve more fine detail. The exposure and color settings stay the same.
-- For a higher-resolution screen, try **Display → 1440p and higher upscaling** with **Smooth** and **1920 × 1080** output. It applies a bounded cubic filter to the finished 1080p picture before drawing the HUD. The title still renders at 1280 × 720. Smaller viewports and the Pixel Art lens bypass the extra step. It remains optional on the M1 Max.
+- For a higher-resolution screen, try **Display → 1440p and higher upscaling** with **Smooth** and **1920 × 1080** output. It applies a bounded cubic filter to the finished 1080p picture before drawing the HUD. The title still renders at 1280 × 720. Frame Blend now filters both matching inputs before combining them, keeping stationary edges steady. Smaller viewports and the Pixel Art lens bypass the extra step. It remains optional on the M1 Max.
 
 ## First person and F7
 

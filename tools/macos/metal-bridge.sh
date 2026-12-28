@@ -2110,7 +2110,11 @@ static NSString *const MOD_SOURCE =
     "}\n"
     "fragment float4 mod_fragment(V v [[stage_in]], texture2d<float> a [[texture(0)]],\n"
     "                             texture2d<float> b [[texture(1)]], constant Look &h [[buffer(0)]]) {\n"
-    "    if (h.qhd && h.settings == 0) return float4(qhd_image(a, v.uv), 1);\n"
+    "    if (h.qhd && h.settings == 0) {\n"
+    "        float3 c = qhd_image(a, v.uv);\n"
+    "        if (h.blend) c = mix(c, qhd_image(b, v.uv), 0.5f);\n"
+    "        return float4(c, 1);\n"
+    "    }\n"
     "    uint mode = h.settings & 15, lens = (h.settings >> 4) & 15, zoom = (h.settings >> 8) & 15;\n"
     "    uint aim = (h.settings >> 12) & 15, guide = (h.settings >> 16) & 15;\n"
     "    float aspect = h.output.x / h.output.y;\n"
@@ -2135,7 +2139,10 @@ static NSString *const MOD_SOURCE =
     "    }\n"
     "    uv += 0.5f;\n"
     "    float3 c = (h.qhd && lens != 5) ? qhd_image(a, uv) : sample_image(a, uv, h.sharp != 0 && h.blend == 0 && lens != 5);\n"
-    "    if (h.blend) c = mix(c, sample_image(b, uv, false), 0.5f);\n"
+    "    if (h.blend) {\n"
+    "        float3 other = (h.qhd && lens != 5) ? qhd_image(b, uv) : sample_image(b, uv, false);\n"
+    "        c = mix(c, other, 0.5f);\n"
+    "    }\n"
     "    float l = saturate(dot(c, float3(0.2126f, 0.7152f, 0.0722f)));\n"
     "    if (mode == 1) c = mix(c, float3(1.12f*c.r + 0.14f*l, 0.94f*c.g + 0.02f, 0.76f*c.b + 0.04f), 0.8f);\n"
     "    else if (mode == 2) c = float3(smoothstep(0.05f, 0.95f, l));\n"
@@ -2950,7 +2957,13 @@ static u64 mod_draw_planes(id<MTLRenderCommandEncoder> e, id<MTLTexture> target,
                            id<MTLTexture> blend, id<MTLTexture> overlay, BOOL bars, MTLViewport view)
 {
     const u64 state = mod_snapshot();
-    const BOOL qhd = qhd_requested() && picture && !blend && qhd_fit(picture.width, picture.height, view);
+    BOOL qhd = qhd_requested() && picture && qhd_fit(picture.width, picture.height, view);
+    if (qhd && blend) {
+        // A Frame Blend midpoint must have the same spatial filter on
+        // both inputs as the two real frames. Keep other mixes unchanged.
+        const char *mode = getenv("VICTORY_FRAMEGEN");
+        qhd = mode && !strcmp(mode, "1") && same_plane(picture, blend);
+    }
     if (picture && (qhd || (state & 0xfffffu))) {
         if (bars) [e setViewport:view];
         if (mod_effects(e, picture, blend, view, state, qhd)) picture = nil;
