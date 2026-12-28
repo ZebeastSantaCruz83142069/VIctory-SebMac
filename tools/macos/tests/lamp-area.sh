@@ -181,6 +181,12 @@ int main(int argc, char **argv) {
         if (scenario < 2) failures += phases(device,queue,pipe,area,640,360,false,repeats);
         if (area) failures += phases(device,queue,pipe,area,1280,720,true,1);
         if (scenario == 1) {
+            // One independent light at each tap. The largest 24x24 cell
+            // has 576 offsets. The 2301 point cells exercise every one
+            // with each possible width, including all shorter row counts.
+            for (int nx=1; nx<=24; ++nx) @autoreleasepool {
+                failures += phases(device,queue,pipe,area,64*nx,36*24,false,1);
+            }
             failures += phases(device,queue,pipe,area,640,360,true,1);
             failures += phases(device,queue,pipe,area,1109,623,true,1);
             failures += phases(device,queue,pipe,area,1920,1080,true,1);

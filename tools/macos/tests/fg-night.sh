@@ -50,6 +50,16 @@ static const char *PROBE =
 "    float3 light = float3(0);\n"
 "    const bool ok = way.w > 0 && goes_along(k, now, a, b, depth, depth, to_pixel(u, float2(k.osz)), x, way.xyz, light);\n"
 "    result[0] = way; result[1] = float4(light, ok ? 1.0f : 0.0f);\n"
+"}\n"
+"kernel void paint_probe(uint lane [[thread_position_in_grid]], constant K &k [[buffer(0)]], constant uint *now [[buffer(2)]],\n"
+"    device float4 *result [[buffer(3)]], T a [[texture(0)]], T b [[texture(1)]], T depthA [[texture(2)]], T depthB [[texture(3)]]) {\n"
+"    const float3 X(0,2,8), way(lane ? .24f : -.24f,0,3);\n"
+"    float2 qa,qb; float ratio=99, ignored=0; float3 value(0);\n"
+"    const bool va=IN_A(X,qa), vb=IN_B(X,qb);\n"
+"    const bool support=va!=vb && (va ? half_on(k,now,WAY_B_HALF,a,depthA,k.rszA,X,-way,ratio,ignored)\n"
+"                                    : half_on(k,now,WAY_A_HALF,b,depthB,k.rsz,X,way,ratio,ignored));\n"
+"    const bool ok=goes_along(k,now,a,b,depthA,depthB,to_pixel(X.xy/X.z,float2(k.osz)),X,way,value);\n"
+"    result[2*lane]=float4(value,ok?1.0f:0.0f); result[2*lane+1]=float4(va?1.0f:0.0f,vb?1.0f:0.0f,support?1.0f:0.0f,ratio);\n"
 "}\n";
 // A moving beam with a hard edge crosses a flat road during a turn. The
 // caster travels mostly forward. Its small sideways movement reverses
@@ -127,6 +137,73 @@ static BOOL turn_light(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibra
     return !bad;
 }
 enum { N = 128, HELD = 1024 + 768*480 + 240*81*12 };
+// One real view contains a closer vehicle. The other sees a road
+// point whose painted color or bridge shadow is fixed in world space.
+// The vehicle moves, but casts no shadow here. Check that the intended
+// low-contrast, single-view branch was reached in every case.
+static BOOL fixed_paint(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    enum { R=512, W=768, WAY=816+2*81+4 };
+    enum { solid, yellow, dash, bar, bridge, under, ramp };
+    const struct fg_k k={.rsz={R,R},.rsz_a={R,R},.osz={W,W},.vscale={1,1},.vscale_a={1,1},
+                         .t=.5f,.flags=513,.nearp=.1f,.farp=1e8f};
+    NSError *err=nil;
+    id<MTLComputePipelineState> pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"paint_probe"] error:&err];
+    if (!pipe) { NSLog(@"%@",err); return NO; }
+    id<MTLBuffer> now=[dev newBufferWithLength:4*HELD options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out=[dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    assert(now && out);
+    float *m=now.contents;
+    memset(m,0,4*HELD); m[5]=.5f;
+    const float matrices[]={1,0,0,0,0,1,0,0,0,0,1,1.5f, 1,0,0,0,0,1,0,0,0,0,1,-1.5f};
+    memcpy(m+WAY+12,matrices,sizeof matrices);
+    float *z=malloc(R*R*sizeof *z);
+    uint8_t (*p)[4]=malloc(W*W*sizeof *p);
+    assert(z && p);
+    for (int i=0;i<R*R;i++) z[i]=.05f*fmaxf((i/R+.5f-R/2)/(R/2),0);
+    id<MTLTexture> floorZ=texture(dev,R,R,MTLPixelFormatR32Float,z,4);
+    for (int i=0;i<R*R;i++) z[i]=.03f;
+    id<MTLTexture> blocker=texture(dev,R,R,MTLPixelFormatR32Float,z,4);
+    free(z);
+    for (int i=0;i<W*W;i++) { p[i][0]=192; p[i][1]=24; p[i][2]=12; p[i][3]=255; }
+    id<MTLTexture> hidden=texture(dev,W,W,MTLPixelFormatRGBA8Unorm,p,4);
+    int bad=0,total=0;
+    for (int j=0;j<2;j++) for (int test=solid;test<=ramp;test++) @autoreleasepool {
+        // Independently intersect the ray with the y=2 plane and shade
+        // the world point. Both traversals meet X=0, Z=8 at the midpoint.
+        for (int i=0;i<W*W;i++) {
+            const float d=2/fmaxf(.01f,(i/W+.5f-W/2)/(W/2));
+            const float x=d*(i%W+.5f-W/2)/(W/2), z=d+(j?1.5f:-1.5f)-8;
+            const BOOL lane=fabsf(x)<.09f, shade=(j?z:-z)>-.45f && (j?z:-z)<3.55f;
+            int gray=test==solid?144:test==bar && fabsf(z)<.11f?224:test==dash && lane && fabsf(z)<1.5f?224:
+                     test==ramp?150+(int)roundf(fmaxf(-24,fminf(24,12*z))):96;
+            int dim=(test==bridge || test==under) && shade ? 2 : 1;
+            const BOOL stripe=(test==yellow || test==under) && lane;
+            p[i][0]=(stripe?224:gray)/dim; p[i][1]=(stripe?176:gray)/dim; p[i][2]=(stripe?32:gray)/dim; p[i][3]=255;
+        }
+        id<MTLTexture> visible=texture(dev,W,W,MTLPixelFormatRGBA8Unorm,p,4);
+        id<MTLCommandBuffer> cb=[queue commandBuffer];
+        id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+        [e setComputePipelineState:pipe]; [e setBytes:&k length:sizeof k atIndex:0];
+        [e setBuffer:now offset:0 atIndex:2]; [e setBuffer:out offset:0 atIndex:3];
+        [e setTexture:j?hidden:visible atIndex:0]; [e setTexture:j?visible:hidden atIndex:1];
+        [e setTexture:j?blocker:floorZ atIndex:2]; [e setTexture:j?floorZ:blocker atIndex:3];
+        [e dispatchThreads:MTLSizeMake(2,1,1) threadsPerThreadgroup:MTLSizeMake(2,1,1)];
+        [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status!=MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); free(p); return NO; }
+        const int expected[][3]={{144,144,144},{224,176,32},{224,224,224},{224,224,224},{48,48,48},{112,88,16},{150,150,150}};
+        for (int lane=0;lane<2;lane++) {
+            const float *v=(const float *)out.contents+lane*8;
+            BOOL ok=v[3]==1 && v[4]==1-j && v[5]==j && v[6]==1 && fabsf(v[7])<.30f;
+            for (int c=0;c<3;c++) ok &= fabsf(v[c]-expected[test-solid][c])<=(test==ramp?2:1);
+            if (!ok) printf("fixed road case %d view %d direction %d rgb %.1f %.1f %.1f valid %.0f/%.0f/%.0f/%.0f r=%.3f\n",
+                            test-solid,j,lane,v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7]);
+            bad+=!ok; ++total;
+        }
+    }
+    free(p);
+    printf("fixed lane paint and bridge shadows %d/%d\n",total-bad,total);
+    return bad==0;
+}
 int main(void) { @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> queue = [dev newCommandQueue]; NSError *err = nil;
     MTLCompileOptions *opts = [MTLCompileOptions new];
@@ -165,6 +242,7 @@ int main(void) { @autoreleasepool {
     }
     printf("what hid the road: %d of %d right\n", all - bad, all);
     bad += !turn_light(dev,queue,lib);
+    bad += !fixed_paint(dev,queue,lib);
     return bad != 0;
 } }
 OBJC
