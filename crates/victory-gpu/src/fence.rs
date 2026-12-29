@@ -119,6 +119,11 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 /// may run now (`crate::hold`).
 extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let hr = set(this, value);
+    #[cfg(windows)]
+    if crate::metal::on() {
+        crate::metal::queue::cpu_signaled();
+        return hr;
+    }
     crate::queue::pump_held(crate::queue::Why::Fence);
     hr
 }

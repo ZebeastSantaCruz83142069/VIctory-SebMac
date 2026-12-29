@@ -927,13 +927,31 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
     }
     workers();
     complete();
-    let mut s = state();
-    if s.held.holds_work(queue as usize) {
+    signal_locked(&mut state(), queue as usize, fence, value);
+}
+
+fn signal_locked(s: &mut State, queue: usize, fence: This, value: u64) {
+    if s.held.holds_work(queue) {
         crate::fence::keep(fence);
-        s.held.push(queue as usize, Item::Signal(fence as usize, value));
-        pump(&mut s);
+        s.held.push(queue, Item::Signal(fence as usize, value));
     } else {
         enqueue_signal(HeldFence::keep(fence), value);
+    }
+    // A different queue may already need this signal. Once it is in the
+    // FIFO, pending_fence_value can admit that work behind it. An immediate
+    // payment produces no completion to wake the blocked queue.
+    pump_if_held(s);
+}
+
+// Called only from the title's CPU fence method after it releases the
+// waiters lock. The submit and completion workers use fence::set directly.
+pub(crate) fn cpu_signaled() {
+    pump_if_held(&mut state());
+}
+
+fn pump_if_held(s: &mut State) {
+    if !s.held.is_empty() {
+        pump(s);
     }
 }
 
@@ -1331,6 +1349,82 @@ mod tests {
         assert_eq!(crate::fence::value(f), 9);
         crate::fence::set(f, 1);
         assert_eq!(pending_fence_value(owner.address()), 1, "no old signal left in the FIFO");
+    }
+
+    #[test]
+    fn a_free_queue_wakes_cross_queue_fence_waits_in_fifo_order() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED a_free_queue_wakes_cross_queue_fence_waits_in_fifo_order: no Metal bridge");
+            return;
+        }
+        // Local held state excludes the completion worker's 50 ms sweep.
+        // Pin the submit worker before the first signal to make the exact
+        // FIFO order observable without clocks or an early CPU payment.
+        let mut s = State { refreshed: u64::MAX, held: Held::new() };
+        let queues = std::array::from_fn::<_, 3, _>(|_| crate::queue::test_queue());
+        let [q1, q2, q3] = queues.map(|q| q as usize);
+        let a = HeldFence::for_test();
+        let b = HeldFence::for_test();
+        let (fa, fb) = (a.address() as This, b.address() as This);
+        let pause = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = pause.0.lock().unwrap();
+        enqueue_submit(SubmitJob::Sync(pause.clone()));
+
+        // The two waiters cannot satisfy each other. Q1 must first reach
+        // A7. Insert Q3 first so reaching A7 needs another pump iteration.
+        s.held.push(q3, Item::FenceWait(HeldFence::keep(fb), 9));
+        signal_locked(&mut s, q3, fa, 8);
+        s.held.push(q2, Item::FenceWait(HeldFence::keep(fa), 7));
+        signal_locked(&mut s, q2, fb, 9);
+        signal_locked(&mut s, q1, fa, 6);
+        let blocked = s.held.holds_work(q2) && s.held.holds_work(q3);
+        let below = (pending_fence_value(a.address()), pending_fence_value(b.address()));
+        signal_locked(&mut s, q1, fa, 7);
+        let drained = s.held.is_empty();
+        let visible = (crate::fence::value(fa), crate::fence::value(fb));
+        let fifo: Vec<_> = SUBMIT.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|job| match job {
+            SubmitJob::Signal { fence, value, .. } if [a.address(), b.address()].contains(&fence.address()) => {
+                Some((fence.address(), *value))
+            }
+            _ => None,
+        }).collect();
+
+        // Let the signals go even when checking the old behavior.
+        pump(&mut s);
+        drop(gate);
+        flush_submits();
+        for q in queues {
+            crate::object::release_ref(q);
+        }
+        assert!(blocked);
+        assert_eq!(below, (6, 0));
+        assert!(drained, "a free producer deferred the consumers until another call");
+        assert_eq!(visible, (0, 0), "a pending GPU signal became visible to the CPU");
+        assert_eq!(fifo, [(a.address(), 6), (a.address(), 7), (b.address(), 9), (a.address(), 8)]);
+    }
+
+    #[test]
+    fn cpu_fence_signal_pumps_waiting_metal_queue() {
+        if !super::super::on() || super::super::metal().is_none() {
+            println!("SKIPPED cpu_fence_signal_pumps_waiting_metal_queue: no Metal bridge");
+            return;
+        }
+        let q = crate::queue::test_queue();
+        let owner = HeldFence::for_test();
+        let f = owner.address() as This;
+        let signal = crate::object::slot::<extern "system" fn(This, u64) -> crate::object::HRESULT>(f, 0x50);
+        wait(q, f, 7);
+        let blocked = state().held.holds_work(q as usize);
+        assert_eq!(signal(f, 6), crate::object::S_OK);
+        let below = state().held.holds_work(q as usize);
+        assert_eq!(signal(f, 7), crate::object::S_OK);
+        let ready = !state().held.holds_work(q as usize);
+        // The unpatched path also needs to leave the shared queue clean.
+        run_ready();
+        crate::object::release_ref(q);
+        assert!(blocked && below, "a CPU signal below the target released the queue");
+        assert!(ready, "the CPU signal left Metal waiting for a present or timer");
+        assert_eq!(crate::fence::value(f), 7);
     }
 
     #[test]
