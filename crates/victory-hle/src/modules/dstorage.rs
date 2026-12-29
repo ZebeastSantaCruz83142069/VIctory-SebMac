@@ -36,6 +36,7 @@ use crate::{HleModule, hle_export};
 // mac: `VICTORY_DSTORAGE_INFLATE_CACHE=<MiB>`, inflated zlib requests kept.
 mod inflate_cache;
 mod query;
+mod reread;
 mod stats;
 
 /// The factory interface the title asks for.
@@ -1533,9 +1534,11 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
     }
     // mac (`VICTORY_DSTORAGE_INFLATE_CACHE`): a plain zlib request from a
     // file whose stream inflated before is written from what it gave.
+    let mut cache_tried = false;
     if options == ZLIB && inflate_cache::Key::fits(size) {
         let budget = inflate_cache::shard_budget();
-        if budget > 0 && let Some(bytes) = cached_inflate(request, input, budget) {
+        cache_tried = budget > 0;
+        if cache_tried && let Some(bytes) = cached_inflate(request, input, budget) {
             into_destination(request, size, |out| {
                 out[..bytes.len()].copy_from_slice(&bytes);
                 Ok(bytes.len())
@@ -1544,6 +1547,11 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
             return Ok(());
         }
     }
+    // A failed cache fill has already spent the first read. The ordinary
+    // path below is its second and last attempt.
+    let inflate_source = |source: &[u8], out: &mut [u8]| {
+        reread::inflate(request, source, out, cache_tried, reread::when_enabled)
+    };
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
     } else {
@@ -1571,7 +1579,7 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
         if options & ZLIB != 0 {
             INFLATED.with(|scratch| {
                 scratch.with(request.intermediate_size as usize, |packed| {
-                    let n = inflate(&source, packed).map_err(|hr| fail(hr, "zlib"))?;
+                    let n = inflate_source(&source, packed).map_err(|hr| fail(hr, "zlib"))?;
                     unpack(&packed[..n])
                 })
             })?;
@@ -1584,7 +1592,7 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        let n = inflate_source(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)
     } else {
@@ -1594,7 +1602,7 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
         Some(tables) => unpack_bc(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate_source(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     done();
     Ok(())
@@ -1811,6 +1819,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         });
         return Ok(());
     }
+    request.offset.checked_add(out.len() as u64).ok_or(E_INVALIDARG)?;
     // SAFETY: a file object we created; the title keeps it open.
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
@@ -3312,6 +3321,85 @@ mod tests {
         let r = request(ZLIB, out.as_mut_ptr().cast(), plain.len(), broken, 0, bad.len());
         assert!(cached_inflate(&r, &mut Vec::new(), budget).is_none());
         assert!(cached_inflate(&r, &mut Vec::new(), budget).is_none(), "a failure is not kept");
+    }
+
+    // Separate from the process pool so each retry has a deterministic budget.
+    fn retry_scheduler(staged: u64, free: usize) -> Scheduler {
+        let mut state = lanes(staged + free as u64);
+        state.staged = staged;
+        Scheduler { lanes: Mutex::new(state), work: Condvar::new(), finished: Condvar::new() }
+    }
+
+    #[test]
+    fn reread_recovers_a_bad_first_file_stream_only_with_spare_staging() {
+        let plain = pattern(8192);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let mut contents = vec![0xff; 73];
+        contents.extend_from_slice(&packed);
+        let (_dir, file) = file_with(&contents);
+        let bad = vec![0xff; packed.len()];
+        for options in [ZLIB, ZLIB | PAGE_DESTINATION, ZLIB | (4 << 1)] {
+            let mut out = vec![0; plain.len()];
+            let mut r = request(options, out.as_mut_ptr().cast(), out.len(), file, 73, bad.len());
+            if options & BCPACK != 0 {
+                r.intermediate_size = plain.len() as u32;
+            }
+            let staged = staging_bytes(&r);
+            let pool = retry_scheduler(staged, bad.len() + out.len() - 1);
+            assert_eq!(reread::inflate(&r, &bad, &mut out, false, || Some(&pool)), Err(INVALID_DATA));
+            assert_eq!(pool.lock().staged, staged);
+            pool.lock().staging += 1;
+            assert_eq!(reread::inflate(&r, &bad, &mut out, false, || Some(&pool)), Ok(plain.len()));
+            assert_eq!(pool.lock().staged, staged);
+            assert_eq!(out, plain);
+        }
+        release(file.cast::<Instance<File>>());
+    }
+
+    #[test]
+    fn reread_does_not_replace_the_first_failure_with_partial_or_unchecked_bytes() {
+        let plain = pattern(4096);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let mut wrong = packed.clone();
+        *wrong.last_mut().unwrap() ^= 1;
+        let bad = vec![0xff; packed.len()];
+        for (bytes, size, offset) in [
+            (&wrong[..], plain.len(), 0),
+            (&packed[..], plain.len() + 1, 0),
+            (&packed[..packed.len() - 1], plain.len(), 0),
+            (&packed[..], plain.len(), u64::MAX),
+        ] {
+            let (_dir, file) = file_with(bytes);
+            let mut out = vec![0xa5; size];
+            let mut before = out.clone();
+            let first = inflate(&bad, &mut before).unwrap_err();
+            let r = request(ZLIB, out.as_mut_ptr().cast(), size, file, offset, bad.len());
+            let pool = retry_scheduler(123, bad.len() + size);
+            assert_eq!(reread::inflate(&r, &bad, &mut out, false, || Some(&pool)), Err(first));
+            assert_eq!(pool.lock().staged, 123);
+            assert_eq!(out, before);
+            release(file.cast::<Instance<File>>());
+        }
+    }
+
+    #[test]
+    fn reread_skips_memory_cache_fallback_success_and_disabled_runs() {
+        fn unexpected() -> Option<&'static Scheduler> {
+            panic!("this stream must not be read again")
+        }
+        let plain = pattern(4096);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let (_dir, file) = file_with(&packed);
+        let bad = vec![0xff; packed.len()];
+        let mut out = vec![0; plain.len() + 1];
+        let r = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, bad.len());
+        let memory = Request { options: ZLIB | MEMORY_SOURCE, source: bad.as_ptr().cast(), ..r };
+        assert_eq!(reread::inflate(&memory, &bad, &mut out, false, unexpected), Err(INVALID_DATA));
+        assert_eq!(reread::inflate(&r, &bad, &mut out, true, unexpected), Err(INVALID_DATA));
+        assert_eq!(reread::inflate(&r, &bad, &mut out, false, || None), Err(INVALID_DATA));
+        assert_eq!(reread::inflate(&r, &packed, &mut out, false, unexpected), Ok(plain.len()));
+        assert_eq!(&out[..plain.len()], plain.as_slice());
+        release(file.cast::<Instance<File>>());
     }
 
     #[test]
