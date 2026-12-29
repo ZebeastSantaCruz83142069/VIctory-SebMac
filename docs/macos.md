@@ -118,6 +118,19 @@ Later work replaces the Windows host underneath the title. That needs a Rosetta 
 
 Run `./setup.sh` from the top of the repository. It checks the Mac, installs the Homebrew tools, builds checksum-verified x86_64 GMP, Nettle, GnuTLS, FreeType and SDL2, builds CrossOver Wine, adds D3DMetal from the Game Porting Toolkit in Downloads, and builds VIctory. The only manual step is downloading the toolkit from Apple. A clean run on an M4 on 24 November 2026 finished without help, and the full suite then passed (343 passed, 0 failed).
 
+### R7 defaults in v0.1.9
+
+R7 keeps the v0.1.8 settings below and adds these switches. The [launch script](../tools/macos/zver-r7.sh) lists every default.
+
+- `VICTORY_FRAMEGEN_TRAIL=1` keeps nearly stationary trim out of the road history at the rear tires in generated frames. `=0` brings the behavior of v0.1.8 back.
+- `VICTORY_FRAMEGEN_WIRES=1` follows overhead wires against open sky in generated frames. `=0` leaves the standard wire overlay alone.
+- `VICTORY_WIRE_OVERLAY=1` draws eligible wires from the coverage and depth of the current frame.
+- `VICTORY_FRAMEGEN_HITCH=1` skips one generated frame after a severe stall. `=0` brings the behavior of v0.1.8 back.
+- `VICTORY_AMBIENT_LAYERS=1` keeps separate depths in the ambient light grid.
+- `VICTORY_METAL_COPY_OVERLAP=1` orders compute copies that write the same game memory through different Metal buffers.
+- `VICTORY_DSTORAGE_BATCH=oldest` favors older storage requests. `=1` is the v0.1.8 value.
+- `VICTORY_METALFX_EDGE_BOUNDS=0` keeps the measured edge limit off. See [checking trails](#checking-trails-behind-the-car) before changing it.
+
 ### R7 defaults in v0.1.8
 
 R7 keeps the v0.1.7 settings below and adds these switches.
@@ -585,7 +598,7 @@ To find what the estimate costs on the GPU in a scene, `VICTORY_AMBIENT_PROBE=<n
 
 ## Checking the first playable frame on Standard
 
-In the v0.1.9 preview, the first 1920×1080 menu picture lets the R7 MetalFX and MVFG path prepare the usual 1280×720 scaler in the background. The first real upscale still checks the dimensions, formats, exposure and content sizing. A different request takes precedence. A failed early build can retry, and the first temporal frame starts with fresh history.
+From v0.1.9, the first 1920×1080 menu picture lets the R7 MetalFX and MVFG path prepare the usual 1280×720 scaler in the background. The first real upscale still checks the dimensions, formats, exposure and content sizing. A different request takes precedence. A failed early build can retry, and the first temporal frame starts with fresh history.
 
 The worker prepares the output shaders and, with ambient estimation enabled, the lighting shaders. Lighting buffers and history are initialized on the first real request. A missing output shader gets one fresh attempt on demand. A missing lighting pass triggers a retry of the entire set to keep writers and readers consistent. If both output paths fail, the renderer discards the old temporal history and reports the first lost output.
 
@@ -606,7 +619,7 @@ done
 
 The pane tests include a varying windshield streak and an opaque stripe. Check both, since applying a glass correction to painted trim can reveal the road through it.
 
-## Checking trails behind the car in Preview5
+## Checking trails behind the car
 
 These controls affect different stages of rendering. Keep the same render size, sharpness, route and camera. Test one change at a time. The [R7 profile](../tools/macos/zver-r7.sh) and the bridge supply the defaults. An older launcher may lack their individual controls.
 
@@ -636,7 +649,7 @@ For the rear test, `ghost_pct` uses only cases where the endpoint is already far
 
 ## Selected ZverDVD changes
 
-For the next preview, see [v0.1.9 changes and test scope](changes-v0.1.9.md).
+See [v0.1.9 changes and test scope](changes-v0.1.9.md).
 
 For current values, see [R7 defaults in v0.1.7](#r7-defaults-in-v017).
 See [source credits](../NOTICE.md#selected-changes-through-zverdvd-040) for the

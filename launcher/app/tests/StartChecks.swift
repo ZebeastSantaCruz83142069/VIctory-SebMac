@@ -451,7 +451,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
 /// An upgrade must preserve those values, even if the first preflight fails.
 @MainActor private func upgradeChecks(_ t: Checks, runner: Runner) async throws {
     let files = FileManager.default
-    let oldName = Builds.installedName, newName = oldName + "-v0.1.8"
+    let oldName = Builds.installedName, newName = oldName + "-v0.1.9"
     let current = Paths.support / "current.json", preferences = Paths.support / "preferences.json"
     let saved = t.folder / "saved-runtime"
     defer {
@@ -676,7 +676,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     let olderPlan = await r.dryRun(noMenu, build: build, preferences: preferences)
     let currentLines = Set(currentPlan.text.components(separatedBy: .newlines))
     let olderLines = Set(olderPlan.text.components(separatedBy: .newlines))
-    t.expect(currentPlan.ok && currentLines.contains("VICTORY_MOD_MENU=0"), "v0.1.8 receives the player's off switch")
+    t.expect(currentPlan.ok && currentLines.contains("VICTORY_MOD_MENU=0"), "v0.1.9 receives the player's off switch")
     t.expect(olderPlan.ok && !olderLines.contains { $0.hasPrefix("VICTORY_MOD_MENU=") }, "older runtimes receive no overlay option")
     t.expect(currentLines.contains("VICTORY_PAD_RUMBLE=1") && olderLines.contains("VICTORY_PAD_RUMBLE=1"), "both runtimes keep ordinary controller switches")
     preferences.tablesFile = (t.folder / "user tables.bin").path
