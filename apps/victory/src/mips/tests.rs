@@ -267,6 +267,13 @@ fn entries(m: &mut Mips) -> [&mut Function; 10] {
     ]
 }
 
+thread_local! {
+    /// `VICTORY_MIP_POOL_OWED` for this thread's calls, in place of the process's.
+    pub(super) static OWES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// `VICTORY_MIP_NO_VIEW` likewise.
+    pub(super) static SPARES_VIEWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The one title the replacements are placed in, a test at a time.
 struct Title {
     base: usize,
@@ -285,6 +292,9 @@ fn one() -> Title {
         (base, m)
     });
     asked();
+    // (The tests' counts are those without the switch, whatever the process has.)
+    OWES.with(|o| o.set(Some(false)));
+    SPARES_VIEWS.with(|o| o.set(Some(false)));
     Title { base, m, _one }
 }
 
@@ -596,6 +606,83 @@ fn small_ranges_are_counted_at_their_size() {
     assert_eq!((slot.texture(), layer::outstanding().1), (0, before));
 }
 
+/// `VICTORY_MIP_POOL_OWED=1`: the title is never asked for a count below
+/// zero; what a job's small ranges came to more than its pages is owed, and
+/// the next ranges given back pay for it, so that the count ends the same.
+#[test]
+fn small_ranges_past_a_jobs_pages_are_owed_and_paid_by_the_next_given_back() {
+    let t = one();
+    OWES.with(|o| o.set(Some(true)));
+    let owed = || POOL_OWED.load(Ordering::Relaxed);
+    assert_eq!(owed(), 0);
+    let before = layer::outstanding().1;
+    let never_below = |a: &[Asked]| a.iter().all(|a| !matches!(a, Asked::Pool(n) if *n <= 0));
+    let (texinfo, slot) = t.texinfo(4, 2);
+    let j = t.job(texinfo, 0, 1);
+    let a = t.update(&j);
+    assert!(never_below(&a) && pool(&a) == 0, "{a:?}");
+    assert_eq!(owed(), 0x1000);
+    land(&a);
+    t.swap_in(texinfo, &j);
+    // Pages set aside pay first: one page less 0x4000, less the 0x1000 owed.
+    let mut j = t.job(texinfo, 1, 3);
+    j.job[0x78 / 8] = 1;
+    let a = t.update(&j);
+    assert_eq!((never_below(&a), pool(&a), owed()), (true, 0x1_0000 - 0x4000 - 0x1000, 0));
+    land(&a);
+    t.swap_in(texinfo, &j);
+    assert_eq!(pool(&t.release_levels(texinfo, &j)), 0x1000);
+    let a = t.update(&t.job(texinfo, 3, 0));
+    assert_eq!((pool(&a), owed()), (0x4000, 0));
+    assert_eq!((slot.texture(), layer::outstanding().1), (0, before));
+}
+
+/// `VICTORY_MIP_GAP_REPAIR=1`: a class of 6 entries, of which a count of `k`
+/// levels starts at entry `6 - k` (`Class::first`); the title counts 3 as held.
+#[test]
+fn a_growth_reads_from_the_levels_the_layer_holds() {
+    for (held_from, reads_from) in [
+        (None, 3),    // nothing missing: the title's count
+        (Some(5), 1), // entry 5 alone: entries 4 and 3 are read again
+        (Some(4), 2), // entries 4 and 5
+        (Some(6), 0), // no whole level: every entry, as for a first residency
+        (Some(9), 0), // (the texture's last level, past the class's)
+        (Some(2), 3), // never from more than the title counts
+    ] {
+        assert_eq!(growth_from(held_from, 6, 3), reads_from, "{held_from:?}");
+    }
+}
+
+#[test]
+fn a_job_whose_small_ranges_pass_its_pages_has_bytes_to_take() {
+    assert_eq!(job_gives(3, 0x1_1000), 0x1_F000);
+    assert_eq!(job_gives(1, 0x1_1000), -0x1000);
+    assert_eq!(job_gives(0, -0x3000), 0x3000);
+    // Past 2 GB of pages, where 32 bits wrap.
+    assert_eq!(job_gives(0x8000, 0), 0x8000_0000);
+}
+
+/// The title's count as its release keeps it, with a stop below zero.
+#[test]
+fn bytes_owed_are_paid_and_the_count_ends_right() {
+    let owed = AtomicU64::new(0);
+    let title = |used: &mut u64, bytes: u64| *used = used.checked_sub(bytes).expect("the title's stop at +0x221C150");
+    // One page set aside, 0x11000 bytes of small ranges handed out.
+    let (mut used, mut held) = (0x1_0000u64, 0x1_1000i64);
+    title(&mut used, settle(&owed, job_gives(1, 0x1_1000)));
+    assert_eq!((used, owed.load(Ordering::Relaxed)), (0x1_0000, 0x1000));
+    // Less than what is owed, then more, then with nothing owed.
+    for (gives, releases, still) in [(0x800, 0, 0x800), (0x3000, 0x2800, 0), (0x5000, 0x5000, 0)] {
+        let release = settle(&owed, gives);
+        assert_eq!((release, owed.load(Ordering::Relaxed)), (releases, still));
+        title(&mut used, release);
+        held -= gives;
+    }
+    assert_eq!(i64::try_from(used).unwrap(), held);
+    assert_eq!((settle(&owed, -5), settle(&owed, 0), settle(&owed, -7)), (0, 0, 0));
+    assert_eq!((settle(&owed, 13), owed.load(Ordering::Relaxed)), (1, 0), "debts add up");
+}
+
 /// A slot freed whole: its handle released, the pool given its bytes, the
 /// slot emptied and put on the free list.
 #[test]
@@ -739,4 +826,34 @@ fn a_refusal_leaves_two_levels_out() {
     let raised = lines.get(1).is_some_and(|l| l.contains(&format!("WARNING: VICTORY_METAL_TEX_MIP_DROP={asked} RAISED TO 2")));
     assert_eq!(raised, asked < 2, "{lines:?}");
     assert_eq!(lines.len(), 1 + usize::from(asked < 2));
+}
+
+/// `VICTORY_MIP_NO_VIEW=1`: neither the title's function nor ours is let at a view that is not there. (Without it ours reads
+/// at address 8, which ends this test's process.)
+#[test]
+fn a_texture_without_a_view_is_left_alone() {
+    let t = one();
+    let mut texture = [0u64; 12];
+    let at = texture.as_ptr() as u64;
+    self::at().set_min_mip(at, 3);
+    assert_eq!(asked(), [Asked::MinMip { texture: at, first: 3 }], "without the switch the title is asked as it was");
+    SPARES_VIEWS.with(|o| o.set(Some(true)));
+    let before = NO_VIEW.load(Ordering::Relaxed);
+    self::at().set_min_mip(at, 3);
+    self::at().set_min_mip(0, 3);
+    assert_eq!(t.call(t.m.rewrite_view, 0, 3, 2), 0);
+    assert_eq!((asked(), NO_VIEW.load(Ordering::Relaxed) - before), (vec![], 3));
+    texture[5] = 0x1000;
+    let at = std::hint::black_box(&texture).as_ptr() as u64;
+    self::at().set_min_mip(at, 2);
+    assert_eq!(asked(), [Asked::MinMip { texture: at, first: 2 }], "one with a view is set as before");
+}
+
+#[test]
+fn an_overflowing_debt_does_not_disappear() {
+    let owed = AtomicU64::new(u64::MAX - 1);
+    assert_eq!(settle(&owed, -2), 0);
+    assert_eq!(owed.load(Ordering::Relaxed), u64::MAX);
+    assert_eq!(settle(&owed, 3), 0);
+    assert_eq!(owed.load(Ordering::Relaxed), u64::MAX - 3);
 }

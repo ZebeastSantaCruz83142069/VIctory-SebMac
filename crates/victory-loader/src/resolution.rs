@@ -1,8 +1,8 @@
 //! The title's output size and render scale (`VICTORY_OUTPUT`,
 //! `VICTORY_RENDER_SCALE`, `VICTORY_RENDER_SIZE`, `VICTORY_UPSCALER`,
-//! `VICTORY_UI_SIZE`; each off
-//! without it): places in the title's code and data changed at load, each
-//! checked in full by signature or BLAKE3 before writing. A mismatch
+//! `VICTORY_UI_SIZE`, and for explicit 4K output `VICTORY_OUTPUT_4K` and
+//! `VICTORY_FFX_SCALE`). Only requested modes are changed at load, each
+//! checked in full by signature, validated heap size or BLAKE3. A mismatch
 //! leaves the entire group untouched and is reported.
 //!
 //! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets):
@@ -241,6 +241,8 @@ pub struct Site<B = &'static [u8]> {
 #[derive(Clone, Copy)]
 pub enum Signature {
     Exact(&'static [u8]),
+    /// The original byte count read from a validated render-target heap row.
+    HeapBytes(u64),
     Blake3 { len: usize, digest: &'static str },
 }
 
@@ -248,6 +250,7 @@ impl Signature {
     pub const fn len(self) -> usize {
         match self {
             Self::Exact(bytes) => bytes.len(),
+            Self::HeapBytes(_) => 8,
             Self::Blake3 { len, .. } => len,
         }
     }
@@ -259,6 +262,7 @@ impl Signature {
     fn accepts(self, input: &[u8]) -> bool {
         match self {
             Self::Exact(bytes) => input == bytes,
+            Self::HeapBytes(value) => input == value.to_le_bytes(),
             Self::Blake3 { len, digest } => {
                 input.len() == len && blake3::hash(input).to_hex().as_str() == digest
             }
@@ -272,7 +276,7 @@ impl From<&'static [u8]> for Signature {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 impl<B: Copy + Into<Signature>> Site<B> {
     /// Put short signatures and digests in the same patch group.
     fn with_signature(self) -> Site<Signature> {
@@ -500,6 +504,117 @@ pub fn picker_code(kind: u32) -> Vec<u8> {
     c
 }
 
+/// The 4K path is explicit. An absent output, the Standard profile and
+/// smaller outputs all retain their existing behavior. An explicit zero
+/// opts out even at 3840x2160.
+pub fn for_4k(output: Option<(u32, u32)>, switch: Option<&str>) -> bool {
+    output == Some(OUTPUT_4K) && switch.is_none_or(|v| v.trim() != "0")
+}
+
+pub const OUTPUT_4K: (u32, u32) = (3840, 2160);
+pub const DEFAULT_RENDER_4K: (u32, u32) = (2560, 1440);
+
+/// FidelityFX accepts 0.5 to 1.0, or an exact render size. Use the same
+/// multiply and truncation as the existing render-size switch.
+pub fn parse_ffx_scale(spec: &str, output: (u32, u32)) -> Option<f32> {
+    let spec = spec.trim();
+    let scale = if spec.contains(['x', 'X']) {
+        parse_render_size(spec, output)
+    } else {
+        parse_render_scale(spec)
+    };
+    scale.filter(|&s| s <= 1.0 && fits(output, s))
+}
+
+/// Prefer the FidelityFX-specific request, then the shared render setting.
+/// Only an automatic Series X render is changed. Series S already defaults
+/// to two thirds. Explicit larger renders are preserved and diagnosed.
+#[cfg(any(windows, test))]
+fn ffx_scale_4k(series_s: bool, shared: Option<f32>, explicit: Option<f32>) -> Option<f32> {
+    explicit.or(shared).or_else(|| {
+        (!series_s).then_some(DEFAULT_RENDER_4K.0 as f32 / OUTPUT_4K.0 as f32)
+    })
+}
+
+// Ported from Animacustoms/ZverDVD 098a8d38, after WinMac 1e076848
+// (winmac-ultrawide/src/patches.rs), GPL-3.0-or-later. The renderer's
+// Series S and X heap tables are 0x50 bytes apart. The render-target heap
+// is the third size following the header in each row.
+#[cfg(any(windows, test))]
+const TARGET_HEAP_S: usize = 0x6186250 + 8 + 2 * 8;
+#[cfg(any(windows, test))]
+const HEAP_STRIDE: usize = 0x50;
+
+/// Validate BOTH aligned sizes before using either. The upstream figures
+/// are rounded (1277 and 2199 MB) and can be in decimal or binary MB.
+/// The exact Series S value read here is checked again by write_together.
+///
+/// # Safety
+/// The two 8-byte fields within the image are readable while called.
+#[cfg(any(windows, test))]
+unsafe fn render_heaps(base: usize, size: usize, start: usize) -> Option<(u64, u64)> {
+    let end = start.checked_add(HEAP_STRIDE + 8)?;
+    if end > size || base.checked_add(end).is_none() {
+        return None;
+    }
+    let read = |offset: usize| {
+        // SAFETY: both offsets are in the checked range. The rest of the
+        // image may have gaps and is deliberately not borrowed as a slice.
+        u64::from_le(unsafe { ((base + start + offset) as *const u64).read_unaligned() })
+    };
+    let (small, large) = (read(0), read(HEAP_STRIDE));
+    (small % 65536 == 0
+        && large % 65536 == 0
+        && (1_276_000_000..=1_341_000_000).contains(&small)
+        && (2_198_000_000..=2_308_000_000).contains(&large))
+        .then_some((small, large))
+}
+
+/// Series S's shared render-target pages, 297 MiB. The Series X count
+/// fits the same page array, giving 710 MiB at 64 KiB per page.
+#[cfg(any(windows, test))]
+const TARGET_PAGES_S: Site = Site {
+    at: 0x1d488ac,
+    what: "Series S render-target pages",
+    bytes: &[0xb8, 0x90, 0x12, 0, 0],
+};
+
+/// Check both adjacent pool sizes, but write only the first immediate.
+/// The Series X pool and display refresh rate are left alone.
+#[cfg(any(windows, test))]
+const BACK_BUFFER_POOLS: Site = Site {
+    at: 0x247ad45,
+    what: "Series S back-buffer pool",
+    bytes: &[0xb8, 0, 0, 0x20, 0x05, 0xb9, 0, 0, 0, 0x04],
+};
+
+/// Two outputs and two interface planes at 4K, including padding and
+/// 2 MiB of headroom. Round to the renderer's 64 KiB allocation unit.
+#[cfg(any(windows, test))]
+fn back_buffer_pool() -> u32 {
+    (2 * OUTPUT_4K.0 * OUTPUT_4K.1 * 12 + (2 << 20)).next_multiple_of(65536)
+}
+
+#[cfg(any(windows, test))]
+fn series_s_4k((small, large): (u64, u64)) -> Group {
+    let heap = Site {
+        at: TARGET_HEAP_S,
+        what: "Series S render-target heap",
+        bytes: Signature::HeapBytes(small),
+    };
+    let immediate = |value: u32| {
+        let mut code = vec![0xb8];
+        code.extend(value.to_le_bytes());
+        code
+    };
+    vec![
+        (heap, large.to_le_bytes().to_vec()),
+        (TARGET_PAGES_S.with_signature(), immediate(0x2c60)),
+        (BACK_BUFFER_POOLS.with_signature(), immediate(back_buffer_pool())),
+        (POOL_CHECK.with_signature(), pool_check_code()),
+    ]
+}
+
 /// Compares `site`'s bytes in the image of `size` bytes at `base`.
 ///
 /// # Safety
@@ -599,7 +714,7 @@ pub unsafe fn write_together<B: Copy + Into<Signature>>(
 }
 
 /// Sites written together, each with its replacement.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 type Group = Vec<(Site<Signature>, Vec<u8>)>;
 
 /// Applies what the switches ask for; a line each in the log and on
@@ -609,12 +724,13 @@ type Group = Vec<(Site<Signature>, Vec<u8>)>;
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize) {
+pub unsafe fn apply_asked(base: usize, size: usize, series_s: bool) {
     // Sites that only make sense together go in one group, written all or
     // none: a smaller output with the pool check left in stops the title,
     // and the check gone without a smaller output is pointless.
     let mut asked: Vec<(Group, String)> = Vec::new();
     let output = asked_output();
+    let four_k = for_4k(output, std::env::var("VICTORY_OUTPUT_4K").ok().as_deref());
     if let Some((w, h)) = output {
         let mut group = vec![(OUTPUT, output_code(w, h))];
         if (w, h) != (3840, 2160) {
@@ -667,7 +783,22 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             group.push((OWN_SCALE_CLAMP.with_signature(), own_scale_clamp_code()));
         }
         asked.push((group, format!("{s}")));
-        // FidelityFX's, the one a Series S picks, apart from the title's own.
+    }
+    // The existing FidelityFX site reaches both console modes. Keep the
+    // shared scale for every other output and for an explicit 4K opt-out.
+    let ffx = if four_k {
+        let explicit = std::env::var("VICTORY_FFX_SCALE").ok().and_then(|spec| {
+            let parsed = parse_ffx_scale(&spec, OUTPUT_4K);
+            if parsed.is_none() {
+                eprintln!("VIctory: VICTORY_FFX_SCALE expects 0.5 to 1.0 or an exact render size for 3840x2160");
+            }
+            parsed
+        });
+        ffx_scale_4k(series_s, scale, explicit)
+    } else {
+        scale
+    };
+    if let Some(s) = ffx {
         asked.push((
             vec![(FFX_SCALE.with_signature(), ffx_scale_code(s))],
             format!("{s}"),
@@ -678,6 +809,41 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             vec![(PICKER, picker_code(kind))],
             format!("returns {kind}"),
         ));
+    }
+    if four_k {
+        let (w, h) = render_size(OUTPUT_4K, ffx.unwrap_or(2.0 / 3.0));
+        if w > DEFAULT_RENDER_4K.0 || h > DEFAULT_RENDER_4K.1 {
+            let line = format!(
+                "resolution: keeping explicit {w}x{h} FidelityFX render at 4K. It may exhaust the render-target heap. Set VICTORY_FFX_SCALE=2560x1440 for the default 4K render budget."
+            );
+            tracing::warn!("{line}");
+            eprintln!("{line}");
+        }
+        // All requested resolution changes are one transaction at 4K.
+        // Never switch the output first and discover a bad heap row later.
+        let mut group: Group = asked.drain(..).flat_map(|(parts, _)| parts).collect();
+        if series_s {
+            // SAFETY: the image is mapped and idle. Validate the existing
+            // output guard before reading either bounded heap field.
+            let heaps = unsafe {
+                if matches(base, size, &OUTPUT) == Patched::Done {
+                    render_heaps(base, size, TARGET_HEAP_S)
+                } else {
+                    None
+                }
+            };
+            if let Some(heaps) = heaps {
+                group.extend(series_s_4k(heaps));
+            } else {
+                group.clear();
+                let line = "resolution: unexpected output signature or heap sizes, leaving all requested 4K settings unchanged";
+                tracing::warn!("{line}");
+                eprintln!("{line}");
+            }
+        }
+        if !group.is_empty() {
+            asked.push((group, format!("3840x2160, FidelityFX render {w}x{h}")));
+        }
     }
     // The divide-clamp: always on, so a small output that zeroes the
     // distributor's divisor does not trap with 0xc0000094.
@@ -772,6 +938,122 @@ mod tests {
     }
 
     /// `mov eax, imm32 ; vmovd xmm0, eax ; jmp +0bh`, over the whole site.
+    #[test]
+    fn explicit_4k_keeps_the_requested_render_and_non_4k_defaults() {
+        assert!(for_4k(Some(OUTPUT_4K), None));
+        assert!(for_4k(Some(OUTPUT_4K), Some("1")));
+        assert!(!for_4k(Some(OUTPUT_4K), Some(" 0 ")));
+        assert!(!for_4k(None, Some("1")));
+        for output in MODES.into_iter().filter(|&size| size != OUTPUT_4K) {
+            assert!(!for_4k(Some(output), None));
+            assert!(!for_4k(Some(output), Some("1")));
+        }
+        assert_eq!(ffx_scale_4k(true, None, None), None, "Series S already renders at 2/3");
+        let automatic = ffx_scale_4k(false, None, None).unwrap();
+        assert_eq!(render_size(OUTPUT_4K, automatic), DEFAULT_RENDER_4K);
+        for series_s in [false, true] {
+            for s in [0.5, 0.75, 1.0] {
+                assert_eq!(ffx_scale_4k(series_s, Some(s), None), Some(s));
+                assert_eq!(ffx_scale_4k(series_s, None, Some(s)), Some(s));
+            }
+            let own = parse_render_size("3840x2160", OUTPUT_4K);
+            let explicit = parse_ffx_scale("2560x1440", OUTPUT_4K);
+            assert_eq!(ffx_scale_4k(series_s, own, explicit), Some(automatic));
+        }
+    }
+
+    #[test]
+    fn fidelityfx_size_is_exact_at_reference_outputs() {
+        for (output, spec, expected) in [
+            ((1664, 936), "1280x720", (1280, 720)),
+            ((1920, 1080), "0.5", (960, 540)),
+            ((1920, 1080), "1152x648", (1152, 648)),
+            (OUTPUT_4K, "1920X1080", (1920, 1080)),
+            (OUTPUT_4K, "2560x1440", (2560, 1440)),
+            (OUTPUT_4K, "1.0", OUTPUT_4K),
+        ] {
+            assert_eq!(render_size(output, parse_ffx_scale(spec, output).unwrap()), expected);
+        }
+        for bad in ["NaN", "inf", "0.49", "1.1", "3840x1440", "1280x720", "1920x"] {
+            assert_eq!(parse_ffx_scale(bad, OUTPUT_4K), None);
+        }
+    }
+
+    #[test]
+    fn the_4k_heap_pair_must_fit_both_rows_and_the_entire_image() {
+        let (small, large) = (1277u64 << 20, 2199u64 << 20);
+        const START: usize = 3;
+        let mut image = [0u8; START + HEAP_STRIDE + 8];
+        let read = |bytes: &[u8], start| {
+            // SAFETY: the entire synthetic image is readable.
+            unsafe { render_heaps(bytes.as_ptr() as usize, bytes.len(), start) }
+        };
+        for (s, x, valid) in [
+            (large, small, false),
+            (small + 1, large, false),
+            (small, large - 1, false),
+            (0, large, false),
+            (small, u64::MAX, false),
+            (small, large, true),
+        ] {
+            image[START..START + 8].copy_from_slice(&s.to_le_bytes());
+            image[START + HEAP_STRIDE..].copy_from_slice(&x.to_le_bytes());
+            assert_eq!(read(&image, START), valid.then_some((s, x)));
+        }
+        assert_eq!(read(&image[..image.len() - 1], START), None);
+        assert_eq!(read(&image, usize::MAX), None);
+        let group = series_s_4k((small, large));
+        assert_eq!(group.len(), 4);
+        assert!(group.iter().all(|(site, code)| code.len() <= site.bytes.len()));
+        assert!(group[0].0.bytes.accepts(&small.to_le_bytes()));
+        assert!(!group[0].0.bytes.accepts(&(small + 65536).to_le_bytes()));
+        assert_eq!(group[0].1, large.to_le_bytes());
+        assert_eq!(group[1].1, [0xb8, 0x60, 0x2c, 0, 0]);
+        assert_eq!(group[2].1.len(), 5, "the Series X pool is never overwritten");
+        let pool = u32::from_le_bytes(group[2].1[1..].try_into().unwrap());
+        assert!(pool >= 4 * 30 * 17 * 65536 && pool % 65536 == 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_changed_4k_heap_cancels_the_entire_transaction() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let (small, large) = (1277u64 << 20, 2199u64 << 20);
+        let mut group = series_s_4k((small, large));
+        let mut fixture = [0x5au8; 256];
+        for (i, (site, _)) in group.iter_mut().enumerate() {
+            site.at = 32 * (i + 1);
+            let bytes = &mut fixture[site.at..site.at + site.bytes.len()];
+            match site.bytes {
+                Signature::HeapBytes(value) => bytes.copy_from_slice(&value.to_le_bytes()),
+                Signature::Exact(sig) => bytes.copy_from_slice(sig),
+                Signature::Blake3 { .. } => unreachable!(),
+            }
+        }
+        // A synthetic output site before the heap. A stale heap must also
+        // leave this earlier member of the transaction untouched.
+        group.insert(0, (Site { at: 0, what: "synthetic output", bytes: MODE_SIGNATURE }, vec![0; 8]));
+        let parts: Vec<_> = group.iter().map(|(site, code)| (site, code.as_slice())).collect();
+        // SAFETY: the page is ours alone, all sites fit in its first 256 bytes.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!page.is_null());
+            fixture[32..40].copy_from_slice(&(small + 65536).to_le_bytes());
+            std::ptr::copy_nonoverlapping(fixture.as_ptr(), page, fixture.len());
+            assert_eq!(write_together(page as usize, fixture.len(), &parts), Patched::Differs);
+            assert_eq!(std::slice::from_raw_parts(page, fixture.len()), fixture);
+            std::ptr::copy_nonoverlapping(small.to_le_bytes().as_ptr(), page.add(32), 8);
+            assert_eq!(write_together(page as usize, fixture.len(), &parts), Patched::Done);
+            let result = std::slice::from_raw_parts(page, fixture.len());
+            assert_eq!(&result[..8], &[0; 8]);
+            assert_eq!(&result[32..40], &large.to_le_bytes());
+            assert_eq!(&result[101..106], &fixture[101..106]);
+            assert_ne!(VirtualFree(page.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
     #[test]
     fn the_fidelityfx_scale_code() {
         let c = ffx_scale_code(0.5);
