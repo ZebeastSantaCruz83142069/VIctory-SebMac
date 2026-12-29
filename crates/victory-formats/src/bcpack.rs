@@ -1,3 +1,4 @@
+// Wide block decoder by bobaknabe (HybridMac), adapted via ZverDVD for SebMac on 2026-12-29. See NOTICE.md.
 //! BCPack: lossless packing of BC1-BC7 block streams, as the console's
 //! DirectStorage hardware unpacks them. Decode only; BC2 is left out (no
 //! title data uses it).

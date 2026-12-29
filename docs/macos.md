@@ -607,6 +607,8 @@ The pane tests include a varying windshield streak and an opaque stripe. Check b
 
 ## Selected ZverDVD changes
 
+For the next preview, see [v0.1.9 changes and test scope](changes-v0.1.9.md).
+
 For current values, see [R7 defaults in v0.1.7](#r7-defaults-in-v017).
 See [source credits](../NOTICE.md#selected-changes-through-zverdvd-040) for the
 changes selected from ZverDVD through 0.4.0 and subsequent updates from 0.5.0.
@@ -616,8 +618,8 @@ predict SebMac frame times.
 
 | Switch | What it does | Historical upstream result |
 |---|---|---|
-| `VICTORY_METAL_SKIP_DISPATCH=<hash>,...` | With `VICTORY_AMBIENT=estimate` and `VICTORY_ALPHA_LIGHT=0`, skip direct and indirect dispatches for 33 lighting programs. Keep the barriers and the programs needed by the phone display and the counter clears. Mixing in original light or enabling the ambient probe also disables the skip. A saved full list from the earlier profile migrates in memory. Custom lists retain their other entries. | Earlier results used a different list. |
-| `VICTORY_DSTORAGE_BATCH=1` | Prefer the eligible batch with the fewest bytes remaining. `oldest` tries earlier status requests first. This optional setting changes queue priority while keeping completion ordering and starvation protection. | No matched local comparison yet. |
+| `VICTORY_METAL_SKIP_DISPATCH=<hash>,...` | With `VICTORY_AMBIENT=estimate` and `VICTORY_ALPHA_LIGHT=0`, skip direct and indirect dispatches for 32 lighting programs in the preview. Keep the barriers and the programs needed by the phone display and the counter clears. Mixing in original light or enabling the ambient probe also disables the skip. A saved full list from the earlier profile migrates in memory. Custom lists retain their other entries. | Earlier results used a different list. |
+| `VICTORY_DSTORAGE_BATCH=1` | Prefer the eligible batch with the fewest bytes remaining. `oldest` tries earlier status requests first. The preview selects `oldest` for status requests and keeps completion ordering and starvation protection. | No matched local comparison yet. |
 | `VICTORY_METAL_RECT_VERTEX=1` | Rectangle lists whose vertex program allows it (tiled lighting, weathering) are completed by that program and drawn as triangles. Before, a mesh program completed them, and an M1 Max waits before a pass that draws meshes indirectly after compute work. | GPU −1.7 ± 0.3 ms |
 | `VICTORY_METAL_NOBOUNDS_ALL=1` | Every compute program of the title is built without the converter's bounds checks. Its writes to buffer views stay inside the view, an access of title memory that no page holds stays in our own empty page, other reads are not checked. `VICTORY_METAL_BOUNDS_KEEP=<hash>,...` keeps the checks of the programs it names, and graphics programs keep theirs. Part of the shader cache's key. | GPU −0.8 to −1.0 ms |
 | `VICTORY_NOFENCE=1` | The 32 programs that gather the volumetric light read a texture through a read-only view until they first write it, so the converter puts no fence there. `all` or a list of hashes takes other programs. Part of the shader cache's key. | −0.75 ± 0.08 ms in those programs |

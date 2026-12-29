@@ -176,3 +176,142 @@ address spatial stream release and fullscreen coordinates. [326](https://github.
 SebMac adapts the incremental Wine build to install the affected components.
 
 The project source is distributed under [GPL-3.0-or-later](LICENSE). Please report missing attribution or provenance information to the maintainer.
+
+## Additional adaptations for VIctory-SebMac v0.1.9
+
+On 29 December 2026, the SebMac contributors adapted selected source from
+[Animacustoms/ZverDVD 0.6.5](https://github.com/Animacustoms/ZverDVD/tree/098a8d385b0734d7890d6a6d661de3b03434e899)
+by Twister and contributors, including work from
+[0.6.0](https://github.com/Animacustoms/ZverDVD/tree/a7111f90befba1d9c44a0f21f1280ccc420788a6).
+ZverDVD builds on ForjaVI by devkingsos, VIctory and ApplePickerVI.
+The port is distributed under [GPL-3.0-or-later](LICENSE).
+The original component notices and licenses remain in effect. See the
+[upstream credits](https://github.com/Animacustoms/ZverDVD/blob/098a8d385b0734d7890d6a6d661de3b03434e899/docs/CREDITS.md)
+and [source notices](https://github.com/Animacustoms/ZverDVD/blob/098a8d385b0734d7890d6a6d661de3b03434e899/NOTICE.txt)
+for the authors, revisions and distinction between adapted code and design ideas.
+
+SebMac adapted the renderer for its x86-64 Wine and Metal bridge. Changes include
+current-frame wire coverage and depth compositing, stricter selection of small
+compute passes, layered ambient lighting, shadow sampling, shader translation
+and cache handling, recovery of late texture levels, page mapping, DirectStorage,
+explicit 4K output, audio decoding and synthetic test cases. The credits below
+cover source in this tree, including optional paths.
+
+The [texture update check](crates/victory-gpu/src/metal/texture.rs) applies
+SebMac's existing per-lane comparison more widely, following ZverDVD and
+Florida v0.10.2. The optional [burst allocation worker](crates/victory-gpu/src/metal/mip_ahead.rs)
+adapts ZverDVD's advance allocation for texture uploads with bounded memory
+and a separate pressure check.
+
+### HybridMac attribution and additional terms
+
+On 29 December 2026 SebMac contributors adapted the lost indirect command
+handling from HybridMac by bobaknabe (commit `17f0c32`) through ZverDVD.
+The changes in [recording](crates/victory-gpu/src/list/metal.rs),
+[stream replay](crates/victory-gpu/src/metal/stream.rs) and
+[page management](crates/victory-gpu/src/metal/pages.rs) keep a released
+count or short record from drawing with unrelated scratch data.
+
+On 29 December 2026, SebMac contributors adapted the wide BCPack decoder
+and native half conversion from [HybridMac revision 9921af4](https://github.com/TheHandsomeShr3k/HybridMac/tree/9921af4)
+through ZverDVD. The [BCPack implementation](crates/victory-formats/src/bcpack)
+uses SebMac's table loader, bounded decoding and scalar fallback.
+SebMac kept its existing half arithmetic and added optional nearest-even
+rounding in [host16.rs](crates/victory-shader/src/emit/lower/host16.rs).
+Additional shader rules for lamp loops, guards, selections, paired barriers
+and integer reads follow HybridMac's designs (`9921af4`, `59b50e3`
+and `BAR_FUSE`). The following excerpts from HybridMac's `NOTICE`
+apply to its contributions.
+
+```text
+HybridMac
+A modified version (fork) of WinMac v0.1.1, https://github.com/sahib453/WinMac
+Copyright (C) 2026 WinMac contributors
+Copyright (C) 2026 bobaknabe (https://github.com/TheHandsomeShr3k), for the changes
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. See LICENSE.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE.
+
+Additional terms under section 7 of the GNU General Public License, version 3,
+for everything HybridMac added or changed after the first commit of this
+repository. They do not cover the parts of others named further down, nor the
+patches for Wine, which are under Wine's licence.
+- 7 b) Keep the author. The line that names bobaknabe stays at the top of every
+  file that has it. This line stands in the NOTICE of what you pass on, in a
+  place as easy to find, or in the legal notices your program displays:
+    Contains parts of HybridMac by bobaknabe,
+    https://github.com/TheHandsomeShr3k/HybridMac
+- 7 c) Do not misrepresent where it comes from. Nobody else's name goes on it as
+  its author, and a changed version says that it was changed.
+- 7 d), e) The names bobaknabe, TheHandsomeShr3k and HybridMac say where a
+  part comes from. They may not be used to advertise another program or to
+  suggest that it comes from us.
+```
+
+### Rendering and shader translation
+
+- [WinMac](https://github.com/sahib453/WinMac), copyright © 2026 WinMac contributors,
+  GPL-3.0-or-later. The wire overlay follows sahib453 (`0e60f97`, `d58509e1`,
+  `07e5f471`, `219b658d`) and 2vv22mchg6-star (`624fbad2`, `165692b1`,
+  `af8e61b8`), building on earlier GPL projects identified by WinMac. Other
+  contributions include shadow pairs (`313d6f9`), sampler bias (#300),
+  descriptor initialization by dartersfloss (#571), the grouped depth update
+  by bgrishin (#652, `78110c5b`), one-time draws (#718), streaming (`525a124`),
+  App Nap control (`267d93b`), buffer heap sizing, row bounds (#497) and
+  ultrawide work (`1e076848`) used in the 4K changes. The resolution code
+  builds on avatarmanz/VIctory-7900XTX (`e151e71` and its follow-up).
+- WinMac shader work includes itar3's #609–611 with corrections by sahib453,
+  TeamConceptKR's scalar-copy walk (`a8574df`), Petre (kali113) on cube
+  arrays (#699) and the first active lane (`7303f0d9`, found by alexesprit),
+  froziik on guarded work (`63e3a494`, after nerofrizzy/Whiskey),
+  jackforlife101 on legacy multiplication (#653) and Alexey on normalized
+  products (`c497761`). Table and first-lane passes follow sahib453
+  (`67a7236`, `bfe524b`) and ryriiiigh's notmytempo.
+- [Florida Driving Sim](https://codeberg.org/RobinWithoutBatman/florida-driving-sim)
+  v0.9.1 and v0.10.2 supplied address and typed-buffer optimizations,
+  the basis for shared-memory bounds and view reuse, and Metal threadgroup
+  sizing. [BareMetalVI](https://github.com/BareMetalVI/BareMetalVI)
+  supplied lakshan's shader buffer checks (`82d2c157`, `6dfc190e`, `e51943b9`).
+  The existing streaming and shader code also draws on
+  [macbox-gdk](https://github.com/srt54558/macbox-gdk).
+- [vodka-macos](https://github.com/mathiash98/vodka-macos) `1fb9306`
+  supplied paired lanes through a ZverDVD-contributor patch, after
+  skuza-oss/vodka 0.7.2, megafist-dragon and frizzynero. Related shader
+  rules follow its derivative and joint-guard designs.
+  [larp-macos](https://git.gtahub.st/baghdady92usa/larp-macos) and larp
+  are credited for distant-tree synchronization (`50e7f89c`), fog and
+  shadow ideas (`7ee22266`, `408a6127`), 16-bit depth bias (`5866f17d`,
+  Logan's `93c1b0f8`) and streamed texture repair (`09574128`, `35829100`,
+  `da3ec4ed`, `eb3e34e5`).
+- The [texture implementation](crates/victory-formats/src/texture.rs)
+  retains the AMD address library notice. The [opcode table](crates/victory-shader/src/gfx10/opcodes.rs)
+  retains Valve Corporation's Mesa notice.
+
+### Streaming and audio
+
+- The page batching work follows Florida (`ab50149`). Reservation tracking,
+  bounded path reads and the optional null queue check follow larp
+  `dde59866` and skuza-oss/vodka `3d4510e6`, `272d26f9` (Selene0623)
+  and `8f6d27d9` (Nik1313132). The optional compressed file retry follows
+  gamingwithhomie's larp `1d6b05b7`. SebMac uses the existing file handle,
+  staging limit and checksum verification.
+- The audio worker design follows skuza-oss/vodka and froziik's WinMac
+  `f3376aa`. Vectorized sample conversion follows WinMac `03c87e1b`.
+  The [XMA decoder](crates/victory-formats/src/xma.rs) and
+  [tables](crates/victory-formats/src/xma/tables.rs) derive from FFmpeg's
+  `wmaprodec.c` and `wmaprodata.h`, LGPL-2.1-or-later, used under
+  GPL-3.0-or-later. Table copyright (c) 2007 Baptiste Coudurier, Benjamin
+  Larsson and Ulion, copyright (c) 2008–2009 Sascha Sommer.
+- The optional [Opus decoder](crates/victory-hle/src/opus) includes
+  [opus-pure 0.2.4](https://github.com/stephenberry/opus-pure)
+  by Stephen Berry, derived from rusty-opus, opus-rs and libopus.
+  ZverDVD adapted the module paths and added the vectorized transform.
+  The complete [BSD-3-Clause license and inherited notices](crates/victory-hle/src/opus/LICENSE)
+  stay with the source. The R7 packager copies this text into
+  `PROVENANCE.txt` for runtime distribution.

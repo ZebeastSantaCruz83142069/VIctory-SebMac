@@ -1,7 +1,6 @@
 # VIctory-SebMac 1.0.0 (Zver R7). The launcher and matched runs use this file.
 export VICTORY_METAL_PULL_SIMD=1
 export VICTORY_FRAMEGEN_PAIR=1
-export VICTORY_FRAMEGEN_PACE=0.80
 export VICTORY_METALFX_FAST_PACK=1
 export VICTORY_METAL_SHARPEN_TILE=1
 export VICTORY_METAL_SHARPEN_LIMIT=1
@@ -19,7 +18,10 @@ export VICTORY_METAL_TEX_MIP_COPY_REMADE=1
 export VICTORY_PIPELINE_WAIT_MS=50
 # Fill gaps in the shader preparation list supplied by older R7 launchers.
 export VICTORY_METAL_PREPARE_R7=1
-export VICTORY_METAL_MSC_FLAGS=0x487
+# Keep Metal sampler LOD bias and the converter's second bias in step.
+export VICTORY_METAL_MSC_FLAGS=0x48f
+export VICTORY_SAMPLER_SECOND_BIAS=1
+export VICTORY_MSC_COMPUTE_UNORM=1
 export VICTORY_METAL_SERIAL_COMPUTE=0
 export VICTORY_METAL_MESH_PULL=1
 export VICTORY_METAL_MESH_PULL_AHEAD=1
@@ -55,7 +57,7 @@ export VICTORY_METAL_CLEAR_PAST_BARRIER=1
 export VICTORY_METAL_TILE16=1
 export VICTORY_DSTORAGE_INFLATE=libdeflate
 export VICTORY_DSTORAGE_INFLATE_CACHE=512
-export VICTORY_DSTORAGE_BATCH=1
+export VICTORY_DSTORAGE_BATCH=oldest
 # The title's threads that record a frame's draws run first and are not turned down for the time they run; file delivery
 # right below them (ds: file delivery alone).
 export VICTORY_THREAD_PRIORITY=record_fixed
@@ -217,6 +219,71 @@ export VICTORY_XMA_FAST=1  # precomputed decode tables, same output samples
 export VICTORY_XMA_FIRST=1  # the decoder of the voices runs level with the mixer that reads them
 export VICTORY_AUDIO_REPORT=1  # log only: every five seconds how close the sound came to running dry
 export VICTORY_EXIT_BY_HOST=1  # the game's process cannot hang at its end
+
+# Adapted from ZverDVD 0.6.5 (098a8d38). These settings keep R7's
+# render size, detail, audio pacing and generated-frame safeguards.
+# Changes to translation also change the shader preparation identity.
+export VICTORY_SHADER_F16_CONST=1
+export VICTORY_F16_NEAREST=1
+export VICTORY_MED3_NAN=1
+export VICTORY_LEGACY_ZERO=1
+export VICTORY_GATHER_CLAMP=1
+export VICTORY_CUBE_ARRAYS=1
+export VICTORY_FAR_TREES_FENCE=1
+export VICTORY_SHADOW_TILE_WAVES=1
+export VICTORY_HALVES_ORDER=1
+export VICTORY_HALVES_LDS_ORDER=fd46520032208bed,9809b8d965b04935,a2f1004f8d6d7aad,bdf438d5731d36cc
+export VICTORY_CLASS_BITS=1
+export VICTORY_NORM_PRODUCTS=1
+export VICTORY_NUMBER_CHAINS=1
+export VICTORY_GUARD_CHAINS=1
+export VICTORY_OWN_LAMPS=1
+export VICTORY_LOW_OR=1
+export VICTORY_TYPED_FUSE=1
+export VICTORY_LDS_BOUNDS=1
+export VICTORY_SRV_GVN=1
+export VICTORY_LAST_STEP=1
+export VICTORY_BARRIER_PAIRS=1
+
+# Wait for single-use startup materials, then let short compilations
+# through without starving older pipelines.
+export VICTORY_ONE_TIME_DRAWS=1
+export VICTORY_SHORT_FIRST=1
+export VICTORY_HEAP_SYNC_CALLER=1
+export VICTORY_FAST_KEYS=1
+export VICTORY_HEAP_TABLES_LAZY=1
+export VICTORY_MARKS_CHECKED=1
+export VICTORY_METAL_INDIRECT_ZEROS=1
+export VICTORY_METAL_HASH_MIX=1
+export VICTORY_METAL_GROUP_SIZE=1
+export VICTORY_METAL_BUF_HEAP_MB=64
+export VICTORY_METAL_NO_APP_NAP=1
+export VICTORY_METAL_PULL_LEAN=reads
+export VICTORY_METAL_PULL_SHARE=1
+export VICTORY_METAL_TILE_KINDS=1
+
+# Restrict replacements to the supported formats, programs and views.
+export VICTORY_METAL_UNORM_CLEARS=1
+export VICTORY_D16S8_BIAS=1
+export VICTORY_METAL_SHADOW_PAIRS=1
+export VICTORY_METAL_SMALL_PASSES=1
+export VICTORY_AMBIENT_LAYERS=1
+export VICTORY_AMBIENT_POINTS=1
+export VICTORY_WIRE_OVERLAY=1
+export VICTORY_METAL_UPSCALE_WAIT=1
+
+# Streaming, recovery and sound on x86-64 Wine.
+export VICTORY_MIP_GAP_REPAIR=1
+export VICTORY_MIP_NO_VIEW=1
+export VICTORY_MIP_POOL_OWED=1
+export VICTORY_XMEM_RESERVATIONS=1
+export VICTORY_XMEM_BATCH=1
+export VICTORY_ROW_BOUNDS=1
+export VICTORY_BCPACK_FAST=wide
+export VICTORY_DSTORAGE_REREAD=1
+export VICTORY_NULL_QUEUE_PORT=1
+export VICTORY_SOUND_SSE=1
+export VICTORY_XMA_LEAN=1
 
 # A smaller 3D picture for more frames a second, chosen by the player: this file holds 1152x648, 1024x576 or 960x540.
 # Without it, or with anything else in it, the title renders 1280x720. The output stays 1920x1080. All sides divide by 4:
