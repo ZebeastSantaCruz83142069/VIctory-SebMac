@@ -15843,6 +15843,12 @@ static inline int cut_before_cull(struct cull_scan *scan, const u64 *w, u64 kind
 }
 // CULL_CUT_END
 
+// One indirect draw after its merge and pull roles have been assigned.
+static inline int needs_draw_clamp(const u64 *c, const int32_t *merge_role, const int32_t *pull_ind, u64 k)
+{
+    return c[0] != 2 && c[4] && c[1] && !(merge_role && merge_role[k]) && !(pull_ind && pull_ind[k]);
+}
+
 // Called with submit_lock held. On a split, words becomes the exact prefix
 // length so every lookahead (including the indirect clamp batch) stops here.
 static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
@@ -16112,6 +16118,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         int32_t *pull_ind = NULL, *pull_dir = NULL;
         uint32_t *pull_next = NULL; // VICTORY_METAL_MESH_PULL_SORT: per pulled draw, the next one of its compute pipeline in its pass
         u64 pull_n = 0;
+        u64 encoded_pulls = 0, wide_pulls = 0, empty_pulls = 0;
         int pull_vb = 0, pargs_pending = 0;
         id<MTLBuffer> lc_args = nil;
         float half_vp[2] = { 0, 0 }; // half the size of the open pass's first viewport, in pixels
@@ -16140,7 +16147,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 if (!draw_) ++lc->skipped; \
                 else { \
                     if (!draw_->n) draw_->frame = bm_number + 1; \
-                    if (draw_->n == LC_RUNS || (pd)->out_off > scratch.length || scratch.length - (pd)->out_off < 64 || draw_->frame != bm_number+1) ++draw_->overflow; \
+                    if (draw_->n == LC_RUNS || (pd)->out_off > pull_rec_limit || pull_rec_limit - (pd)->out_off < 64 || draw_->frame != bm_number+1) ++draw_->overflow; \
                     else { draw_->off[draw_->n] = (pd)->out_off; draw_->wide[draw_->n++] = wide_; } \
                 } \
             } \
@@ -16149,17 +16156,17 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 [render useResource:scratch usage:MTLResourceUsageRead stages:MTLRenderStageVertex]; \
             } \
             if (!pull_vb || wide_) { \
-                const struct pull_wide_args at_ = { pull_ring_buf.gpuAddress, scratch.gpuAddress + (pd)->out_off, { half_vp[0], half_vp[1] }, { 0, 0 } }; \
+                const struct pull_wide_args at_ = { pull_ring_base, pull_rec_base + (pd)->out_off, { half_vp[0], half_vp[1] }, { 0, 0 } }; \
                 [render setVertexBytes:&at_ length:wide_ ? sizeof at_ : sizeof at_.ring atIndex:2]; cur_rtlab[0] = 0; \
                 pull_vb = 1; \
             } \
             if (!pull_pass) { pull_pass = 1; atomic_fetch_add(&pull_passes, 1); } \
             if (wide_) { \
                 [render drawPrimitives:MTLPrimitiveTypeTriangleStrip indirectBuffer:scratch indirectBufferOffset:(pd)->out_off + 32]; \
-                atomic_fetch_add(&pull_wide, 1); \
+                wide_pulls++; \
             } else [render drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt32 indexBuffer:pull_ring_buf indexBufferOffset:0 \
                            indirectBuffer:scratch indirectBufferOffset:(pd)->out_off + 32]; \
-            render_dirty = 1; atomic_fetch_add(&pull_cmds, 1); \
+            render_dirty = 1; encoded_pulls++; \
             if (gt_cur && gt_cur->kind == 1) gt_cur->pull++; \
         } while (0)
         struct gq_job *gq = NULL; // VICTORY_METAL_SPLIT_FNV: indirect dispatches whose groups are read back
@@ -16202,6 +16209,10 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 if (pull_draws && dmesh) pull_dir = calloc(dmesh, sizeof(int32_t));
             }
         }
+        // The scratch and ring are fixed for this submit. Cache only immutable buffer properties.
+        const u64 pull_rec_limit = pull_draws ? scratch.length : 0;
+        const u64 pull_rec_base = pull_draws ? scratch.gpuAddress : 0;
+        const u64 pull_ring_base = pull_draws ? pull_ring_buf.gpuAddress : 0;
         static u64 tlab_serial[32];
         static __strong id<MTLBuffer> tlab_buf[32];
         id<MTLBuffer> tlab = nil;
@@ -17073,13 +17084,16 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 // indirect with one record and no count; not in a merged run): each one's 64 bytes of scratch, its
                 // arguments with the addresses of its record and of the ring, and its prep job.
                 const u64 pull_first = pull_n;
-                if (pull_draws && scratch) {
+                // The pull and clamp scans visit exactly the same pass range and indirect slots.
+                u64 prepared_clamps = 0;
+                int counted_clamps = pull_draws && scratch;
+                if (counted_clamps) {
                     const u64 *pp = NULL; // the K_PARGS since the last mesh draw
                     #define PULL_TAKE(role, gpu, n_groups) do { \
                         u64 plen = pp[1], o_off = (scratch_used + 15) & ~15ull; \
                         if (pull_n < pargs && tlab_ptr && plen && tlab_used + plen <= tlab_cap && pp[4] + 8 <= plen && pp[5] + 8 <= plen \
-                            && pp[6] && pp[7] >= 4 && pp[7] <= 4096 && !(pp[7] & 3) && o_off + 64 <= scratch.length && o_off + 64 <= 0xffffffffull) { \
-                            u64 t_off = tlab_used, rec = scratch.gpuAddress + o_off, ring = pull_ring_buf.gpuAddress; \
+                            && pp[6] && pp[7] >= 4 && pp[7] <= 4096 && !(pp[7] & 3) && o_off + 64 <= pull_rec_limit && o_off + 64 <= 0xffffffffull) { \
+                            u64 t_off = tlab_used, rec = pull_rec_base + o_off, ring = pull_ring_base; \
                             memcpy(tlab_ptr + t_off, (const void *)(uintptr_t)pp[0], plen); \
                             memcpy(tlab_ptr + t_off + pp[4], &rec, 8); \
                             memcpy(tlab_ptr + t_off + pp[5], &ring, 8); \
@@ -17100,12 +17114,13 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                                 __unsafe_unretained id<MTLBuffer> ib = OBJ(c[1]);
                                 PULL_TAKE(pull_ind[k], ib.gpuAddress + c[2], 0);
                             }
+                            if (clamped_at && needs_draw_clamp(c, merge_role, pull_ind, k)) prepared_clamps++;
                             pp = NULL;
                             k++;
                         } else if (hk == K_DRAW_MESH && l == 7) {
                             if (pp && c[1] == 1 && c[2] == 1 && c[0] == 0 && pull_dir && dk < dmesh) {
                                 pull_dir[dk] = -1; // a direct draw of no group: no kernel, no draw
-                                atomic_fetch_add(&pull_none, 1);
+                                empty_pulls++;
                             } else if (pp && c[1] == 1 && c[2] == 1 && c[0] <= 65535 && pull_dir && dk < dmesh && !(dm_role && dm_role[dk]))
                                 PULL_TAKE(pull_dir[dk], 0, c[0]);
                             pp = NULL;
@@ -17115,13 +17130,14 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                     }
                     #undef PULL_TAKE
                     u64 pulled = pull_n - pull_first, jobs_off = (scratch_used + 15) & ~15ull;
-                    if (pulled && jobs_off + pulled * sizeof(struct pull_job) > scratch.length) {
+                    if (pulled && jobs_off + pulled * sizeof(struct pull_job) > pull_rec_limit) {
                         // No room for the jobs: none of these draws is pulled after all.
                         for (u64 q = 0; q < indirect && pull_ind; q++) if (pull_ind[q] > (int32_t)pull_first) pull_ind[q] = 0;
                         for (u64 q = 0; q < dmesh && pull_dir; q++) if (pull_dir[q] > (int32_t)pull_first) pull_dir[q] = 0;
                         atomic_fetch_add(&pull_unplaced, pulled);
                         pull_n = pull_first;
                         pulled = 0;
+                        counted_clamps = 0; // the pull roles changed, count again below
                     }
                     if (pulled) {
                         struct pull_job *jobs = (struct pull_job *)((uint8_t *)scratch.contents + jobs_off);
@@ -17209,15 +17225,17 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 // The pass's indirect draws, clamped in one batched compute dispatch before it starts (not the
                 // merged ones: `merge_runs` reads their arguments; nor the pulled ones, whose prep reads theirs).
                 if (clamped_at && scratch) {
-                    u64 n_jobs = 0;
-                    for (u64 i = at + len, k = indirect_seen; i < prep_to;) {
-                        u64 h = w[i], l = (h >> 16) & 0xffff;
-                        if (l == 0 || (!batch_here && ((h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS))) break;
-                        if ((h & 0xffff) == K_INDIRECT && l == 17) {
-                            if (w[i + 1] != 2 && w[i + 5] && w[i + 2] && !(merge_role && merge_role[k]) && !(pull_ind && pull_ind[k])) n_jobs++;
-                            k++;
+                    u64 n_jobs = counted_clamps ? prepared_clamps : 0;
+                    if (!counted_clamps) {
+                        for (u64 i = at + len, k = indirect_seen; i < prep_to;) {
+                            u64 h = w[i], l = (h >> 16) & 0xffff;
+                            if (l == 0 || (!batch_here && ((h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS))) break;
+                            if ((h & 0xffff) == K_INDIRECT && l == 17) {
+                                if (needs_draw_clamp(w + i + 1, merge_role, pull_ind, k)) n_jobs++;
+                                k++;
+                            }
+                            i += l;
                         }
-                        i += l;
                     }
                     if (n_jobs > 0) {
                         u64 jobs_off = scratch_used;
@@ -17229,7 +17247,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                             if (l == 0 || (!batch_here && ((h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS))) break;
                             if ((h & 0xffff) == K_INDIRECT && l == 17) {
                                 const u64 *c = w + i + 1;
-                                if (c[0] != 2 && c[4] && c[1] && !(merge_role && merge_role[k]) && !(pull_ind && pull_ind[k])) {
+                                if (needs_draw_clamp(c, merge_role, pull_ind, k)) {
                                     u64 rec_bytes = c[0] >= 4 ? 32 : 20;
                                     u64 out_off = scratch_used;
                                     scratch_used += (c[4] * rec_bytes + 15) & ~15ull;
@@ -18417,6 +18435,10 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
         free(clamped_at);
         free(merge_role);
         free(dm_role);
+        // Publish the three diagnostic totals once per submit to the asynchronous five-second reporter.
+        if (encoded_pulls) atomic_fetch_add(&pull_cmds, encoded_pulls);
+        if (wide_pulls) atomic_fetch_add(&pull_wide, wide_pulls);
+        if (empty_pulls) atomic_fetch_add(&pull_none, empty_pulls);
         free(pull_draws);
         free(pull_ind);
         free(pull_dir);
