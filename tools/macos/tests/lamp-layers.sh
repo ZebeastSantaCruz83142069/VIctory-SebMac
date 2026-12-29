@@ -81,7 +81,7 @@ static void grids(id<MTLCommandQueue> q, int nx, int ny, int side, int stale) {
             group=MTLSizeMake(8,9,1);
             threads=MTLSizeMake(8,4,1);
             ambient_keep_grid(&group,&threads);
-        }
+        } else ambient_mean_grid(ambient_pipeline(1),group,&threads);
         [e dispatchThreadgroups:group threadsPerThreadgroup:threads];
     }
     [e endEncoding];
@@ -104,6 +104,45 @@ static void grids(id<MTLCommandQueue> q, int nx, int ny, int side, int stale) {
     }
     for(int j=0;j<3;j++) assert(near_value(v[C][j],2));
 }
+// Sparse lists span SIMD batches and end in a partial float4. The 1-thread
+// path is the reference for accumulation order, stale counters and padding.
+static void sparse_mean(id<MTLCommandQueue> q, int cells) {
+    id<MTLComputePipelineState> ps=ambient_pipeline(1);
+    const MTLSize one=MTLSizeMake(1,1,1);
+    MTLSize threads=one;
+    ambient_mean_grid(ps,one,&threads);
+    const int wide=ambient_layers_active==1 && ambient_area_width==32 &&
+        ps.threadExecutionWidth==32 && ps.maxTotalThreadsPerThreadgroup>=32;
+    assert(threads.width==(wide?32u:1u) && threads.height==1 && threads.depth==1);
+    if (!wide) return;
+    float (*v)[4]=ambient_cells.contents;
+    memset(v,0,ambient_cells.length);
+    int n=0, list[C], stale=0;
+    for(int i=0;i<cells;i++) {
+        float row[]={i%17?-1:0,(i*17%109)*.007f,(i*43%131)*.003f,(i*73%251)*.019f};
+        memcpy(v[NEXT_AT+i*4+3],row,sizeof row);
+        stale+=row[0]<0;
+        if (i%9==0 || i==cells-1) { v[FAR_AT+C+i][3]=1; list[n++]=i; }
+    }
+    assert(n%4==1);
+    id<MTLBuffer> ref=[device newBufferWithBytes:v length:ambient_cells.length options:MTLResourceStorageModeShared];
+    assert(ref);
+    id<MTLCommandBuffer> cb=[q commandBuffer];
+    id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+    const float args[29]={0};
+    [e setComputePipelineState:ps];
+    [e setBytes:args length:sizeof args atIndex:2];
+    [e setBuffer:ref offset:0 atIndex:0];
+    [e dispatchThreadgroups:one threadsPerThreadgroup:one];
+    [e setBuffer:ambient_cells offset:0 atIndex:0];
+    [e dispatchThreadgroups:one threadsPerThreadgroup:threads];
+    [e endEncoding];
+    [cb commit]; [cb waitUntilCompleted];
+    assert(cb.status==MTLCommandBufferStatusCompleted);
+    assert(!memcmp(v,ref.contents,ambient_cells.length));
+    assert(v[COUNT_AT][0]==n && v[COUNT_AT][1]==stale && v[COUNT_AT][2]==1 && v[COUNT_AT][3]==1);
+    for (int i=0;i<((n+3)&~3);i++) assert(v[COUNT_AT+1+i/4][i%4]==list[i<n?i:n-1]);
+}
 int main(void) {
     @autoreleasepool {
         device=MTLCreateSystemDefaultDevice(); assert(device);
@@ -124,6 +163,7 @@ int main(void) {
         assert(ambient_depth && ambient_cached_gather && ambient_cached_raise && ambient_cached_air && ambient_cached_hold);
         assert(ambient_cells.length>=(8*C+5+576)*16+C*576);
         const int nx=ambient_layers_active==48?48:64,ny=nx*9/16;
+        sparse_mean(q,nx*ny);
         for(int stale=0;stale<4;stale++) for(int size=2;size<=24;size+=2) @autoreleasepool {
             grids(q,nx,ny,size,stale);
         }

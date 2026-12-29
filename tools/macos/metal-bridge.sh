@@ -13606,6 +13606,10 @@ static const char *AMBIENT_SOURCE =
     "#endif\n"
     "}\n"
     "kernel void ambient_mean(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
+    "#if AMBIENT_AREA && AMBIENT_LAYERS == 1\n"
+    "                         uint lane [[thread_index_in_threadgroup]], uint3 extent [[threads_per_threadgroup]],\n"
+    "                         uint simd_lane [[thread_index_in_simdgroup]], uint width [[threads_per_simdgroup]],\n"
+    "#endif\n"
     "                         texture2d<float, access::read> sky [[texture(2)]]) {\n"
     "#if AMBIENT_LAYERS\n"
     "    threadgroup ushort far[2304];\n"
@@ -13613,6 +13617,26 @@ static const char *AMBIENT_SOURCE =
     "    float3 sum = float3(0.0f);\n"
     "#if AMBIENT_LAYERS\n"
     "    uint behind = 0u, alone = 0u;\n"
+    "    uint first = 0u, stride = 1u;\n"
+    "#if AMBIENT_AREA && AMBIENT_LAYERS == 1\n"
+    "    // Load 32 adjacent cells together. Compact in ascending order and keep\n"
+    "    // the original sequence of float additions, including across batches.\n"
+    "    if (width == 32u && all(extent == uint3(32u, 1u, 1u))) {\n"
+    "        first = simd_lane; stride = 32u;\n"
+    "        for (uint base = 0; base < GX * GY; base += 32u) {\n"
+    "            uint i = base + simd_lane;\n"
+    "            float4 row = cells[NEXT_AT + i * 4u + 3u];\n"
+    "            uint present = cells[FAR_AT + CELLS + i].w > 0.0f ? 1u : 0u;\n"
+    "            uint rank = simd_prefix_inclusive_sum(present);\n"
+    "            if (present) far[behind + rank - 1u] = ushort(i);\n"
+    "            behind += simd_broadcast(rank, 31u);\n"
+    "            alone += simd_sum(row.x < 0.0f ? 1u : 0u);\n"
+    "            for (ushort j = 0; j < 32; ++j) sum += simd_shuffle(row.yzw, j);\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    } else if (lane != 0u) return;\n"
+    "    else\n"
+    "#endif\n"
     "    for (uint i = 0; i < GX * GY; i++) {\n"
     "        float4 all = cells[NEXT_AT + i * 4u + 3u];\n"
     "        sum += all.yzw;\n"
@@ -13620,8 +13644,9 @@ static const char *AMBIENT_SOURCE =
     "        far[behind] = ushort(i);\n"
     "        behind += cells[FAR_AT + CELLS + i].w > 0.0f ? 1u : 0u;\n"
     "    }\n"
-    "    for (uint i = 0; i < behind; i += 4u)\n"
+    "    for (uint i = first * 4u; i < behind; i += stride * 4u)\n"
     "        cells[COUNT_AT + 1u + i / 4u] = float4(far[i], far[min(i + 1u, behind - 1u)], far[min(i + 2u, behind - 1u)], far[min(i + 3u, behind - 1u)]);\n"
+    "    if (first != 0u) return;\n"
     "    float4 count = cells[COUNT_AT];\n"
     "    cells[COUNT_AT] = float4(float(behind), float(alone), count.z + (alone > 0u ? 1.0f : 0.0f), count.w + 1.0f);\n"
     "    float4 was = cells[CELLS];\n"
@@ -13826,7 +13851,25 @@ static const char *AMBIENT_SOURCE =
     "#if AMBIENT_LAYERS\n"
     // The same for what is far in its cell.
     "    uint behind = min(uint(cells[COUNT_AT].x), GX * GY);\n"
-    "    for (uint n = 0; n < behind; n++) {\n"
+    // Read each complete index vector once. Keep the cell order and leave
+    // the final partial vector to the scalar loop since its last index repeats.
+    "    uint n = 0u;\n"
+    "    for (; n + 4u <= behind; n += 4u) {\n"
+    "        uint4 indices = uint4(cells[COUNT_AT + 1u + n / 4u]);\n"
+    "#pragma clang loop unroll_count(4)\n"
+    "        for (uint k = 0u; k < 4u; ++k) {\n"
+    "            uint i = indices[k];\n"
+    "            float4 c = cells[FAR_AT + CELLS + i];\n"
+    "            float3 L = cells[FAR_AT + i].xyz;\n"
+    "            float3 d = c.xyz - p;\n"
+    "            float dd = dot(d, d);\n"
+    "            float w = c.w / (dd + r2);\n"
+    "            float3 dir = d / sqrt(dd + 0.25f * r2);\n"
+    "            whole += w; toward += w * dir; light += w * L;\n"
+    "            red += w * L.x * dir; green += w * L.y * dir; blue += w * L.z * dir;\n"
+    "        }\n"
+    "    }\n"
+    "    for (; n < behind; n++) {\n"
     "        uint i = uint(cells[COUNT_AT + 1u + n / 4u][n % 4u]);\n"
     "        float4 c = cells[FAR_AT + CELLS + i];\n"
     "        float3 L = cells[FAR_AT + i].xyz;\n"
@@ -14138,6 +14181,13 @@ static void ambient_keep_grid(MTLSize *groups, MTLSize *threads)
         *groups = ambient_layers_active == 48 ? MTLSizeMake(48, 27, 1) : MTLSizeMake(64, 36, 1);
         *threads = MTLSizeMake(ambient_area_width, 1, 1);
     }
+}
+static void ambient_mean_grid(id<MTLComputePipelineState> ps, MTLSize groups, MTLSize *threads)
+{
+    if (ambient_layers_active == 1 && ambient_area_width == 32 &&
+        groups.width == 1 && groups.height == 1 && groups.depth == 1 &&
+        ps.threadExecutionWidth == 32 && ps.maxTotalThreadsPerThreadgroup >= 32)
+        *threads = MTLSizeMake(32, 1, 1);
 }
 // Only immutable pipeline state is prepared off the submit thread. No
 // buffer or history becomes visible to the blink meter or the title here.
@@ -19733,6 +19783,8 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 if (o[0] == 6 && light_last.depth && ambient_cached_hold) ap = ambient_cached_hold;
                 if (o[0] == 0 || (o[0] == 2 && ambient_layers_active)) {
                     ambient_keep_grid(&ag, &at_);
+                } else if (o[0] == 1) {
+                    ambient_mean_grid(ap, ag, &at_);
                 } else if (o[0] == 3 && (ambient_opt() & AO_G84)) {
                     // The stream counts 8x2 groups: the same threads in 8x4 ones (the kernel checks its bounds).
                     ag.height = (ag.height * 2 + 3) / 4;
