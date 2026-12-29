@@ -264,6 +264,7 @@ patches for Wine, which are under Wine's licence.
   the optional anisotropy floor by Petre (`7d2b6d9f`, #719), shadow pairs (`313d6f9`), sampler bias (#300),
   the phone camera's linear photo target identified by bgrishin (#533) with
   [copy-back tests](crates/victory-gpu/src/texback.rs) adapted from ZverDVD,
+  ordering of compute copies across overlapping Metal buffers,
   descriptor initialization by dartersfloss (#571), the grouped depth update
   by bgrishin (#652, `78110c5b`), one-time draws (#718), streaming (`525a124`),
   App Nap control (`267d93b`), buffer heap sizing, row bounds (#497) and

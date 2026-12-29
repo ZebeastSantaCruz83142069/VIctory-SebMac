@@ -39,6 +39,7 @@ cat <<'OBJC'
 // space, so the PE side's memory (command streams, argument bytes, uploads)
 // is read here in place.
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -10820,6 +10821,21 @@ static u64 writable_alias(u64 va, u64 len)
     return at;
 }
 
+// Copy overlap (ZverDVD 0.6.5, GPL-3.0). A writable alias may hide the
+// original address of a piece or the span covering it. Remember it only
+// for that buffer's lifetime. The switch is fixed before any wraps.
+static char copy_origin_key;
+static _Atomic u64 copy_cross_hits;
+static int copy_overlap(void)
+{
+    static int mode;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("VICTORY_METAL_COPY_OVERLAP");
+        mode = v && !strcmp(v, "1") ? 1 : v && !strcmp(v, "count") ? 2 : 0;
+    });
+    return mode;
+}
 // 4: wraps PE memory [va, va + len) as a shared, untracked Metal buffer with
 // no copy, and makes it resident. Both ends must be page-aligned.
 struct wrap_args { u64 va, len, ok, handle, gpu; };
@@ -10880,6 +10896,7 @@ static NTSTATUS wrap(void *p)
             if (atomic_fetch_add(&refused, 1) < 4) say_memory("a refused wrap");
             return 0;
         }
+        if (at && copy_overlap()) objc_setAssociatedObject(b, &copy_origin_key, @(a->va), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         b.label = @"w";
         atomic_fetch_add(&mem_wrap, (long long)a->len);
         make_resident(b);
@@ -12900,6 +12917,15 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    return scene;\n"
     "}\n"
     "static inline float covered(texture2d_ms<half, access::read> cov, texture2d_ms<float, access::read> wire, constant P &a, uint2 p, thread ushort2 &record) {\n"
+    "#if WIRE_CAPTURE\n"
+    "    // The host validates 4x MSAA. An unshifted empty pixel contributes\n"
+    "    // no color or depth. The caller still overwrites its old metadata.\n"
+    "    if (all(a.shift == 0.0f)) {\n"
+    "        const half4 v = half4(cov.read(p,0u).r, cov.read(p,1u).r,\n"
+    "                              cov.read(p,2u).r, cov.read(p,3u).r);\n"
+    "        if (all(v <= 0.0h)) { record = ushort2(0); return 0.0f; }\n"
+    "    }\n"
+    "#endif\n"
     "    float2 q = float2(p) + a.shift, f = fract(q);\n"
     "    int2 b = int2(floor(q));\n"
     "    const uint n = cov.get_num_samples();\n"
@@ -16606,6 +16632,35 @@ static id<MTLComputePipelineState> copy_pipeline(void)
     }
     return pipeline;
 }
+// Only cache a buffer's address inside this run. A miss, including a
+// collision, always asks the live buffer. Never ask private buffers for contents.
+struct copy_origin { u64 handle, address; };
+static u64 copy_base(struct copy_origin *cache, u64 h)
+{
+    struct copy_origin *s = &cache[((h >> 4) ^ (h >> 10)) & 15];
+    if (s->handle != h) {
+        __unsafe_unretained id<MTLBuffer> b = OBJ(h);
+        NSNumber *va = objc_getAssociatedObject(b, &copy_origin_key);
+        s->handle = h;
+        s->address = va ? va.unsignedLongLongValue : b.storageMode == MTLStorageModeShared ? (u64)(uintptr_t)b.contents : 0;
+    }
+    return s->address;
+}
+static int copy_cross(struct copy_origin *cache, u64 a, u64 x, u64 n, u64 b, u64 y, u64 m)
+{
+    if (a == b) return 0; // already covered by the original handle check
+    const u64 p = copy_base(cache, a), r = copy_base(cache, b);
+    if (!p || !r) return 0;
+    x += p;
+    y += r;
+    return x <= y ? y - x < n : x - y < m;
+}
+static int copy_crosses(struct copy_origin *cache, const u64 *q, const u64 *e)
+{
+    return copy_cross(cache, q[0], q[1], q[4], e[2], e[3], e[4]) ||
+           copy_cross(cache, q[2], q[3], q[4], e[2], e[3], e[4]) ||
+           copy_cross(cache, q[2], q[3], q[4], e[0], e[1], e[4]);
+}
 // The K_COPYs from word `at` with only barriers between: how many, if a kernel may make them all (else 0), the word
 // after the last of them, and whether a dispatch of the title's comes next.
 static u64 copy_run(const u64 *w, u64 words, u64 at, u64 *end, int *dispatch)
@@ -18288,6 +18343,8 @@ static void pull_say(void)
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (copy_pipeline()) n += snprintf(line + n, sizeof line - n, "; copies in compute encoders (VICTORY_METAL_COPIES_IN_COMPUTE=1) %llu in %llu runs",
                                        atomic_exchange(&copies_made, 0), atomic_exchange(&copy_runs, 0));
+    if (copy_overlap()) fprintf(stderr, "victory_metal: VICTORY_METAL_COPY_OVERLAP (5 s): mode %d, extra dependencies %llu\n",
+                                copy_overlap(), atomic_exchange(&copy_cross_hits, 0));
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (extra_barriers()) n += snprintf(line + n, sizeof line - n, "; extra barriers (VICTORY_METAL_EXTRA_BARRIERS=%llu) %llu",
                                         extra_barriers(), atomic_exchange(&extra_sent, 0));
@@ -19283,24 +19340,34 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                         if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         [compute setComputePipelineState:copy_pipeline()];
                         RESET_COMPUTE_CACHE();
-                        u64 since = at; // the first copy no barrier has followed
+                        const int policy = run > 1 ? copy_overlap() : 0;
+                        struct copy_origin origins[16];
+                        if (policy) memset(origins, 0, sizeof origins);
+                        // Keep the original barrier positions even after adding a cross-buffer dependency.
+                        u64 since = at, cross_since = at;
                         for (u64 c = at; c < end; c += (w[c] >> 16) & 0xffff) {
                             if ((w[c] & 0xffff) != K_COPY) {
                                 // The title's own barrier between two copies stays one (several in a row: one).
                                 if (since < c) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                                since = c + ((w[c] >> 16) & 0xffff);
+                                since = cross_since = c + ((w[c] >> 16) & 0xffff);
                                 continue;
                             }
                             const u64 *q = w + c + 1;
-                            int meets = 0;
+                            int meets = 0, cross = 0;
                             for (u64 d = since; d < c && !meets; d += (w[d] >> 16) & 0xffff) {
                                 if ((w[d] & 0xffff) != K_COPY) continue;
                                 const u64 *e = w + d + 1;
                                 #define COPY_MEETS(b1_, o1_, b2_, o2_) ((b1_) == (b2_) && (o1_) < (o2_) + e[4] && (o2_) < (o1_) + q[4])
                                 meets = COPY_MEETS(q[0], q[1], e[2], e[3]) || COPY_MEETS(q[2], q[3], e[2], e[3]) || COPY_MEETS(q[2], q[3], e[0], e[1]);
                                 #undef COPY_MEETS
+                                if (policy && !meets && !cross && d >= cross_since) cross = copy_crosses(origins, q, e);
                             }
-                            if (meets) { [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]; since = c; }
+                            if (cross && !meets) atomic_fetch_add(&copy_cross_hits, 1);
+                            if (meets || (cross && policy == 1)) {
+                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                if (meets) since = c;
+                                cross_since = c;
+                            }
                             const uint32_t n = (uint32_t)(q[4] / 4);
                             [compute setBuffer:OBJ(q[0]) offset:q[1] atIndex:0];
                             [compute setBuffer:OBJ(q[2]) offset:q[3] atIndex:1];
