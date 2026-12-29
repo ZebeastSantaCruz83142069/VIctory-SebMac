@@ -458,9 +458,7 @@ fn a_thin_beams_light_holds_still_with_two_layers() {
     if wanted && edges {
         // In the full 64 x 36 path, a same-depth corner with almost no
         // weight once let a five-pixel beam jump by more than 120%.
-        let area = var("VICTORY_METAL_AMBIENT_OPT")
-            .is_some_and(|v| v.split(',').any(|s| matches!(s.trim(), "area" | "all")));
-        let limit = if area && layered == Some([64, 36]) { 0.08 } else { 1.5 };
+        let limit = if layered == Some([64, 36]) { 0.08 } else { 1.5 };
         assert!(thin < limit, "the light on a thin beam or beside it jumps by {thin}");
     }
     if wanted {

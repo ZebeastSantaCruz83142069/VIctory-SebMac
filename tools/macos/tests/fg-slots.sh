@@ -18,11 +18,13 @@ trap 'rm -rf "$tmp"' EXIT
     sed -n '/^\/\/ FG_WAIT_BEGIN/,/^\/\/ FG_WAIT_END/p' "$src"
     sed -n '/^struct fg_inputs {/p' "$src"
     echo 'static struct fg_inputs fg_pin; static int fg_road_slot, fg_mfx_last; static struct upscale_history up_previous; static u64 wires_drawn, wires_depth;'
+    sed -n '/^\/\/ LIGHT_HISTORY_BEGIN/,/^\/\/ LIGHT_HISTORY_END/p' "$src"
     sed -n '/^static void reset_temporal_locked(void)$/,/^}$/p' "$src"
     sed -n '/^static void missing_picture_locked(void)$/,/^}$/p' "$src"
     sed -n '/^static int fg_motion_grid(/,/^}$/p' "$src"
     sed -n '/^static int upscale_fits(/,/^}$/p' "$src"
     sed -n '/^static int temporal_inputs_fit(/,/^}$/p' "$src"
+    sed -n '/^static int fg_camera_planes(/,/^}$/p' "$src"
     cat <<'C'
 int main(void) {
     const double limit = fg_least(120, 0);
@@ -52,6 +54,9 @@ int main(void) {
     assert(!fg_gap_reset(3,1,0.150,0.060));
     assert(!fg_gap_reset(2,1,0.095,0.030));
     assert(fg_gap_reset(2,1,0.096,0.030));
+    // The old moving average can still be in the fast-frame range here.
+    const double slowed=0.030*.85+0.096*.15;
+    assert(fg_short(slowed,0.040,1) && !fg_short(slowed*.85+0.068*.15,0.040,1));
     assert(!fg_gap_reset(2,1,0.060*2.2,0.060));
     assert(!fg_gap_reset(2,1,0.150,0.0));
     assert(!fg_gap_reset(2,1,0.150,NAN));
@@ -63,6 +68,24 @@ int main(void) {
     assert(!fg_gap_reset(2,1,fg_five[4],fg_middle()));
 
     uint32_t c[20] = {1280,720,1920,1080};
+    uint32_t planes[2];
+    assert(!fg_camera_planes(c,NULL));
+    for(int reverse=0;reverse<2;reverse++) {
+        c[16+reverse]=0x3e19999a; // 0.15
+        c[17-reverse]=0x461c4000; // 10000
+        assert(fg_camera_planes(c,planes) && !memcmp(planes,c+16,sizeof planes));
+        c[17-reverse]=0;
+        assert(fg_camera_planes(c,planes) && planes[reverse]==0x3e19999a && planes[1-reverse]==0x4b800000);
+        c[17-reverse]=0x7f800000;
+        assert(fg_camera_planes(c,planes) && planes[reverse]==0x3e19999a && planes[1-reverse]==0x4b800000);
+        c[17-reverse]=0x7fc01234;
+        assert(!fg_camera_planes(c,NULL));
+        c[17-reverse]=0xff800000;
+        assert(!fg_camera_planes(c,NULL));
+    }
+    c[16]=0x461c4000; c[17]=0x3e19999a; c[18]=0x7fc01234;
+    assert(!fg_camera_planes(c,NULL));
+    c[18]=0;
     assert(fg_motion_grid(c,1280,720) && fg_motion_grid(c,1920,1080)); // padded render grid
     assert(!fg_motion_grid(c,1279,720) && !fg_motion_grid(c,1280,719));
     c[6] = c[7] = c[9] = 0x3f800000u;
@@ -116,7 +139,18 @@ int main(void) {
     assert(!fg_pin.valid && !up_previous.at_ns && fg_road_slot == -1 && fg_mfx_last == -1);
     fg_pin.valid = fg_pin.reset = 1; fg_road_slot = 1; fg_mfx_last = 2;
     up_previous = h;
+    assert(!ambient_ready(5,0) && !ambient_ready(6,0));
+    ambient_gather_done(1);
+    assert(ambient_ready(4,1) && ambient_ready(5,0) && ambient_ready(6,0) && light_last.depth);
+    light_last.now = 1;
+    assert(ambient_ready(4,0) && !light_last.now && !light_last.depth);
+    assert(!ambient_ready(5,0) && !ambient_ready(6,0));
+    // A flat fill stays invalid across lists until another gather.
+    assert(ambient_ready(0,0) && ambient_ready(4,1) && !ambient_ready(6,0));
+    ambient_gather_done(0);
+    assert(ambient_ready(5,0) && ambient_ready(6,0) && !light_last.depth);
     missing_picture_locked();
+    assert(!ambient_ready(5,0) && !ambient_ready(6,0));
     assert(!wires_drawn && !wires_depth);
     assert(!fg_pin.valid && !fg_pin.reset && fg_road_slot == -1 && fg_mfx_last == -1);
     assert(upscale_discontinuity(&up_previous, 1000000011, 53, 2ull | (2ull << 32), scaler+1, 0, 12, 13));

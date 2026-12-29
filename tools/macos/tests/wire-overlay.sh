@@ -33,7 +33,7 @@ static id<MTLTexture> make(MTLPixelFormat format, int samples, BOOL writable) {
 static u64 pair(float a, float b) {
     float f[] = {a,b}; u64 result; memcpy(&result, f, 8); return result;
 }
-static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed, int reversed, int behind, float shift, int padded) {
+static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed, int reversed, int behind, float shift, int padded, float z, float fade, float visibility) {
     const int left = padded ? W-6 : L, right = padded ? W : R;
     id<MTLTexture> coverage = make(MTLPixelFormatR16Float,4,NO), wires = make(MTLPixelFormatR32Float,4,NO);
     id<MTLTexture> scene = make(MTLPixelFormatDepth32Float,1,NO);
@@ -53,7 +53,7 @@ static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed
     clear.depthAttachment.texture = scene;
     clear.depthAttachment.loadAction = MTLLoadActionClear;
     clear.depthAttachment.storeAction = MTLStoreActionStore;
-    clear.depthAttachment.clearDepth = (behind == reversed) ? .9 : .1;
+    clear.depthAttachment.clearDepth = z == .5f ? ((behind == reversed) ? .9 : .1) : 0;
     [[b renderCommandEncoderWithDescriptor:clear] endEncoding];
     const int activeW = padded ? W-9 : W, activeH = padded ? H-5 : H;
     if (padded) {
@@ -79,8 +79,9 @@ static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed
     }
     id<MTLRenderCommandEncoder> r = [b renderCommandEncoderWithDescriptor:p];
     [r setRenderPipelineState:ps];
+    [r setVertexBytes:&z length:sizeof z atIndex:0];
     [r setScissorRect:(MTLScissorRect){left,0,right-left,H}];
-    struct { float near, fade, weight, opacity; uint32_t reversed, pad[3]; } args = {.near=.1f, .weight=.75f, .opacity=1, .reversed=reversed};
+    struct { float near, fade, weight, opacity; uint32_t reversed, pad[3]; } args = {.near=.1f, .fade=fade, .weight=.75f, .opacity=1, .reversed=reversed};
     [r setFragmentBytes:&args length:sizeof args atIndex:2];
     [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [r endEncoding];
@@ -100,7 +101,7 @@ static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed
     for (int i=0; i<W*H; i++) {
         const int x = i%W;
         const int next = x+1<W ? x+1 : W-1;
-        const float f = behind ? 0 : .75f*((1-shift)*(x>=left && x<right) + shift*(next>=left && next<right));
+        const float f = behind ? 0 : visibility*.75f*((1-shift)*(x>=left && x<right) + shift*(next>=left && next<right));
         const float mapped = (1-f)*.5f + f*.2f, want = mapped/(1-mapped);
         if (packed && f==0) assert(words[i] == white);
         if (!packed) assert(colors[i][3] == .25f);
@@ -126,8 +127,8 @@ int main(void) {
         NSError *err=nil;
         NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\n"
         "struct Out { float4 pos [[position]]; float4 tex [[user(texcoord0)]]; };\n"
-        "vertex Out band(uint i [[vertex_id]]) { float2 p = float2(i==1 ? 3 : -1, i==2 ? 3 : -1);"
-        " return {float4(p,.5f,1), float4(1)}; }\n";
+        "vertex Out band(uint i [[vertex_id]], constant float &z [[buffer(0)]]) { float2 p = float2(i==1 ? 3 : -1, i==2 ? 3 : -1);"
+        " return {float4(p,z,1), float4(1)}; }\n";
         id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&err];
         if (!lib) fprintf(stderr,"%s\n",err.localizedDescription.UTF8String);
         assert(lib);
@@ -137,9 +138,17 @@ int main(void) {
         id<MTLRenderPipelineState> ps = wire_overlay_pipeline_of(vs,1,0,&p,p.err,sizeof p.err);
         if (!ps) fprintf(stderr,"%s\n",p.err);
         assert(ps && wire_overlay_fragment(0,p.err,sizeof p.err));
-        for (int i=0; i<32; i++) @autoreleasepool { one(q,ps,i&1,(i>>1)&1,(i>>2)&1,((i>>3)&1)*.5f,i>>4); }
+        for (int i=0; i<32; i++) @autoreleasepool { one(q,ps,i&1,(i>>1)&1,(i>>2)&1,((i>>3)&1)*.5f,i>>4,.5f,0,1); }
         assert(wires_steady==16 && wires_shifted==16);
-        printf("wire-overlay: %d pixels passed, both depth conventions, packed and float, visible and hidden, whole and half steps, padded and exact depth\n", 32*W*H);
+        // Reversed depth over clear sky, including the far plane itself.
+        for (int packed=0;packed<2;packed++) @autoreleasepool {
+            one(q,ps,packed,1,0,0,0,0,0,1);
+            one(q,ps,packed,1,0,0,0,0,250,0);
+            one(q,ps,packed,1,0,0,0,.1f/300,250,0);
+            one(q,ps,packed,1,0,0,0,.1f/187.5f,250,.5f);
+            one(q,ps,packed,1,0,0,0,.1f/100,250,1);
+        }
+        printf("wire-overlay: %d pixels passed, both depth conventions and distance fade, packed and float, visible and hidden, whole and half steps, padded and exact depth\n", 42*W*H);
     }
 }
 OBJC
