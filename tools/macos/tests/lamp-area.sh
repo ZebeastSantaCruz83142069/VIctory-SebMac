@@ -33,6 +33,13 @@ static id<MTLLibrary> fixture_library(const char *source, const char *flag, MTLC
     } else {
         assert(++attempts <= 4);
     }
+    // This pass is required independently of sampler and contact choice.
+    // The first speculative set must fail as a whole and retry on demand.
+    if (scenario == 5 && attempts == 1 && cached < 0) {
+        refusals++;
+        NSString *patched = [NSString stringWithFormat:@"#define ambient_hold unavailable_pass\n%s", source];
+        return rgb9_library(patched.UTF8String, flag, co, error);
+    }
     if (scenario == 2 && area) { refusals++; return nil; }
     if ((scenario == 3 && area) || (scenario == 4 && contact)) {
         refusals++;
@@ -167,7 +174,26 @@ int main(int argc, char **argv) {
         device = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [device newCommandQueue];
         assert(queue);
-        int area = scenario == 1 || scenario == 4;
+        int area = scenario == 1 || scenario == 4 || scenario == 5;
+        if (getenv("LAMP_PREPARE")) {
+            const unsigned options = ambient_opt();
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                (void)ambient_compile(options);
+                dispatch_semaphore_signal(done);
+            });
+            assert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 60000000000ull)));
+            assert(attempts > 0);
+            if (scenario == 5) {
+                assert(attempts == 1 && refusals == 1);
+                assert(!ambient_complete(ambient_compile(options)));
+            }
+            // No history, resources or dispatch settings until the first
+            // real call. The meter must observe no sky beforehand.
+            assert(!ambient_cells && !ambient_points && !ambient_depth);
+            assert(!ambient_cached_gather && !ambient_cached_raise);
+            assert(!ambient_area_width && !ambient_large_groups);
+        }
         id<MTLComputePipelineState> pipe = ambient_pipeline(0);
         for (int i = 0; i < 7; i++) assert(ambient_pipeline(i));
         assert(refusals == (scenario == 2 ? 2 : scenario >= 3 ? 1 : 0));
@@ -201,4 +227,8 @@ export VICTORY_METAL_NIGHT_CONTACT=1
 VICTORY_METAL_AMBIENT_OPT=depth,g84 "$tmp/lamp-area" 0
 for scenario in 1 2 3 4; do
     VICTORY_METAL_AMBIENT_OPT=depth,g84,area "$tmp/lamp-area" "$scenario"
+done
+# Area success, missing sampler and a transient missing hold pass.
+for scenario in 1 3 5; do
+    LAMP_PREPARE=1 VICTORY_METAL_AMBIENT_OPT=depth,g84,area "$tmp/lamp-area" "$scenario"
 done

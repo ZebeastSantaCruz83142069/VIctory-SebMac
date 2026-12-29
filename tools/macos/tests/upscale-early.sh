@@ -17,7 +17,18 @@ awk '
     /^static BOOL up_early;$/ {
         controls++
         print "static int fixture_force_fail, fixture_hold, fixture_history;"
+        print "static int fixture_refuse, fixture_attempts;"
         print "static dispatch_semaphore_t fixture_enter, fixture_leave, fixture_done;"
+    }
+    /\*made = sets\[attempt\]\.made;/ {
+        attempts++
+        print
+        print "        fixture_attempts++;"
+        next
+    }
+    /if \(!made\[i\]\) fprintf.*upscaler/ {
+        failures++
+        print "            if (fixture_refuse > attempt) made[i] = nil;"
     }
     /int made = s && picture && warmed;/ {
         held++; publishing = 1
@@ -40,7 +51,7 @@ awk '
         print "                    fixture_history = history_cut;"
     }
     { print }
-    END { if (controls != 1 || held != 1 || published != 1 || reset != 1) exit 1 }
+    END { if (attempts != 1 || failures != 1 || controls != 1 || held != 1 || published != 1 || reset != 1) exit 1 }
 ' "$tmp/body.m" > "$tmp/test.m"
 cat >> "$tmp/test.m" <<'C'
 #include <assert.h>
@@ -107,6 +118,12 @@ static void fixture_frame(int phase, FILE *file, int expected) {
     wait_serial(&w); assert(w.done >= s.serial && !atomic_load(&errors));
     assert(fixture_history == expected);
     [out getBytes:packed_frame bytesPerRow:OW * 4 fromRegion:MTLRegionMake2D(0, 0, OW, OH) mipmapLevel:0];
+    if (fixture_refuse == 2) {
+        for (int i = 0; i < OW * OH; i++) assert(packed_frame[i] == 0xdeadbeef);
+        assert(!fg_pin.valid && fg_pin.reset && !up_previous.at_ns);
+        assert(fg_road_slot == -1 && fg_mfx_last == -1);
+        return;
+    }
     int different = 0;
     for (int i = 0; i < OW * OH; i++) {
         assert(packed_frame[i] != 0xdeadbeef);
@@ -183,6 +200,7 @@ int main(int argc, char **argv) {
         const int recovery = !strcmp(argv[1], "recovery"), late = !strcmp(argv[1], "late");
         fixture_hold = pending || mismatch || late;
         fixture_force_fail = !strcmp(argv[1], "failed");
+        fixture_refuse = !strcmp(argv[1], "retry") ? 1 : !strcmp(argv[1], "lost") ? 2 : 0;
         if (qhd) setenv("VICTORY_METAL_UPSCALE_QHD", "1", 1);
         else fixture_profile();
         fixture_enter = dispatch_semaphore_create(0);
@@ -243,10 +261,27 @@ int main(int argc, char **argv) {
                 }
             }
         }
+        if (fixture_refuse) {
+            assert(!upscale_compile(0)->made[1]);
+            assert(fixture_attempts == 1);
+            if (fixture_refuse == 2) {
+                for (int i = 0; i < 2; i++) {
+                    up_previous.at_ns = 1;
+                    fg_road_slot = 1;
+                    fg_mfx_last = 2;
+                    fg_pin.valid = 1;
+                    fixture_frame(i, NULL, -1);
+                    assert(fixture_attempts == 2);
+                }
+                puts("upscale-early lost cleared both histories and bounded retries");
+                return 0;
+            }
+        }
         for (int plain = 0; plain < 2; plain++) {
             assert(upscale_pipeline(MTLPixelFormatR32Uint, plain));
             assert(upscale_pipeline(MTLPixelFormatRGBA16Float, plain));
         }
+        assert(fixture_attempts == 1 + (fixture_refuse != 0));
         FILE *f = fopen(argv[2], "wbx"); assert(f);
         fixture_frame(0, f, 1);
         fixture_frame(1, f, 1);
@@ -259,7 +294,7 @@ int main(int argc, char **argv) {
 C
 sdk=$(sed -n '/| \/usr\/bin\/clang -arch x86_64 -mmacosx-version-min=15.0/,$p' "$src" | grep -oE '\-framework [A-Za-z]+|\-weak_framework [A-Za-z]+|-l[a-z0-9]+' | sort -u | tr '\n' ' ')
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wno-everything "$tmp/test.m" $sdk -o "$tmp/test"
-for mode in stock ready pending failed mismatch recovery late qhd; do
+for mode in stock ready pending failed retry lost mismatch recovery late qhd; do
     # Each run needs fresh process-wide once tokens, a fresh history and the
     # same options, regardless of settings inherited from the calling shell.
     /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" TMPDIR="$tmp" VICTORY_METAL_CACHE="$tmp" \
@@ -273,6 +308,7 @@ for mode in stock ready pending failed mismatch recovery late qhd; do
     case "$mode" in
         stock) mv "$tmp/frame.bin" "$tmp/stock.bin" ;;
         qhd) test ! -f "$tmp/frame.bin" ;;
+        lost) test ! -f "$tmp/frame.bin" && test "$(grep -c "UPMODE lost" "$tmp/trace")" = 1 || exit 1 ;;
         mismatch) rm "$tmp/frame.bin" ;; # This descriptor uses a different depth format.
         *)
             cmp "$tmp/stock.bin" "$tmp/frame.bin"

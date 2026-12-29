@@ -586,6 +586,8 @@ To find what the estimate costs on the GPU in a scene, `VICTORY_AMBIENT_PROBE=<n
 
 In the v0.1.9 preview, the first 1920×1080 menu picture lets the R7 MetalFX and MVFG path prepare the usual 1280×720 scaler in the background. The first real upscale still checks the dimensions, formats, exposure and content sizing. A different request takes precedence. A failed early build can retry, and the first temporal frame starts with fresh history.
 
+The worker prepares the output shaders and, with ambient estimation enabled, the lighting shaders. Lighting buffers and history are initialized on the first real request. A missing output shader gets one fresh attempt on demand. A missing lighting pass triggers a retry of the entire set to keep writers and readers consistent. If both output paths fail, the renderer discards the old temporal history and reports the first lost output.
+
 With `VICTORY_FRAMEGEN_TIMES=1`, the `UPMODE use` lines report what ran. Mode 0 scales the source directly, 1 sharpens the MetalFX result, and 2 packs the MetalFX result without sharpening. The cumulative counts are `plain`, `resets` and `copies`. A reset can have several causes. Add the corresponding values to decode `reason` (1 for a title cut, 2 for first use, 4 for a change of context or depth convention, 8 for a change of scaler, 16 for a missed present and 32 for a gap of at least 500 ms). Preparation time alone does not tell you how many frames used mode 0.
 
 On a Mac with MetalFX, run the following from the source root. These checks use generated inputs and leave game files alone.

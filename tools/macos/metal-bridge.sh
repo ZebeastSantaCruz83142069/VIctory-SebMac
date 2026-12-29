@@ -12889,17 +12889,23 @@ static void ambient_keep_grid(MTLSize *groups, MTLSize *threads)
         *threads = MTLSizeMake(ambient_area_width, 1, 1);
     }
 }
-static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
+// Only immutable pipeline state is prepared off the submit thread. No
+// buffer or history becomes visible to the blink meter or the title here.
+struct ambient_programs {
+    __strong id<MTLComputePipelineState> made[7], gather, raise;
+    NSUInteger area_width;
+    unsigned opt;
+    int large_groups;
+};
+static const struct ambient_programs *ambient_compile_set(unsigned options, int attempt)
 {
-    static id<MTLComputePipelineState> made[7];
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-        ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-        if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
-        if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
+    static struct ambient_programs sets[2];
+    static dispatch_once_t once[2];
+    struct ambient_programs *result = &sets[attempt];
+    dispatch_once(&once[attempt], ^{
+        __strong id<MTLComputePipelineState> *made = result->made;
         NSError *e = nil;
-        unsigned opt = ambient_opt();
+        unsigned opt = options;
         MTLCompileOptions *co = nil;
         const char *contact = getenv("VICTORY_METAL_NIGHT_CONTACT");
         const int requested = contact && !strcmp(contact, "1");
@@ -12936,11 +12942,11 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                     useContact = requested;
                     continue;
                 }
-                ambient_area_width = width;
+                result->area_width = width;
             }
             break;
         }
-        if ((opt & AO_LARGE) && made[4]) ambient_large_groups = made[4].maxTotalThreadsPerThreadgroup >= 1024;
+        if ((opt & AO_LARGE) && made[4]) result->large_groups = made[4].maxTotalThreadsPerThreadgroup >= 1024;
         if ((opt & AO_DEPTH) && made[3] && made[4]) {
             MTLCompileOptions *cc = [MTLCompileOptions new];
             NSMutableDictionary *macros = co ? [co.preprocessorMacros mutableCopy] : [NSMutableDictionary dictionary];
@@ -12950,12 +12956,55 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             id<MTLFunction> gather = [cached newFunctionWithName:names[3]];
             id<MTLFunction> raise = [cached newFunctionWithName:names[4]];
             if (gather && raise) {
-                ambient_cached_gather = [device newComputePipelineStateWithFunction:gather error:&e];
-                ambient_cached_raise = [device newComputePipelineStateWithFunction:raise error:&e];
-                if (ambient_cached_gather && ambient_cached_raise &&
-                    (!ambient_large_groups || ambient_cached_raise.maxTotalThreadsPerThreadgroup >= 1024))
-                    ambient_depth = [device newBufferWithLength:160 * 90 * sizeof(float) options:MTLResourceStorageModePrivate];
+                result->gather = [device newComputePipelineStateWithFunction:gather error:&e];
+                result->raise = [device newComputePipelineStateWithFunction:raise error:&e];
             }
+        }
+        result->opt = opt;
+    });
+    return result;
+}
+
+static const struct ambient_programs *ambient_compile(unsigned options)
+{
+    return ambient_compile_set(options, 0);
+}
+
+static int ambient_complete(const struct ambient_programs *p)
+{
+    for (int i = 0; i < 7; i++) if (!p->made[i]) return 0;
+    return 1;
+}
+
+// Only at the first real K_AMBIENT, under submit_lock. Keep all buffer
+// initialization and publication in the same order as the ordinary path.
+static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
+{
+    static const struct ambient_programs *programs;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
+        if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
+        const unsigned options = ambient_opt();
+        programs = ambient_compile(options);
+        // A transient failure on the preparation worker must not poison
+        // real use. Retry once as a unit, preserving the sampler/contact
+        // pairing and never mutating a published set.
+        if (!ambient_complete(programs)) {
+            const struct ambient_programs *retry = ambient_compile_set(options, 1);
+            if (ambient_complete(retry)) programs = retry;
+        }
+        const unsigned opt = programs->opt;
+        ambient_area_width = programs->area_width;
+        ambient_large_groups = programs->large_groups;
+        if ((opt & AO_DEPTH) && programs->made[3] && programs->made[4]) {
+            ambient_cached_gather = programs->gather;
+            ambient_cached_raise = programs->raise;
+            if (ambient_cached_gather && ambient_cached_raise &&
+                (!ambient_large_groups || ambient_cached_raise.maxTotalThreadsPerThreadgroup >= 1024))
+                ambient_depth = [device newBufferWithLength:160 * 90 * sizeof(float) options:MTLResourceStorageModePrivate];
             if (!ambient_depth) fprintf(stderr, "victory_metal: VICTORY_METAL_AMBIENT_OPT: no depth cache, the passes as before\n");
         }
         if (opt)
@@ -12965,6 +13014,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                     ambient_depth ? " depth (cache)" : "", (opt & AO_G84) ? " g84 (gather 8x4)" : "",
                     (opt & AO_AREA) ? " area" : "");
     });
+    __strong id<MTLComputePipelineState> const *made = programs->made;
     return pass < 7 ? made[pass] : nil;
 }
 
@@ -13612,11 +13662,15 @@ static const char *UPSCALE_SOURCE =
     "    dst.write(uint4(pack9995(sane(enlarged(src, k, tid).rgb)), 0u, 0u, 0u), tid);\n"
     "}\n";
 
-static id<MTLComputePipelineState> upscale_pipeline(MTLPixelFormat format, int plain)
+struct upscale_programs {
+    __strong id<MTLComputePipelineState> made[4];
+};
+static const struct upscale_programs *upscale_compile(int attempt)
 {
-    static id<MTLComputePipelineState> made[4];
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    static struct upscale_programs sets[2];
+    static dispatch_once_t once[2];
+    dispatch_once(&once[attempt], ^{
+        __strong id<MTLComputePipelineState> *made = sets[attempt].made;
         NSError *e = nil;
         const u64 trace_up_begin = fg_times() ? now_ns() : 0;
         // VIctory Metal 404 (3ac803c2): bound the sharpening lobe using
@@ -13655,12 +13709,18 @@ static id<MTLComputePipelineState> upscale_pipeline(MTLPixelFormat format, int p
             fprintf(stderr, "victory_metal: UPMODE sharpen ns=%llu elapsed_ns=%llu mask=%u\n", t, t - trace_up_begin, mask);
         }
     });
+    return &sets[attempt];
+}
+
+static id<MTLComputePipelineState> upscale_pipeline(MTLPixelFormat format, int plain)
+{
+    int index;
     switch (format) {
         case MTLPixelFormatRGBA16Float: case MTLPixelFormatRGBA32Float: case MTLPixelFormatRG11B10Float:
         case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatRGB10A2Unorm:
-            return made[plain ? 2 : 0];
+            index = plain ? 2 : 0; break;
         case MTLPixelFormatR32Uint:
-            return made[plain ? 3 : 1];
+            index = plain ? 3 : 1; break;
         default: {
             static atomic_int said;
             if (!atomic_exchange(&said, 1))
@@ -13668,6 +13728,10 @@ static id<MTLComputePipelineState> upscale_pipeline(MTLPixelFormat format, int p
             return nil;
         }
     }
+    // Give a missing output pass one fresh attempt on actual demand.
+    // Separate once tokens keep both sets immutable for concurrent readers.
+    const struct upscale_programs *initial = upscale_compile(0);
+    return initial->made[index] ?: upscale_compile(1)->made[index];
 }
 
 static void upscale_start(struct upscale_key want, u64 ticket, int early, struct upscale_use use);
@@ -13895,8 +13959,19 @@ static void upscale_prepare_r7(void)
     fprintf(stderr, "victory_metal: R7 early scaler requested at %llu ns\n", now_ns());
     // The normal pipeline's dispatch_once constructs all four output paths.
     // Keep that independent of the slower scaler creation.
+    // In R7 the first ambient estimate and the first upscale arrive together.
+    // Resolve shared options on the submit thread. Compile only the pipelines
+    // on the sharpening worker, after the upscaler's own passes.
+    const char *lighting = getenv("VICTORY_AMBIENT");
+    const BOOL prepare_ambient = lighting && !strcmp(lighting, "estimate");
+    const unsigned options = prepare_ambient ? ambient_opt() : 0;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        (void)upscale_pipeline(MTLPixelFormatR32Uint, 0);
+        (void)upscale_compile(0);
+        if (prepare_ambient) {
+            const u64 begin = fg_times() ? now_ns() : 0;
+            (void)ambient_compile(options);
+            if (begin) fprintf(stderr, "victory_metal: R7 ambient setup in %.2f ms\n", (now_ns() - begin) * 1e-6);
+        }
     });
     if (upscale_tidy_on()) (void)upscale_tidy_ready();
     upscale_start(want, ticket, 1, (struct upscale_use){0});
@@ -14139,12 +14214,13 @@ static u64 cp_mixed, cp_none, cp_said_ns;
 // view changed. With VICTORY_METAL_AB=light2, in every other AB_FRAMES presents. Under the submit lock.
 static int light_every(void)
 {
-    static int on = -1;
-    if (on < 0) {
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         const char *v = getenv("VICTORY_METAL_LIGHT_EVERY");
         on = v && strcmp(v, "2") == 0;
         if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_LIGHT_EVERY=2: the light estimate is gathered every second frame\n");
-    }
+    });
     return on;
 }
 // The last gathering's near plane, field of view, width and height (words 3, 4, 7 and 8 of its constants), the present
@@ -18255,7 +18331,15 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 if (!up && us) up = upscale_pipeline(uout.pixelFormat, 1);
                 const u64 trace_up_ready = trace_up_start ? now_ns() : 0;
                 if (!up) {
-                    if (trace_up_start) fprintf(stderr, "victory_metal: UPMODE lost ns=%llu\n", trace_up_start);
+                    // Never bridge across an unwritten output, even when
+                    // two upscales share a present. Bound failure logging.
+                    missing_picture_locked();
+                    fg_pin.reset = 1;
+                    static int warned;
+                    if (!warned) {
+                        warned = 1;
+                        fprintf(stderr, "victory_metal: UPMODE lost ns=%llu (no output pipeline)\n", trace_up_start);
+                    }
                     break;
                 }
                 union { uint32_t u; float f; } uf[11];
