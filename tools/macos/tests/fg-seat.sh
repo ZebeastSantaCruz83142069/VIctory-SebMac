@@ -6,7 +6,11 @@
 # Requires macOS with Metal; no game. The CPU draws every picture, the one
 # half way between two of them too, so what a generated frame should show is known exactly. The last four pictures count, in the fast
 # drives all of those from one street lamp to the next: as the car passes one its own shadow swings around it.
-# FG_SEAT_GLASS=1..7 and FG_SEAT_MIRROR=1..21 are separate tests with --drive 3 --view seat.
+# FG_SEAT_GLASS=1..9 and FG_SEAT_MIRROR=1..21 are separate tests with --drive 3 --view seat.
+# Glass 8 ramps opacity along one windshield streak. A two-level
+# change in the inputs and midpoint must not lose a whole color.
+# Glass 9 paints an opaque stripe with plausible matching endpoint
+# colors. The light behind it must remain completely hidden.
 # FG_SEAT_RED=1 reruns the same checks for saturated red taillights.
 # Modes 17..21 require FG_SEAT_RED=1 and byte equality. A broad panel,
 # unrelated red/white lights, a dim prior companion, switching LEDs and
@@ -49,7 +53,7 @@ grep -q 'CABIN_FG' "$src" && has=1 || has=0
 if [ -n "${FG_SEAT_MIRROR:-}" ]; then
     grep -q '#if MIRROR_FG' "$src" && grep -q '@"MIRROR_FG": @(mirror_enabled)' "$here/fg-motion.sh" || { echo 'Mirror tracking unavailable' >&2; exit 2; }
 fi
-if [ "${FG_SEAT_GLASS:-}" = 5 ] || [ "${FG_SEAT_GLASS:-}" = 6 ] || [ "${FG_SEAT_GLASS:-}" = 7 ]; then
+if [ "${FG_SEAT_GLASS:-}" = 5 ] || [ "${FG_SEAT_GLASS:-}" = 6 ] || [ "${FG_SEAT_GLASS:-}" = 7 ] || [ "${FG_SEAT_GLASS:-}" = 8 ] || [ "${FG_SEAT_GLASS:-}" = 9 ]; then
     grep -q '#if GLASS_FG' "$src" || { echo 'Glass tracking unavailable' >&2; exit 2; }
 fi
 tmp=$(mktemp -d)
@@ -339,9 +343,14 @@ static struct hit shown(const struct moment *m, const struct eye *e, float x, fl
             h.c[0]=red ? .80f : .05f; h.c[1]=.10f; h.c[2]=red ? .05f : .80f;
         }
         if (y>-.34f && y<-.14f && fabsf(glass_x(m,e,x,y))<1.4f) {
-            // The same moving light behind a much more opaque streak.
-            const float opacity=pane==7 ? .75f : .25f;
-            for (int j=0; j<3; ++j) h.c[j]=(1-opacity)*h.c[j]+opacity*(j==2 ? .90f : .72f);
+            if (pane==9) {
+                // Opaque pigment. Its color is independent of the world.
+                const float end[]={.12f,.28f,.22f}, pigment=.58f+.80f*(y+.34f);
+                for (int j=0;j<3;j++) h.c[j]=(1-pigment)*end[j]+pigment*(j==2 ? .90f : .72f);
+            } else {
+                const float opacity=pane==7 ? .75f : pane==8 ? .22f+3.0f*(y+.34f) : .25f;
+                for (int j=0; j<3; ++j) h.c[j]=(1-opacity)*h.c[j]+opacity*(j==2 ? .90f : .72f);
+            }
         }
         return h;
     }
@@ -446,6 +455,38 @@ static void keep(const char *folder, int d, BOOL seat, const char *what, const u
     char f[1024]; if (snprintf(f, sizeof f, "%s/seat-%d-%s-%s.ppm", folder, d, seat ? "seat" : "chase", what) >= (int)sizeof f) return;
     FILE *o = fopen(f, "wb"); if (!o) return; fprintf(o, "P6\n%d %d\n255\n", OW, OH); for (int i = 0; i < OW*OH; ++i) fwrite(p + 4*i, 1, 3, o); fclose(o);
 }
+// Sample the same fixed crossing as glass 6, with a gradual change
+// in opacity along the streak. Ignore gaps and discontinuities in source
+// or ground truth. A hard choice between two colors would leave a seam.
+static BOOL paneRamp(int on,const uint8_t *a,const uint8_t *b,const uint8_t *mid,
+                     const uint8_t *got,const uint16_t *where) {
+    int count=0, links=0, peak=0, previous=-2;
+    double error=0;
+    for (int y=0;y<OH;y++) {
+        const int i=y*OW+422,j=4*i;
+        if (!(where[i]&(1u<<R_GLASS))) continue;
+        if (pane==9) {
+            if (memcmp(a+j,b+j,3) || memcmp(b+j,mid+j,3)) return NO;
+        } else if (b[j+2]<86 || a[j+2]<86 || b[j]>170 || a[j]>170 || mid[j]<138 ||
+            mid[j+2]>215 || abs((int)a[j]-b[j])>2) return NO;
+        ++count;
+        int input=0,jump=0;
+        for (int c=0;c<3;c++) {
+            error+=abs((int)got[j+c]-mid[j+c]);
+            if (previous!=y-1) continue;
+            const int k=j+c,l=k-4*OW;
+            input=fmax(input,fmax(abs((int)b[k]-b[l]),fmax(abs((int)a[k]-a[l]),abs((int)mid[k]-mid[l]))));
+            jump=fmax(jump,abs(((int)got[k]-mid[k])-((int)got[l]-mid[l])));
+        }
+        if (previous==y-1 && input<=2) { ++links; if (jump>peak) peak=jump; }
+        previous=y;
+    }
+    const double mae=error/(3.*fmax(1,count));
+    printf("pane ramp arm %d samples %d links %d MAE %.3f peak residual jump %d\n",on,count,links,mae,peak);
+    if (count<160 || links<150) return NO;
+    if (!on) return YES;
+    return pane==9 ? error==0 : peak<=12 && mae<20.0;
+}
 static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, const char *folder) {
     struct maker m[2] = {{0}}; struct score off[3] = {{{0}}}; float step[2][64]; int found[2] = {0}, ground[2] = {0}; BOOL ok = YES; const int frames = drives[d].frames, last = mirror==16 ? 12 : mirror==6 || (mirror==8 || mirror>=10) ? 8 : scored_(d);
     double cross_mae[2]={0};
@@ -498,7 +539,9 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
             }
             for (int on = 0; on < 2; ++on) {
                 uint8_t *q = make(&m[on], a, b, 513); if (!q) return NO;
-                if (pane>=5 && n==frames-1) {
+                if (pane>=8 && n==frames-1) {
+                    ok &= paneRamp(on,older,p,want,q,where);
+                } else if (pane>=5 && n==frames-1) {
                     int count=0, kept=0;
                     double err=0;
                     for (int y=0; y<OH; ++y) {
@@ -615,8 +658,8 @@ int main(int count, char **args) { @autoreleasepool {
     if (mirror && (mirror<1 || mirror>21 || (mirror>=17 && !red_lights) || !HAS_CABIN || pane || atoi(args[1])!=3 || strcmp(args[2],"seat"))) {
         fprintf(stderr,"FG_SEAT_MIRROR=1..21 needs --drive 3 --view seat and a compatible bridge (17..21 also need FG_SEAT_RED=1)\n"); return 2;
     }
-    if (pane && (pane<1 || pane>7 || (pane>=5 && !HAS_CABIN) || atoi(args[1])!=3 || strcmp(args[2], "seat"))) {
-        fprintf(stderr,"FG_SEAT_GLASS=1..7 needs --drive 3 --view seat\n"); return 2;
+    if (pane && (pane<1 || pane>9 || (pane>=5 && !HAS_CABIN) || atoi(args[1])!=3 || strcmp(args[2], "seat"))) {
+        fprintf(stderr,"FG_SEAT_GLASS=1..9 needs --drive 3 --view seat\n"); return 2;
     }
     const BOOL ok = run(dev, queue, atoi(args[1]), !strcmp(args[2], "seat"), count > 3 ? args[3] : NULL); printf("  %s\n", !HAS_CABIN ? "measured only" : ok ? "passed" : "FAILED"); return !ok;
 } }
