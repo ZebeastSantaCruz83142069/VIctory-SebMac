@@ -36,8 +36,13 @@ int main(void) {
         id<MTLBuffer> args=[dev newBufferWithLength:N*16 options:MTLResourceStorageModeShared];
         unsigned sizes[]={0,1,2,17,31,32,33,63,64,65,127,128,129,283,513,1025,4096};
         unsigned cases=0, seed=327;
-        for (int config=0; config<8; config++) {
-            for (int m=0;m<2;m++) memset(heads[m].contents,0,48);
+        for (int config=0; config<12; config++) {
+            for (int m=0;m<2;m++) {
+                uint32_t *h=heads[m].contents;
+                memset(h,0,48);
+                // Compare modulo-32-bit accounting across counter wraps as well.
+                h[3]=h[4]=h[5]=h[6]=h[10]=h[11]=UINT32_MAX-7u;
+            }
             for (unsigned z=0;z<sizeof sizes/sizeof *sizes;z++) @autoreleasepool {
                 uint32_t n=sizes[z];
                 for (unsigned i=0;i<n;i++) {
@@ -45,10 +50,17 @@ int main(void) {
                     uint32_t *a=(uint32_t*)args.contents+4*i;
                     a[0]=config>=6 ? 99999 : i%5 ? (seed>>16)%41 : 0;
                     a[1]=i%7?1:0; a[2]=i%11?2:0;
+                    uint32_t threads=config>=6 ? 1024 : 64, stride=(seed%32+1)*4;
+                    if (config>=8) {
+                        // 256 threads and stride 4 cross the 27-bit bound at 32768 groups.
+                        // Put a single larger job in lane 31 of alternating tiles.
+                        threads=256; stride=4;
+                        a[0]=32767u+(config>=10 && i%64==31); a[1]=a[2]=1;
+                    }
                     ((Job*)jobs.contents)[i]=(Job){i%3 ? args.gpuAddress+16*i : 0,
-                        MIN(a[0],65535),config>=6?1024:64,(seed%32+1)*4,64*i};
+                        MIN(a[0],65535),threads,stride|(i%7==0),64*i};
                 }
-                uint32_t params[]={n,config&2 ? 1048576 : 1073741824,config&1,1};
+                uint32_t params[]={n,config<8 && (config&2) ? 1048576 : 1073741824,config&1,(config&2)!=0};
                 for (unsigned m=0;m<2;m++) {
                     memset(outputs[m].contents,0x55,N*64);
                     id<MTLCommandBuffer> cb=[queue commandBuffer];
