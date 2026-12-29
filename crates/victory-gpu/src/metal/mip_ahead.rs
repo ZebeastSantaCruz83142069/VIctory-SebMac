@@ -114,9 +114,11 @@ mod live {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::{Condvar, MutexGuard};
     use std::thread::{Builder, JoinHandle};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     static STARTED: AtomicU64 = AtomicU64::new(0);
+    static SPAWN_US: AtomicU64 = AtomicU64::new(0);
+    static JOIN_US: AtomicU64 = AtomicU64::new(0);
     static MADE: AtomicU64 = AtomicU64::new(0);
     static BYTES: AtomicU64 = AtomicU64::new(0);
     static MET: AtomicU64 = AtomicU64::new(0);
@@ -125,8 +127,8 @@ mod live {
     static PRESSURE: AtomicU64 = AtomicU64::new(0);
     static NAMES: Mutex<Names<Hosted>> = Mutex::new(Names::new());
     static MORE: Condvar = Condvar::new();
-    // Serializes startup with the drain. Neither the handle lock nor the
-    // names lock is held across thread creation, allocation or joining.
+    // The handle lock serializes creation with the drain. Neither lock
+    // is held across a join. The helper never needs the handle lock.
     static WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
     pub(crate) fn on() -> bool {
@@ -176,6 +178,7 @@ mod live {
             return;
         }
         drop(n);
+        let then = Instant::now();
         match Builder::new().name("victory-mip-ahead".into()).spawn(work) {
             Ok(job) => {
                 *worker = Some(job);
@@ -183,6 +186,7 @@ mod live {
             }
             Err(e) => tracing::warn!(%e, "mip helper unavailable, allocating on drain"),
         }
+        SPAWN_US.fetch_add(then.elapsed().as_micros() as u64, Relaxed);
     }
 
     fn next() -> Option<Weak<Hosted>> {
@@ -259,8 +263,13 @@ mod live {
             // any lock acquired by the helper.
             names().jobs.clear();
             MORE.notify_one();
-            if let Some(job) = self.0.take() && job.join().is_err() {
-                tracing::warn!("mip helper stopped early");
+            if let Some(job) = self.0.take() {
+                let then = Instant::now();
+                let result = job.join();
+                JOIN_US.fetch_add(then.elapsed().as_micros() as u64, Relaxed);
+                if result.is_err() {
+                    tracing::warn!("mip helper stopped early");
+                }
             }
             names().reset();
         }
@@ -275,6 +284,8 @@ mod live {
             tracing::info!(
                 frames,
                 bursts = STARTED.swap(0, Relaxed),
+                spawn_us = SPAWN_US.swap(0, Relaxed),
+                join_us = JOIN_US.swap(0, Relaxed),
                 made = MADE.swap(0, Relaxed),
                 charged_kib = BYTES.swap(0, Relaxed) >> 10,
                 waits = MET.swap(0, Relaxed),
@@ -410,7 +421,7 @@ mod tests {
         let _one = super::super::gpu_tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
         let _late = crate::metal::queue::hold_late_alone();
         let before = mipcard::standing();
-        for _ in 0..2 {
+        for round in 0..2 {
             let all: Vec<_> = (0..BURST).map(|_| hosted()).collect();
             for (i, t) in all.iter().enumerate() {
                 assert_eq!(note(t), i + 1 == BURST);
@@ -418,6 +429,15 @@ mod tests {
             assert!(all.iter().all(|t| !t.asked()));
             start();
             let batch = seal().unwrap();
+            if round == 0 {
+                // Only the helper can publish the tail before the drain.
+                // In round two let the drain race the worker immediately.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !all.last().unwrap().asked() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert!(all.last().unwrap().asked(), "the burst worker made no texture before drain");
+            }
             for t in &all {
                 assert!(t.texture().is_some());
             }
