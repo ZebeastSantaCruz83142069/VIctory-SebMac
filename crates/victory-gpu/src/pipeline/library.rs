@@ -45,6 +45,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -716,15 +717,115 @@ fn save_early(
     Ok(Some(keys.len()))
 }
 
+const SAVE_EVERY: Duration = Duration::from_secs(20);
+const LATE_EVERY: Duration = Duration::from_secs(2);
+
+// Only a missed Metal graphics draw requests a shorter interval. The
+// deadline is measured from completion of the last actual write attempt.
+// Background workers never wait on another writer. A forced shutdown
+// save serializes with that writer and takes a fresh snapshot.
+struct MetalHistory {
+    late: AtomicBool,
+    last: Mutex<Option<Instant>>,
+}
+
+impl MetalHistory {
+    const fn new() -> Self {
+        Self { late: AtomicBool::new(false), last: Mutex::new(None) }
+    }
+
+    // The first request wakes one existing worker. A new request during
+    // a snapshot stays set until the subsequent save has examined it.
+    fn request(&self) -> bool {
+        !self.late.swap(true, Ordering::AcqRel)
+    }
+
+    fn remaining(last: Option<Instant>, at: Instant, interval: Duration) -> Duration {
+        last.map_or(Duration::ZERO, |t| interval.saturating_sub(at.saturating_duration_since(t)))
+    }
+
+    // Called with the work queue locked. Never wait here for disk I/O.
+    fn idle(&self, clock: impl FnOnce() -> Instant) -> Duration {
+        if !self.late.load(Ordering::Acquire) {
+            return SAVE_EVERY;
+        }
+        match self.last.try_lock() {
+            Ok(last) => Self::remaining(*last, clock(), LATE_EVERY),
+            Err(std::sync::TryLockError::Poisoned(e)) => Self::remaining(*e.into_inner(), clock(), LATE_EVERY),
+            Err(std::sync::TryLockError::WouldBlock) => LATE_EVERY,
+        }
+    }
+
+    fn save(
+        &self,
+        force: bool,
+        clock: impl Fn() -> Instant,
+        write: impl FnOnce() -> std::io::Result<Option<usize>>,
+    ) -> std::io::Result<Option<usize>> {
+        let mut last = if force {
+            self.last.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match self.last.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            }
+        };
+        let interval = if self.late.load(Ordering::Acquire) { LATE_EVERY } else { SAVE_EVERY };
+        if !force && !Self::remaining(*last, clock(), interval).is_zero() {
+            return Ok(None);
+        }
+        let late = self.late.swap(false, Ordering::AcqRel);
+        let result = write();
+        if !matches!(&result, Ok(None)) {
+            *last = Some(clock());
+        }
+        if late && result.is_err() {
+            // save_early has restored USED_CHANGED. Retain the shorter
+            // retry deadline even when no new pipeline is created.
+            self.late.store(true, Ordering::Release);
+        }
+        result
+    }
+}
+
+static METAL_HISTORY: MetalHistory = MetalHistory::new();
+
+pub(super) fn request_late_history() -> bool {
+    crate::metal::on() && DIR.get().is_some() && METAL_HISTORY.request()
+}
+
+pub(super) fn history_idle() -> Duration {
+    METAL_HISTORY.idle(Instant::now)
+}
+
+fn save_history(dir: &std::path::Path, metal: bool, force: bool) {
+    if metal && !force && !USED_CHANGED.load(Ordering::Acquire) && !METAL_HISTORY.late.load(Ordering::Acquire) {
+        return;
+    }
+    let write = || save_early(dir, &USED_CHANGED, || {
+        used().as_ref().map(Used::list).unwrap_or_default()
+    });
+    let result = if metal { METAL_HISTORY.save(force, Instant::now, write) } else { write() };
+    match result {
+        Err(e) => tracing::warn!(error = %e, "early pipeline list not saved, will retry"),
+        Ok(Some(early)) => tracing::info!(early, "saved early pipeline list"),
+        Ok(None) => {}
+    }
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`); the early list alone if
 /// that is all that changed.
 pub(crate) fn save(now: bool) {
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let Some(dir) = DIR.get() else {
         return;
     };
+    if crate::metal::on() {
+        save_history(dir, true, now);
+        return;
+    }
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
@@ -733,15 +834,7 @@ pub(crate) fn save(now: bool) {
         *last = Some(std::time::Instant::now());
     }
     let Some(library) = library() else {
-        // Metal has no D3D12 ID3D12PipelineLibrary, but still persists the
-        // early-pipelines list so subsequent runs pre-warm Metal PSOs upfront.
-        match save_early(dir, &USED_CHANGED, || {
-            used().as_ref().map(Used::list).unwrap_or_default()
-        }) {
-            Err(e) => tracing::warn!(error = %e, "early pipeline list not saved, will retry"),
-            Ok(Some(early)) => tracing::info!(early, "saved early pipeline list"),
-            Ok(None) => {}
-        }
+        save_history(dir, false, now);
         return;
     };
     let (blob, prebuilt) = {
@@ -1713,6 +1806,125 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn metal_history_spaces_adjacent_drains_and_flushes_after_idle() {
+        let history = MetalHistory::new();
+        let start = Instant::now();
+        let t = |ms| start + Duration::from_millis(ms);
+        assert_eq!(history.idle(|| start), SAVE_EVERY);
+        assert!(history.request());
+        assert_eq!(history.idle(|| start), Duration::ZERO);
+        let clock = std::cell::Cell::new(start);
+        assert_eq!(history.save(false, || clock.get(), || {
+            clock.set(t(250)); // measure from disk completion
+            Ok(Some(1))
+        }).unwrap(), Some(1));
+        for ms in [251, 500, 1100, 2249] {
+            assert_eq!(history.request(), ms == 251);
+            assert_eq!(history.save(false, || t(ms), || panic!("early write")).unwrap(), None);
+        }
+        assert_eq!(history.idle(|| t(2249)), Duration::from_millis(1));
+        // No new batch. The worker wakes on its own shortened idle timer.
+        assert_eq!(history.idle(|| t(2250)), Duration::ZERO);
+        assert_eq!(history.save(false, || t(2250), || Ok(Some(2))).unwrap(), Some(2));
+        assert_eq!(history.idle(|| t(2250)), SAVE_EVERY);
+        assert_eq!(history.save(false, || t(22400), || Ok(Some(3))).unwrap(), Some(3));
+    }
+
+    #[test]
+    fn metal_history_retries_a_failed_write_without_new_activity() {
+        let history = MetalHistory::new();
+        let start = Instant::now();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(EARLY_FILE);
+        std::fs::create_dir(&target).unwrap();
+        let pending = AtomicBool::new(true);
+        let write = || save_early(dir.path(), &pending, || vec!["a".repeat(32)]);
+        assert!(history.request());
+        assert!(history.save(false, || start, write).is_err());
+        assert!(pending.load(Ordering::Relaxed));
+        std::fs::remove_dir(&target).unwrap();
+        assert_eq!(history.idle(|| start), LATE_EVERY);
+        assert_eq!(history.save(false, || start, write).unwrap(), None);
+        assert_eq!(history.save(false, || start + LATE_EVERY, write).unwrap(), Some(1));
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "a".repeat(32));
+        assert_eq!(history.idle(|| start + LATE_EVERY), SAVE_EVERY);
+    }
+
+    #[test]
+    fn simultaneous_metal_requests_have_one_wakeup_and_one_writer() {
+        let history = MetalHistory::new();
+        let wakes = AtomicU64::new(0);
+        let writes = AtomicU64::new(0);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    if history.request() {
+                        wakes.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    history.save(false, || start, || {
+                        writes.fetch_add(1, Ordering::Relaxed);
+                        Ok(Some(1))
+                    }).unwrap();
+                });
+            }
+        });
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+        assert_eq!(history.idle(|| start), SAVE_EVERY);
+    }
+
+    #[test]
+    fn metal_shutdown_writes_the_latest_snapshot_even_during_a_save() {
+        use std::sync::Barrier;
+        let history = MetalHistory::new();
+        let start = Instant::now();
+        let began = Barrier::new(2);
+        let resume = Barrier::new(2);
+        let dir = tempfile::tempdir().unwrap();
+        let dirty = AtomicBool::new(true);
+        assert!(history.request());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                history.save(false, || start, || save_early(dir.path(), &dirty, || {
+                    began.wait();
+                    resume.wait();
+                    vec!["a".repeat(32)]
+                })).unwrap();
+            });
+            began.wait();
+            dirty.store(true, Ordering::Relaxed);
+            let wake = history.request();
+            let busy = history.idle(|| start);
+            let skipped = history.save(false, || start, || Ok(Some(7)));
+            resume.wait();
+            assert!(wake);
+            assert_eq!(busy, LATE_EVERY);
+            assert_eq!(skipped.unwrap(), None);
+            // The explicit shutdown save bypasses the two second minimum.
+            assert_eq!(history.save(true, || start, || save_early(dir.path(), &dirty, || {
+                vec!["b".repeat(32), "a".repeat(32)]
+            })).unwrap(), Some(2));
+        });
+        let target = dir.path().join(EARLY_FILE);
+        let text = std::fs::read_to_string(&target).unwrap();
+        let next = Used::read(&text);
+        assert!(next.wants(&"b".repeat(32), true));
+        assert_eq!(next.list(), ["b".repeat(32), "a".repeat(32)]);
+        assert_eq!(history.idle(|| start), SAVE_EVERY);
+        assert_eq!(history.save(false, || start + SAVE_EVERY, || {
+            save_early(dir.path(), &dirty, || panic!("stale delayed snapshot"))
+        }).unwrap(), None);
+        assert_eq!(std::fs::read_to_string(target).unwrap(), text);
     }
 
     #[test]

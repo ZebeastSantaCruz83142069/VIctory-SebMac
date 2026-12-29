@@ -490,6 +490,13 @@ pub(crate) fn note_left_out(p: &Pending) {
                 if p.compute {
                     tracing::warn!(key = %p.key, shaders = ?p.shaders, "a dispatch was left out: its pipeline is not made yet");
                 } else {
+                    if p.used.load(Ordering::Relaxed) && super::library::request_late_history() {
+                        // Pair this one notification with the queue's wait predicate.
+                        // Workers never hold this queue lock during compilation or I/O.
+                        let (lock, wake) = &QUEUES[usize::from(p.screen)];
+                        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        wake.notify_one();
+                    }
                     tracing::warn!(
                         key = %p.key, shaders = ?p.shaders, frame = crate::frame::current(),
                         taken = p.taken.load(Ordering::Relaxed),
@@ -783,15 +790,19 @@ fn work(kind: usize) {
                 if let Some(p) = queues.iter_mut().find_map(VecDeque::pop_front) {
                     break p;
                 }
-                let (held, waited) = work
-                    .wait_timeout(queues, Duration::from_secs(20))
-                    .unwrap_or_else(|e| e.into_inner());
-                queues = held;
-                if waited.timed_out() {
-                    drop(queues);
-                    super::library::save(false);
-                    queues = lock.lock().unwrap_or_else(|e| e.into_inner());
+                // A late draw can need a trailing save even when this pool
+                // receives no further work. Keep normal jobs ahead of timers.
+                let delay = super::library::history_idle();
+                if !delay.is_zero() {
+                    let (held, waited) = work.wait_timeout(queues, delay).unwrap_or_else(|e| e.into_inner());
+                    queues = held;
+                    if !waited.timed_out() {
+                        continue;
+                    }
                 }
+                drop(queues);
+                super::library::save(false);
+                queues = lock.lock().unwrap_or_else(|e| e.into_inner());
             }
         };
         if p.taken.swap(true, Ordering::Relaxed) {
