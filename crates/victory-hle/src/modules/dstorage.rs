@@ -1563,7 +1563,7 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
     if let (true, Some(tables)) = (direct, tables) {
         let unpack = |packed: &[u8]| {
             into_destination_with(request, size, Some(&SCATTERED), |out| {
-                bcpack::decode(bc, packed, out, tables)
+                unpack_bc(bc, packed, out, tables)
                     .map(|()| out.len())
                     .map_err(|e| fail(INVALID_DATA, &e.to_string()))
             })
@@ -1591,12 +1591,73 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+        Some(tables) => unpack_bc(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     done();
+    Ok(())
+}
+
+/// The wide lane decoder from HybridMac via ZverDVD v0.6.5, using the
+/// tables already loaded and validated by this build. Both DirectStorage
+/// paths come here after inflation and destination validation.
+#[derive(Clone, Copy, PartialEq)]
+enum BcMode {
+    Scalar,
+    Wide,
+    Check,
+}
+
+fn unpack_bc(bc: u8, src: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), bcpack::Error> {
+    static MODE: OnceLock<BcMode> = OnceLock::new();
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_BCPACK_FAST").as_deref() {
+        Ok("wide") => BcMode::Wide,
+        Ok("check") => BcMode::Check,
+        _ => BcMode::Scalar,
+    });
+    if mode == BcMode::Scalar || FAILED.load(Ordering::Relaxed) {
+        return bcpack::decode(bc, src, out, tables);
+    }
+    unpack_bc_as(bc, src, out, tables, mode, &FAILED)
+}
+
+fn unpack_bc_as(
+    bc: u8,
+    src: &[u8],
+    out: &mut [u8],
+    tables: &Tables,
+    mode: BcMode,
+    failed: &AtomicBool,
+) -> Result<(), bcpack::Error> {
+    if mode == BcMode::Check {
+        // Check mode always publishes the established decoder's bytes.
+        bcpack::decode(bc, src, out, tables)?;
+        let mut trial = vec![0; out.len()];
+        if bcpack::decode_wide(bc, src, &mut trial, tables).is_err() || trial.as_slice() != out {
+            failed.store(true, Ordering::Relaxed);
+            tracing::error!(bc, "BCPack comparison failed, disabling wide decoder");
+        } else {
+            static CHECKED: AtomicU64 = AtomicU64::new(0);
+            let checked = CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
+            if checked.is_power_of_two() {
+                tracing::info!(checked, "BCPack wide results matched the scalar decoder");
+            }
+        }
+        return Ok(());
+    }
+    if mode == BcMode::Wide && bcpack::decode_wide(bc, src, out, tables).is_ok() {
+        return Ok(());
+    }
+    // Preserve request error handling on malformed data. A valid stream
+    // refused by the new path disables it for the rest of this process.
+    bcpack::decode(bc, src, out, tables)?;
+    if mode == BcMode::Wide {
+        failed.store(true, Ordering::Relaxed);
+        tracing::warn!(bc, "BCPack wide decoder refused a valid stream, using scalar decoding");
+    }
     Ok(())
 }
 
@@ -3345,6 +3406,21 @@ mod tests {
         out[..8].copy_from_slice(&block(138, 125, 0));
         out[8..].copy_from_slice(&block(139, 126, 1));
         out
+    }
+
+    #[test]
+    fn bcpack_wide_and_check_match_the_scalar_worker() {
+        with_test_tables();
+        let tables = bcpack_tables().unwrap();
+        for mode in [BcMode::Scalar, BcMode::Check, BcMode::Wide] {
+            let failed = AtomicBool::new(false);
+            let mut out = [0xaa; 16];
+            unpack_bc_as(4, &BC4_STREAM, &mut out, tables, mode, &failed).unwrap();
+            assert_eq!(out, bc4_blocks());
+            assert!(unpack_bc_as(4, &BC4_STREAM[..10], &mut out, tables, mode, &failed).is_err());
+            assert_eq!(out, bc4_blocks());
+            assert!(!failed.load(Ordering::Relaxed));
+        }
     }
 
     #[test]

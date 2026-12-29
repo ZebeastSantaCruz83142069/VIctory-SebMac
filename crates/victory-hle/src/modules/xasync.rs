@@ -392,8 +392,38 @@ pub fn XTaskQueueCreate(work: u32, completion: u32, out: *mut *const Queue) -> H
     S_OK
 }
 
+/// `VICTORY_NULL_QUEUE_PORT=1` (off by default; from larp dde59866, there
+/// from skuza-oss/vodka 8f6d27d9, credited to Nik1313132; GPL-3.0-or-later):
+/// asked for a port of no queue (a null handle), [`XTaskQueueGetPort`]
+/// refuses, as the Xbox API does. Without it the caller gets the process
+/// queue's port.
+fn null_queue_refused() -> bool {
+    #[cfg(test)]
+    if let Some(asked) = tests::NULL_REFUSED.with(|r| r.get()) {
+        return asked;
+    }
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var("VICTORY_NULL_QUEUE_PORT").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("VICTORY_NULL_QUEUE_PORT=1: a port of no queue is refused");
+        }
+        on
+    });
+    *ON
+}
+
 /// A port handle points at the port, which its queue keeps alive.
 pub fn XTaskQueueGetPort(handle: *const Queue, port: u32, out: *mut *const c_void) -> HRESULT {
+    if handle.is_null() {
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        let (times, refused) = (ASKED.fetch_add(1, Ordering::Relaxed) + 1, null_queue_refused());
+        if times.is_power_of_two() {
+            tracing::warn!(times, refused, "XTaskQueueGetPort: the title asks for a port of no queue (VICTORY_NULL_QUEUE_PORT=1 refuses it)");
+        }
+        if refused {
+            return E_INVALIDARG;
+        }
+    }
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
@@ -1268,6 +1298,30 @@ static VTABLE: Methods<31> = Methods([
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
+
+    thread_local! {
+        /// `VICTORY_NULL_QUEUE_PORT` for this thread's calls, in place of the process's.
+        pub(super) static NULL_REFUSED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// A port of no queue: the process queue's without the switch, none with it; a queue's own either way.
+    #[test]
+    fn a_port_of_no_queue_is_refused_only_with_the_switch() {
+        let nothing = 0x1234usize as *const c_void;
+        let mut queue = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(Mode::Manual as u32, Mode::Manual as u32, &mut queue), S_OK);
+        for (refused, result) in [(false, S_OK), (true, E_INVALIDARG)] {
+            NULL_REFUSED.with(|r| r.set(Some(refused)));
+            let mut out = nothing;
+            assert_eq!(XTaskQueueGetPort(std::ptr::null(), WORK, &mut out), result);
+            assert_eq!(out == nothing, refused, "written only with a port");
+            let mut own = nothing;
+            assert_eq!(XTaskQueueGetPort(queue, WORK, &mut own), S_OK);
+            assert!(own != nothing && own != out);
+        }
+        NULL_REFUSED.with(|r| r.set(None));
+        XTaskQueueCloseHandle(queue);
+    }
 
     fn slot<F: Copy>(offset: usize) -> F {
         crate::modules::xgameruntime::method(&OBJECT, offset)

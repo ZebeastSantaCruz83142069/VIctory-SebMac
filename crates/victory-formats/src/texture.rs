@@ -76,6 +76,17 @@ pub fn take_macrotile_count() -> u64 {
     MACROTILE_COUNT.swap(0, Relaxed)
 }
 
+/// mac (`VICTORY_ROW_BOUNDS=1`, set by the GPU layer; from WinMac #497,
+/// GPL-3.0-or-later): where a row's bytes begin and end is taken from its
+/// first and last element ([`Layout::row_ends`]). Off unless turned on.
+static ROW_ENDS: AtomicBool = AtomicBool::new(false);
+
+/// Take a row's bounds from its two ends (`on`), or from every element of it
+/// as before.
+pub fn set_row_ends(on: bool) {
+    ROW_ENDS.store(on, Relaxed);
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: this thread's detiles with whole micro tiles or without.
@@ -782,6 +793,40 @@ impl Layout {
         )
     }
 
+    /// Where the bytes of a row of `m` lie from the row's start on: the
+    /// first, and behind the last. `None` for a tiled row of no elements.
+    fn row_bounds(&self, m: &Mip) -> Option<(usize, usize)> {
+        if self.desc.swizzle == Swizzle::LINEAR {
+            Some((0, m.width as usize * self.desc.element_bytes as usize))
+        } else if ROW_ENDS.load(Relaxed) {
+            self.row_ends(m)
+        } else {
+            self.row_scan(m)
+        }
+    }
+
+    /// [`Layout::row_bounds`] of a tiled row, from every element of it.
+    fn row_scan(&self, m: &Mip) -> Option<(usize, usize)> {
+        let n = self.desc.element_bytes as usize;
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        for x in 0..m.width {
+            let c = self.column(m, x) as usize;
+            lo = lo.min(c);
+            hi = hi.max(c + n);
+        }
+        (lo < hi).then_some((lo, hi))
+    }
+
+    /// The same from its first and last element alone. The patterns there
+    /// are ([`pattern`]; none for the swizzles that mix in other bits, see
+    /// [`Layout::addressable`]) have the bits of X in ascending order, and a
+    /// block's bytes lie behind those of the block before it, so an
+    /// element's place rises with X.
+    fn row_ends(&self, m: &Mip) -> Option<(usize, usize)> {
+        let last = m.width.checked_sub(1)?;
+        Some((self.column(m, 0) as usize, self.column(m, last) as usize + self.desc.element_bytes as usize))
+    }
+
     /// The rows (in elements, the same for every depth slice) of mip `mip`
     /// of array slice `slice` (3D: 0) whose tiled bytes overlap `ranges`
     /// (byte offsets into the texture's memory, sorted and disjoint), and
@@ -805,20 +850,7 @@ impl Layout {
         let n = self.desc.element_bytes as usize;
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         // A row's bytes lie in [row start + lo, row start + hi).
-        let (lo, hi) = if linear {
-            (0, m.width as usize * n)
-        } else {
-            let (mut lo, mut hi) = (usize::MAX, 0usize);
-            for x in 0..m.width {
-                let c = self.column(m, x) as usize;
-                lo = lo.min(c);
-                hi = hi.max(c + n);
-            }
-            if lo >= hi {
-                return None;
-            }
-            (lo, hi)
-        };
+        let (lo, hi) = self.row_bounds(m)?;
         let start = |z: u32, y: u32| {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
@@ -875,20 +907,7 @@ impl Layout {
         }
         let n = self.desc.element_bytes as usize;
         let linear = self.desc.swizzle == Swizzle::LINEAR;
-        let (lo, hi) = if linear {
-            (0, m.width as usize * n)
-        } else {
-            let (mut lo, mut hi) = (usize::MAX, 0usize);
-            for x in 0..m.width {
-                let c = self.column(m, x) as usize;
-                lo = lo.min(c);
-                hi = hi.max(c + n);
-            }
-            if lo >= hi {
-                return None;
-            }
-            (lo, hi)
-        };
+        let (lo, hi) = self.row_bounds(m)?;
         let (s, inner) = self.split(slice);
         let base = u64::from(s) * self.slice_size + m.offset;
         let row_start = |y: u32| -> usize {
@@ -2949,5 +2968,41 @@ mod tests {
                  {band_rows:.2} by rows, {band_blocks:.2} block by block"
             );
         }
+    }
+
+    /// `VICTORY_ROW_BOUNDS=1` (WinMac #497): what the two ends of a row say
+    /// is what all its elements say, for every pattern, element size, mip
+    /// (the tail's too) and width about a block's.
+    #[test]
+    fn a_rows_two_ends_bound_all_its_elements() {
+        for (kind, block_log2) in [(0, 8), (0, 12), (0, 16), (1, 8), (1, 12), (1, 16), (2, 12), (2, 16)] {
+            for element_log2 in 0..=4 {
+                let x = &pattern(kind, element_log2, block_log2)[0];
+                assert!(x.windows(2).all(|bits| bits[0] < bits[1]), "{kind} {element_log2} {block_log2}: {x:?}");
+            }
+        }
+        let tiled =
+            [Swizzle::SW_256B_S, Swizzle::SW_256B_D, Swizzle::SW_4KB_S, Swizzle::SW_4KB_D, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D];
+        let mut compared = 0;
+        for swizzle in tiled {
+            for element_bytes in [1, 2, 4, 8, 16] {
+                for width in [1, 2, 3, 7, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1024, 4096] {
+                    let flat = desc(width, 31, 8, element_bytes, swizzle);
+                    let volume = matches!(swizzle, Swizzle::SW_4KB_S | Swizzle::SW_64KB_S)
+                        .then_some(Desc { dimension: Dimension::Tex3d, depth: 17, ..flat });
+                    for d in std::iter::once(flat).chain(volume) {
+                        let layout = Layout::new(&d).unwrap();
+                        assert!(layout.addressable());
+                        for m in &layout.mips {
+                            let scanned = layout.row_scan(m);
+                            assert!(scanned.is_some());
+                            assert_eq!(layout.row_ends(m), scanned, "{d:?} {m:?}");
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 1000, "{compared}");
     }
 }

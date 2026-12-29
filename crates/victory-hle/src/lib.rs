@@ -12,6 +12,12 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 mod host;
+// ZverDVD 0.6.5 (098a8d38) optimized opus-pure 0.2.4 transform.
+// The fallback is still the workspace dependency. See opus/LICENSE.
+#[cfg(windows)]
+mod opus;
+#[cfg(target_arch = "arm64ec")]
+mod neon_sse;
 pub mod modules;
 // macOS port: `VICTORY_PROMPTS`, PlayStation symbols in place of the
 // title's Xbox button pictures (from vodka-macos e64c6ae, GPL-3.0).

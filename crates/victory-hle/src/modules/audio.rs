@@ -394,7 +394,28 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
 
+// Adapted from ZverDVD 0.6.5 (098a8d38, GPL-3.0-or-later). Keep
+// scratch on a live voice only. The decoded ring and split-frame validation
+// stay independent of this optimization.
+#[derive(Default)]
+struct FrameScratch {
+    bytes: Vec<u8>,
+    pcm: Vec<i16>,
+}
+
+fn xma_lean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_XMA_LEAN").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("VICTORY_XMA_LEAN=1: XMA gathers packet runs and reuses per-voice buffers");
+        }
+        on
+    })
+}
+
 struct Voice {
+    scratch: Option<FrameScratch>,
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
@@ -508,6 +529,9 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
+        // Resolve options before the first decoder, outside the voice lock.
+        super::sound_sse::on();
+        let scratch = xma_lean().then(FrameScratch::default);
         let mut slot = lock(&self.voices[index as usize]);
         context.set_field(2, 26, 6, 0);
         tracing::debug!(
@@ -518,6 +542,7 @@ impl Xma {
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
         *slot = Some(Box::new(Voice {
+            scratch,
             decoder: None,
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
@@ -828,7 +853,10 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             } else {
                 read
             };
-            let frame = xma::read_frame(data, at);
+            let frame = match &mut voice.scratch {
+                Some(buffers) => xma::read_frame_at_once(data, at, std::mem::take(&mut buffers.bytes)),
+                None => xma::read_frame(data, at),
+            };
             let partial = if frame.is_none()
                 && valid == 3
                 && at < data.len() * 8
@@ -856,7 +884,12 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    let mut pcm = match &mut voice.scratch {
+        Some(buffers) => std::mem::take(&mut buffers.pcm),
+        None => Vec::new(),
+    };
+    pcm.clear();
+    pcm.reserve(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
         voice.trace.bad_frames += 1;
@@ -890,6 +923,10 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let skip = (voice.skip * channels).min(pcm.len());
     voice.skip -= skip / channels;
     voice.pcm.extend(&pcm[skip..]);
+    if let Some(buffers) = &mut voice.scratch {
+        buffers.bytes = frame.data;
+        buffers.pcm = pcm;
+    }
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
@@ -1560,6 +1597,7 @@ mod tests {
                 c.set(4, 32);
             }
             let mut voice = Voice {
+                scratch: xma_lean().then(FrameScratch::default),
                 decoder: None,
                 pcm: VecDeque::new(),
                 skip: skip as usize * xma::SUBFRAME_SAMPLES,
@@ -1594,7 +1632,7 @@ mod tests {
 
     // A private context, independent of the global decoder thread. A sentinel
     // in unused ring storage detects publication even when the PCM is silent.
-    fn pump_synthetic(stream: &[u8], mut words: [u32; 16]) -> (usize, u32, usize) {
+    fn pump_synthetic(stream: &[u8], mut words: [u32; 16], lean: bool) -> (usize, u32, usize) {
         let context = Context(words.as_mut_ptr());
         let size = context.field(0, 22, 5) as usize;
         let (input, a) = heap_alloc(stream.len(), xma::PACKET_BYTES).unwrap();
@@ -1605,6 +1643,7 @@ mod tests {
         context.set(6, a + xma::PACKET_BYTES as u32);
         context.set(7, b);
         let mut voice = Voice {
+            scratch: lean.then(FrameScratch::default),
             decoder: None,
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
@@ -1658,17 +1697,21 @@ mod tests {
     fn xma_across_valid_inputs_keeps_one_complete_frame() {
         let _serial = lock(&CONTEXT_TESTS);
         xma::set_fast(std::env::var("VICTORY_XMA_FAST").as_deref() == Ok("1"));
+        super::super::sound_sse::on();
         for prefix in 1..31 {
             let stream = crossing_packets(prefix);
             let mut words = [0; 16];
             words[0] = 2 | 1 << 20 | 31 << 22;
             words[1] = 1 << 31 | 3 << 27;
             words[2] = (8 * xma::PACKET_BYTES - prefix) as u32;
-            let contiguous = pump_synthetic(&stream, words);
+            let contiguous = pump_synthetic(&stream, words, false);
+            assert_eq!(pump_synthetic(&stream, words, true), contiguous, "lean contiguous, prefix {prefix}");
             assert_eq!(contiguous, (10, 2, 0));
             words[0] = 1 | 3 << 20 | 31 << 22;
             words[1] |= 1;
-            assert_eq!(pump_synthetic(&stream, words), contiguous, "prefix {prefix}");
+            for lean in [false, true] {
+                assert_eq!(pump_synthetic(&stream, words, lean), contiguous, "lean {lean}, prefix {prefix}");
+            }
         }
     }
 
@@ -1683,6 +1726,7 @@ mod tests {
         c.set(7, address);
         c.set(9, 1);
         let mut voice = Voice {
+            scratch: None,
             decoder: None,
             pcm: (0..(3 * SAMPLES_PER_BLOCK) as i16).collect(),
             skip: 0,
@@ -2318,6 +2362,12 @@ mod tests {
     /// Each end of the loop is cut in its own frame.
     #[test]
     fn a_loop_skips_subframes_of_its_first_frame() {
+        for lean in [false, true] {
+            loop_skips_subframes(lean);
+        }
+    }
+
+    fn loop_skips_subframes(lean: bool) {
         let _serial = lock(&CONTEXT_TESTS);
         let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
         assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
@@ -2341,6 +2391,7 @@ mod tests {
         context.set(4, second);
         context.set(5, input_apu);
         let mut voice = Voice {
+            scratch: lean.then(FrameScratch::default),
             decoder: None,
             pcm: VecDeque::new(),
             skip: 0,

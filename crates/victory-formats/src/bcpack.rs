@@ -25,6 +25,15 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+// HybridMac 9921af4 (GPL-3.0-or-later) via Animacustoms/ZverDVD v0.6.5.
+// Only the optional SIMD lane and block reconstruction paths are used.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm64ec"))]
+mod blocks;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm64ec"))]
+mod simd;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm64ec"))]
+mod wide;
+
 const MODELS: usize = 128;
 const BUCKETS: usize = 9;
 const HISTORY: usize = 256;
@@ -100,6 +109,8 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm64ec"))]
+    wide: std::sync::OnceLock<(wide::Models, blocks::Controls)>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -254,6 +265,8 @@ impl Tables {
             bc5,
             bc6,
             bc7,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm64ec"))]
+            wide: std::sync::OnceLock::new(),
         })
     }
 }
@@ -271,14 +284,7 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         return Err(Error("destination is not a whole number of blocks"));
     }
     let blocks = dst.len() / block;
-    let (widths, per): (&[u8], usize) = match bc {
-        1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
-        3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
-        4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
-        5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
-        6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
-        _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
-    };
+    let (widths, per) = layout(bc);
     let stride = widths.len() * per;
     let mut records = vec![0u8; blocks * stride];
     let mut next = src.iter().copied();
@@ -294,6 +300,72 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         6 => bc6(records, out, &t.bc6),
         _ => bc7(records, out, t),
     }
+}
+
+/// Lane widths and symbols per lane and block of a BC format (1, 3-7).
+fn layout(bc: u8) -> (&'static [u8], usize) {
+    match bc {
+        1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+        3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+        4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+        5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+        6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+        _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+    }
+}
+
+/// Decode with the wide lane schedule when the machine and table set
+/// support it. This uses the same local tables and format validation as
+/// [`decode`] and falls back to that decoder on other architectures.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm64ec"))]
+pub fn decode_wide(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    if !simd::there() {
+        return decode(bc, src, dst, tables);
+    }
+    let block = match bc {
+        1 | 4 => 8,
+        3 | 5 | 6 | 7 => 16,
+        _ => return Err(Error("unsupported BC format")),
+    };
+    if dst.is_empty() || !dst.len().is_multiple_of(block) {
+        return Err(Error("destination is not a whole number of blocks"));
+    }
+    let (widths, per) = layout(bc);
+    let (models, controls) =
+        tables.wide.get_or_init(|| (wide::Models::new(tables), blocks::Controls::new(tables)));
+    let Some(mut rebuild) = blocks::Blocks::new(bc, tables, controls) else {
+        return decode(bc, src, dst, tables);
+    };
+    // A truncated stream must not leave early chunks in a live texture.
+    // One chunk is already validated by the lanes before reconstruction.
+    // Larger requests stage only the decoded bytes, not all lane records.
+    let mut staged = if dst.len() / block > WIDE_BLOCKS {
+        vec![0u8; dst.len()]
+    } else {
+        Vec::new()
+    };
+    let out = if staged.is_empty() { &mut *dst } else { staged.as_mut_slice() };
+    let mut first = 0;
+    wide::run(tables, models, widths, per, out.len() / block, src, WIDE_BLOCKS, |records, n| {
+        let out = &mut out[first * block..(first + n) * block];
+        // SAFETY: the machine has what it takes, checked above.
+        unsafe { rebuild.run(first, records, out)? };
+        first += n;
+        Ok(())
+    })?;
+    if !staged.is_empty() {
+        dst.copy_from_slice(&staged);
+    }
+    Ok(())
+}
+
+/// 64 KiB of records per chunk plus the final SIMD rounds.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm64ec"))]
+const WIDE_BLOCKS: usize = 1 << 11;
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm64ec")))]
+pub fn decode_wide(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode(bc, src, dst, tables)
 }
 
 // Lanes.
@@ -1069,6 +1141,16 @@ fn bc6<'a>(
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
     let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    bc6_chunk(0, &mut history, records, out, dictionary)
+}
+
+fn bc6_chunk<'a>(
+    first: usize,
+    history: &mut [(Bc6Ep, Bc6Ix)],
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    dictionary: &[(Bc6Ep, Bc6Ix)],
+) -> Result<(), Error> {
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1082,7 +1164,7 @@ fn bc6<'a>(
             acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
         })
     };
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    for (i, (s, block)) in (first..).zip(records.zip(out)) {
         let (ep_ref, ix_ref) = references(s, true);
         let mode = s[30].wrapping_add(1);
         if !(1..=14).contains(&mode) {
@@ -1100,7 +1182,7 @@ fn bc6<'a>(
         } else {
             (e0, e1)
         };
-        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
+        let r = &pick(i, ep_ref, history, dictionary, &zero).0;
         let mut ep = Bc6Ep::default();
         // Endpoint 0 at the base precision, the others per channel; the
         // reference is cut by the mask after the sum.
@@ -1124,7 +1206,7 @@ fn bc6<'a>(
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
+        let rx = &pick(i, ix_ref, history, dictionary, &zero).1;
         let bits = bc6_index_bits(mode);
         let mut ix = Bc6Ix {
             mode,
@@ -1420,6 +1502,7 @@ mod tests {
             for bc in [1, 3, 4, 5, 6, 7] {
                 let mut dst = vec![0u8; 16 * (1 + round % 40)];
                 let _ = decode(bc, &src, &mut dst, &t);
+                let _ = decode_wide(bc, &src, &mut dst, &t);
             }
         }
     }
@@ -1565,6 +1648,57 @@ mod tests {
         }
     }
 
+    /// Synthetic streams only, including each format, all BC6H and BC7
+    /// modes, and references crossing the 256-block history and 2048-block
+    /// record chunk boundaries.
+    #[test]
+    fn wide_bcpack_matches_scalar_across_chunks() {
+        let mut t = Tables::parse(&tables()).unwrap();
+        for (mode, subsets) in [3u16, 2, 3, 2, 1, 1, 1, 2].into_iter().enumerate() {
+            let rotation = if matches!(mode, 4 | 5) { 2 << 3 } else { 0 };
+            t.ctrl7[mode] = subsets << 6 | mode as u16 | rotation;
+        }
+        for bc in [1, 3, 4, 5, 6, 7] {
+            let (widths, per) = layout(bc);
+            let size = if matches!(bc, 1 | 4) { 8 } else { 16 };
+            for n in [1, 7, 257, 2048, 4099] {
+                let mut records = random_records(widths, per, n, false);
+                for (i, record) in records.iter_mut().enumerate() {
+                    if bc == 6 {
+                        record[30] = (i % 14) as u8;
+                    } else if bc == 7 {
+                        record[30] = (i % 8) as u8;
+                        record[31] = 0;
+                    }
+                }
+                let src = stream(&t, widths, per, &records);
+                let mut plain = vec![0x55; n * size];
+                let mut got = vec![0xaa; n * size];
+                decode(bc, &src, &mut plain, &t).unwrap();
+                decode_wide(bc, &src, &mut got, &t).unwrap();
+                let diff = got.iter().zip(&plain).position(|(got, want)| got != want);
+                assert_eq!(diff, None, "BC{bc}, {n} blocks");
+                if n > 2048 {
+                    got.fill(0xaa);
+                    let short = &src[..src.len() * 3 / 4];
+                    assert!(decode(bc, short, &mut plain, &t).is_err());
+                    assert!(decode_wide(bc, short, &mut got, &t).is_err());
+                    assert!(got.iter().all(|&v| v == 0xaa), "partial BC{bc} write");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_bcpack_keeps_invalid_request_checks() {
+        let t = Tables::parse(&tables()).unwrap();
+        for (bc, size) in [(2, 16), (0, 8), (1, 0), (3, 8), (6, 15), (7, 32)] {
+            let mut dst = vec![0xaa; size];
+            assert!(decode_wide(bc, &[], &mut dst, &t).is_err());
+            assert!(dst.iter().all(|&v| v == 0xaa));
+        }
+    }
+
     /// Decode throughput on synthetic streams (no game data):
     /// `cargo test --release -p victory-formats bcpack_throughput -- --ignored --nocapture`.
     #[test]
@@ -1583,17 +1717,20 @@ mod tests {
             let src = stream(&t, widths, per, &records);
             let mut dst = vec![0u8; blocks * block];
             decode(bc, &src, &mut dst, &t).unwrap();
-            let runs = 40;
-            let started = std::time::Instant::now();
-            for _ in 0..runs {
-                decode(bc, std::hint::black_box(&src), &mut dst, &t).unwrap();
+            type Decoder = fn(u8, &[u8], &mut [u8], &Tables) -> Result<(), Error>;
+            for (name, decoder) in [("scalar", decode as Decoder), ("wide", decode_wide)] {
+                let runs = 40;
+                let started = std::time::Instant::now();
+                for _ in 0..runs {
+                    decoder(bc, std::hint::black_box(&src), &mut dst, &t).unwrap();
+                }
+                let secs = started.elapsed().as_secs_f64() / f64::from(runs);
+                println!(
+                    "BC{bc} {name}: {blocks} blocks, {:.1} MB out/s, {:.1} ns/block",
+                    (blocks * block) as f64 / secs / 1e6,
+                    secs * 1e9 / blocks as f64
+                );
             }
-            let secs = started.elapsed().as_secs_f64() / f64::from(runs);
-            println!(
-                "BC{bc}: {blocks} blocks, {:.1} MB out/s, {:.1} ns/block",
-                (blocks * block) as f64 / secs / 1e6,
-                secs * 1e9 / blocks as f64
-            );
         }
     }
 
