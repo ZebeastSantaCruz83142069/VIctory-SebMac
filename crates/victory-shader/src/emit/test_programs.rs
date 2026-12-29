@@ -1078,16 +1078,28 @@ pub fn texture_pixel(index: u32) -> Vec<u8> {
 /// that again and writes the sum of both reads to the third. `own_reads`:
 /// with `Options::own_reads`, for which the second's first read alone will do.
 pub fn reads_its_own_texture(own_reads: bool) -> Vec<u8> {
+    reads_its_own_texture_at(own_reads, None)
+}
+
+/// Like [`reads_its_own_texture`] for a Texture2DArray UAV. The layer
+/// index is relative to the view, not the texture's first slice.
+pub fn reads_its_own_texture_array(own_reads: bool, layer: u32) -> Vec<u8> {
+    reads_its_own_texture_at(own_reads, Some(layer))
+}
+
+fn reads_its_own_texture_at(own_reads: bool, layer: Option<u32>) -> Vec<u8> {
     let _reads = super::shader::OwnReadsScope::new(own_reads);
     let mut s = Shader::new(false);
     s.threads = Some([8, 8, 1]);
     s.flags |= super::shader::flags::TYPED_UAV_LOADS;
     let b = s.entry;
+    let kind = if layer.is_some() { 7 } else { 2 };
     let [first, own, sums] = [1, 2, 3].map(|place| {
         let at = s.m.i32(place);
-        s.heap_handle(b, at, false, false, (2 | 1 << 12, 0x409))
+        s.heap_handle(b, at, false, false, (kind | 1 << 12, 0x409))
     });
     let iu = s.m.undef(s.t.i32);
+    let slice = layer.map_or(iu, |v| s.m.i32(v));
     let at = [0, 1].map(|axis| {
         let axis = s.m.i32(axis);
         s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[axis])
@@ -1095,12 +1107,12 @@ pub fn reads_its_own_texture(own_reads: bool) -> Vec<u8> {
     let place = at.map(|v| s.m.cast(b, Cast::UiToFp, v, s.t.f32));
     let store = |s: &mut Shader, h: V, v: [V; 4]| {
         let all = s.m.i8(15);
-        let args = [h, at[0], at[1], iu, v[0], v[1], v[2], v[3], all];
+        let args = [h, at[0], at[1], slice, v[0], v[1], v[2], v[3], all];
         s.op(b, "textureStore.f32", Attr::NoUnwind, s.t.void, 67, &args);
     };
     let load = |s: &mut Shader, h: V| -> [V; 4] {
         let ret = s.t.res_ret;
-        let r = s.op(b, "textureLoad.f32", Attr::ReadOnly, ret, 66, &[h, iu, at[0], at[1], iu, iu, iu, iu]);
+        let r = s.op(b, "textureLoad.f32", Attr::ReadOnly, ret, 66, &[h, iu, at[0], at[1], slice, iu, iu, iu]);
         std::array::from_fn(|c| s.m.extract(b, r, c as u32))
     };
     let xy = [place[0], place[1], place[0], place[1]];

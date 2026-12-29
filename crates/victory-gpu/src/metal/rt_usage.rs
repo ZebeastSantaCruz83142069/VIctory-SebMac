@@ -124,11 +124,69 @@ pub(crate) fn lazy() -> bool {
 /// Since the start: candidates made lazily (count, bytes), promoted
 /// (count, bytes, and count by need), promotions refused, and the slots
 /// rewritten after promotions with the time spent waiting for their copies.
-static LAZY_MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static PROMOTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static PROMOTED_BY: [AtomicU64; NEEDS] = [const { AtomicU64::new(0) }; NEEDS];
-static REFUSED: AtomicU64 = AtomicU64::new(0);
-static REPOINTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+struct LazyCounts {
+    lazy_made: [AtomicU64; 2],
+    promoted: [AtomicU64; 2],
+    promoted_by: [AtomicU64; NEEDS],
+    refused: AtomicU64,
+    repointed: [AtomicU64; 2],
+}
+
+static LAZY: LazyCounts = LazyCounts::new();
+
+impl LazyCounts {
+    const fn new() -> Self {
+        Self {
+            lazy_made: [const { AtomicU64::new(0) }; 2],
+            promoted: [const { AtomicU64::new(0) }; 2],
+            promoted_by: [const { AtomicU64::new(0) }; NEEDS],
+            refused: AtomicU64::new(0),
+            repointed: [const { AtomicU64::new(0) }; 2],
+        }
+    }
+
+    fn note_lazy(&self, bytes: u64) {
+        self.lazy_made[0].fetch_add(1, Ordering::Relaxed);
+        self.lazy_made[1].fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn note_promoted(&self, need: Need, bytes: u64) {
+        self.promoted[0].fetch_add(1, Ordering::Relaxed);
+        self.promoted[1].fetch_add(bytes, Ordering::Relaxed);
+        self.promoted_by[need as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_refused(&self) {
+        self.refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_repointed(&self, slots: u64, wait_ns: u64) {
+        self.repointed[0].fetch_add(slots, Ordering::Relaxed);
+        self.repointed[1].fetch_add(wait_ns, Ordering::Relaxed);
+    }
+
+    fn lazy_line(&self) -> String {
+        let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+        let mut out = format!(
+            "made without both {} ({:.0} MB), promoted {} ({:.0} MB:",
+            self.lazy_made[0].load(Ordering::Relaxed),
+            mb(self.lazy_made[1].load(Ordering::Relaxed)),
+            self.promoted[0].load(Ordering::Relaxed),
+            mb(self.promoted[1].load(Ordering::Relaxed)),
+        );
+        for (n, by) in self.promoted_by.iter().enumerate() {
+            out.push_str(&format!(" {} {},", NAMES[n], by.load(Ordering::Relaxed)));
+        }
+        out.pop();
+        out.push_str(&format!(
+            "), refused {}; slots rewritten {} after {:.1} ms waiting for the copies",
+            self.refused.load(Ordering::Relaxed),
+            self.repointed[0].load(Ordering::Relaxed),
+            self.repointed[1].load(Ordering::Relaxed) as f64 / 1e6,
+        ));
+        out
+    }
+}
 
 /// The memory of `width` x `height` x `layers` texels of `format`.
 pub(crate) fn bytes_of(width: u32, height: u32, layers: u32, format: u64) -> u64 {
@@ -137,50 +195,28 @@ pub(crate) fn bytes_of(width: u32, height: u32, layers: u32, format: u64) -> u64
 
 /// Counts a candidate of `bytes` made without both flags.
 pub(crate) fn note_lazy(bytes: u64) {
-    LAZY_MADE[0].fetch_add(1, Ordering::Relaxed);
-    LAZY_MADE[1].fetch_add(bytes, Ordering::Relaxed);
+    LAZY.note_lazy(bytes)
 }
 
 /// Counts a promotion of a texture of `bytes` for `need`.
 pub(crate) fn note_promoted(need: Need, bytes: u64) {
-    PROMOTED[0].fetch_add(1, Ordering::Relaxed);
-    PROMOTED[1].fetch_add(bytes, Ordering::Relaxed);
-    PROMOTED_BY[need as usize].fetch_add(1, Ordering::Relaxed);
+    LAZY.note_promoted(need, bytes)
 }
 
 /// Counts a promotion that could not be made.
 pub(crate) fn note_refused() {
-    REFUSED.fetch_add(1, Ordering::Relaxed);
+    LAZY.note_refused()
 }
 
 /// Counts `slots` rewritten after promotions, `wait_ns` spent waiting for
 /// their copies first.
 pub(crate) fn note_repointed(slots: u64, wait_ns: u64) {
-    REPOINTED[0].fetch_add(slots, Ordering::Relaxed);
-    REPOINTED[1].fetch_add(wait_ns, Ordering::Relaxed);
+    LAZY.note_repointed(slots, wait_ns)
 }
 
 /// The lazy candidates as a line, since the start.
 pub(crate) fn lazy_line() -> String {
-    let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
-    let mut out = format!(
-        "made without both {} ({:.0} MB), promoted {} ({:.0} MB:",
-        LAZY_MADE[0].load(Ordering::Relaxed),
-        mb(LAZY_MADE[1].load(Ordering::Relaxed)),
-        PROMOTED[0].load(Ordering::Relaxed),
-        mb(PROMOTED[1].load(Ordering::Relaxed)),
-    );
-    for (n, by) in PROMOTED_BY.iter().enumerate() {
-        out.push_str(&format!(" {} {},", NAMES[n], by.load(Ordering::Relaxed)));
-    }
-    out.pop();
-    out.push_str(&format!(
-        "), refused {}; slots rewritten {} after {:.1} ms waiting for the copies",
-        REFUSED.load(Ordering::Relaxed),
-        REPOINTED[0].load(Ordering::Relaxed),
-        REPOINTED[1].load(Ordering::Relaxed) as f64 / 1e6,
-    ));
-    out
+    LAZY.lazy_line()
 }
 
 /// Lists candidate `handle`, `width` x `height` x `layers` in `format`.
@@ -317,11 +353,19 @@ mod tests {
 
     #[test]
     fn the_lazy_line_counts_promotions_by_need() {
-        note_lazy(4 << 20);
-        note_promoted(Need::Uav, 1 << 20);
-        let text = lazy_line();
+        // Other GPU tests may have promoted real textures in the same process.
+        // Exercise the production counters without reading or clearing theirs.
+        let counts = LazyCounts::new();
+        counts.note_lazy(4 << 20);
+        counts.note_promoted(Need::Uav, 1 << 20);
+        let text = counts.lazy_line();
+        assert!(text.contains("made without both 1 (4 MB)"), "{text}");
         assert!(text.contains("promoted 1 (1 MB: aliased UAV 0, UAV view or clear 1, a view of another layout 0, remade 0)"), "{text}");
         assert!(text.contains("refused 0"), "{text}");
+        counts.note_refused();
+        counts.note_repointed(12, 1_500_000);
+        let next = counts.lazy_line();
+        assert!(next.contains("refused 1; slots rewritten 12 after 1.5 ms"), "{next}");
     }
 
     #[test]

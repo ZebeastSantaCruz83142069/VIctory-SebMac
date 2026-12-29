@@ -6440,10 +6440,10 @@ mod tests {
         // SAFETY: both hold 64 x 64 texels of 16 bytes three times; the GPU is idle when they are looked at.
         let (given, got) = unsafe { (std::slice::from_raw_parts_mut(from.cpu as *mut f32, N * N * 4), std::slice::from_raw_parts(out.cpu as *const f32, 3 * N * N * 4)) };
         let textures = [(); 3].map(|_| crate::metal::texture::texture(crate::resource::test_texture_written(N as u64, N as u32, 2)).expect("a texture"));
-        // (The bridge's own converter flags have every 2D texture read as an
-        // array, 0x200; those the title runs with, 0x487, do not.)
-        let flags = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
-        let kind = if flags.is_none_or(|f| f & 0x200 != 0) { crate::metal::texture::kind::TWO_ARRAY } else { crate::metal::texture::kind::TWO };
+        // reads_its_own_texture declares Texture2D UAVs. As in
+        // texture_entry_of, match the view to the program even when
+        // the converter mask includes 0x200.
+        let kind = crate::metal::texture::kind::TWO;
         for (k, t) in textures.iter().enumerate() {
             let view = t.view((t.format, kind, 0, 1, 0, 1, 0)).expect("a view");
             let entry = Entry { gpu: 0, view: view.resource_id, metadata: 0 };
@@ -6487,6 +6487,83 @@ mod tests {
         }
     }
 
+    /// A separate Texture2DArray program addresses layer one of a two-layer
+    /// view that starts at slice one. Only physical slice two may change.
+    #[test]
+    fn an_array_texture_read_before_it_is_written_uses_the_view_base() {
+        use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+        use victory_shader::emit::test_programs;
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED an_array_texture_read_before_it_is_written_uses_the_view_base: no Metal bridge or converter");
+            return;
+        };
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        const N: usize = 16;
+        const TEXELS: usize = N * N;
+        const IMAGES: usize = 3 * 4;
+        let (row, image, size) = (16 * N as u64, 16 * TEXELS as u64, [N as u32, N as u32, 1]);
+        let heap = m.new_buffer(1 << 16).expect("heap");
+        let from = m.new_buffer(1 << 16).expect("upload");
+        let out = m.new_buffer(1 << 16).expect("readback");
+        let textures = [(); 3].map(|_| {
+            let resource = crate::resource::test_texture_shaped(N as u64, N as u32, 2, 1, 4, 4, 1);
+            crate::metal::texture::texture(resource).expect("RGBA32F array")
+        });
+        for (i, t) in textures.iter().enumerate() {
+            let view = t.view((t.format, crate::metal::texture::kind::TWO_ARRAY, 0, 1, 1, 2, 0)).expect("middle slices");
+            // SAFETY: slots 1–3 of a new 64 KiB heap.
+            unsafe { (heap.cpu as *mut Entry).add(i + 1).write(Entry { gpu: 0, view: view.resource_id, metadata: 0 }) };
+        }
+        let given: Vec<[f32; 4]> = (0..IMAGES * TEXELS).map(|i| std::array::from_fn(|c| (4 * i + c + 1) as f32)).collect();
+        // SAFETY: twelve RGBA32F images total 48 KiB. The GPU has not used this buffer yet.
+        unsafe { std::ptr::copy_nonoverlapping(given.as_ptr(), from.cpu as *mut [f32; 4], given.len()) };
+        let programs = [false, true].map(|own| test_programs::reads_its_own_texture_array(own, 1));
+        assert!(programs[0] != programs[1], "the array read was not rewritten");
+        for (j, program) in programs.iter().enumerate() {
+            let container = with_root_signature(program, &layout.serialize()).expect("root signature");
+            let pipe = m.compute_pipeline(&container).expect("array pipeline");
+            let mut s = crate::metal::Stream::default();
+            for i in 0..IMAGES {
+                s.upload(from.handle, i as u64 * image, row, image, textures[i / 4].handle, 0, (i % 4) as u32, [0; 3], size);
+            }
+            s.dispatch(pipe.handle, pipe.threads, (heap.handle, 0), &[0; 16], [N as u32 / 8, N as u32 / 8, 1]);
+            s.barrier();
+            for i in 0..IMAGES {
+                s.download(textures[i / 4].handle, 0, (i % 4) as u32, [0; 3], size, out.handle, i as u64 * image, row, image);
+            }
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "GPU errors");
+            // SAFETY: the GPU has finished. This borrow of the 48 KiB ends before the next submission.
+            let got = unsafe { std::slice::from_raw_parts(out.cpu as *const [f32; 4], given.len()) };
+            for i in 0..TEXELS {
+                let (x, y) = ((i % N) as f32, (i / N) as f32);
+                let place = [x, y, x, y];
+                let old = given[6 * TEXELS + i];
+                let new = std::array::from_fn(|c| old[c] * 0.5 + place[c]);
+                let sum = std::array::from_fn(|c| old[c] + new[c]);
+                for image in 0..IMAGES {
+                    let k = image * TEXELS + i;
+                    let want = match image {
+                        2 => place,
+                        6 => new,
+                        10 => sum,
+                        _ => given[k],
+                    };
+                    assert_eq!(got[k], want, "array program {j}, image {image}, texel {i}");
+                }
+            }
+            m.release(pipe.handle);
+        }
+        for h in [from.handle, out.handle, heap.handle] {
+            m.release(h);
+        }
+    }
+
     /// What a compute program writes to an R8G8B8A8_UNORM texture is D3D12's:
     /// a NaN 0, past 1 the most, below 0 nothing. With
     /// `VICTORY_MSC_STAGE_FLAGS=1` only `VICTORY_MSC_COMPUTE_UNORM=1` asks the
@@ -6516,8 +6593,7 @@ mod tests {
         // The third texture, normalized, takes 1.5 of what the second held and
         // the place (its `old` plus half of it plus (x, y, x, y)).
         let textures = [2, 2, 28].map(|format| crate::metal::texture::texture(crate::resource::test_texture_written(N.into(), N, format)).expect("a texture"));
-        let flags = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
-        let kind = if flags.is_none_or(|f| f & 0x200 != 0) { crate::metal::texture::kind::TWO_ARRAY } else { crate::metal::texture::kind::TWO };
+        let kind = crate::metal::texture::kind::TWO;
         for (k, t) in textures.iter().enumerate() {
             let view = t.view((t.format, kind, 0, 1, 0, 1, 0)).expect("a view");
             // SAFETY: entries 1 to 3 of the heap.
@@ -6585,7 +6661,7 @@ mod tests {
         const N: usize = 64;
         let (from, out) = (m.new_buffer(1 << 20).expect("buffer"), m.new_buffer(8 << 20).expect("buffer"));
         let textures = [(); 4].map(|_| crate::metal::texture::texture(crate::resource::test_texture_written_mips(N as u64, N as u32, 2, 2)).expect("a texture"));
-        let kind = if flags.is_none_or(|f| f & 0x200 != 0) { crate::metal::texture::kind::TWO_ARRAY } else { crate::metal::texture::kind::TWO };
+        let kind = crate::metal::texture::kind::TWO;
         for (k, t) in textures[..3].iter().enumerate() {
             let view = t.view((t.format, kind, 1, 1, 0, 1, 0)).expect("a view of the second level");
             // SAFETY: entries 1 to 3 of the heap.

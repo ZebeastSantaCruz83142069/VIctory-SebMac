@@ -712,9 +712,11 @@ fn a_wire_draw_is_drawn_again_over_the_upscaled_output_and_darkens_it() {
     assert_eq!(unpacked(WHITE_RGB9E5), [1.0; 3]);
     let textures = [format::mtl::R16_FLOAT, format::mtl::R32_FLOAT].map(|f| m.texture(wire_overlay::target(f, [64, 64])).expect("the wires' targets").handle);
     let mut float_middle = 0.0;
-    // (Whether there is a pass of wires, the scene's depth, whether the output is darkened.)
-    let cases = [(true, 0.0, true), (true, 1.0, false), (false, 0.0, false)];
-    for (packed, (wires, scene_depth, darkened)) in [false, true].into_iter().flat_map(|p| cases.map(|c| (p, c))) {
+    // DRAW_VS has clip depth zero. In reversed depth that is at infinity,
+    // so it must disappear with the distance fade. Put the same triangle
+    // at 20 m with the viewport for the visible and occluded cases.
+    let cases = [(true, 0.005, 0.0, true), (true, 0.005, 1.0, false), (false, 0.005, 0.0, false), (true, 0.0, 0.0, false)];
+    for (packed, (wires, wire_depth, scene_depth, darkened)) in [false, true].into_iter().flat_map(|p| cases.map(|c| (p, c))) {
         let out = if packed { packed_output.handle } else { output.handle };
         let mut s = Stream::default();
         // The output white; the depth at the far plane (reversed: 0), then at the near one.
@@ -732,7 +734,7 @@ fn a_wire_draw_is_drawn_again_over_the_upscaled_output_and_darkens_it() {
         if wires {
             let mut draw = Stream::default();
             draw.draw(3, 0, 3, 1, 0);
-            let viewports = vec![[0.0, 0.0, 32.0, 32.0, 0.0, 1.0]];
+            let viewports = vec![[0.0, 0.0, 32.0, 32.0, wire_depth, 1.0]];
             let kept = [wire_overlay::Capture { view, pipeline: overlay, raster: Default::default(), viewports, stream: draw }];
             wire_overlay::record(&mut s, textures, &view, [0.0; 2], &kept, wire_overlay::config());
         }
@@ -776,7 +778,7 @@ fn a_wire_draw_is_drawn_again_over_the_upscaled_output_and_darkens_it() {
             assert!(middle > 0.95, "a wire behind the scene's depth, or none, darkened the output: red {middle}");
         }
         println!(
-            "{name}: {} output, scene depth {scene_depth}, a pass of wires {wires}: the output's middle red {middle:.3}",
+            "{name}: {} output, scene depth {scene_depth}, wire depth {wire_depth}, a pass of wires {wires}: the output's middle red {middle:.3}",
             if packed { "RGB9E5 in R32Uint" } else { "RGBA16Float" }
         );
     }
