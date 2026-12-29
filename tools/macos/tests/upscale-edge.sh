@@ -5,6 +5,10 @@
 # EDGE_CASES="cut exposure motion" sh tools/macos/tests/upscale-edge.sh cyan slide r2
 # EDGE_CASES="stairs lock turn lamp" sh tools/macos/tests/upscale-edge.sh cyan slide r2
 # EDGE_ROLL=-8 EDGE_PACKED=1 sh tools/macos/tests/upscale-edge.sh light arc halton
+# EDGE_TRUTH=16 EDGE_ROLL=-3 EDGE_PACKED=1 sh tools/macos/tests/upscale-edge.sh cyan slide r2
+# EDGE_TRUTH=16 additionally checks every changed pixel against a 16x16
+# grid of independent rays. The original 2x2 grid can quantize a tilted lip
+# to a coarse coverage fraction. Retain both scores and require both checks.
 # EDGE_ROLL is a constant camera roll in degrees, from -20 to +20.
 # dark, grey and light retain the same geometry but use achromatic paint.
 # Shimmer tracks the nearest translated pixel. With roll the projected
@@ -311,6 +315,49 @@ s=edit(s,'y<OH-22 && abs(posX','y<OH-22 && (unsigned)posY<OH && (unsigned)aligne
 # Timestamp the class to reject stale re-entry after leaving the ROI.
 s=s.replace('valid5[aligned]==(uint8_t)(band+1)','valid5[aligned]==(uint8_t)(4*(n-1)+band+1)')
 s=edit(s,'valid5[aligned]=(uint8_t)(band+1)','valid5[aligned]=(uint8_t)(4*n+band+1)')
+if os.environ.get('EDGE_TRUTH','2') not in ('2','16'):
+    raise ValueError('EDGE_TRUTH must be 2 or 16')
+if os.environ.get('EDGE_TRUTH')=='16':
+    # Only re-render pixels with different encoded results. This independent
+    # 16x16 grid exposes the coverage quantization of the 2x2 truth fixture.
+    s=edit(s,'// One sample a pixel, the picture moved',r'''int trail_subpixel(int d,int n,int seat,int x,int y,uint8_t *rgb) {
+    const struct moment m=moment_of(d,n,seat);
+    const struct eye e=eye_of(&m);
+    double rgb5[3]={0}; int covered=0;
+    for(int v=0;v<16;++v) for(int u=0;u<16;++u) {
+        struct hit h; float c[3];
+        linear(&m,&e,UX(x+(u+.5f)/16,OW),UX(y+(v+.5f)/16,OH),&h,c);
+        covered+=h.id==OWN || h.id==CABIN;
+        for (int j=0;j<3;++j) rgb5[j]+=powf(fminf(c[j],1),1/2.2f);
+    }
+    for(int j=0;j<3;++j) rgb[j]=(uint8_t)(255*rgb5[j]/256+.5);
+    return covered;
+}
+// One sample a pixel, the picture moved''')
+    s=edit(s,'int trail_frames(int d); const char *trail_name','''int trail_subpixel(int,int,int,int,int,uint8_t*);
+int trail_frames(int d); const char *trail_name''')
+    s=edit(s,'    long fragments=0;','''    long bad16=0,better16=0,rows16=0; double a16=0,b16=0;
+    long fragments=0;''')
+    s=edit(s,'                errA+=e; errB+=f;',r'''                errA+=e; errB+=f;
+                if (edited>16384) { fprintf(stderr,"Refined truth exceeded 16384 changed pixels\n"); return 2; }
+                uint8_t hi16[3];
+                const int cov16=trail_subpixel(d,n,seat,i%OW,i/OW,hi16);
+                int oe16=0,ne16=0;
+                for (int j=0;j<3;++j) {
+                    oe16+=abs(ref[4*i+j]-hi16[j]); ne16+=abs(got[4*i+j]-hi16[j]);
+                }
+                a16+=oe16; b16+=ne16; bad16+=ne16-oe16>=30; better16+=oe16-ne16>=30;
+                if ((f-e>=30 || ne16-oe16>=30) && rows16++<30) {
+                    printf("sample16 frame=%d xy=%d,%d own=%d/256 truth16=%d,%d,%d MAE2=%.1f/%.1f MAE16=%.1f/%.1f\n",
+                           n,i%OW,i/OW,cov16,hi16[0],hi16[1],hi16[2],e/3.,f/3.,oe16/3.,ne16/3.);
+                }''')
+    s=edit(s,'    const int controlCase=cut',r'''    printf("truth16 changed=%ld MAE=%.3f/%.3f worse10=%ld better10=%ld\n",
+        edited,a16/fmax(1,3*edited),b16/fmax(1,3*edited),bad16,better16);
+    const int controlCase=cut''')
+    # Keep the ordinary checks as well. The independent high-sample
+    # measurement must corroborate improvements on the changed pixels.
+    s=edit(s,'better>10*worse && fragments>0;',
+             'better>10*worse && fragments>0 && b16<a16 && better16>10*bad16;')
 (tmp/'compile.sh').write_text(s)
 PY
 . "$tmp/compile.sh"
