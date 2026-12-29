@@ -65,6 +65,17 @@ PRESENT_COMPOSITE | 1;0 | Lays the game's HUD picture over the 3D picture. Witho
 PRESENT_MAX | WIDTHxHEIGHT | The finished picture is fitted into this size. |
 FRAMEGEN | mvfg;metalfx;0 | Shows one generated frame between two real ones: with the layer's own generator (mvfg), Apple's (metalfx) or not at all (0). |
 FRAMEGEN_MAX | 24 to 480 | Caps the refresh rate used to decide when to interpolate. MVFG normally uses the display rate. |
+WIRE_OVERLAY | 1;0 | Draw supported overhead wires at output resolution with scene depth. | The original wires stay in the scene if the overlay cannot be made.
+WIRE_OVERLAY_ONCE | 1;0 | Draw supported wires only in the overlay. | 0 also keeps the game's original wires in the scene.
+WIRE_OVERLAY_STEADY | 1;0 | Remove the camera's subpixel offset before drawing wires. | 0 moves the coverage after drawing.
+WIRE_OVERLAY_SAMPLES | 4;8;16 | Set the number of coverage samples for a wire pixel. | 4 is standard. More samples need extra draws.
+WIRE_OVERLAY_OPACITY | number | Multiply the wire opacity from the game. | 4 is standard. 0 ignores that opacity.
+WIRE_OVERLAY_DARK | 0 to 1 | Limit how bright wires can be relative to the background. | 0.2 is standard. 0 uses the chosen color alone.
+WIRE_OVERLAY_COLOR | grey or red,green,blue | Choose the linear color that wires darken toward. | The default is 0.05 for each channel.
+WIRE_OVERLAY_GAIN | number | Scale wire coverage. | The default is 0.85.
+WIRE_OVERLAY_BIAS | 0 to 1 | Adjust relative depth tolerance where a wire meets the scene. | The default is 0.01.
+WIRE_OVERLAY_FADE | metres | Fade wires out at this distance on reversed depth cameras. | 250 metres when drawn once and 140 when also left in the scene. 0 disables fading.
+WIRE_OVERLAY_JITTER | 1;0;-1 | Remove the upscaler's offset (1), leave it alone (0), or add it (-1). |
 FRAMEGEN_HITCH | 1;0 | Show the real frame immediately after a long gap. | MVFG skips interpolation above both 95 ms and 2.2 times the median of the last five frame times.
 FRAMEGEN_PACE | seen;even;0.1 to 1 | The rhythm the frames are shown in: seen and even keep it regular, a number like 0.80 shows real frames sooner but less evenly. |
 FRAMEGEN_PAIR | 1;0 | Real and generated frame are handed to the display as a pair, in the right order. |
@@ -617,6 +628,19 @@ def main():
     texts, places, quoted = {}, {}, {}
     for rel, text in files():
         lines = texts[rel] = text.splitlines()
+        # The wire renderer reads a single formatted environment key.
+        # Take the actual suffix arguments from config_of, including the
+        # empty suffix that turns the overlay on. Ignore comments and tests.
+        if rel == "crates/victory-gpu/src/metal/wire_overlay.rs" and 'format!("VICTORY_WIRE_OVERLAY{name}")' in text:
+            start = next(i for i, line in enumerate(lines) if line.startswith("fn config_of("))
+            for number in range(start + 1, len(lines)):
+                line = lines[number]
+                if line == "}":
+                    break
+                for suffix in re.findall(r'\b(?:of|number|unless_0)\("(_[A-Z0-9_]+|)"\)', line.split("//", 1)[0]):
+                    name = "VICTORY_WIRE_OVERLAY" + suffix
+                    places.setdefault(name, []).append((rel, number))
+                    quoted.setdefault(name, []).append((rel, number))
         for number, line in enumerate(lines):
             for name in NAME.findall(line):
                 places.setdefault(name, []).append((rel, number))

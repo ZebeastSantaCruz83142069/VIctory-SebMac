@@ -514,11 +514,33 @@ private func switchChecks(_ t: Checks) throws {
         "VICTORY_HAIR_TABLES": "1", "VICTORY_FAULT_PRIORITY": "1", "VICTORY_EXPOSURE_REALTIME": "1",
         "VICTORY_THREAD_PRIORITY": "record_fixed", "VICTORY_SHADER_CLEAN": "0",
         "VICTORY_ROAD_NORMAL_BIAS": "0", "VICTORY_NO_DEPTH_WRITE": "",
+        "VICTORY_FRAMEGEN": "mvfg", "VICTORY_FRAMEGEN_PACE": "seen", "VICTORY_FRAMEGEN_HITCH": "1",
+        "VICTORY_D16S8_BIAS": "1", "VICTORY_AMBIENT_POINTS": "1", "VICTORY_AMBIENT_LAYERS": "1",
+        "VICTORY_WIRE_OVERLAY": "1", "VICTORY_METAL_UPSCALE_WAIT": "1", "VICTORY_METAL_SHADOW_PAIRS": "1",
+        "VICTORY_METAL_TILE_KINDS": "1", "VICTORY_METAL_SMALL_PASSES": "1", "VICTORY_METAL_UNORM_CLEARS": "1",
+        "VICTORY_SAMPLER_SECOND_BIAS": "1", "VICTORY_METAL_MSC_FLAGS": "0x48f", "VICTORY_MSC_COMPUTE_UNORM": "1",
+        "VICTORY_MSC_STAGE_FLAGS": "1", "VICTORY_ONE_TIME_DRAWS": "1", "VICTORY_SHORT_FIRST": "1",
+        "VICTORY_METAL_PULL_LEAN": "reads", "VICTORY_METAL_PULL_SHARE": "1", "VICTORY_METAL_INDIRECT_ZEROS": "1",
+        "VICTORY_METAL_HASH_MIX": "1", "VICTORY_METAL_GROUP_SIZE": "1", "VICTORY_METAL_NO_APP_NAP": "1",
+        "VICTORY_METAL_BUF_HEAP_MB": "64", "VICTORY_HEAP_SYNC_CALLER": "1", "VICTORY_HEAP_TABLES_LAZY": "1",
+        "VICTORY_FAST_KEYS": "1", "VICTORY_MARKS_CHECKED": "1", "VICTORY_MIP_GAP_REPAIR": "1",
+        "VICTORY_MIP_NO_VIEW": "1", "VICTORY_MIP_POOL_OWED": "1", "VICTORY_XMEM_RESERVATIONS": "1",
+        "VICTORY_XMEM_BATCH": "1", "VICTORY_ROW_BOUNDS": "1", "VICTORY_BCPACK_FAST": "wide",
+        "VICTORY_DSTORAGE_BATCH": "oldest", "VICTORY_DSTORAGE_REREAD": "1", "VICTORY_NULL_QUEUE_PORT": "1",
+        "VICTORY_SOUND_SSE": "1", "VICTORY_XMA_LEAN": "1",
     ]
     for (name, value) in profile {
         t.expect(all.contains { $0.name == name && $0.state == .used && $0.installed == value && !$0.isKept },
                  "\(name) matches the packaged Standard profile")
     }
+    for name in ["VICTORY_METAL_ANISOTROPY", "VICTORY_NO_ALPHA_IS_ONE", "VICTORY_MIPS_BURST_AHEAD", "VICTORY_METAL_PRESENT_ONE_PASS"] {
+        t.expect(all.contains { $0.name == name && $0.state == .open && $0.installed == nil && !$0.isKept },
+                 "\(name) stays opt-in")
+    }
+    let wireKeys = Set(all.filter { $0.name.hasPrefix("VICTORY_WIRE_OVERLAY") }.map(\.name))
+    t.equal(wireKeys.count, 11, "wire coverage includes the main switch and ten suffixes")
+    let skipped = all.first { $0.name == "VICTORY_METAL_SKIP_DISPATCH" }?.installed?.split(separator: ",") ?? []
+    t.expect(skipped.count == 32 && Set(skipped).count == 32, "Standard replaces only the 32 selected lighting programs")
     t.expect(!all.contains { $0.what.hasPrefix("0.6;") || $0.what.hasPrefix("0.6 (") }, "version numbers stay intact in switch descriptions")
     for setting in Catalogue.all {
         for change in setting.emit(setting.standard, [:]) {
