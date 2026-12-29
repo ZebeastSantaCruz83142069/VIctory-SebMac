@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use victory_shader::emit::Strips;
@@ -47,6 +47,15 @@ pub(crate) struct Kept {
     file: Option<File>,
 }
 
+/// Only shorten the journal if it is still the size we began reading.
+/// A second translator may have finished or repaired a partial record.
+fn repair_tail(file: &mut File, initial: u64, good: u64) -> std::io::Result<()> {
+    if good < initial && file.seek(SeekFrom::End(0))? == initial {
+        file.set_len(good)?;
+    }
+    Ok(())
+}
+
 impl Kept {
     /// Those kept in `folder`; without its file, or where it cannot be
     /// written, only this run's.
@@ -59,11 +68,14 @@ impl Kept {
         // An append-only handle cannot truncate a damaged suffix on all
         // Windows hosts. Open the read/repair handle separately, then use
         // append mode for each subsequent record.
-        let file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path).and_then(|f| {
-            let initial = f.metadata()?.len();
+        let file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path).and_then(|mut f| {
+            // Query the length by seeking. File metadata on a pipeline
+            // worker can deadlock under Wine and Rosetta (see read_file).
+            let initial = f.seek(SeekFrom::End(0))?;
+            f.rewind()?;
             let mut r = [0; RECORD];
             let mut good = 0;
-            let mut input = std::io::BufReader::new(&f);
+            let mut input = std::io::BufReader::new((&f).take(initial));
             for _ in 0..MAX_RECORDS {
                 if let Err(e) = input.read_exact(&mut r) {
                     if e.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -79,11 +91,7 @@ impl Kept {
                 good += RECORD;
             }
             drop(input);
-            // Do not discard a new record appended by another translator
-            // while this one was reading the journal.
-            if initial != good as u64 && f.metadata()?.len() == initial {
-                f.set_len(good as u64)?;
-            }
+            repair_tail(&mut f, initial, good as u64)?;
             drop(f);
             std::fs::OpenOptions::new().append(true).open(&path)
         });
@@ -149,6 +157,26 @@ mod tests {
         kept.keep(&[4; 32], DOF, DOF);
         drop(kept);
         assert_eq!(std::fs::read(&path).unwrap(), record(&[4; 32], bits(DOF), bits(DOF)));
+    }
+
+    #[test]
+    fn repair_leaves_a_concurrently_completed_or_shortened_journal_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(NAME);
+        let first = record(&[1; 32], bits(BOTH), bits(DOF));
+        let second = record(&[2; 32], bits(BOTH), bits(BOTH));
+        let mut writer = File::create(&path).unwrap();
+        writer.write_all(&first).unwrap();
+        writer.write_all(&second[..5]).unwrap();
+        let mut reader = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let initial = reader.seek(SeekFrom::End(0)).unwrap();
+        writer.write_all(&second[5..]).unwrap();
+        repair_tail(&mut reader, initial, RECORD as u64).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [first, second].concat());
+
+        writer.set_len(0).unwrap();
+        repair_tail(&mut reader, initial, RECORD as u64).unwrap();
+        assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 0);
     }
 
     /// A record cut short or changed is not believed, and those written after

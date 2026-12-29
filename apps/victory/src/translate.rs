@@ -165,8 +165,8 @@ struct Checks {
     /// and one-wave groups share LDS between the halves without sync
     /// (`VICTORY_HALVES_SHARED_LDS=1`).
     halves_local: [bool; 2],
-    /// One-wave groups that share LDS get its exact order where there is
-    /// one (`VICTORY_HALVES_LDS_ORDER=1`, as `run`).
+    /// `VICTORY_HALVES_LDS_ORDER=1` applies globally. A list selects the
+    /// individual containers in the diagnostic pass, as in `run`.
     lds_order: bool,
     /// Lane reads across the halves are handed over through group-shared
     /// memory where every lane runs (`VICTORY_HALVES_EXCHANGE=1`, as `run`).
@@ -674,10 +674,22 @@ pub(crate) fn report<T>(
     eprintln!("{}{}", if terminal { "\r" } else { "" }, line());
 }
 
+/// A selector names a complete shader container. Two containers with the
+/// same DXIL can therefore need different diagnostic translations.
+fn diagnostic_key(
+    container: &[u8],
+    dxil: &[u8],
+    all: bool,
+    listed: impl FnOnce(&str) -> bool,
+) -> (blake3::Hash, bool) {
+    let ordered = all || listed(&blake3::hash(container).to_hex()[..16]);
+    (blake3::hash(dxil), ordered)
+}
+
 fn translate(
     source: &Source,
     path: &Path,
-    seen: &Mutex<HashSet<blake3::Hash>>,
+    seen: &Mutex<HashSet<(blake3::Hash, bool)>>,
     t: &mut Tally,
     checks: &mut Checks,
 ) {
@@ -696,7 +708,13 @@ fn translate(
     else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
-    if !lock(seen).insert(blake3::hash(dxil)) {
+    let (hash, lds_order) = diagnostic_key(
+        &bytes,
+        dxil,
+        checks.lds_order,
+        victory_gpu::shader_cache::halves_lds_order_for,
+    );
+    if !lock(seen).insert((hash, lds_order)) {
         t.duplicates += 1;
         return;
     }
@@ -771,7 +789,7 @@ fn translate(
                         host_wave32: checks.wave32,
                         halves_local: checks.halves_local[0],
                         halves_shared_lds: checks.halves_local[1],
-                        lds_order: checks.lds_order,
+                        lds_order,
                         halves_exchange: checks.exchange,
                         halves_walk: checks.walk,
                         halves_across: checks.across,
@@ -1103,6 +1121,19 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagnostic_lds_order_distinguishes_only_effective_variants() {
+        let dxil = b"one synthetic program";
+        let target = blake3::hash(b"selected container").to_hex();
+        let listed = |hash: &str| hash == &target[..16];
+        let ordered = super::diagnostic_key(b"selected container", dxil, false, listed);
+        let plain = super::diagnostic_key(b"another container", dxil, false, listed);
+        assert_eq!(ordered, (blake3::hash(dxil), true));
+        assert_eq!(plain, (blake3::hash(dxil), false));
+        assert_eq!(plain, super::diagnostic_key(b"third container", dxil, false, listed));
+        assert_eq!(ordered, super::diagnostic_key(b"another container", dxil, true, |_| unreachable!()));
+    }
+
     #[test]
     fn warm_inputs_keep_permitted_reads_and_intentionally_skip_large_files() {
         let mut inputs = super::WarmInputs::default();

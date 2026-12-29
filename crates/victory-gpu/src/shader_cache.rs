@@ -213,6 +213,12 @@ pub fn halves_lds_order() -> bool {
     crate::mac_switches::lds_order()
 }
 
+/// The offline diagnostic translator uses the same per-container selector
+/// as a live pipeline. The hash is the full container's first 16 hex digits.
+pub fn halves_lds_order_for(hash: &str) -> bool {
+    crate::mac_switches::lds_order_for(hash)
+}
+
 /// Whether lane reads across 32-lane halves are handed over through
 /// group-shared memory where every lane runs
 /// (`victory_shader::emit::Options::halves_exchange`,
