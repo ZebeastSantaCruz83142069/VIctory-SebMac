@@ -210,7 +210,8 @@ pub(crate) enum WireMark {
     /// A pass of wires ([`Stream::pass_of_wires`]) of `view`, its first operand word at `op`: how far its draws were moved
     /// as it was recorded, and their viewports (the first one's first word, and how many).
     Pass { op: usize, view: super::wire_overlay::View, moved: [f32; 2], viewports: Vec<(usize, usize)> },
-    /// The `number`th upscale recorded, of this jitter (input pixels).
+    /// The `number`th upscale recorded, of this jitter (input pixels). Zero
+    /// closes the view without recording a sample for the jitter predictor.
     Upscale { number: u64, jitter: [f32; 2] },
 }
 
@@ -902,7 +903,12 @@ impl Stream {
 
     /// A rejected upscale invalidates temporal inputs in submission order.
     /// Preserve the full command length, with no textures or constant patch.
-    pub(crate) fn missing_upscale(&mut self) {
+    pub(crate) fn missing_upscale(&mut self, wires: bool) {
+        // The bridge discards wire coverage at this command. End the CPU
+        // association at the same point, even across appended lists.
+        if wires {
+            self.upscale_of_wires(0, [0.0; 2]);
+        }
         self.push(Kind::Upscale, &[0; 7]);
     }
 

@@ -166,6 +166,26 @@ pub(crate) struct View {
     pub(crate) near: f32,
 }
 
+impl View {
+    pub(crate) fn from_upscale(c: &[u32; 20]) -> Self {
+        let reversed = c[8] & 2 != 0;
+        let [first, second] = [c[16], c[17]].map(f32::from_bits);
+        // FidelityFX forwards the camera planes as supplied. Reversed depth
+        // can put the far plane first. The fragment fade uses near / z, so
+        // using that far distance would erase even wires beside the camera.
+        let near = if !reversed {
+            first
+        } else if first.is_nan() || second.is_nan() {
+            f32::NAN // Reject this view in over(), leaving the scene draw intact.
+        } else if second.is_finite() && second > 0.0 && (first == 0.0 || second < first) {
+            second
+        } else {
+            first
+        };
+        Self { input: [c[0], c[1]], output: [c[2], c[3]], reversed, near }
+    }
+}
+
 /// A wire's draw kept until its render pass ends.
 pub(crate) struct Capture {
     /// The view it was taken for ([`takes`]).
@@ -744,6 +764,29 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_upscale_closes_jitter_before_the_next_view_in_the_same_present() {
+        let cfg = set(&[("", "1")]);
+        let mut u = Upscales::new();
+        assert!(u.submit(&[pass(None, &cfg)], 7, &cfg).is_empty());
+        let mut rejected = Stream::default();
+        rejected.missing_upscale(true);
+        let mut replay = Stream::default();
+        replay.append(&rejected);
+        assert!(u.submit(replay.wire_marks(), 7, &cfg).is_empty());
+        assert!(u.frame.is_none());
+        let jitter = [0.25, -0.5];
+        let number = u.record(jitter);
+        assert_eq!(number, 1);
+        let marks = [pass(None, &cfg), WireMark::Upscale { number, jitter }];
+        assert_eq!(u.submit(&marks, 7, &cfg), [(0, in_the_output(jitter, &VIEW, &cfg))]);
+        assert_eq!((u.counts.pictures, u.counts.wrong), (1, 0));
+
+        let mut disabled = Stream::default();
+        disabled.missing_upscale(false);
+        assert!(disabled.wire_marks().is_empty());
+    }
+
+    #[test]
     fn only_the_upscaled_view_goes_over_the_picture() {
         let at = |x: f32, y: f32, w: f32, h: f32| [[x, y, w, h, 0.0, 1.0]];
         let input = [1120, 630];
@@ -859,6 +902,34 @@ mod tests {
         let mut u = Upscales::new();
         u.record(at(3));
         assert!(u.submit(&[pass(None, &c)], 0, &c).is_empty());
+    }
+
+    #[test]
+    fn wire_fade_uses_the_near_plane_in_either_reversed_depth_order() {
+        let cfg = set(&[("", "1")]);
+        let view = |reversed: bool, a: f32, b: f32| {
+            let mut c = [0; 20];
+            c[..4].copy_from_slice(&[1280, 720, 1920, 1080]);
+            c[8] = if reversed { 1 | 2 | 4 | 8 } else { 1 | 4 | 8 };
+            c[16] = a.to_bits();
+            c[17] = b.to_bits();
+            View::from_upscale(&c)
+        };
+        let expected = View { input: [1280, 720], output: [1920, 1080], reversed: true, near: 0.15 };
+        for other in [10000.0, f32::INFINITY, 0.0] {
+            for v in [view(true, other, 0.15), view(true, 0.15, other)] {
+                assert_eq!(v, expected);
+                let args = fragment_args(&v, &cfg);
+                assert_eq!(&args[..4], &0.15f32.to_le_bytes());
+                assert_eq!(&args[4..8], &250.0f32.to_le_bytes());
+            }
+        }
+        assert!(view(true, f32::NAN, 0.15).near.is_nan());
+        assert!(view(true, 0.15, f32::NAN).near.is_nan());
+        assert!(!view(true, f32::INFINITY, 0.0).near.is_finite());
+        let forward = view(false, 10000.0, 0.15);
+        assert_eq!(forward.near, 10000.0);
+        assert_eq!(&fragment_args(&forward, &cfg)[4..8], &[0; 4]);
     }
 
     /// The fragment program's arguments as the bridge's struct lays them out, and the line.

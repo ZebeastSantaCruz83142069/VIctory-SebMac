@@ -838,7 +838,7 @@ impl Recording {
             // emitting an overlay or attaching the rejected resources.
             self.pass_wires.clear();
             crate::metal::wire_overlay::missing_upscale();
-            self.current.stream.missing_upscale();
+            self.current.stream.missing_upscale(crate::metal::wire_overlay::on());
         }
         result
     }
@@ -895,12 +895,7 @@ impl Recording {
         if let (Some(d), Some(o)) = (&textures[1], &textures[4]) {
             let c = &asked.constants;
             let wires = crate::metal::wire_overlay::Upscale {
-                view: crate::metal::wire_overlay::View {
-                    input: [c[0], c[1]],
-                    output: [c[2], c[3]],
-                    reversed: c[8] & 2 != 0,
-                    near: f32::from_bits(c[16]),
-                },
+                view: crate::metal::wire_overlay::View::from_upscale(c),
                 jitter: [f32::from_bits(c[4]), f32::from_bits(c[5])],
                 depth_resource_id: wire_depth,
             };
@@ -6128,7 +6123,7 @@ mod tests {
 
     #[test]
     fn a_rejected_upscale_invalidates_prior_inputs_without_a_picture_or_wires() {
-        use crate::metal::stream::Kind;
+        use crate::metal::stream::{Kind, WireMark};
         use crate::metal::wire_overlay::{Capture, View};
         let mut r = Recording::default();
         // A preceding upscale has a real constants patch. These dummy
@@ -6149,7 +6144,11 @@ mod tests {
         replay.barrier();
         replay.append(&r.current.stream);
         replay.barrier();
-        assert!(replay.wire_marks().is_empty());
+        if crate::metal::wire_overlay::on() {
+            assert_eq!(replay.wire_marks(), &[WireMark::Upscale { number: 0, jitter: [0.0; 2] }]);
+        } else {
+            assert!(replay.wire_marks().is_empty());
+        }
         let got = commands(replay.sealed()).collect::<Vec<_>>();
         assert_eq!(got.len(), 4);
         assert_eq!(got[0].0, Kind::Barrier as u64);
