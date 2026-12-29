@@ -247,7 +247,7 @@ fn program(body: &[u32], scalar: bool) -> Vec<u32> {
 /// Lowers a probe's program: a 64-thread group of two waves of 32, 512
 /// bytes of LDS; one view table at s4 (the input buffer, then the output
 /// UAV), the group id in s6.
-fn lower_program(words: &[u32]) -> Result<HostShader, String> {
+fn lower_program(words: &[u32], f16_const: bool) -> Result<HostShader, String> {
     let used = |kind, table_offset_dwords| UsedResource {
         kind,
         root: RootType::Table,
@@ -299,7 +299,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         host_wave32: false,
         narrow_waves: false,
         halves_local: Default::default(),
-        mac: Default::default(),
+        mac: lower::Mac { f16_const, ..Default::default() },
         view_marks: false,
     })
     .map_err(e)?;
@@ -557,6 +557,12 @@ fn defective(probes: Vec<Probe>, defect: &str) -> Vec<Probe> {
 /// Runs probes on the hardware adapter and WARP; returns the failures
 /// (each with its first differing inputs).
 fn check(probes: &[Probe]) -> Vec<String> {
+    check_with(probes, false)
+}
+
+/// [`check`], the probes lowered with `Mac::f16_const` as given
+/// (`VICTORY_SHADER_F16_CONST`).
+fn check_with(probes: &[Probe], f16_const: bool) -> Vec<String> {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut hosts: Vec<(&str, bool, Host)> = [("hardware", false), ("warp", true)]
         .into_iter()
@@ -568,7 +574,7 @@ fn check(probes: &[Probe]) -> Vec<String> {
     let mut failures = Vec::new();
     for p in probes {
         let what = disassembly(&p.body, p.scalar);
-        let shader = match lower_program(&program(&p.body, p.scalar)) {
+        let shader = match lower_program(&program(&p.body, p.scalar), f16_const) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("{what}: not lowered: {e}");
@@ -2469,6 +2475,66 @@ fn mix_probes() -> Vec<Probe> {
 #[test]
 fn mixed_precision_matches_the_hardware() {
     assert_clean(check(&passing(mix_probes())));
+}
+
+/// Mac (`Mac::f16_const`, `VICTORY_SHADER_F16_CONST=1`): the built-in
+/// fractional constants (operand codes 240 to 248) where the source is a
+/// 16-bit one. `half`: the probes whose constant sits in a 16-bit source,
+/// with what the hardware gives (the constant as an f16: 1.0 is 0x3C00);
+/// else the control, a constant in a 32-bit source of `v_fma_mix_f32`, which
+/// the switch must leave as it is.
+fn f16_const_probes(half: bool) -> Vec<Probe> {
+    let inputs = triples(&F32_EDGES[..16], &F32_EDGES[..16], F32_THIRD);
+    // v_fma_mix_f32 with `consts[k]` in place of source k's register.
+    let mix = |src: [u16; 3], opsel_hi: u8, consts: [Option<f64>; 3]| {
+        let f = move |i: [u32; 4], fused: bool| -> f64 {
+            let s = |k: usize| consts[k].unwrap_or_else(|| mix_source(i[k], k as u32, 0, opsel_hi, [0, 0]));
+            if fused {
+                s(0).mul_add(s(1), s(2))
+            } else {
+                f64::from(fl(out64(s(0) * s(1)))) + s(2)
+            }
+        };
+        probe(vop3p(0x20, 5, src, 0, opsel_hi, [0, 0]), inputs.clone(), tolerant(1, NONE), move |i| vec![out64(f(i, true))])
+            .shows_where(FMA, move |i| vec![out64(f(i, true))], move |i| vec![out64(f(i, false))])
+    };
+    if !half {
+        // 1.0 as the third source, a 32-bit one: a * b + 1.0 either way.
+        return vec![mix([v(1), v(2), 242], 0, [None, None, Some(1.0)])];
+    }
+    let pairs = half_pairs();
+    let pack = |src: [u16; 3], want: fn([u32; 4]) -> u32| probe(vop3(0x311, 5, src, NONE), pairs.clone(), INT, move |i| vec![want(i)]);
+    vec![
+        // v_pack_b32_f16: the constant as the second source, as the first, and three more of them.
+        pack([v(1), 242, 0], |i| i[0] & 0xFFFF | 0x3C00 << 16),
+        pack([242, v(2), 0], |i| 0x3C00 | i[1] << 16),
+        pack([v(1), 240, 0], |i| i[0] & 0xFFFF | 0x3800 << 16),
+        pack([v(1), 243, 0], |i| i[0] & 0xFFFF | 0xBC00 << 16),
+        pack([v(1), 248, 0], |i| i[0] & 0xFFFF | 0x3118 << 16),
+        // v_fma_mix_f32: 1.0 as a half third source (a * b + 1.0), and as both
+        // half first sources (1.0 * 1.0 + c: the form of the title's two
+        // largest compute programs).
+        mix([v(1), v(2), 242], 4, [None, None, Some(1.0)]),
+        mix([242, 242, v(3)], 3, [Some(1.0), Some(1.0), None]),
+    ]
+}
+
+/// With the switch a built-in constant of a 16-bit source is the 16-bit
+/// number; the constant of a 32-bit source is as it was.
+#[test]
+fn a_built_in_constant_of_a_half_source_is_the_halfs_with_the_switch() {
+    assert_clean(check_with(&passing(f16_const_probes(true)), true));
+    assert_clean(check_with(&passing(f16_const_probes(false)), true));
+}
+
+/// Without the switch (as before it): the constant of a 32-bit source is
+/// right, and that of a 16-bit source is the 32-bit number's low half, 0:
+/// `v_pack_b32_f16` packs a zero half where the hardware packs the constant.
+#[test]
+fn without_the_switch_a_built_in_constant_of_a_half_source_reads_as_zero() {
+    assert_clean(check(&passing(f16_const_probes(false))));
+    let zero_half = probe(vop3(0x311, 5, [v(1), 242, 0], NONE), half_pairs(), INT, |i| vec![i[0] & 0xFFFF]);
+    assert_clean(check(&[zero_half]));
 }
 
 /// `v_dot4_i32_i8` and `v_dot4c_i32_i8`: four signed byte products and the

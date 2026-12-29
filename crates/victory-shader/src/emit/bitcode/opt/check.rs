@@ -16,17 +16,18 @@
 //! [`Shader::finish`](crate::emit::shader) runs both before and after the
 //! passes when [`arm`] asked for it, and keeps the result for [`take`].
 //!
-//! One thread is not enough for [`MEET`](super::MEET): what goes there is what
-//! a thread does for the others. [`before`] runs it first, as `optimise`
-//! does; [`super::group`] then compares what whole thread groups do before
-//! and after all passes, and [`run`] what the other passes changed.
+//! One thread is not enough for [`MEET`]: what goes there is what a thread
+//! does for the others. [`before`] runs it first, as `optimise` does;
+//! [`super::group`] then compares what whole thread groups do before and
+//! after all passes, and [`run`] what the other passes changed (from WinMac
+//! #610).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use super::super::{Bin, Cast, Const, Inst, Op, Term, Ty, TypeDef, V, for_each_operand, pred};
 use super::group::{Did, Group, differs};
-use super::{Effect, MEET, Module, Tree, mask, signed};
+use super::{Effect, FIRST, MEET, Module, SKIPS, Tree, mask, signed};
 
 /// The blocks run before [`run`] stops a program (loops whose count comes
 /// from made-up values run long).
@@ -37,6 +38,7 @@ pub(crate) const SEEDS: [u64; 3] = [1, 0x9E37_79B9_7F4A_7C15, 0xDEAD_BEEF_0BAD_F
 
 /// A seed bit: values read are mostly small.
 pub(super) const SMALL: u64 = 1 << 63;
+
 pub(super) fn small(seed: u64, x: u64) -> u64 {
     if seed & SMALL == 0 || SEEDS.contains(&seed) {
         return x;
@@ -100,6 +102,23 @@ pub(crate) struct Report {
     /// Whether some run stopped at [`MAX_BLOCKS`] (the effects then compare
     /// up to there).
     pub cut: bool,
+    /// The groups run, and how many of those could be judged (the program as
+    /// lowered ran to its end without a fault), if it hands anything over.
+    pub groups: (usize, usize),
+    /// Group barriers written, without and with the passes, and how often the
+    /// groups of the runs met at one.
+    pub barriers: (usize, usize),
+    pub met: (u32, u32),
+    /// The same groups where some reads of the title's memory give each host
+    /// wave a value of its own ([`Group::apart`]): how many were run, and how
+    /// many could be judged.
+    pub apart: (usize, usize),
+    /// The first of them that ended with the passes in a barrier not all come
+    /// to, and did not without: it may never end on the GPU.
+    pub apart_stuck: Option<String>,
+    /// The first that did something else: the program rests on both halves
+    /// reading the same ([`super::same`]).
+    pub apart_differs: Option<String>,
     /// The bitcode's length and hash, to find the report of a container.
     pub bitcode: (usize, u64),
 }
@@ -134,33 +153,70 @@ pub(crate) struct Before {
     runs: Vec<(Vec<Event>, bool)>,
     /// Its thread groups' runs, where it has any that hand something over.
     groups: Vec<Did>,
+    apart: Vec<Did>,
     size: [u32; 3],
+    /// Whether those groups are waves of a graphics program, and whether a
+    /// first-lane read is the thread's own value to [`run_as`].
+    graphics: bool,
+    alone: bool,
+    barriers: usize,
 }
 
 /// The groups run: the input, and whether the waves run last to first.
 const GROUPS: [(u64, bool); 4] = [(3 | SMALL, false), (5 | SMALL, true), (7, false), (9 | SMALL, true)];
 
-fn groups(m: &Module, size: [u32; 3]) -> Vec<Did> {
-    GROUPS.iter().map(|&(seed, back)| Group::run(m, seed, size, back)).collect()
+/// The seeds of both.
+pub(super) fn group_seeds() -> impl Iterator<Item = u64> {
+    GROUPS.iter().map(|g| g.0).chain(APART.iter().map(|a| a.0))
+}
+
+fn groups(m: &Module, size: [u32; 3], graphics: bool) -> Vec<Did> {
+    let one = |&(seed, back): &(u64, bool)| {
+        if graphics { Group::judged(m, seed, size, back, true, GRAPHICS_BLOCKS, None) } else { Group::run(m, seed, size, back) }
+    };
+    GROUPS.iter().map(one).collect()
+}
+
+/// Blocks a wave of a graphics program runs at most.
+const GRAPHICS_BLOCKS: u32 = 6000;
+
+/// Those run with reads that differ between the waves: and at one of how many
+/// places.
+const APART: [(u64, bool, u64); 4] = [(3 | SMALL, false, 2), (5 | SMALL, true, 8), (7, true, 2), (9 | SMALL, false, 8)];
+
+fn groups_apart(m: &Module, size: [u32; 3]) -> Vec<Did> {
+    APART.iter().map(|&(seed, back, n)| Group::apart(m, seed, size, back, n)).collect()
+}
+
+fn barriers(m: &Module) -> usize {
+    m.written_calls("dx.op.barrier")
 }
 
 /// One effect of a run: what (a function's name, or the instruction's
 /// kind) and its operands' values; or how the run ended.
 pub(super) type Event = (String, Vec<u64>);
 
-/// Notes what `m` does, of thread groups of `size` (a compute program), and runs [`MEET`] over it if `passes` has it.
+/// Notes what `m` does, of thread groups of `size` (a compute program), and
+/// runs [`MEET`] over it if `passes` has it.
 pub(crate) fn before(m: &mut Module, passes: u32, size: Option<[u32; 3]>) -> Before {
     let (shape, bytes, ssa) = (m.written_shape(), if armed() { m.write().len() } else { 0 }, ssa(m).err());
+    let barriers = barriers(m);
     let meets = passes & MEET != 0 && !m.meetings.is_empty();
-    // (The smaller groups: one of 1024 threads takes seconds.)
-    let size = size.filter(|s| meets && s.iter().product::<u32>() <= 256);
-    let groups = size.map_or(Vec::new(), |s| groups(m, s));
+    // (Outside the scan the smaller groups: one of 1024 threads takes seconds.)
+    let most = if armed() { 1024 } else { 256 };
+    // For [`FIRST`] one thread is not enough either: whether another lane's value is its own too, a wave of several
+    // tells, of a graphics program one of lanes with inputs of their own.
+    let alone = passes & FIRST != 0 && m.funcs.iter().any(|f| f.name.starts_with("dx.op.waveReadLaneFirst."));
+    let graphics = size.is_none();
+    let size = size.or(alone.then_some([32, 1, 1])).filter(|s| (meets || alone) && s.iter().product::<u32>() <= most);
+    let groups = size.map_or(Vec::new(), |s| groups(m, s, graphics));
+    let apart = size.filter(|_| meets).map_or(Vec::new(), |s| groups_apart(m, s));
     if meets {
-        m.optimise(MEET);
+        m.optimise(passes & (MEET | SKIPS));
         m.meetings.clear();
     }
-    let runs = SEEDS.iter().map(|&s| run(m, s)).collect();
-    Before { shape, bytes, ssa, runs, groups, size: size.unwrap_or_default() }
+    let runs = SEEDS.iter().map(|&s| run_as(m, s, alone)).collect();
+    Before { shape, bytes, ssa, runs, groups, apart, size: size.unwrap_or_default(), graphics, alone, barriers }
 }
 
 /// Compares `m` (after the passes) with what [`before`] found, and keeps the
@@ -174,10 +230,11 @@ pub(crate) fn after(m: &Module, before: Before, bitcode: &[u8], strict: bool) {
         ssa_before: before.ssa,
         ssa_after: ssa(m).err(),
         bitcode: (bitcode.len(), fnv(bitcode)),
+        barriers: (before.barriers, barriers(m)),
         ..Report::default()
     };
     for (n, (&seed, (want, cut))) in SEEDS.iter().zip(&before.runs).enumerate() {
-        let (got, cut_after) = run(m, seed);
+        let (got, cut_after) = run_as(m, seed, before.alone);
         report.cut |= *cut || cut_after;
         if &got != want || *cut != cut_after {
             let at = want
@@ -195,15 +252,34 @@ pub(crate) fn after(m: &Module, before: Before, bitcode: &[u8], strict: bool) {
             break;
         }
     }
-    if report.differs.is_none() && !before.groups.is_empty() {
-        let got = groups(m, before.size);
-        let differ = before.groups.iter().zip(&got).enumerate().find_map(|(n, (a, b))| Some((n, differs(a, b)?)));
-        report.differs = differ.map(|(n, d)| format!("group {n}: {d}"));
+    if !before.groups.is_empty() {
+        let got = groups(m, before.size, before.graphics);
+        let judged = before.groups.iter().filter(|d| d.fault.is_none() && !d.cut && d.saw()).count();
+        report.groups = (before.groups.len(), judged);
+        report.met = (before.groups.iter().map(|d| d.met).sum(), got.iter().map(|d| d.met).sum());
+        if report.differs.is_none() {
+            let differ = before.groups.iter().zip(&got).enumerate().find_map(|(n, (a, b))| Some((n, differs(a, b)?)));
+            report.differs = differ.map(|(n, d)| format!("group {n}: {d}"));
+        }
+        let got = if before.apart.is_empty() { Vec::new() } else { groups_apart(m, before.size) };
+        let judged = before.apart.iter().filter(|d| d.fault.is_none() && !d.cut && d.saw()).count();
+        report.apart = (before.apart.len(), judged);
+        for (n, (a, b)) in before.apart.iter().zip(&got).enumerate() {
+            let Some(d) = differs(a, b) else { continue };
+            let first = if b.fault.is_some() { &mut report.apart_stuck } else { &mut report.apart_differs };
+            first.get_or_insert_with(|| format!("group {n}: {d}"));
+        }
     }
     if strict {
         assert!(
             report.differs.is_none(),
             "the clean-up changed what a program does: {report:?}"
+        );
+        // (Another value where the halves read different ones is what the
+        // passes allow themselves; a group that never ends is not.)
+        assert!(
+            report.apart_stuck.is_none(),
+            "after the clean-up a group waits for lanes that do not come: {report:?}"
         );
         assert!(
             report.ssa_after.is_none() || report.ssa_before.is_some(),
@@ -372,7 +448,8 @@ pub(super) fn name_word(name: &str) -> u64 {
     fnv(name.as_bytes())
 }
 
-/// What an operation without memory, calls or joins gives for the operands `args`.
+/// What an operation without memory, calls or joins gives for the operands
+/// `args`.
 pub(super) fn pure(m: &Module, seed: u64, inst: &Inst, args: &[u64]) -> u64 {
     let bits = |ty: Ty| match m.types[ty.0 as usize] {
         TypeDef::Int(b) => Some(b),
@@ -518,7 +595,7 @@ pub(super) fn pure(m: &Module, seed: u64, inst: &Inst, args: &[u64]) -> u64 {
         }
         Op::Extract(_, n) => fit(m, ty, small(seed, hash(seed, &[5, args[0], u64::from(*n)]))),
         Op::Gep(t, ..) => {
-            let mut w = vec![6, u64::from(t.0)];
+            let mut w = vec![6, kind(m, *t)];
             w.extend(args);
             hash(seed, &w)
         }
@@ -536,7 +613,23 @@ pub(super) fn fit(m: &Module, ty: Ty, x: u64) -> u64 {
     }
 }
 
-/// The value of constant `c`.
+/// A type by what it is. (Its number depends on what was made before it, so
+/// two forms of a program number the same types otherwise.)
+fn kind(m: &Module, ty: Ty) -> u64 {
+    match &m.types[ty.0 as usize] {
+        TypeDef::Void => 0,
+        TypeDef::Float => 1,
+        TypeDef::Half => 2,
+        TypeDef::Int(bits) => hash(3, &[u64::from(*bits)]),
+        TypeDef::Ptr(to, space) => hash(4, &[kind(m, *to), u64::from(*space)]),
+        TypeDef::Array(n, of) => hash(5, &[u64::from(*n), kind(m, *of)]),
+        TypeDef::Struct(_, of) => hash(6, &of.iter().map(|t| kind(m, *t)).collect::<Vec<_>>()),
+        TypeDef::Func(gives, of) => hash(7, &[*gives].iter().chain(of).map(|t| kind(m, *t)).collect::<Vec<_>>()),
+    }
+}
+
+/// The value of constant `c`. An undefined one is made up, not 0: a pass
+/// that lets it be read is then seen.
 pub(super) fn constant(m: &Module, c: u32, seed: u64) -> u64 {
     let (ty, k) = &m.consts[c as usize];
     match k {
@@ -545,19 +638,12 @@ pub(super) fn constant(m: &Module, c: u32, seed: u64) -> u64 {
             _ => *x as u64,
         },
         Const::Float(b) => u64::from(*b),
-        Const::Undef => {
-            let x = hash(seed, &[0xBAD, u64::from(ty.0)]);
-            match m.types[ty.0 as usize] {
-                TypeDef::Int(b) => x & mask(b),
-                TypeDef::Float => x & 0xFFFF_FFFF,
-                _ => x,
-            }
-        }
+        Const::Undef => fit(m, *ty, hash(seed, &[0xBAD, kind(m, *ty)])),
         Const::Aggregate(fields) => {
             let f: Vec<u64> = fields.iter().map(|&f| constant(m, f, seed)).collect();
             hash(
                 seed,
-                &[u64::from(ty.0)].into_iter().chain(f).collect::<Vec<_>>(),
+                &[kind(m, *ty)].into_iter().chain(f).collect::<Vec<_>>(),
             )
         }
     }
@@ -566,6 +652,12 @@ pub(super) fn constant(m: &Module, c: u32, seed: u64) -> u64 {
 /// Runs `m` with the made-up inputs of `seed`: its effects in order, and
 /// whether it was stopped at [`MAX_BLOCKS`].
 pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
+    run_as(m, seed, false)
+}
+
+/// [`run`]; `alone`: a read of the first lane gives the thread's own value,
+/// as in a wave of one lane.
+fn run_as(m: &Module, seed: u64, alone: bool) -> (Vec<Event>, bool) {
     let mut trace: Vec<Event> = Vec::new();
     if m.blocks.is_empty() {
         return (trace, false);
@@ -699,6 +791,8 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                     w.extend(&args);
                     match effects[*f as usize] {
                         Effect::Pure => {}
+                        // (A host table reads the same whatever the program stores: `opt::tables`.)
+                        Effect::Reads if m.reads_host_table(i) => {}
                         Effect::Reads => w.push(writes),
                         Effect::Lanes => w.push(lanes),
                         Effect::Writes => {
@@ -708,7 +802,9 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                             w.push(writes);
                         }
                     }
+                    let own = alone && func.name.starts_with("dx.op.waveReadLaneFirst.");
                     let x = match (func.name.as_str(), &args[..]) {
+                        (_, &[_, v]) if own => v,
                         ("dx.op.unary.f32", &[6, x]) => x & 0x7FFF_FFFF,
                         ("dx.op.unary.f16", &[6, x]) => x & 0x7FFF,
                         ("dx.op.unary.f32", &[7, x]) => u64::from(f32::from_bits(x as u32).max(0.0).min(1.0).to_bits()),
@@ -716,7 +812,7 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                         _ => hash(seed, &w),
                     };
                     let read = matches!(effects[*f as usize], Effect::Reads | Effect::Lanes);
-                    fit(ty, if read { small(seed, x) } else { x })
+                    fit(ty, if read && !own { small(seed, x) } else { x })
                 }
                 Op::Phi(_) => {
                     fail(&mut trace, format!("join %{i} in a block's body"));

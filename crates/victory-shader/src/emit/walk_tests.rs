@@ -1013,3 +1013,20 @@ mod gpu {
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }
+
+/// The programs here, by name, with their LDS in bytes, for the tests of lane
+/// pairs (`pairs_tests`).
+pub(super) fn programs() -> Vec<(&'static str, Vec<u32>, u32)> {
+    vec![
+        ("walk: behind_an_early_out", behind_an_early_out(), 0),
+        ("walk: in_an_if", in_an_if(), 0),
+        ("walk: under_a_group_branch", under_a_group_branch(), 0),
+        ("walk: in_an_if_under_a_group_branch", in_an_if_under_a_group_branch(), 0),
+        ("walk: a_scalar_read_after_the_if", a_scalar_read_after_the_if(), 0),
+        ("walk: under_a_wave_branch", under_a_wave_branch(), 0),
+        ("walk: with_a_retry", with_a_retry(), 0),
+        ("walk: in_a_loop_behind_an_early_out", in_a_loop_behind_an_early_out(), 0),
+        ("walk: in_a_loop_each_wave_counts", in_a_loop_each_wave_counts(), 0),
+        ("walk: thread_0_reads_its_first_lane", thread_0_reads_its_first_lane(), 0),
+    ]
+}

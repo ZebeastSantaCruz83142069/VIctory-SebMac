@@ -129,6 +129,8 @@
 //! What it costs: two group barriers and a dword a host wave for each kept
 //! branch, where the walked form had none.
 
+use std::cell::Cell;
+
 use super::*;
 use crate::gfx10::Fields;
 use crate::ir::walk::Skip;
@@ -145,6 +147,11 @@ thread_local! {
     pub(super) static GROUPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// [`walk_copies_used`].
+    pub(super) static COPIES_USED: Cell<bool> = const { Cell::new(false) };
+}
+
 /// A program in another form, with everything the emitter needs of it.
 pub(super) struct Form {
     pub p: ir::Program,
@@ -155,8 +162,9 @@ pub(super) struct Form {
 
 /// `input`'s program translated with the skips around its hand-overs left
 /// out, if that makes every read across the halves exact (the module
-/// notes); `None`: translate it as it is.
-pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShader> {
+/// notes); `None`: translate it as it is. With `Options::halves_walk_copies`
+/// it says in `copies` whether that was needed ([`open_with`]).
+pub(super) fn exact(input: &EmitInput<'_>, options: Options, copies: &Cell<bool>) -> Option<HostShader> {
     let native = input.native;
     if !(options.halves_walk
         && options.halves_exchange
@@ -168,7 +176,8 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
     }
     let start = (input.p, input.st, input.io, input.res);
     let group_skip = options.halves_group_skip;
-    open_with(native, start, options.halves_whole_wave, group_skip, |(p, st, io, res), local, plan| {
+    let copies = options.halves_walk_copies.then_some(copies);
+    open_with(native, start, options.halves_whole_wave, group_skip, copies, |(p, st, io, res), local, plan| {
         let form = EmitInput {
             c: input.c,
             native,
@@ -216,23 +225,28 @@ pub(super) fn open<T>(
     whole_wave: bool,
     mut lower: impl FnMut(Stages<'_>, bool) -> Result<T, ShaderError>,
 ) -> Option<T> {
-    open_with(native, start, whole_wave, false, |stages, local, _| lower(stages, local))
+    open_with(native, start, whole_wave, false, None, |stages, local, _| lower(stages, local))
 }
 
 /// `open`, where `lower` also takes a group-lockstep plan for the form it
 /// translates; with `group_skip` (`Options::halves_group_skip`) each round
 /// first tries the skips kept as group branches ([`group_skipped`]), and
-/// takes the walked form only where that is refused.
+/// takes the walked form only where that is refused. `copies`
+/// (`Options::halves_walk_copies`): copies of scalars are followed, and the
+/// form returned sets it if one of its skips needed that.
 pub(super) fn open_with<T>(
     native: &NativeProgram,
     start: Stages<'_>,
     whole_wave: bool,
     group_skip: bool,
+    copies: Option<&Cell<bool>>,
     mut lower: impl FnMut(Stages<'_>, bool, Option<&lockstep::Plan>) -> Result<T, ShaderError>,
 ) -> Option<T> {
     #[cfg(test)]
     GROUPED.set(0);
     let mut form: Option<Form> = None;
+    // Whether a skip was left out by following copies, in any round.
+    let mut through = false;
     // With `group_skip`: what every round asked for, by the blocks of
     // `start` (a walked program keeps its blocks where they were).
     let mut asked = vec![false; start.0.blocks.len()];
@@ -258,11 +272,12 @@ pub(super) fn open_with<T>(
                 for (a, w) in asked.iter_mut().zip(&around) {
                     *a |= *w;
                 }
-                if let Some(made) = group_skipped(native, start, &asked, whole_wave, &mut lower) {
+                if let Some(made) = group_skipped(native, start.0, copies.map(|c| (&start.1.restored, c)), &asked, whole_wave, &mut lower) {
                     return Some(made);
                 }
             }
-            let (p, skips) = ir::walk::walked_with(cur.0, &around, false, &cur.1.restored)?;
+            let (p, skips) = ir::walk::walked_with(cur.0, &around, copies.map(|_| &cur.1.restored), false)?;
+            through |= skips.iter().any(|s| s.copies);
             let st = structure::structure(&p).ok()?;
             if !idle(&p, &st, &skips, whole_wave) {
                 return None;
@@ -272,6 +287,9 @@ pub(super) fn open_with<T>(
             Form { p, st, io, res }
         };
         if let Ok(made) = lower((&next.p, &next.st, &next.io, &next.res), false, None) {
+            if let Some(c) = copies {
+                c.set(through);
+            }
             return Some(made);
         }
         form = Some(next);
@@ -287,16 +305,17 @@ pub(super) fn open_with<T>(
 /// caller then walks.
 fn group_skipped<T>(
     native: &NativeProgram,
-    start: Stages<'_>,
+    p: &ir::Program,
+    copies: Option<(&Map<ir::Value, ir::Value>, &Cell<bool>)>,
     asked: &[bool],
     whole_wave: bool,
     lower: &mut impl FnMut(Stages<'_>, bool, Option<&lockstep::Plan>) -> Result<T, ShaderError>,
 ) -> Option<T> {
     // The walked program: the graph every thread follows when each kept
     // branch goes into its region.
-    let (p, original, ..) = start;
-    let (walked, _) = ir::walk::walked_with(p, asked, false, &original.restored)?;
-    let (q, skips) = ir::walk::walked_with(p, asked, true, &original.restored)?;
+    let restored = copies.map(|c| c.0);
+    let (walked, _) = ir::walk::walked_with(p, asked, restored, false)?;
+    let (q, skips) = ir::walk::walked_with(p, asked, restored, true)?;
     let n = q.blocks.len();
     if walked.blocks.len() != n || skips.is_empty() {
         return None;
@@ -349,6 +368,7 @@ fn group_skipped<T>(
                 cond: lockstep::GroupCond::AnyTrueUnmasked(tested),
                 stay,
                 exit,
+                // (`idle` above.)
                 skip: true,
             },
         );
@@ -356,12 +376,15 @@ fn group_skipped<T>(
     let res = resource::track(&q, &native.layout, native.stage, Some(&st)).ok()?;
     let io = io::raise(&q, native).ok()?;
     let made = lower((&q, &st, &io, &res), false, Some(&plan)).ok()?;
+    if let Some((_, c)) = copies {
+        c.set(skips.iter().any(|s| s.copies));
+    }
     #[cfg(test)]
     GROUPED.set(skips.len());
     Some(made)
 }
 
-/// Whether, in the program `p` that [`ir::walk::walked_with`] made, a lane
+/// Whether, in the program `p` that [`ir::walk::walked`] made, a lane
 /// outside the EXEC a left-out skip tested does nothing in the skip's
 /// region (the module notes, 2).
 ///

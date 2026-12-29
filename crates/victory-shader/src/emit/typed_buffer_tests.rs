@@ -398,6 +398,41 @@ fn typed_gap_reads_the_gap_of_every_typed_access() {
     assert!(on.dxil.len() > off.dxil.len());
 }
 
+/// With `typed_integer` every typed load is one integer load and no branch;
+/// the stores keep both overloads and theirs. Without it the translation is
+/// the one it was.
+#[test]
+fn typed_integer_loads_once_and_stores_as_before() {
+    let with = |typed_integer, typed_gap| lowered_with(lower::Mac { typed_integer, typed_gap, ..Default::default() });
+    assert_eq!(lowered().dxil, with(false, false).dxil);
+    for gap in [false, true] {
+        let (off, on) = (with(false, gap), with(true, gap));
+        assert_ne!(off.dxil, on.dxil);
+        let counts = |l: &lower::Lowered| {
+            let c = &l.typed_buffer_calls;
+            [c.loads[0].len(), c.loads[1].len(), c.stores[0].len(), c.stores[1].len()]
+        };
+        assert_eq!((counts(&off), counts(&on)), ([2, 2, 1, 1], [0, 2, 1, 1]), "gap {gap}");
+        // Each of the two loads had a branch, and two sides and a join.
+        assert_eq!(on.shape.branches + 2, off.shape.branches, "gap {gap}");
+        assert!(on.shape.blocks < off.shape.blocks, "gap {gap}");
+        assert_eq!(on.root_srvs, [VIEW_STRIDES], "the store asks the table");
+    }
+}
+
+/// A program that only loads asks the table of views for the gap alone.
+#[test]
+fn typed_integer_asks_nothing_of_the_format() {
+    let with = |typed_integer, typed_gap| read_lowered_with(true, false, lower::Mac { typed_integer, typed_gap, descriptor_as_data: true, ..Default::default() });
+    assert_eq!(with(false, false).root_srvs, [VIEW_STRIDES]);
+    assert!(with(true, false).root_srvs.is_empty());
+    assert_eq!(with(true, true).root_srvs, [VIEW_STRIDES]);
+    assert_eq!(with(true, true).typed_buffer_calls.loads.map(|l| l.len()), [0, 1]);
+    // A raw load is none of its business.
+    let raw = |typed_integer| read_lowered_with(false, false, lower::Mac { typed_integer, descriptor_as_data: true, ..Default::default() }).dxil;
+    assert_eq!(raw(false), raw(true));
+}
+
 /// A typed view's gap sits in the view-stride dword above the stride and
 /// below the integer and signed bits.
 #[test]
@@ -449,6 +484,11 @@ fn read_program(typed: bool, size: bool) -> Vec<u32> {
 /// [`read_program`] lowered with `typed_gap` as given (and the size read as
 /// data allowed).
 pub(super) fn read_lowered(typed: bool, size: bool, typed_gap: bool) -> lower::Lowered {
+    read_lowered_with(typed, size, lower::Mac { typed_gap, descriptor_as_data: true, ..Default::default() })
+}
+
+/// [`read_program`] lowered with `mac`.
+pub(super) fn read_lowered_with(typed: bool, size: bool, mac: lower::Mac) -> lower::Lowered {
     let range = |kind, table_offset_dwords| UsedResource {
         kind,
         root: RootType::Table,
@@ -501,15 +541,11 @@ pub(super) fn read_lowered(typed: bool, size: bool, typed_gap: bool) -> lower::L
         bias_as_gradients: false,
         narrow_waves: false,
         halves_local: Default::default(),
-        mac: lower::Mac {
-            typed_gap,
-            descriptor_as_data: true,
-            ..Default::default()
-        },
+        mac,
         host_wave32: false,
         view_marks: false,
     })
-    .unwrap_or_else(|e| panic!("typed {typed}, size {size}, typed_gap {typed_gap}: {e}"))
+    .unwrap_or_else(|e| panic!("typed {typed}, size {size}: {e}"))
 }
 
 /// A typed view's native width counts its gap (the texture buffer view the

@@ -2133,6 +2133,30 @@ unsafe impl Send for MetalHeap {}
 // SAFETY: as above.
 unsafe impl Sync for MetalHeap {}
 
+/// mac (`VICTORY_HEAP_TABLES_LAZY=1`, off by default): a twin's numbers by
+/// slot come from memory the system hands out zeroed ([`slot_table`]).
+fn tables_lazy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HEAP_TABLES_LAZY"))
+}
+
+/// `len` numbers by slot, all zero. `lazy`: from memory the system hands out
+/// zeroed, where a page takes memory once something touches it; else every
+/// one is written here, and all of them take memory, those of the slots the
+/// title never uses too. From WinMac #571 (b5d43606, by dartersfloss,
+/// crates/winmac-gpu/src/descriptor/metal.rs `zeroed_slots`,
+/// GPL-3.0-or-later), where it is so without a switch.
+fn slot_table(len: usize, lazy: bool) -> Box<[AtomicU64]> {
+    if !lazy {
+        return (0..len).map(|_| AtomicU64::new(0)).collect();
+    }
+    const { assert!(align_of::<AtomicU64>() == align_of::<u64>() && size_of::<AtomicU64>() == size_of::<u64>()) };
+    let words = Box::into_raw(vec![0u64; len].into_boxed_slice());
+    // SAFETY: ours alone; an `AtomicU64` has the bit validity of a `u64`, and
+    // (checked above) its size and alignment, so the box is freed as it was made.
+    unsafe { Box::from_raw(words as *mut [AtomicU64]) }
+}
+
 impl MetalHeap {
     /// A twin of `count` slots, all null. Returned in `Arc` so its address is
     /// fixed in memory before any slot registers itself in [`USES`].
@@ -2161,9 +2185,11 @@ impl MetalHeap {
             unsafe { VirtualFree(entries.cast(), 0, MEM_RELEASE) };
             return None;
         };
-        let keys = (0..count).map(|_| AtomicU64::new(0)).collect();
-        let slot_wraps = (0..count).map(|_| AtomicU64::new(0)).collect();
-        let slot_nulls = (0..count).map(|_| AtomicU64::new(0)).collect();
+        let lazy = tables_lazy();
+        let by_slot = || slot_table(count as usize, lazy);
+        let keys = by_slot();
+        let slot_wraps = by_slot();
+        let slot_nulls = by_slot();
         let chunks = (count as usize).div_ceil(1 << WRAP_CHUNK_SHIFT);
         let chunk_seen = (0..chunks).map(|_| [const { AtomicU64::new(0) }; 8]).collect();
         // Every entry a null one to begin with: the title's unwritten slots
@@ -2197,13 +2223,19 @@ impl MetalHeap {
             depth_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             texback_slots: RwLock::new(HashMap::new()),
             texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            slot_tex_root: (!sampler && crate::metal::barrier_stats::wave_dry()).then(|| (0..count).map(|_| AtomicU64::new(0)).collect()),
+            slot_tex_root: (!sampler && crate::metal::barrier_stats::wave_dry()).then(by_slot),
             put_off: Mutex::new(Vec::new()),
             draining: Mutex::new(()),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             late_missed: AtomicU64::new(0),
-            slot_mip_idents: if sampler || !crate::mips::on() { Box::default() } else { (0..count).map(|_| AtomicU64::new(0)).collect() },
+            slot_mip_idents: if sampler || !crate::mips::on() { Box::default() } else { by_slot() },
         };
+        if lazy && count > 0 {
+            // (The keys are read for every slot at the first scan.)
+            let tables = 2 + u64::from(heap.slot_tex_root.is_some()) + u64::from(!heap.slot_mip_idents.is_empty());
+            let most_kib = u64::from(count) * 8 * tables >> 10;
+            tracing::info!(slots = count, sampler, most_kib, "VICTORY_HEAP_TABLES_LAZY=1: a heap's numbers by slot take memory where a slot is used");
+        }
         if !sampler {
             // The null views shaders read where a slot holds no buffer view:
             // null raw views with a stand-in for typed accesses (a texture
@@ -2448,7 +2480,8 @@ impl MetalHeap {
         self.settled_view(index, key)
     }
 
-    fn settled_view(&self, index: u32, key: u64) -> Option<u64> {
+    /// Return a current, settled mirror for the expected title descriptor generation.
+    pub(crate) fn settled_view(&self, index: u32, key: u64) -> Option<u64> {
         if self.sampler || index >= self.count || matches!(key, 0 | FORGOTTEN_KEY) {
             return None;
         }
@@ -4150,7 +4183,7 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         }
         View::ConsoleSampler(words) if sampler => {
             meta.kind = kind::SAMPLER;
-            let d = crate::sampler::console(words, true);
+            let d = crate::sampler::console_with(words, true, crate::sampler::second_bias_now());
             let b = d.BorderColor;
             sampler_entry([
                 d.Filter.0 as u32,
@@ -5325,6 +5358,26 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two allocation paths have the same zero state and independent slots.
+    #[test]
+    fn lazy_slot_tables_preserve_atomic_slot_values() {
+        for lazy in [false, true] {
+            assert!(slot_table(0, lazy).is_empty());
+            for len in [1, 513, 8193] {
+                let slots = slot_table(len, lazy);
+                assert_eq!(slots.len(), len);
+                let mut wanted = vec![0u64; len];
+                for (i, value) in [(0, 1), (len / 2, u64::MAX), (len - 1, 42)] {
+                    assert_eq!(slots[i].swap(value, Ordering::Relaxed), wanted[i]);
+                    wanted[i] = value;
+                }
+                for (slot, expected) in slots.iter().zip(wanted) {
+                    assert_eq!(slot.load(Ordering::Relaxed), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn slot_keys_preserve_view_and_clear_comparisons() {

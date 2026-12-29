@@ -89,7 +89,7 @@ mod mask_count;
 // everywhere.
 mod render_size;
 // mac: `VICTORY_EXPOSURE_REALTIME`; plain std, so its tests run everywhere.
-mod exposure_rate;
+pub mod exposure_rate;
 #[cfg(windows)]
 pub mod external;
 pub mod fence;
@@ -220,6 +220,8 @@ pub mod resource;
 pub mod root;
 #[cfg(windows)]
 mod sampler;
+#[cfg(windows)]
+mod postfx_kept;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
@@ -373,6 +375,14 @@ mod exit_by_host_tests {
         panic!("the call came back: the switch is not set, or there is no Metal bridge");
     }
 }
+
+/// mac (`VICTORY_XMEM_RESERVATIONS=1`): `[from, to)` is a new reservation: no direct-mapped one listed before has it.
+#[cfg(windows)]
+pub fn metal_physical_gone(from: usize, to: usize) {
+    watch::metal_physical_gone(from, to);
+}
+#[cfg(windows)]
+pub use watch::forget_reserved;
 
 /// Removes the direct-mapped Metal physical-page reservation starting at `base`.
 #[cfg(windows)]

@@ -40,7 +40,7 @@ const CORE: [u32; 9] = [
 /// Which lanes an `if` keeps: `v_cmpx_lt_u32 exec, k, v0` (thread ids
 /// above `k`) or `v_cmpx_gt_u32 exec, k, v0` (below `k`); `k` up to 64.
 #[derive(Clone, Copy, Debug)]
-enum Lanes {
+pub(super) enum Lanes {
     Above(u32),
     Below(u32),
 }
@@ -122,7 +122,7 @@ fn looped(lanes: Lanes) -> Vec<u32> {
 /// What the console stores for a group of `threads` threads: in each wave
 /// of 64, the lanes of `lanes` (and of `inner`, if any) store
 /// `first * 256 + count` of them, every other lane 0.
-fn console(threads: u32, lanes: Lanes, inner: Option<Lanes>) -> Vec<u32> {
+pub(super) fn console(threads: u32, lanes: Lanes, inner: Option<Lanes>) -> Vec<u32> {
     let mut out = vec![0; threads as usize];
     for wave in 0..threads.div_ceil(64) {
         let ids = 64 * wave..(64 * wave + 64).min(threads);
@@ -204,7 +204,10 @@ fn translated_with(
         lower::lower_with(&parts(&native, stages, reads, mac), None, plan)
     };
     let start = (&p, &st, &io, &res);
-    let made = walk::open_with(&native, start, true, group_skip, lower)
+    // Include the same scalar-copy proof as the local translator. The
+    // tiled-count case below requires it and checks the failed proof too.
+    let copies = std::cell::Cell::new(false);
+    let made = walk::open_with(&native, start, true, group_skip, Some(&copies), lower)
         .ok_or(crate::ShaderError::Unsupported { offset: 0, what: "not walked" })?;
     Ok((made, walk::GROUPED.get()))
 }
@@ -212,7 +215,7 @@ fn translated_with(
 /// The programs, with what the console stores: the `if`'s lanes in both
 /// console waves of a group of 128, in the first only (the second wave64
 /// has none), in the second only, in neither; nested `if`s; a loop.
-fn cases() -> Vec<(String, Vec<u32>, Lanes, Option<Lanes>)> {
+pub(super) fn cases() -> Vec<(String, Vec<u32>, Lanes, Option<Lanes>)> {
     let mut all = Vec::new();
     for lanes in [Lanes::Above(29), Lanes::Below(40), Lanes::Above(63), Lanes::Below(0), Lanes::Above(64)] {
         all.push((format!("if_{lanes:?}"), one_if(lanes), lanes, None));
@@ -367,7 +370,7 @@ fn a_restored_scalar_must_not_expose_a_spill_from_a_skipped_wave() {
         assert_eq!(st.restored.len(), 1);
         let wanted = vec![true; p.blocks.len()];
         for keep in [false, true] {
-            let (q, skips) = ir::walk::walked_with(&p, &wanted, keep, &st.restored).unwrap();
+            let (q, skips) = ir::walk::walked_with(&p, &wanted, Some(&st.restored), keep).unwrap();
             assert_eq!(skips.len(), 1);
             let mut grouped = vec![false; q.blocks.len()];
             grouped[skips[0].at] = keep;

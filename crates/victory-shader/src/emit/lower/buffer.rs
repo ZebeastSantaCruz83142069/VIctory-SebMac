@@ -5,6 +5,16 @@
 
 use super::*;
 
+/// `1 / (2^w - 1)`, `w` up to 16, in two parts: the first has so few bits that
+/// its product with any code of `w` bits is exact, so the sum of the two
+/// products is rounded once, fused or not. (After the WinMac port's c497761,
+/// Alexey, GPL-3.0, which has it for the unsigned widths 2, 8 and 10.)
+fn norm_scale(w: u32) -> (f32, f32) {
+    let whole = 1.0 / ((1u32 << w) - 1) as f64;
+    let high = f32::from_bits((whole as f32).to_bits() >> w << w);
+    (high, (whole - f64::from(high)) as f32)
+}
+
 impl Lower<'_> {
     /// Mac (`Mac::store_guard`): the lanes whose store of `width` at `at`
     /// (an atomic, and a byte's or a half's two atomics, are stores too)
@@ -39,7 +49,8 @@ impl Lower<'_> {
     /// A 32-bit typed load through independently annotated float and integer
     /// handles. The view's format is dynamic, so the overloads must be in
     /// mutually exclusive branches: executing `bufferLoad.i32` on a float view
-    /// (or the reverse) is not a bitcast. Each result channel is an `i32` phi;
+    /// (or the reverse) is not a bitcast to D3D12 (to Metal it is:
+    /// `Mac::typed_integer`). Each result channel is an `i32` phi;
     /// the float path bitcasts only after the float load has taken place.
     fn typed_buffer_load(
         &mut self,
@@ -158,6 +169,20 @@ impl Lower<'_> {
             // may divide through a reciprocal and land just below 1.0: RDNA
             // 4 loaded 16_16_UNORM's 65535 as the half 0x3BFF, not 0x3C00.
             let x = match numeric {
+                Numeric::Unorm if self.x.mac.norm_products && w <= 16 => {
+                    let q = self.norm_products(field, w);
+                    float(self, q)
+                }
+                Numeric::Snorm if self.x.mac.norm_products && (2..=17).contains(&w) => {
+                    let s = signed(self);
+                    let q = self.norm_products(s, w - 1);
+                    // The lowest value is -1.0 too, as is the one above it.
+                    let low = self.s.m.i32(((1u32 << (w - 1)) - 1).wrapping_neg());
+                    let minus_one = self.s.m.f32((-1.0f32).to_bits());
+                    let below = self.s.m.cmp(c, pred::SLT, s, low);
+                    let q = self.s.m.select(c, below, minus_one, q);
+                    float(self, q)
+                }
                 Numeric::Unorm => {
                     let top = (1u64 << w) - 1;
                     let q = if w <= 16 {
@@ -237,6 +262,20 @@ impl Lower<'_> {
         }
         out.truncate(channels as usize);
         Ok(out)
+    }
+
+    /// `a / (2^w - 1)`, rounded as [`Lower::norm_quotient`] has it, for a code
+    /// `a` of either sign and `w` bits without it: two products and a sum
+    /// (`Mac::norm_products`), the ends 1.0 and -1.0 among them.
+    fn norm_products(&mut self, a: V, w: u32) -> V {
+        super::super::switched::note(super::super::switched::NORM_PRODUCTS);
+        let c = self.cur;
+        let (high, low) = norm_scale(w);
+        let a = self.s.m.cast(c, Cast::SiToFp, a, self.s.t.f32);
+        let (high, low) = (self.s.m.f32(high.to_bits()), self.s.m.f32(low.to_bits()));
+        let most = self.s.m.bin(c, Bin::Mul, a, high);
+        let rest = self.s.m.bin(c, Bin::Mul, a, low);
+        self.s.m.bin(c, Bin::Add, most, rest)
     }
 
     pub(super) fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -806,7 +845,22 @@ impl Lower<'_> {
             let h = self.handle(site, src, false, (10 | u, TYPED_F32_PROPS))?;
             let index = index.unwrap_or(self.s.m.i32(0));
             let index = self.gapped(h, index);
-            let xs = if let Some((integer, _)) = self.integer_view(h) {
+            // Mac (`Mac::typed_integer`): Metal has one instruction for both
+            // overloads. (Where the view's kind is not known the load is the
+            // float one alone, and stays.)
+            let xs = if self.x.mac.typed_integer && self.s.view_index.contains_key(&h) {
+                super::super::switched::note(super::super::switched::TYPED_INTEGER);
+                let integer_h = self.handle(site, src, false, (10 | u, TYPED_I32_PROPS))?;
+                let r = self.s.op(
+                    self.cur,
+                    "bufferLoad.i32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret_i32,
+                    68,
+                    &[integer_h, index, iu],
+                );
+                (0..count).map(|ch| self.s.m.extract(self.cur, r, ch)).collect()
+            } else if let Some((integer, _)) = self.integer_view(h) {
                 let integer_h = self.handle(site, src, false, (10 | u, TYPED_I32_PROPS))?;
                 self.typed_buffer_load(h, integer_h, index, integer, count)
             } else {
@@ -915,5 +969,29 @@ impl Lower<'_> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::norm_scale;
+
+    /// Every code of every width: the float nearest to the exact quotient,
+    /// whether the host fuses the sum with a product or not.
+    #[test]
+    fn two_products_give_every_normalized_code() {
+        for w in 1..=16 {
+            let top = (1i32 << w) - 1;
+            let (high, low) = norm_scale(w);
+            for code in -top..=top {
+                let a = code as f32;
+                // (A double's quotient of so few bits is never a float's tie.)
+                let want = (f64::from(code) / f64::from(top)) as f32;
+                assert_eq!(f64::from(a * high), f64::from(a) * f64::from(high), "{code}/{top}: exact");
+                for got in [a * high + a * low, a.mul_add(high, a * low), a.mul_add(low, a * high)] {
+                    assert_eq!(got.to_bits(), if code == 0 { 0 } else { want.to_bits() }, "{code}/{top}");
+                }
+            }
+        }
     }
 }

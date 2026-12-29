@@ -573,3 +573,14 @@ mod gpu {
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }
+
+/// The programs here, by name, with their LDS in bytes, for the tests of lane
+/// pairs (`pairs_tests`).
+pub(super) fn programs() -> Vec<(&'static str, Vec<u32>, u32)> {
+    vec![
+        ("whole_wave: in_an_if", in_an_if(), 0),
+        ("whole_wave: in_a_loop", in_a_loop(), 0),
+        ("whole_wave: whole_wave_value_read_after", whole_wave_value_read_after(), 0),
+        ("whole_wave: lds_behind_an_early_out", lds_behind_an_early_out(), 512),
+    ]
+}

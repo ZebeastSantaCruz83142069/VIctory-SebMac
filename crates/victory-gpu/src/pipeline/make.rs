@@ -26,7 +26,6 @@
 //! is lost. mac: not a dispatch with `VICTORY_DISPATCH_WAIT=1`
 //! ([`dispatches_wait`]).
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
@@ -34,6 +33,8 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::frame_wait::FrameWait;
 use super::host::{GraphicsState, HostPipeline};
+use super::once;
+use super::short_first;
 use super::screen;
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -61,6 +62,8 @@ pub(crate) struct Pending {
     lod_asked: AtomicBool,
     /// A pass over the screen (see [`screen`]).
     screen: bool,
+    /// mac: permanent decorations and lighting tables, even with vertex input or depth.
+    once: once::Once,
     /// A compute program's: what waits for it is a dispatch. And whether one
     /// waited its long wait in vain ([`wait_dispatch`]), and whether the log
     /// has that one was left out ([`note_left_out`]).
@@ -97,6 +100,16 @@ impl Pending {
         graphics: Option<Box<GraphicsState>>,
         skip_hashes: &[String],
     ) -> Pending {
+        let once = once::on() && once::drawn_once(&shaders);
+        Self::with_once(shaders, graphics, skip_hashes, once)
+    }
+
+    fn with_once(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        skip_hashes: &[String],
+        once: bool,
+    ) -> Pending {
         let key = key(&shaders, graphics.as_deref());
         #[cfg(feature = "diagnostics")]
         log("created", &key, || {
@@ -109,8 +122,13 @@ impl Pending {
         if skipped_shader.is_some() {
             let _ = made.set(None);
         }
+        if once {
+            let over_screen = screen_pass(&shaders, graphics.as_deref());
+            tracing::info!(?shaders, over_screen, "a pipeline of a draw the title makes once (VICTORY_ONE_TIME_DRAWS)");
+        }
         Pending {
-            screen: screen::budget().is_some() && screen_pass(&shaders, graphics.as_deref()),
+            screen: screen::budget().is_some() && (once || screen_pass(&shaders, graphics.as_deref())),
+            once: once::Once::new(once),
             compute: shaders.first().is_some_and(|s| s.stage == "compute"),
             gave_up: AtomicBool::new(false),
             said_left_out: AtomicBool::new(false),
@@ -274,6 +292,42 @@ pub(crate) fn prebuild_metal(
     drop(p);
     crate::metal::memory::release_buried();
     made
+}
+
+impl Pending {
+    /// mac (`super::short_first`): the bytes of its programs together, as the title gave them.
+    pub(super) fn program_bytes(&self) -> usize {
+        self.shaders.iter().map(|s| s.size).sum()
+    }
+
+    /// mac (`super::short_first`): whether a worker took it (it may be in a queue still).
+    pub(super) fn is_taken(&self) -> bool {
+        self.taken.load(Ordering::Relaxed)
+    }
+
+    /// Tests: as if a worker took it.
+    #[cfg(test)]
+    pub(super) fn take_for_test(&self) {
+        self.taken.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Tests: a pipeline not made yet, of programs of `sizes` bytes.
+#[cfg(test)]
+pub(super) fn sized_for_test(sizes: &[usize]) -> Arc<Pending> {
+    let shaders = sizes.iter().map(|&size| {
+        Arc::new(Shader {
+            stage: "compute",
+            hash: "0123456789abcdef".into(),
+            full_hash: [0; 32],
+            size,
+            container: Mutex::new(Vec::new()),
+            translated: OnceLock::new(),
+            spilled: OnceLock::new(),
+            options: None,
+        })
+    });
+    Arc::new(Pending::new(shaders.collect(), None, &[]))
 }
 
 /// Whether a pipeline is a pass over the screen (see [`screen`]): a vertex
@@ -625,11 +679,20 @@ fn wait_within(p: &Pending, frame: u64, allowed: Duration, frames: &FrameWait) -
 /// time screen passes have before the next present. False if none is left,
 /// and `p` waits as the others do.
 fn wait_long(p: &Pending) -> bool {
-    let Some(deadline) = screen::deadline(crate::queue::presented()) else {
+    let presents = crate::queue::presented();
+    // A one-time draw can use the same remaining window as dispatches,
+    // even if an unrelated screen pass timed out. Never renew that window.
+    let deadline = if p.once.waits_long() {
+        screen::dispatch_deadline(presents)
+    } else {
+        screen::deadline(presents)
+    };
+    let Some(deadline) = deadline else {
         return false;
     };
     let (made, ms) = until_made(p, deadline);
     if !made {
+        p.once.ran_out();
         screen::ran_out();
     }
     if ms >= 100 {
@@ -688,8 +751,8 @@ fn wait_dispatch(p: &Pending) -> bool {
 /// Pipelines for the workers: those draws wait for, then those started
 /// early, each after those of dispatches that go ahead of them ([`place`]).
 /// The second four are the screen passes' (see [`screen`]).
-type Queues = (Mutex<[VecDeque<Arc<Pending>>; 4]>, Condvar);
-static QUEUES: [Queues; 2] = [const { (Mutex::new([const { VecDeque::new() }; 4]), Condvar::new()) }; 2];
+type Queues = (Mutex<[short_first::Lines; 4]>, Condvar);
+static QUEUES: [Queues; 2] = [const { (Mutex::new([const { short_first::Lines::new() }; 4]), Condvar::new()) }; 2];
 
 /// Which of a worker's four queues takes a pipeline: the first is emptied
 /// first. `dispatch`: a compute one, with [`dispatches_wait`].
@@ -740,7 +803,10 @@ fn queue(p: Arc<Pending>, now: bool) {
     }
     let (lock, work) = &QUEUES[kind];
     let place = place(now, p.compute && dispatches_wait());
-    lock.lock().unwrap_or_else(|e| e.into_inner())[place].push_back(p);
+    // Preserve dispatch and screen precedence, including a draw that only runs once.
+    // Background warmups retain the order in which the title requested them.
+    let mode = if now && kind == 0 { short_first::mode() } else { short_first::Mode::Off };
+    lock.lock().unwrap_or_else(|e| e.into_inner())[place].push(p, now, mode);
     work.notify_one();
 }
 
@@ -784,10 +850,10 @@ fn work(kind: usize) {
     }
     let (lock, work) = &QUEUES[kind];
     loop {
-        let p = {
+        let next = {
             let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(p) = queues.iter_mut().find_map(VecDeque::pop_front) {
+                if let Some(p) = queues.iter_mut().find_map(short_first::Lines::take) {
                     break p;
                 }
                 // A late draw can need a trailing save even when this pool
@@ -807,9 +873,11 @@ fn work(kind: usize) {
                 queues = lock.lock().unwrap_or_else(|e| e.into_inner());
             }
         };
-        if p.taken.swap(true, Ordering::Relaxed) {
+        if next.p.taken.swap(true, Ordering::Relaxed) {
             continue; // its other queue entry
         }
+        next.begins();
+        let p = next.p;
         // A pipeline a draw waits for is made at THREAD_PRIORITY_HIGHEST (`waited_fast`), so the
         // below-normal worker does not keep the title's frame waiting from an efficiency core.
         let raised = kind == 0 && p.now.load(Ordering::Relaxed) && waited_fast();
@@ -847,6 +915,7 @@ fn drained() {
             "host pipelines all made"
         );
     }
+    short_first::say(true);
     super::library::save(false);
 }
 
@@ -915,6 +984,26 @@ mod tests {
     #[test]
     fn dispatches_go_ahead_of_draws() {
         assert_eq!([(true, true), (true, false), (false, true), (false, false)].map(|(now, dispatch)| place(now, dispatch)), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn short_jobs_overtake_only_inside_the_waiting_class() {
+        use short_first::{Lines, Mode};
+        let mut queues = [const { Lines::new() }; 4];
+        for (now, dispatch, size) in [
+            (false, false, 1),
+            (false, true, 2),
+            (true, false, 1 << 18),
+            (true, false, 3),
+            (true, true, 1 << 19),
+        ] {
+            let mode = if now { Mode::On } else { Mode::Off };
+            queues[place(now, dispatch)].push(sized_for_test(&[size]), now, mode);
+        }
+        let order = std::iter::from_fn(|| queues.iter_mut().find_map(Lines::take))
+            .map(|job| job.p.program_bytes())
+            .collect::<Vec<_>>();
+        assert_eq!(order, [1 << 19, 3, 1 << 18, 2, 1]);
     }
 
     #[test]
@@ -1094,6 +1183,57 @@ mod tests {
         assert!(!screen_pass(&[shader("mesh"), shader("pixel")], Some(&state)));
         assert!(!screen_pass(&[shader("vertex"), shader("pixel")], None));
         assert!(!screen_pass(&[shader("compute")], None));
+    }
+
+    /// mac (`VICTORY_ONE_TIME_DRAWS`): a draw the title makes once, with
+    /// depth and so no pass over the screen, whose pipeline is made after
+    /// all of the frame's short wait: left out as the others are, and as a
+    /// one-time draw waited for, also where a screen pass's wait has run out.
+    #[test]
+    fn a_one_time_draw_is_there_when_its_pipeline_takes_longer() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT;
+        let shader = |stage, hash: &str| {
+            Arc::new(Shader {
+                stage,
+                hash: hash.into(),
+                full_hash: [0; 32],
+                size: 0,
+                container: Mutex::new(Vec::new()),
+                translated: OnceLock::new(),
+                spilled: OnceLock::new(),
+                options: None,
+            })
+        };
+        let shaders = [shader("vertex", "0123456789abcdef"), shader("pixel", "c0a7fe77b1862e10")];
+        assert!(once::drawn_once(&shaders) && !once::drawn_once(&shaders[..1]));
+        let late = budget() + Duration::from_millis(400);
+        // The pipeline is made `late` after the draw asks for it; what the draw finds.
+        let draw = |p: Pending, frame: u64| {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(late);
+                    let _ = p.made.set(None);
+                    let _held = p.done.0.lock().unwrap_or_else(|e| e.into_inner());
+                    p.done.1.notify_all();
+                });
+                wait(&p, frame);
+                p.made.get().is_some()
+            })
+        };
+        let pending = |once| {
+            let mut state = GraphicsState::default();
+            state.depth_format = DXGI_FORMAT_D32_FLOAT;
+            Pending::with_once(shaders.to_vec(), Some(Box::new(state)), &[], once)
+        };
+        assert!(!pending(false).screen && pending(true).screen);
+        assert!(!draw(pending(false), 9_000_001), "past the short wait, left out");
+        assert!(draw(pending(true), 9_000_002));
+        // A screen pass's wait has run out.
+        screen::queued();
+        screen::ran_out();
+        let found = draw(pending(true), 9_000_003);
+        screen::made();
+        assert!(found);
     }
 
     /// In every build, not only with diagnostics.

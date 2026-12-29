@@ -7,9 +7,9 @@
 //! - one whose loads nothing reads. Its stores and barriers have effects of their own, so [`DEAD`](super::DEAD) keeps them.
 //! - a read of the first lane's value where every lane that reads it holds the same ([`super::same`]): each takes its own
 //!   ([`Module::own_firsts`]).
-//! - a branch the whole group takes together. The code behind it is code the group had to run together as long as
-//!   something in it might ask for the other half's lanes. Where in the end nothing there does, each thread branches on
-//!   its own condition ([`Module::drop_meetings`]).
+//! - with [`SKIPS`](super::SKIPS), a branch the whole group takes together. The code behind it is code the group had to
+//!   run together as long as something in it might ask for the other half's lanes. Where in the end nothing there does,
+//!   each thread branches on its own condition ([`Module::drop_meetings`]).
 //! - the second barrier of one, which keeps the next store to its slots behind its loads, where the group meets at
 //!   another barrier before any such store ([`Module::meet_once`]).
 //!
@@ -25,6 +25,10 @@
 //!   a derivative. A first-lane read may: a program in halves has one only of what every lane holds alike.
 //!
 //! Tests run whole thread groups before and after ([`super::group`]).
+//!
+//! From WinMac #610 (c227f1c, itar3; 16d6c02, sahib453; GPL-3.0-or-later). Changed here: the branches have a bit of
+//! their own, and a meeting written with one barrier (`emit::Options::halves_site_slots`) is not taken for one whose
+//! second barrier stands between it and what comes next.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -73,12 +77,12 @@ impl Live<'_> {
 }
 
 impl Module {
-    /// Runs the parts of this pass in turn.
-    pub(super) fn meet(&mut self) {
+    /// Runs the parts of this pass in turn; with `skips`, that of the group's branches too ([`super::SKIPS`]).
+    pub(super) fn meet(&mut self, skips: bool) {
         self.own_firsts();
         // A branch a thread takes by itself says more of what runs behind it.
         for _ in 0..4 {
-            if !self.drop_meetings() {
+            if !self.drop_meetings(skips) {
                 break;
             }
         }
@@ -102,10 +106,10 @@ impl Module {
         let tree = self.dominator_tree();
         let mut taken: Vec<(usize, u32, First, Op)> = Vec::new();
         {
-            let by_address = self.stores_by_address(&effects);
+            let stored = self.stored(&effects);
             let mut n = Need::new(self, &tree);
             let slots = self.meetings.iter().flat_map(|met| met.loads.iter().copied()).collect();
-            let mut same = Same { n: &mut n, tree: &tree, effects: &effects, slots, lanes: true, by_address };
+            let mut same = Same { n: &mut n, tree: &tree, effects: &effects, slots, lanes: true, stored };
             for (k, first) in firsts {
                 let V::Inst(i) = first.value else { continue };
                 let at = same.n.at[i as usize];
@@ -172,16 +176,9 @@ impl Module {
         !taken.is_empty()
     }
 
-    /// Whether an instruction with an effect writes title memory by address.
-    fn stores_by_address(&self, effects: &[Effect]) -> bool {
-        self.blocks.iter().flat_map(|b| &b.body).any(|&i| match &self.insts[i as usize].op {
-            Op::Call(f, args) => effects[*f as usize] == Effect::Writes && args.len() > 1 && self.by_address(args[1]),
-            _ => false,
-        })
-    }
-
-    /// Leaves out the meetings nothing needs. Returns whether there were any.
-    fn drop_meetings(&mut self) -> bool {
+    /// Leaves out the meetings nothing needs; without `skips`, every branch the group takes together stays the group's
+    /// and needs its own. Returns whether there were any.
+    fn drop_meetings(&mut self, skips: bool) -> bool {
         if self.meetings.is_empty() || self.blocks.is_empty() {
             return false;
         }
@@ -196,8 +193,9 @@ impl Module {
         }
         // The skips each thread may take by itself, as far as is known: by the block that branches, the thread's
         // condition, the group's and the blocks gone round.
-        let mut alone: BTreeMap<usize, (V, V, Vec<usize>)> = self.harmless(&effects, &tree, &reached);
-        for s in self.meetings.iter().filter_map(|met| met.skip) {
+        let mut alone: BTreeMap<usize, (V, V, Vec<usize>)> =
+            if skips { self.harmless(&effects, &tree, &reached) } else { BTreeMap::new() };
+        for s in self.meetings.iter().filter(|_| skips).filter_map(|met| met.skip) {
             if reached[s.block]
                 && s.by == Votes::Idle
                 && let Some(inside) = self.gone_round(&tree, s)
@@ -338,9 +336,10 @@ impl Module {
             here || *out && open && seen.contains(&b)
         };
         // The meetings on each array of slots, and those that keep their second barrier: it stands between what they
-        // loaded and whatever comes next.
+        // loaded and whatever comes next. (One made without a second barrier has none to keep.)
         let n = met.len();
-        let keeps: Vec<bool> = (0..n).map(|x| exposed(x, x)).collect();
+        let second = |x: usize| met[x].as_ref().is_some_and(|s| s.second.is_some());
+        let keeps: Vec<bool> = (0..n).map(|x| exposed(x, x) && second(x)).collect();
         let mut sets: Vec<(V, Vec<usize>)> = Vec::new();
         let mut first: HashMap<V, usize> = HashMap::new();
         let mut moves: Vec<(usize, usize)> = Vec::new();
@@ -448,7 +447,7 @@ impl Module {
         if skips.is_empty() {
             return out;
         }
-        let by_address = self.stores_by_address(effects);
+        let stored = self.stored(effects);
         let mut n = Need::new(self, tree);
         let Some(need) = n.needs(effects, tree) else { return out };
         // What the whole group loads alike: its decisions, and what a wave hands over where there is but one.
@@ -458,7 +457,7 @@ impl Module {
             .collect();
         let ours: HashSet<u32> =
             self.meetings.iter().flat_map(|met| met.stores.iter().chain(&met.barriers).copied()).collect();
-        let mut same = Same { n: &mut n, tree, effects, slots, lanes: self.one_wave, by_address };
+        let mut same = Same { n: &mut n, tree, effects, slots, lanes: self.one_wave, stored };
         for s in skips {
             let Some((sides, join)) = self.sides(tree, s) else {
                 continue;

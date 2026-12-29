@@ -384,6 +384,7 @@ pub(crate) fn present(
 ) {
     // mac: the frames' times by half (`VICTORY_METAL_AB=<a switch of ours>`).
     crate::ab_frames::presented();
+    super::wire_overlay::presented();
     let Some(m) = super::metal() else {
         return;
     };
@@ -512,7 +513,11 @@ fn pay(owed: &mut Owed) {
     }
     for (address, what, bytes) in std::mem::take(&mut owed.writes) {
         crate::crash_trail::note(crate::crash_trail::Kind::BackValue, address, bytes as u64, 0, 0);
-        what.write(address as *mut u8, bytes);
+        // A list recorded before an unmap can reach this queue after the
+        // mapping is gone. Keep the original store and write-watch path.
+        if super::unpaid::mark_lands(address, bytes) {
+            what.write(address as *mut u8, bytes);
+        }
     }
     for (fence, value) in &owed.signals {
         crate::fence::set(fence.address() as This, *value);
@@ -599,11 +604,18 @@ fn pump(s: &mut State) {
                     res
                 };
                 segment.expand_rects();
+                let own_words = batch_words.len();
                 if let Some((w, b)) = resolved {
                     batch_words.extend_from_slice(&w);
                     keep_bytes.push(b);
                 } else {
                     batch_words.extend_from_slice(segment.stream.words());
+                }
+                // Correct the wire pass offset in submission order. This also handles
+                // pinned segments and preserves the recorded offsets for a later replay.
+                let wires_to = super::wire_overlay::submitted(&segment.stream);
+                if !wires_to.is_empty() {
+                    segment.stream.move_wires(&mut batch_words[own_words..], &wires_to);
                 }
                 any_commands = true;
             }

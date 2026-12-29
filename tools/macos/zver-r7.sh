@@ -186,10 +186,10 @@ export VICTORY_INPUT_WATCH=0
 export VICTORY_CRASH_TRAIL=0
 
 # Speedups from ZverDVD 0.4.0 (NOTICE.md; docs/macos.md has each switch). VICTORY_THREAD_PRIORITY above is one of them.
-# The reduced list from ZverDVD 0.5.0 (5b33b5ca, ed0264e3) preserves
-# the lighting cache used on small surfaces, including the phone display.
+# The 32 dispatches in ZverDVD 0.6.5 (098a8d38) preserve the lighting
+# cache for small surfaces and restore another lighting pass from 0.5.0.
 # Skip only when the replacement lighting and alpha settings both match.
-export VICTORY_METAL_SKIP_DISPATCH=0b66319d2ec8ee68,14264103296aa43a,1b6fe0fd2e81c2dc,27eda70a9b51b1b7,2fe078146e7045ff,321cc098721d9ca3,3506a565e0d3a428,3592426e3e9142d8,3a3c2b3f2364d207,4a1a6cda9de2974b,5a51983c7d66607b,5ed77e9e8f084dea,6200a2bc2cf0e9e8,68c2568ad0d4f2eb,715da27a0501263f,75b2d419d73bf6e6,76c35de1c2444e67,7ec32976ba4a1227,81560230fcde2b0a,8463df89f38deca1,93fb87bdc7295d2b,a119712dc08b0171,ad20c49d82b0501b,b2efa9e53e9aa087,ba8d7e9186d13c60,bf59ac28a62312e6,ca7946cd9fb13845,cf7a9d328289d2a8,cfd83392ec9ae408,dd300c5b7ad5fad2,e947e7be26d05c57,f607780aa8e502d0,fb351395fc26d2d8
+export VICTORY_METAL_SKIP_DISPATCH=0b66319d2ec8ee68,14264103296aa43a,1b6fe0fd2e81c2dc,27eda70a9b51b1b7,2fe078146e7045ff,321cc098721d9ca3,3506a565e0d3a428,3592426e3e9142d8,3a3c2b3f2364d207,4a1a6cda9de2974b,5a51983c7d66607b,5ed77e9e8f084dea,6200a2bc2cf0e9e8,68c2568ad0d4f2eb,715da27a0501263f,75b2d419d73bf6e6,76c35de1c2444e67,7ec32976ba4a1227,81560230fcde2b0a,8463df89f38deca1,93fb87bdc7295d2b,a119712dc08b0171,ad20c49d82b0501b,b2efa9e53e9aa087,ba8d7e9186d13c60,bf59ac28a62312e6,cf7a9d328289d2a8,cfd83392ec9ae408,dd300c5b7ad5fad2,e947e7be26d05c57,f607780aa8e502d0,fb351395fc26d2d8
 export VICTORY_METAL_RECT_VERTEX=1  # rectangles are drawn by their own vertex program, without a mesh program
 export VICTORY_METAL_NOBOUNDS_ALL=1  # compute programs without the converter's bounds checks; their writes stay inside their views
 export VICTORY_NOFENCE=1  # the light in fog: its 32 programs read a texture without a fence until they first write it

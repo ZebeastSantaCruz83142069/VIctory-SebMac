@@ -186,7 +186,7 @@ impl Module {
     }
 
     /// The first property word of annotated handle `h`.
-    fn kind(&self, h: V) -> Option<i64> {
+    pub(super) fn kind(&self, h: V) -> Option<i64> {
         let V::Inst(i) = h else { return None };
         if self.op_name(i) != Some("annotateHandle") {
             return None;
@@ -196,7 +196,7 @@ impl Module {
     }
 
     /// Word `at` of resource properties `props`.
-    fn property(&self, props: V, at: usize) -> Option<i64> {
+    pub(super) fn property(&self, props: V, at: usize) -> Option<i64> {
         let V::Const(c) = props else { return None };
         match &self.consts[c as usize].1 {
             Const::Aggregate(fields) => match self.consts[*fields.get(at)? as usize].1 {

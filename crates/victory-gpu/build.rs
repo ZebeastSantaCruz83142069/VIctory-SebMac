@@ -70,6 +70,12 @@ fn main() {
     ] {
         compile("cs_6_6", entry, std::path::Path::new("src/metal/atomic-test.hlsl"), dst);
     }
+    println!("cargo:rerun-if-changed=src/metal/bias-test.hlsl");
+    compile("ps_6_6", "ps_main", std::path::Path::new("src/metal/bias-test.hlsl"), "metal-bias-ps.dxil");
+    println!("cargo:rerun-if-changed=src/metal/small-pass-test.hlsl");
+    for (profile, entry, dst) in [("vs_6_6", "vs_main", "metal-small-vs.dxil"), ("ps_6_6", "ps_main", "metal-small-ps.dxil")] {
+        compile(profile, entry, std::path::Path::new("src/metal/small-pass-test.hlsl"), dst);
+    }
     println!("cargo:rustc-cfg=victory_dxc_metal");
     compile("cs_6_0", "main", std::path::Path::new("src/indirect-clamp.hlsl"), "indirect-clamp.dxil");
     println!("cargo:rustc-cfg=victory_dxc_clamp");

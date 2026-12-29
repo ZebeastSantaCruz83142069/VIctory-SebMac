@@ -197,6 +197,18 @@ impl Hosted {
             .as_ref()
     }
 
+    /// Whether Metal was asked for it yet (it made one or none).
+    #[cfg(windows)]
+    pub(crate) fn asked(&self) -> bool {
+        self.texture.get().is_some()
+    }
+
+    /// Metal was asked for it and made none.
+    #[cfg(all(test, windows))]
+    pub(crate) fn refuse_for_test(&self) {
+        assert!(self.texture.set(None).is_ok(), "it was asked for already");
+    }
+
     /// Whether Metal was asked for it and made none.
     pub(crate) fn unmade(&self) -> bool {
         #[cfg(windows)]

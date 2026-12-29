@@ -170,6 +170,68 @@ fn title_stores_mark_with_an_atomic_only_behind_a_branch() {
     }
 }
 
+/// Loads `loads` dwords through the pointer in the root constants, from pages
+/// of their own, the second of them twice, and stores their sum back.
+fn title_loads(loads: u32, mac: lower::Mac) -> lower::Lowered {
+    let mut w = vec![v_mov_b32(4, ZERO)];
+    for k in 0..loads {
+        w.push(v_mov_b32(1, ZERO + 1 + if k == 2 { 1 } else { k } as u16));
+        // v_lshlrev_b32 v1, 16, v1; global_load_dword v2, v1, s[0:1]
+        w.push(0x1A << 25 | 1 << 17 | 1 << 9 | (ZERO as u32 + 16));
+        w.extend(global(12, 2, 1, 0, 0, 0));
+        w.push(S_WAITCNT_ALL);
+        // v_add_nc_u32 v4, v2, v4
+        w.push(0x25 << 25 | 4 << 17 | 4 << 9 | (256 + 2));
+    }
+    w.push(v_mov_b32(1, ZERO));
+    w.extend(global(28, 0, 1, 4, 0, 0));
+    w.push(S_ENDPGM);
+    lower_mac(&w, vec![param(RootType::Constants, 0, 4, 0)], vec![], false, mac)
+}
+
+/// `Options::memory_marks_once`: the reads of a block mark the pages they
+/// missed behind one branch for all, each with its own inside; the same pages
+/// in every thread. A mark left out is told, and one page's second is not made.
+#[test]
+fn reads_mark_the_same_pages_behind_one_branch() {
+    use super::bitcode::opt::judge::{keep_lowered, same_marks, take_lowered};
+    let once = lower::Mac { memory_marks_once: true, ..Default::default() };
+    for loads in [1, 4] {
+        let run = |mac, drop| {
+            keep_lowered(true, drop);
+            let l = title_loads(loads, mac);
+            let kept = take_lowered().expect("a compute program");
+            keep_lowered(false, None);
+            (l, kept)
+        };
+        let (old, was) = run(Default::default(), None);
+        let (new, now) = run(once, None);
+        assert_eq!(old.shape.atomics.len(), new.shape.atomics.len());
+        assert_eq!(new.shape.branches, old.shape.branches + 1, "one for all, taken seldom: {:?}", new.shape);
+        let said = same_marks(&was, &now, 400, 400);
+        assert!(said.fault.is_none() && said.ended == 400 && said.marks > 20, "{said:?}");
+        assert_eq!(said.differs, None, "{said:?}");
+        for drop in 0..loads as usize {
+            let said = same_marks(&was, &run(once, Some(drop)).1, 400, 400);
+            // (The third is the second's page again.)
+            assert_eq!(said.differs.is_some(), drop != 2, "mark {drop}: {said:?}");
+        }
+    }
+}
+
+/// What the judges of whole groups make up for memory is not all 0 in any of
+/// their inputs: it was in most, and two forms that read nothing do the same.
+#[test]
+fn the_judges_inputs_read_more_than_nothing() {
+    use super::bitcode::opt::judge::{inputs_seen, keep_lowered, take_lowered};
+    keep_lowered(true, None);
+    title_loads(16, Default::default());
+    let kept = take_lowered().expect("a compute program");
+    keep_lowered(false, None);
+    let seen = inputs_seen(&kept);
+    assert!(seen.len() == 14 && seen.iter().all(|s| *s), "{seen:?}");
+}
+
 /// A store through a buffer view reads the view's base bit and phase in one
 /// load and the bitmap dword holding its pages' bits in one more (the
 /// store's first and last byte nearly always share it), and takes one branch

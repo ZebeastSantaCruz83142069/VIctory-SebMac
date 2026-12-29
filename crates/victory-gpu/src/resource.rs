@@ -244,16 +244,19 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
     })
 }
 
+/// The console's 16-bit depth with stencil (`D16_UNORM_S8_UINT`).
+pub(crate) const D16_S8: u32 = 118;
+
 /// A format as the host has it. The console's 16-bit depth with stencil
 /// (and its typeless views) has no PC format: the 32-bit float ones stand
 /// in, so that depth its shaders write through unordered views
 /// (`crate::twin`) arrives as the very float a draw rasterises; copied into
 /// 24-bit depth it never tested EQUAL against a draw on the RX 6700 XT.
-/// shortcut: a depth bias on such a target counts in float steps, not
-/// 1/65535; scale it if a title's 16-bit depth biased draws show acne.
+/// A depth bias on such a target counts in float steps, not 1/65535: on Metal
+/// `VICTORY_D16S8_BIAS=1` scales it (`crate::pipeline::metal::depth_bias`).
 pub(crate) fn pc_format(format: u32) -> u32 {
     match format {
-        118 => 20,
+        D16_S8 => 20,
         119 => 21,
         120 => 22,
         other => other,
@@ -745,6 +748,21 @@ pub fn use_page_mapper(mapper: PageMapper) {
 
 pub(crate) fn page_mapper() -> Option<PageMapper> {
     PAGE_MAPPER.get().copied()
+}
+
+/// mac (`VICTORY_XMEM_BATCH`): the same for every range of one copy of page
+/// mappings at once, `(to, from, len)` each, in the call's order; `None`:
+/// not this way (the switch is off, or the call is not one it takes), and
+/// the ranges go one by one as ever.
+pub type PageMapperMany = fn(&[(u64, u64, u64)]) -> Option<bool>;
+static PAGE_MAPPER_MANY: std::sync::OnceLock<PageMapperMany> = std::sync::OnceLock::new();
+
+pub fn use_page_mapper_many(mapper: PageMapperMany) {
+    let _ = PAGE_MAPPER_MANY.set(mapper);
+}
+
+pub(crate) fn page_mapper_many() -> Option<PageMapperMany> {
+    PAGE_MAPPER_MANY.get().copied()
 }
 
 /// Allocation attributes for resource memory: allocator id, page size

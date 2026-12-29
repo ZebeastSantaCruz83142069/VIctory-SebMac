@@ -270,6 +270,53 @@ pub(crate) const CELL_BYTES: u64 = (2 * CELLS as u64 + 2) * 16;
 pub(crate) const FLOOR_AT: u32 = 2 * CELLS + 1;
 pub(crate) const POINT_BYTES: u64 = PX as u64 * PY as u64 * 48;
 
+/// `VICTORY_AMBIENT_LAYERS=1` or `48` (off by default; mac): the cells of the
+/// estimate, across and down, each kept as two layers, what is near in it and
+/// what is far (`LAYERS` in [`SOURCE`]); `None`: one layer, as without it.
+/// `1`: as many cells as without it; `48`: 48x27, about as many layers as
+/// there are cells without it.
+///
+/// Without it a cell has the mean light of 25 points of one frame and the
+/// place of its middle in the next: where a thin dark beam stands before a
+/// bright sky, the sky's light is at the beam's distance or at the sky's by
+/// whether the beam covers the middle, and the light on what is near jumps as
+/// the beam moves by a point. Two layers have each its light, its place and
+/// its share of the cell, and change by a point's worth. The placing parts
+/// each cell by its frame's depth, with the frame's number ([`mark`]), and the
+/// keeping at the end of the same frame gives the parts their light; without a
+/// depth of its frame it keeps one layer, and the next placing places it as
+/// without the switch. A point of the title's half-size light is the mean of
+/// four texels: where they are not all of one layer it lends its light to
+/// neither, else the sky's light would stand at the beam's edge.
+pub(crate) fn layers(value: Option<&str>) -> Option<[u32; 2]> {
+    match value.map(str::trim) {
+        Some("1") => Some([CX, CY]),
+        Some("48") => Some([48, 27]),
+        _ => None,
+    }
+}
+
+/// With [`layers`], where the far layers' light is among the cells'
+/// `float4`s, their places [`CELLS`] behind it; and where what a placing
+/// leaves for its frame's keeping is, four `float4`s a cell. (Behind what the
+/// bridge has at `2 * CELLS + 1` to `+ 3`.)
+#[cfg(test)]
+pub(crate) const FAR_AT: u32 = 2 * CELLS + 4;
+pub(crate) const NEXT_AT: u32 = 4 * CELLS + 4;
+
+/// Bytes of the cells' buffer with [`layers`] or without.
+pub(crate) fn cell_bytes(layers: bool) -> u64 {
+    if layers { u64::from(NEXT_AT + 4 * CELLS) * 16 } else { CELL_BYTES }
+}
+
+/// The number the placing and the keeping of a frame are given (as
+/// [`Pass::slices`]) after `presented` frames, from 1 to 4096: a depth is of
+/// the keeping's frame if theirs are the same or next to each other (the two
+/// may be recorded on either side of a present).
+pub(crate) fn mark(presented: u64) -> u32 {
+    (presented % 4096) as u32 + 1
+}
+
 /// The share of the way the slow mean goes at every keeping, while it does
 /// not settle by the clock: 25 frames, 0.8 s at the console's 30 frames a
 /// second, 8 s at 3.
@@ -358,6 +405,22 @@ pub(crate) const SOURCE: &str = r#"
 #define PX 160
 #define PY 90
 #define FLOOR_AT (2 * CELLS + 1)
+#ifdef LAYERS
+#if LAYERS == 48
+#define GX 48
+#define GY 27
+#else
+#define GX 64
+#define GY 36
+#endif
+// The far layers' light, then their places; and what a frame's placing leaves
+// for its keeping, four float4 a cell: the near layer's place and its share of
+// the cell, the far one's, how much of each of the 25 points is near (of 4,
+// three bits a point, seven points a number), and the frame's number (after
+// the keeping 0, and the cell's whole light).
+#define FAR_AT (2 * CELLS + 4)
+#define NEXT_AT (4 * CELLS + 4)
+#endif
 cbuffer Set : register(b0) {
     float level; float strength; float radius; float near_z;
     float tan_y; float follow; float most; uint width;
@@ -407,8 +470,68 @@ uint pack(float3 c) {
 
 #ifdef KEEP
 Texture2D<float4> radiance : register(t0);
+#ifdef LAYERS
+// How much of point `k` of 25 is near (of 4), as the placing noted it.
+uint near_of(float4 parts, uint k) {
+    uint i = k / 7;
+    float seven = i == 0 ? parts.x : (i == 1 ? parts.y : (i == 2 ? parts.z : parts.w));
+    return ((uint)seven >> (3 * (k % 7))) & 7;
+}
+#endif
 [numthreads(8, 4, 1)]
 void main(uint3 at : SV_DispatchThreadID) {
+#ifdef LAYERS
+    // Two layers a cell (VICTORY_AMBIENT_LAYERS): what is near in it and
+    // what is far, each its light, its place and its share.
+    if (at.x >= GX || at.y >= GY) return;
+    uint cell = at.y * GX + at.x, next = NEXT_AT + cell * 4;
+    // The frame the cell was parted in (from 1; 0: used already), beside
+    // this one: a present may lie between the two recordings.
+    float marked = cells[next + 3].x, apart = abs(marked - (float)slices);
+    bool own = marked > 0.0 && slices > 0 && (apart <= 1.0 || apart >= 4095.0);
+    float4 parts = cells[next + 2];
+    float3 all = 0.0, front = 0.0, back = 0.0, front_part = 0.0, back_part = 0.0;
+    float front_n = 0.0, back_n = 0.0, near_n = 0.0;
+    // ([loop]: Wine's compiler runs out of memory unrolling these.)
+    [loop] for (uint k = 0; k < 25; k++) {
+        uint2 p = (uint2)(((float2)at.xy + (float2(k % 5, k / 5) + 0.5) / 5.0) * float2(width, height) / float2(GX, GY));
+        p = min(p, uint2(width - 1, height - 1));
+        float3 c = radiance.Load(int3(p, 0)).rgb;
+        bool sane = c.r >= 0.0 && c.g >= 0.0 && c.b >= 0.0 && c.r < 65100.0 && c.g < 65100.0 && c.b < 65100.0;
+        if (!sane) c = float3(0.0, 0.0, 0.0);
+        c = c / max(1.0, luma(c) / 20.0);
+        uint n = 4;
+        if (own) n = near_of(parts, k);
+        float part = (float)n / 4.0;
+        all += c;
+        if (n == 4) { front += c; front_n += 1.0; }
+        if (n == 0) { back += c; back_n += 1.0; }
+        front_part += part * c;
+        back_part += (1.0 - part) * c;
+        near_n += part;
+    }
+    all /= 25.0;
+    // A point of the title's half-size light is the mean of four texels: at
+    // an edge it is of neither layer. So a layer's light is that of the
+    // points all its own; one without any goes to the other, unless neither
+    // has one.
+    float front_share = own ? cells[next].w : 1.0, back_share = own ? cells[next + 1].w : 0.0;
+    if (front_n > 0.0 && back_n == 0.0) { front_share = 1.0; back_share = 0.0; }
+    if (back_n > 0.0 && front_n == 0.0) { front_share = 0.0; back_share = 1.0; }
+    if (front_n > 0.0) front /= front_n;
+    else front = front_part / max(near_n, 0.25);
+    if (back_n > 0.0) back /= back_n;
+    else back = back_part / max(25.0 - near_n, 0.25);
+    float3 front_at = cells[next].xyz, back_at = cells[next + 1].xyz;
+    // (No depth of this frame: one layer, with a weight below 0, that the
+    // next placing places as without the switch.)
+    float front_w = own ? front_at.z * front_at.z * front_share : -1.0;
+    cells_out.Store4(cell * 16, asuint(float4(front, front_share)));
+    cells_out.Store4((CELLS + 1 + cell) * 16, asuint(float4(front_at, front_w)));
+    cells_out.Store4((FAR_AT + cell) * 16, asuint(float4(back, back_share)));
+    cells_out.Store4((FAR_AT + CELLS + cell) * 16, asuint(float4(back_at, back_at.z * back_at.z * back_share)));
+    cells_out.Store4((next + 3) * 16, asuint(float4(0.0, all)));
+#else
     float3 sum = 0.0;
     for (uint y = 0; y < 5; y++)
         for (uint x = 0; x < 5; x++) {
@@ -422,6 +545,7 @@ void main(uint3 at : SV_DispatchThreadID) {
             sum += c / max(1.0, luma(c) / 20.0);
         }
     cells_out.Store4((at.y * CX + at.x) * 16, asuint(float4(sum / 25.0, 1.0)));
+#endif
 }
 #endif
 
@@ -430,9 +554,15 @@ Texture2DArray<float4> sky : register(t1);
 [numthreads(1, 1, 1)]
 void main(uint3 at : SV_DispatchThreadID) {
     float3 sum = 0.0;
+#ifdef LAYERS
+    for (uint i = 0; i < GX * GY; i++) sum += cells[NEXT_AT + i * 4 + 3].yzw;
+    float4 was = cells[CELLS];
+    float3 mean = sum / (GX * GY);
+#else
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 mean = sum / CELLS;
+#endif
     // (`jump` > 0: a change of more than that factor either way is
     // followed at once, as a new room is.)
     float a = max(luma(mean), 1e-5), b = max(luma(was.rgb), 1e-5);
@@ -475,8 +605,50 @@ void main(uint3 at : SV_DispatchThreadID) {
 [numthreads(8, 4, 1)]
 void main(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
+#ifdef LAYERS
+    // (The places are the keeping's, of the frame before: here this frame's
+    // depth parts the cells, for its keeping.)
+    if (at.x >= GX || at.y >= GY) return;
+    uint cell = at.y * GX + at.x, next = NEXT_AT + cell * 4;
+    // The title's light is of half the size, each of its points the mean of
+    // four texels: these.
+    uint2 half_size = uint2((width + 1) / 2, (height + 1) / 2);
+    float lo = 1000.0, hi = 0.0;
+    [loop] for (uint j = 0; j < 100; j++) {
+        uint k = j / 4;
+        uint2 q = min((uint2)(((float2)at.xy + (float2(k % 5, k / 5) + 0.5) / 5.0) * (float2)half_size / float2(GX, GY)), half_size - 1);
+        float z = seen((int2)(q * 2 + uint2(j & 1, (j >> 1) & 1)), size).z;
+        lo = min(lo, z);
+        hi = max(hi, z);
+    }
+    float cut = hi > 1.1 * lo ? sqrt(lo * hi) : hi;
+    float3 front_at = 0.0, back_at = 0.0;
+    float front_n = 0.0;
+    float4 parts = 0.0;
+    [loop] for (uint i = 0; i < 100; i++) {
+        uint k = i / 4, of = k / 7;
+        uint2 q = min((uint2)(((float2)at.xy + (float2(k % 5, k / 5) + 0.5) / 5.0) * (float2)half_size / float2(GX, GY)), half_size - 1);
+        float3 there = seen((int2)(q * 2 + uint2(i & 1, (i >> 1) & 1)), size);
+        float n = there.z <= cut ? 1.0 : 0.0;
+        front_at += n * there;
+        back_at += (1.0 - n) * there;
+        front_n += n;
+        float4 where = float4(of == 0 ? 1.0 : 0.0, of == 1 ? 1.0 : 0.0, of == 2 ? 1.0 : 0.0, of == 3 ? 1.0 : 0.0);
+        parts += where * n * (float)(1u << (3 * (k % 7)));
+    }
+    float back_n = 100.0 - front_n;
+    cells_out.Store4(next * 16, asuint(float4(front_at / max(front_n, 1.0), front_n / 100.0)));
+    cells_out.Store4((next + 1) * 16, asuint(float4(back_at / max(back_n, 1.0), back_n / 100.0)));
+    cells_out.Store4((next + 2) * 16, asuint(parts));
+    cells_out.Store4((next + 3) * 16, asuint(float4((float)slices, 0.0, 0.0, 0.0)));
+    if (cells[CELLS + 1 + cell].w < 0.0) {
+        float3 p = seen((int2)(((float2)at.xy + 0.5) * size / float2(GX, GY)), size);
+        cells_out.Store4((CELLS + 1 + cell) * 16, asuint(float4(p, p.z * p.z)));
+    }
+#else
     float3 p = seen((int2)(((float2)at.xy + 0.5) * size / float2(CX, CY)), size);
     cells_out.Store4((CELLS + 1 + at.y * CX + at.x) * 16, asuint(float4(p, p.z * p.z)));
+#endif
 }
 #endif
 
@@ -488,9 +660,19 @@ void main(uint3 at : SV_DispatchThreadID) {
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0.0;
     float3 toward = 0.0, light = 0.0, red = 0.0, green = 0.0, blue = 0.0;
+#ifdef LAYERS
+    // The cells' near layers, then their far ones (one with no points weighs
+    // nothing; the bridge's pass of the mean lists those that have some, and
+    // its gather walks these alone).
+    [loop] for (uint n = 0; n < 2 * GX * GY; n++) {
+        uint far = n < GX * GY ? 0 : 1, i = n - far * GX * GY;
+        float4 c = cells[(far != 0 ? FAR_AT + CELLS : CELLS + 1) + i];
+        float3 L = cells[(far != 0 ? FAR_AT : 0) + i].rgb;
+#else
     for (uint i = 0; i < CELLS; i++) {
         float4 c = cells[CELLS + 1 + i];
         float3 L = cells[i].rgb;
+#endif
         float3 d = c.xyz - p;
         float dd = dot(d, d);
         float w = c.w / (dd + r2);
@@ -674,7 +856,8 @@ pub(crate) struct Pass {
     pub(crate) size: [u32; 2],
     /// No depth image: the slow mean alone is written.
     pub(crate) flat: bool,
-    /// [`air`], and the slices of the volume the air's pass bounds.
+    /// [`air`], and the slices of the volume the air's pass bounds (with
+    /// [`layers`], the frame's [`mark`] for the placing and the keeping).
     pub(crate) air: f32,
     pub(crate) slices: u32,
     /// [`Settle`]'s jump factor and fresh seconds (0: none), and the
@@ -859,7 +1042,7 @@ pub(crate) fn frame_line(
 /// here and the GPU tests of `crate::ambient_estimate` compare with.
 #[cfg(test)]
 pub(crate) mod reference {
-    use super::{CELLS, CX, CY, PX, PY};
+    use super::{CX, CY, PX, PY};
 
     pub(crate) type V3 = [f32; 3];
     pub(crate) type V4 = [f32; 4];
@@ -909,12 +1092,104 @@ pub(crate) mod reference {
             [at(x, nx, self.size[0]), at(y, ny, self.size[1])]
         }
 
+        /// `VICTORY_AMBIENT_POINTS` (the Metal passes alone): the texel point
+        /// (`x`, `y`) takes its depth from. Of 16 texels of its tile the
+        /// nearest and the farthest by turns, where they are more than a
+        /// tenth apart and do not lie on one plane, whose inverse depth is
+        /// linear over the picture; else the middle.
+        pub(crate) fn point_texel(&self, x: u32, y: u32) -> [i32; 2] {
+            let tile = [self.size[0] as f32 / PX as f32, self.size[1] as f32 / PY as f32];
+            let depth = |p: [i32; 2]| (self.depth)(p[0] as u32, p[1] as u32);
+            let mid = [((x as f32 + 0.5) * tile[0]) as i32, ((y as f32 + 0.5) * tile[1]) as i32];
+            let (mut low, mut high) = ((depth(mid), mid), (depth(mid), mid));
+            let at = |i: u32, a: usize| {
+                [0, 1, 2, 3].map(|part| {
+                    (((i as f32 + (part as f32 + 0.5) / 4.0) * tile[a]) as i32).min(self.size[a] as i32 - 1)
+                })
+            };
+            let (xs, ys) = (at(x, 0), at(y, 1));
+            let mut v = [0.0f32; 16];
+            for (k, v) in v.iter_mut().enumerate() {
+                let q = [xs[k % 4], ys[k / 4]];
+                *v = depth(q);
+                if *v < low.0 {
+                    low = (*v, q);
+                }
+                if *v > high.0 {
+                    high = (*v, q);
+                }
+            }
+            // How far the middle one of three samples is from the line
+            // through the others.
+            let off_line = |[a, b, c]: [f32; 3], [from, at, to]: [i32; 3]| {
+                if to > from { (b - (a + (c - a) * ((at - from) as f32 / (to - from) as f32))).abs() } else { 0.0 }
+            };
+            let mut bend = 0.0f32;
+            for j in 0..4 {
+                for i in 0..2 {
+                    let (row, column) = (4 * j + i, 4 * i + j);
+                    bend = bend.max(off_line([v[row], v[row + 1], v[row + 2]], [xs[i], xs[i + 1], xs[i + 2]]));
+                    bend = bend.max(off_line([v[column], v[column + 4], v[column + 8]], [ys[i], ys[i + 1], ys[i + 2]]));
+                }
+            }
+            if !(high.0 > 1.1 * low.0 && bend > 0.3 * (high.0 - low.0)) {
+                return mid;
+            }
+            if (x + y) % 2 != 0 { high.1 } else { low.1 }
+        }
+
+        /// Where the light is worked out for a point: [`Scene::point_texel`]
+        /// (`edges`) or the middle of its tile.
+        fn texel_of(&self, x: u32, y: u32, edges: bool) -> [i32; 2] {
+            if edges { self.point_texel(x, y) } else { self.middle(x, y, PX, PY) }
+        }
+
         /// The `PLACE` pass: where each cell is, and its weight.
         pub(crate) fn place(&self) -> Vec<V4> {
-            (0..CELLS)
+            self.place_over([CX, CY])
+        }
+
+        /// [`Scene::place`] for a grid of `grid` cells.
+        pub(crate) fn place_over(&self, grid: [u32; 2]) -> Vec<V4> {
+            let [nx, ny] = grid;
+            (0..nx * ny)
                 .map(|i| {
-                    let p = self.seen(self.middle(i % CX, i / CX, CX, CY));
+                    let p = self.seen(self.middle(i % nx, i / nx, nx, ny));
                     [p[0], p[1], p[2], p[2] * p[2]]
+                })
+                .collect()
+        }
+
+        /// The `PLACE` pass with `LAYERS`: how each cell is parted, by the
+        /// four texels each of its 25 points of the title's half-size light
+        /// is the mean of.
+        pub(crate) fn part(&self, grid: [u32; 2]) -> Vec<Parted> {
+            let half = self.size.map(|v| v.div_ceil(2));
+            (0..grid[0] * grid[1])
+                .map(|i| {
+                    let texels: Vec<V3> = (0..100u32)
+                        .map(|j| {
+                            let q = sample(i, j / 4, half, grid);
+                            let at = |a: usize, by: u32| (q[a].min(half[a] - 1) * 2 + by) as i32;
+                            self.seen([at(0, j & 1), at(1, j >> 1 & 1)])
+                        })
+                        .collect();
+                    let (lo, hi) = texels.iter().fold((1000.0f32, 0.0f32), |(lo, hi), p| (lo.min(p[2]), hi.max(p[2])));
+                    let cut = if hi > 1.1 * lo { (lo * hi).sqrt() } else { hi };
+                    let mut out = Parted { places: [[0.0; 3]; 2], shares: [0.0; 2], near: [0; 25] };
+                    for (j, p) in texels.iter().enumerate() {
+                        let layer = usize::from(p[2] > cut);
+                        for a in 0..3 {
+                            out.places[layer][a] += p[a];
+                        }
+                        out.shares[layer] += 1.0;
+                        out.near[j / 4] += 1 - layer as u32;
+                    }
+                    for (place, share) in out.places.iter_mut().zip(&mut out.shares) {
+                        *place = place.map(|v| v / share.max(1.0));
+                        *share /= 100.0;
+                    }
+                    out
                 })
                 .collect()
         }
@@ -923,9 +1198,28 @@ pub(crate) mod reference {
         /// mean of the cells' `light`, weighted by the share of the point's
         /// surroundings each cell covers.
         pub(crate) fn gather(&self, light: &[V3], places: &[V4]) -> Vec<[V4; 3]> {
+            self.gather_where(light, places, |_| true)
+        }
+
+        /// [`Scene::gather`] at the points `wanted` alone; no light at the
+        /// others.
+        pub(crate) fn gather_where(&self, light: &[V3], places: &[V4], wanted: impl Fn(u32) -> bool) -> Vec<[V4; 3]> {
+            self.gather_at(light, places, wanted, false)
+        }
+
+        fn gather_at(
+            &self,
+            light: &[V3],
+            places: &[V4],
+            wanted: impl Fn(u32) -> bool,
+            edges: bool,
+        ) -> Vec<[V4; 3]> {
             (0..PX * PY)
                 .map(|i| {
-                    let p = self.seen(self.middle(i % PX, i / PX, PX, PY));
+                    if !wanted(i) {
+                        return [[0.0; 4]; 3];
+                    }
+                    let p = self.seen(self.texel_of(i % PX, i / PX, edges));
                     let r2 = 0.25 + 0.0025 * p[2] * p[2];
                     let mut whole = 0.0f32;
                     let (mut toward, mut all) = ([0.0f32; 3], [0.0f32; 3]);
@@ -1076,25 +1370,149 @@ pub(crate) mod reference {
     /// The `KEEP` pass: the light of each cell, the mean of 25 texels of
     /// `radiance` (`size` texels), bright ones held down.
     pub(crate) fn keep(radiance: &dyn Fn(u32, u32) -> V3, size: [u32; 2]) -> Vec<V3> {
-        (0..CELLS)
+        keep_over(radiance, size, [CX, CY])
+    }
+
+    /// [`keep`] for a grid of `grid` cells.
+    pub(crate) fn keep_over(radiance: &dyn Fn(u32, u32) -> V3, size: [u32; 2], grid: [u32; 2]) -> Vec<V3> {
+        (0..grid[0] * grid[1])
             .map(|i| {
                 let mut sum = [0.0f32; 3];
                 for s in 0..25u32 {
-                    let at = |cell: u32, sample: u32, size: u32, cells: u32| {
-                        ((cell as f32 + (sample as f32 + 0.5) / 5.0) * size as f32 / cells as f32) as u32
-                    };
-                    let mut c = radiance(at(i % CX, s % 5, size[0], CX), at(i / CX, s / 5, size[1], CY));
-                    if !c.iter().all(|&v| (0.0..65100.0).contains(&v)) {
-                        c = [0.0; 3];
-                    }
-                    let held = (luma(c) / 20.0).max(1.0);
+                    let at = sample(i, s, size, grid);
+                    let c = held(radiance(at[0], at[1]));
                     for k in 0..3 {
-                        sum[k] += c[k] / held;
+                        sum[k] += c[k];
                     }
                 }
                 sum.map(|v| v / 25.0)
             })
             .collect()
+    }
+
+    /// The texel of point `k` of the 25 of cell `i` of `grid`, in an image of
+    /// `size`.
+    fn sample(i: u32, k: u32, size: [u32; 2], grid: [u32; 2]) -> [u32; 2] {
+        let (cell, point) = ([i % grid[0], i / grid[0]], [k % 5, k / 5]);
+        [0, 1].map(|a| ((cell[a] as f32 + (point[a] as f32 + 0.5) / 5.0) * size[a] as f32 / grid[a] as f32) as u32)
+    }
+
+    /// A texel's light as the `KEEP` pass counts it: one that is no light as
+    /// none, a bright one held down.
+    fn held(c: V3) -> V3 {
+        if !c.iter().all(|&v| (0.0..65100.0).contains(&v)) {
+            return [0.0; 3];
+        }
+        let held = (luma(c) / 20.0).max(1.0);
+        c.map(|v| v / held)
+    }
+
+    /// A picture to see the estimate flicker by: a beam `high` texels thick
+    /// from line `top` on, 45 m off, before a sky, with a wall at 90 m behind
+    /// a part of it and a floor; dark before the bright, or (`bright`) bright
+    /// before the dark.
+    pub(crate) struct Beam {
+        pub(crate) top: u32,
+        pub(crate) high: u32,
+        pub(crate) bright: bool,
+    }
+
+    impl Beam {
+        pub(crate) const SIZE: [u32; 2] = [1664, 936];
+        /// The size of the light the title keeps of it.
+        pub(crate) const HALF: [u32; 2] = [832, 468];
+
+        /// The light sent out at a texel, and its distance.
+        pub(crate) fn at(&self, x: u32, y: u32) -> (f32, f32) {
+            let (beam, sky) = if self.bright { (6.0, 0.3) } else { (0.35, 6.0) };
+            if (self.top..self.top + self.high).contains(&y) {
+                (beam, 45.0)
+            } else if y > 674 {
+                (0.15, (1.6 / (0.45 * ((y as f32 + 0.5) / 936.0 * 2.0 - 1.0))).min(1000.0))
+            } else if x < 665 && y > 140 {
+                (0.12, 90.0)
+            } else {
+                (sky, 1000.0)
+            }
+        }
+
+        /// The half-size light, as the title's program makes it: the mean of
+        /// four texels, a bright one weighing less.
+        pub(crate) fn light(&self) -> impl Fn(u32, u32) -> V3 {
+            |x, y| {
+                let four = [0, 1, 2, 3].map(|i| self.at(2 * x + (i & 1), 2 * y + (i >> 1)).0);
+                let (sum, weight) = four.iter().fold((0.0, 0.0), |(s, w), l| (s + l / (1.0 + l), w + 1.0 / (1.0 + l)));
+                [sum / weight; 3]
+            }
+        }
+
+        pub(crate) fn depth(&self) -> impl Fn(u32, u32) -> f32 {
+            |x, y| 0.1 / self.at(x, y).1
+        }
+
+        pub(crate) fn scene<'a>(depth: &'a dyn Fn(u32, u32) -> f32) -> Scene<'a> {
+            Scene { depth, size: Beam::SIZE, near: 0.1, tan_y: 0.45 }
+        }
+    }
+
+    /// How the `PLACE` pass with `LAYERS` parts a cell: the places and the
+    /// shares of what is near and what is far in it, and how much of each of
+    /// its 25 points is near (of 4).
+    pub(crate) struct Parted {
+        pub(crate) places: [V3; 2],
+        pub(crate) shares: [f32; 2],
+        pub(crate) near: [u32; 25],
+    }
+
+    /// What the `KEEP` pass with `LAYERS` leaves: every cell's near layer,
+    /// then every cell's far one: light, place and weight, share of the cell.
+    pub(crate) struct Layers {
+        pub(crate) light: Vec<V3>,
+        pub(crate) places: Vec<V4>,
+        pub(crate) shares: Vec<f32>,
+    }
+
+    /// The `KEEP` pass with `LAYERS`: `radiance` (of `size` texels) given to
+    /// the parts of the cells of the same frame ([`Scene::part`]). (The slow
+    /// mean is that of the cells' whole light, as without: [`keep_over`].)
+    pub(crate) fn keep_layers(radiance: &dyn Fn(u32, u32) -> V3, size: [u32; 2], parted: &[Parted], grid: [u32; 2]) -> Layers {
+        let n = parted.len();
+        let mut out = Layers { light: vec![[0.0; 3]; 2 * n], places: vec![[0.0; 4]; 2 * n], shares: vec![0.0; 2 * n] };
+        for (i, cell) in parted.iter().enumerate() {
+            // By layer: the light of the points all its own and their count,
+            // and of every point by how much of it is the layer's.
+            let (mut own, mut count) = ([[0.0f32; 3]; 2], [0.0f32; 2]);
+            let (mut part, mut parts) = ([[0.0f32; 3]; 2], [0.0f32; 2]);
+            for (k, &near) in cell.near.iter().enumerate() {
+                let p = sample(i as u32, k as u32, size, grid);
+                let c = held(radiance(p[0], p[1]));
+                for (layer, of) in [near, 4 - near].into_iter().enumerate() {
+                    let whole = f32::from(u8::from(of == 4));
+                    count[layer] += whole;
+                    parts[layer] += of as f32 / 4.0;
+                    for a in 0..3 {
+                        own[layer][a] += whole * c[a];
+                        part[layer][a] += of as f32 / 4.0 * c[a];
+                    }
+                }
+            }
+            for layer in 0..2 {
+                let (at, p) = (layer * n + i, cell.places[layer]);
+                let share = match (count[layer] > 0.0, count[1 - layer] > 0.0) {
+                    (true, false) => 1.0,
+                    (false, true) => 0.0,
+                    _ => cell.shares[layer],
+                };
+                out.light[at] = if count[layer] > 0.0 {
+                    own[layer].map(|v| v / count[layer])
+                } else {
+                    part[layer].map(|v| v / parts[layer].max(0.25))
+                };
+                out.places[at] = [p[0], p[1], p[2], p[2] * p[2] * share];
+                out.shares[at] = share;
+            }
+        }
+        out
     }
 
     /// The `MEAN` pass: the slow mean after a keeping of `cells`, from the
@@ -1207,7 +1625,7 @@ pub(crate) mod reference {
 
 #[cfg(test)]
 mod tests {
-    use super::reference::{Scene, V3, keep, luma, mean, pack, unpack};
+    use super::reference::{Beam, Scene, V3, keep, keep_layers, keep_over, luma, mean, pack, unpack};
     use super::*;
 
     /// The ray chain's programs are left out only where all their light is
@@ -1796,6 +2214,151 @@ mod tests {
         // Without a depth image: the slow mean alone.
         let flat = scene.raise([40, 180], &points, around, &Pass { flat: true, ..SET }, [0.0; 3]);
         assert_eq!(flat, [0.5, 0.0, 0.0]);
+    }
+
+    /// `VICTORY_AMBIENT_POINTS`: on a road and on a wall along the view every
+    /// point keeps the middle of its tile, however far apart the tile's ends
+    /// are; a beam thinner than a tile gives its points what is near and what
+    /// is far by turns.
+    #[test]
+    fn the_points_take_edges_and_leave_planes_alone() {
+        use super::{PX, PY};
+        use super::reference::Scene;
+        for size in [[1280, 720], [1664, 936], [1024, 576], [640, 360u32]] {
+            let [w, h] = size.map(|v| v as f32);
+            let road = |_: u32, y: u32| {
+                let down = (y as f32 + 0.5) / h * 2.0 - 1.0;
+                if down > 0.0 { 0.1 * 0.45 * down / 1.5 } else { 0.0 }
+            };
+            let wall = |x: u32, _: u32| (0.1 * (1.0 - (x as f32 + 0.5) / w * 2.0) * 0.8 / 5.0).max(0.0);
+            // (Not the tiles the horizon or the wall's far end is in: 45, 80.)
+            for (depth, tiles) in [
+                (&road as &dyn Fn(u32, u32) -> f32, (46..PY).map(|y| [7, y]).collect::<Vec<_>>()),
+                (&wall, (0..79).map(|x| [x, 11]).collect()),
+            ] {
+                let scene = Scene { depth, size, near: 0.1, tan_y: 0.45 };
+                let mut steep = 0;
+                for [x, y] in tiles {
+                    let tile = [w / PX as f32, h / PY as f32];
+                    let at = |part: f32| [((x as f32 + part) * tile[0]) as u32, ((y as f32 + part) * tile[1]) as u32];
+                    let (a, b, mid) = (at(0.125), at(0.875), at(0.5));
+                    let (a, b) = (depth(a[0], a[1]), depth(b[0], b[1]));
+                    steep += u32::from(a.max(b) > 1.1 * a.min(b));
+                    assert_eq!(scene.point_texel(x, y), mid.map(|v| v as i32), "{size:?}, point {x}, {y}");
+                }
+                assert!(steep > 3, "{size:?}: {steep} tiles have ends a tenth apart");
+            }
+            for high in [1, 2, 3, 4, 6u32] {
+                // From a line the samples of a tile are on, at 60 m before 1000.
+                let top = (20.375 * h / PY as f32) as u32;
+                let beam = move |_: u32, y: u32| if (top..top + high).contains(&y) { 0.1 / 60.0 } else { 1e-4 };
+                let scene = Scene { depth: &beam, size, near: 0.1, tan_y: 0.45 };
+                let on = |x| (top..top + high).contains(&(scene.point_texel(x, 20)[1] as u32));
+                assert_eq!([on(8), on(9), on(10), on(11)], [false, true, false, true], "{size:?}, a beam of {high}");
+            }
+        }
+    }
+
+    /// The light on the texels `wanted` of the frame `now`, from the cells of
+    /// the frame `before`: with `grid`, two layers a cell of one frame;
+    /// without, one layer placed by this frame's depth.
+    fn lit(now: &Beam, before: &Beam, grid: Option<[u32; 2]>, wanted: &[[i32; 2]]) -> Vec<f32> {
+        let (depth, was) = (now.depth(), before.depth());
+        let scene = Beam::scene(&depth);
+        let cells = keep_over(&before.light(), Beam::HALF, grid.unwrap_or([CX, CY]));
+        let around = mean(&cells, [0.0; 4], 1.0, 0.0, 0.0);
+        let (light, places) = match grid {
+            Some(grid) => {
+                let kept = keep_layers(&before.light(), Beam::HALF, &Beam::scene(&was).part(grid), grid);
+                (kept.light, kept.places)
+            }
+            None => (cells, scene.place()),
+        };
+        let near = |i: u32| {
+            let q = [(i % PX) as i32, (i / PX) as i32];
+            wanted.iter().any(|p| (0..2).all(|k| (p[k] * [PX, PY][k] as i32 / Beam::SIZE[k] as i32 - q[k]).abs() <= 2))
+        };
+        let points = scene.gather_where(&light, &places, near);
+        let set = Pass { shade: [0.0, 0.6, 0.1, 0.45], ..SET };
+        wanted.iter().map(|&p| scene.raise(p, &points, around, &set, [0.0; 3])[0]).collect()
+    }
+
+    /// The light on a thin beam before a sky, and beside it, does not jump as
+    /// the beam moves by a texel, with two layers a cell; with one it does:
+    /// a dark beam before a bright sky (the flicker found on 25 December) and
+    /// a bright one before the dark.
+    #[test]
+    fn two_layers_hold_the_light_on_a_thin_beam() {
+        for (bright, high, step) in [(false, 16, 1), (false, 16, 3), (false, 32, 3), (false, 48, 3), (true, 16, 3), (true, 32, 3)] {
+            let [one, two, coarse] = [None, Some([64, 36]), Some([48, 27])].map(|grid| {
+                let beam = |i: u32| Beam { top: 280 + i * step, high, bright };
+                let (mut last, mut worst): (Option<Vec<f32>>, f32) = (None, 0.0);
+                for i in 1..25 {
+                    // On it, before the wall and before the sky, and above it.
+                    let (now, on) = (beam(i), (280 + i * step + high / 2) as i32);
+                    let lit = lit(&now, &beam(i - 1), grid, &[[200, on], [914, on], [1500, on], [200, now.top as i32 - 14]]);
+                    assert!(lit.iter().all(|v| v.is_finite() && *v > 0.0), "{lit:?}");
+                    if let Some(last) = &last {
+                        worst = lit.iter().zip(last).fold(worst, |m, (a, b)| m.max((a / b - 1.0).abs()));
+                    }
+                    last = Some(lit);
+                }
+                worst
+            });
+            println!("bright {bright}, a beam of {high}, {step} a frame: one layer {one:.3}, two {two:.3}, two of 48x27 {coarse:.3}");
+            assert!(two < 0.18 && coarse < 0.27, "{bright} {high} {step}: {two} {coarse}");
+            assert!(one > 0.5 && two < one / 3.0 && coarse < one / 2.0, "{bright} {high} {step}: {one} {two} {coarse}");
+        }
+    }
+
+    /// A layer of no points weighs nothing and is no NaN; one with no point
+    /// all its own goes to the other; an edge's mixed light goes to neither;
+    /// and an even light over depths of every kind stays even.
+    #[test]
+    fn two_layers_part_a_cell() {
+        // (An odd line first: the beam's edges lie inside points of the
+        // half-size light.)
+        for (top, high, thin) in [(287, 16, false), (287, 2, true)] {
+            let beam = Beam { top, high, bright: false };
+            let depth = beam.depth();
+            let scene = Beam::scene(&depth);
+            for grid in [[64, 36], [48, 27]] {
+                let kept = keep_layers(&beam.light(), Beam::HALF, &scene.part(grid), grid);
+                let n = (grid[0] * grid[1]) as usize;
+                assert!((0..n).all(|i| near(kept.shares[i] + kept.shares[n + i], 1.0, 1e-5)));
+                assert!(kept.places.iter().flatten().chain(kept.light.iter().flatten()).all(|v| v.is_finite()));
+                assert!(kept.places.iter().zip(&kept.shares).all(|(p, s)| (*s > 0.0) == (p[3] > 0.0)));
+                assert!(kept.shares[n..].contains(&0.0) && kept.shares[n..].iter().any(|s| *s > 0.0));
+                // A cell of the beam before the sky.
+                let i = (290 * grid[1] / 936 * grid[0] + grid[0] - 2) as usize;
+                if thin {
+                    assert_eq!((kept.shares[i], kept.shares[n + i]), (0.0, 1.0));
+                } else {
+                    assert!(near(kept.places[i][2], 45.0, 1e-3) && near(kept.light[i][0], 0.35, 1e-3), "{:?}", kept.light[i]);
+                    assert!(kept.shares[i] > 0.1);
+                }
+                assert!(near(kept.places[n + i][2], 1000.0, 1e-3) && near(kept.light[n + i][0], 6.0, 1e-3), "{:?}", kept.light[n + i]);
+                let even = keep_layers(&|_, _| [0.5; 3], Beam::HALF, &scene.part(grid), grid);
+                let points = scene.gather_where(&even.light, &even.places, |i| i % 97 == 0);
+                assert!(points.iter().step_by(97).all(|p| near(p[0][3], 0.5, 1e-3)));
+            }
+        }
+    }
+
+    /// `VICTORY_AMBIENT_LAYERS`: its values, and where its parts lie: behind
+    /// everything the buffer has without it, the shader's numbers the same.
+    #[test]
+    fn layers_are_asked_for_and_lie_behind_the_rest() {
+        assert_eq!([layers(None), layers(Some("")), layers(Some("0")), layers(Some("2"))], [None; 4]);
+        assert_eq!([layers(Some("1")), layers(Some(" 48 "))], [Some([64, 36]), Some([48, 27])]);
+        // (The bridge has the floor's light, the sky's and the open's measure
+        // behind the places.)
+        assert_eq!((FAR_AT, NEXT_AT), (FLOOR_AT + 3, FAR_AT + 2 * CELLS));
+        assert_eq!((cell_bytes(false), cell_bytes(true)), (CELL_BYTES, (8 * 2304 + 4) * 16));
+        assert!(SOURCE.contains("#define FAR_AT (2 * CELLS + 4)\n#define NEXT_AT (4 * CELLS + 4)\n"));
+        // A present between two recordings of a frame, also where the count
+        // begins again, is a difference of 1 or of 4095; the first is not 0.
+        assert_eq!((mark(0), mark(4095), mark(4096)), (1, 4096, 1));
     }
 
     /// The crease between a floor and a wall is darker than the open floor.

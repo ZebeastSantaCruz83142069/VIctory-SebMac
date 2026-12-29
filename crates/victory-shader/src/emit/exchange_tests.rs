@@ -29,6 +29,7 @@ fn exchange() -> Mac {
         exchange: true,
         uav_level0: false,
         min_gather: false,
+        cube_arrays: false,
         ..Mac::default()
     }
 }
@@ -798,4 +799,19 @@ mod gpu {
         let failed = differences("numeric mask", &numeric_mask(), 64, 1, &want);
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
+}
+
+/// The programs here, by name, with their LDS in bytes, for the tests of lane
+/// pairs (`pairs_tests`).
+pub(super) fn programs() -> Vec<(&'static str, Vec<u32>, u32)> {
+    vec![
+        ("exchange: one_read(3)", one_read(3), 0),
+        ("exchange: one_read(40)", one_read(40), 0),
+        ("exchange: one_value_twice", one_value_twice(), 0),
+        ("exchange: three_values", three_values(), 0),
+        ("exchange: upper_half_adds_lane_31", upper_half_adds_lane_31(), 0),
+        ("exchange: numeric_mask", numeric_mask(), 0),
+        ("exchange: under_a_branch", under_a_branch(), 0),
+        ("exchange: first_lane_of_some", first_lane_of_some(), 0),
+    ]
 }

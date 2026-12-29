@@ -186,6 +186,17 @@ thread_local! {
     static TEST_DROP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+// Keep a synthetic target lazy even when the shipping profile is not.
+#[cfg(test)]
+pub(crate) fn lazily<T>(f: impl FnOnce() -> T) -> T {
+    TEST_LAZY.with(|c| {
+        let previous = c.replace(true);
+        let made = f();
+        c.set(previous);
+        made
+    })
+}
+
 /// Whether candidates are made lazily (`super::rt_usage::lazy`).
 fn lazy_on() -> bool {
     #[cfg(test)]
@@ -3299,6 +3310,11 @@ pub(crate) fn repoint_promoted(m: &super::Metal) {
 }
 
 impl MetalTexture {
+    /// Can a compute pass write the target, keeping the usual promotion checks?
+    pub(crate) fn shader_write_possible(&self) -> bool {
+        self.usage & 2 != 0 || (self.lazy.is_some() && format::shader_writable(self.format))
+    }
+
     /// mac (`VICTORY_METAL_R8_ATOMICS`): an R8Uint texture kept as R32Uint
     /// ([`super::wide_r8`]).
     pub(crate) fn wide_r8(&self) -> bool {

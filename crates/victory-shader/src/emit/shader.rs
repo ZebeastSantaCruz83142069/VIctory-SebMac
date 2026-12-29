@@ -17,9 +17,47 @@ thread_local! {
     /// And whether they read the textures they write through read-only views
     /// before they write any ([`OwnReadsScope`]).
     static OWN_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// And whether they check their buffer reads themselves
+    /// ([`OwnChecksScope`]).
+    static OWN_CHECKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// And whether vertex modules complete rectangle lists by themselves
     /// ([`RectVerticesScope`]).
     static RECT_VERTICES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// And whether modules look chains of comparisons up in tables
+    /// ([`NumberChainsScope`]).
+    static NUMBER_CHAINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// And whether each lane goes through its own lamps ([`OwnLampsScope`]).
+    static OWN_LAMPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// And whether guards a branch settled together go ([`GuardChainsScope`]).
+    static GUARD_CHAINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LATE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// And whether pixel modules take differences within a quad as derivatives
+    /// ([`QuadSlopesScope`]).
+    static QUAD_SLOPES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How many slopes the last pixel module made with `emit::Options::quad_slopes`
+/// takes as derivatives, for the host's log.
+static SLOPES_MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn slopes_made() -> usize {
+    SLOPES_MADE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Mac (`emit::Options::quad_slopes`): as [`CleanScope`], whether the pixel
+/// modules made from here on get `Module::quad_slopes`.
+pub(crate) struct QuadSlopesScope(bool);
+
+impl QuadSlopesScope {
+    pub(crate) fn new(on: bool) -> Self {
+        QuadSlopesScope(QUAD_SLOPES.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for QuadSlopesScope {
+    fn drop(&mut self) {
+        QUAD_SLOPES.with(|c| c.set(self.0));
+    }
 }
 
 /// Gives the programs this thread makes the clean-up passes `passes`
@@ -71,6 +109,23 @@ impl Drop for OwnReadsScope {
     }
 }
 
+/// Mac (`emit::Options::mesh_pull_own_checks`): as [`CleanScope`], whether the
+/// compute modules made from here on get `Module::check_own_reads`, and their
+/// containers a part [`OWN_CHECKS_PART`] that says how that went.
+pub(crate) struct OwnChecksScope(bool);
+
+impl OwnChecksScope {
+    pub(crate) fn new(on: bool) -> Self {
+        OwnChecksScope(OWN_CHECKS.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for OwnChecksScope {
+    fn drop(&mut self) {
+        OWN_CHECKS.with(|c| c.set(self.0));
+    }
+}
+
 /// Mac (`emit::Options::rect_vertices`): as [`CleanScope`], whether the vertex
 /// modules made from here on get `Module::complete_rectangles`.
 pub(crate) struct RectVerticesScope(bool);
@@ -84,6 +139,74 @@ impl RectVerticesScope {
 impl Drop for RectVerticesScope {
     fn drop(&mut self) {
         RECT_VERTICES.with(|c| c.set(self.0));
+    }
+}
+
+/// Mac (`emit::Options::number_chains`): as [`CleanScope`], whether the
+/// compute modules made from here on get `Module::tabulate_number_chains`.
+pub(crate) struct NumberChainsScope(bool);
+
+impl NumberChainsScope {
+    pub(crate) fn new(on: bool) -> Self {
+        NumberChainsScope(NUMBER_CHAINS.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for NumberChainsScope {
+    fn drop(&mut self) {
+        NUMBER_CHAINS.with(|c| c.set(self.0));
+    }
+}
+
+/// Mac (`emit::Options::own_lamps`): as [`CleanScope`], whether the compute
+/// and pixel modules made from here on get `Module::own_lamps`.
+pub(crate) struct OwnLampsScope(bool);
+
+impl OwnLampsScope {
+    pub(crate) fn new(on: bool) -> Self {
+        OwnLampsScope(OWN_LAMPS.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for OwnLampsScope {
+    fn drop(&mut self) {
+        OWN_LAMPS.with(|c| c.set(self.0));
+    }
+}
+
+/// Mac (`emit::Options::guard_chains`): as [`CleanScope`], whether the
+/// compute and pixel modules made from here on get
+/// `Module::settle_guard_chains`.
+pub(crate) struct GuardChainsScope(bool);
+
+impl GuardChainsScope {
+    pub(crate) fn new(on: bool) -> Self {
+        GuardChainsScope(GUARD_CHAINS.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for GuardChainsScope {
+    fn drop(&mut self) {
+        GUARD_CHAINS.with(|c| c.set(self.0));
+    }
+}
+
+/// Mac: as [`CleanScope`], which of the passes `emit::Options::low_or`,
+/// `typed_fuse`, `lds_bounds`, `srv_gvn`, `first_cascade`, `last_step`,
+/// `root_powers`, `guarded_work`,
+/// `decided_selects`, `joint_arms` and `barrier_pairs` ask for (bits of
+/// [`super::switched`]) the compute and pixel modules made from here on get.
+pub(crate) struct LateScope(u32);
+
+impl LateScope {
+    pub(crate) fn new(passes: u32) -> Self {
+        LateScope(LATE.with(|c| c.replace(passes)))
+    }
+}
+
+impl Drop for LateScope {
+    fn drop(&mut self) {
+        LATE.with(|c| c.set(self.0));
     }
 }
 
@@ -103,7 +226,7 @@ pub(crate) fn clean_in_tests() -> u32 {
             None => v.parse().ok(),
         };
         match n {
-            Some(1) => opt::ALL,
+            Some(1) => super::clean::ALL,
             Some(n) => n & opt::MODULE,
             None => 0,
         }
@@ -155,6 +278,10 @@ pub const PULL_INDEX_BYTES: u32 = 12;
 /// Mac (`emit::Options::mesh_pull`): the part of a compute form's container
 /// that holds its vertex program (`emit::pull_parts`).
 pub const PULL_PART: [u8; 4] = *b"VPUL";
+/// The container part of a program asked to check its buffer reads itself
+/// (mac, `emit::Options::mesh_pull_own_checks`; taken out again by
+/// `emit::own_checks`): empty where it does, else why it does not.
+pub const OWN_CHECKS_PART: [u8; 4] = *b"VOWN";
 /// The bits of a view-stride table dword holding the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << VIEW_GAP_SHIFT) - 1;
 /// Where, in a view-stride table dword, the gap of a typed buffer view sits
@@ -572,6 +699,9 @@ impl Shader {
         let h = self.annotate(block, h, 11, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
+        if slot == VIEW_STRIDES {
+            self.m.host_tables.push(h);
+        }
         h
     }
 
@@ -837,10 +967,38 @@ impl Shader {
         let _ = self.m.complete_rectangles(vertex as u32, &outputs, position);
     }
 
+    /// Mac (`Options::lane_pairs`): a compute program written for waves of 64
+    /// lanes, rewritten for host waves of 32 whose threads each carry the
+    /// console lanes `n` and `n + 32` ([`super::bitcode::pairs`]): it then asks
+    /// for waves of 32 and declares half the console's threads, in one row (a
+    /// width that is a multiple of the wave's, so that the host fills its
+    /// waves). Group memory only in a group of one console wave, which is one
+    /// host wave then. From vodka-macos (`Shader::pair_lanes`).
+    pub(crate) fn pair_lanes(&mut self) -> Result<(), &'static str> {
+        let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let no_memory = self.lds_dwords == 0 && self.lds.is_none();
+        let group = match (threads, self.wave_size, self.mesh.is_none()) {
+            (Some(g), Some(64), true) if g % 64 == 0 && (no_memory || g == 64) => g,
+            _ => return Err("lane pairs: not a compute program of whole 64-lane waves, with group memory only in one wave"),
+        };
+        self.m.pair_lanes(group > 64)?;
+        self.threads = Some([group / 2, 1, 1]);
+        self.wave_size = Some(32);
+        self.flags |= flags::WAVE_OPS;
+        Ok(())
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        let compute = self.threads.is_some() && self.mesh.is_none() && self.gs.is_none();
+        // Mac: a compute or pixel program's chains of comparisons, as the
+        // lowering makes them, before the clean-up (which then finds what a
+        // table left unread).
+        if NUMBER_CHAINS.with(std::cell::Cell::get) && (compute || self.pixel) && self.m.tabulate_number_chains() != 0 {
+            super::switched::note(super::switched::NUMBER_CHAINS);
+        }
         // Mac: the clean-up passes, before anything is declared about the
         // code (from notmytempo's `finish_linked`); `uses` below then sees
         // what they left. Exact: the module computes the same values and
@@ -851,9 +1009,31 @@ impl Shader {
         let check = (passes != 0 && (opt::check::armed() || clean_in_tests() != 0))
             .then(|| opt::check::before(&mut self.m, passes, self.threads));
         if passes != 0 {
+            #[cfg(not(test))]
             self.m.optimise(passes);
+            #[cfg(test)]
+            opt::judge::clean(&mut self.m, self.threads, passes);
+            // And the chains it uncovered: one whose links had hand-overs
+            // between them until it showed they were not needed.
+            if NUMBER_CHAINS.with(std::cell::Cell::get) && (compute || self.pixel) && self.m.tabulate_number_chains() != 0 {
+                super::switched::note(super::switched::NUMBER_CHAINS);
+            }
         }
-        let compute = self.threads.is_some() && self.mesh.is_none() && self.gs.is_none();
+        // Mac: guards that a branch on all their conditions settled.
+        #[cfg(test)]
+        let threads = self.threads;
+        #[cfg(test)]
+        let judged = |m: &mut Module, pass: u32, run: &dyn Fn(&mut Module) -> usize| opt::judge::judged(m, threads, pass, run);
+        #[cfg(not(test))]
+        let judged = |m: &mut Module, _: u32, run: &dyn Fn(&mut Module) -> usize| run(m);
+        if GUARD_CHAINS.with(std::cell::Cell::get) && (compute || self.pixel) && judged(&mut self.m, super::switched::GUARD_CHAINS, &|m| m.settle_guard_chains()) != 0 {
+            super::switched::note(super::switched::GUARD_CHAINS);
+        }
+        // Mac: the loops over lamps, once the clean-up has taken what nothing
+        // reads out of them.
+        if OWN_LAMPS.with(std::cell::Cell::get) && (compute || self.pixel) && judged(&mut self.m, super::switched::OWN_LAMPS, &|m| m.own_lamps()) != 0 {
+            super::switched::note(super::switched::OWN_LAMPS);
+        }
         // Mac: reads of the textures a compute program writes, before it does.
         if OWN_READS.with(std::cell::Cell::get) && compute {
             self.m.read_before_own_writes();
@@ -866,6 +1046,43 @@ impl Shader {
         if LOOP_CONSTANTS.with(std::cell::Cell::get) && compute {
             self.m.share_loop_constants();
         }
+        // Mac: what Florida's passes find in what is left: checks of group
+        // memory that always hold, reads made before, what the table of views
+        // says of typed buffers.
+        let late = if compute || self.pixel { LATE.with(std::cell::Cell::get) } else { 0 };
+        let run = |m: &mut Module, pass: u32, run: &dyn Fn(&mut Module) -> usize| {
+            if late & pass != 0 && judged(m, pass, run) != 0 {
+                super::switched::note(pass);
+            }
+        };
+        // (First what larp's fog programs gave the idea of.)
+        run(&mut self.m, super::switched::FIRST_CASCADE, &|m| m.first_cascade());
+        run(&mut self.m, super::switched::LAST_STEP, &|m| m.last_step());
+        run(&mut self.m, super::switched::ROOT_POWERS, &|m| m.root_powers());
+        let groups = self.threads;
+        run(&mut self.m, super::switched::LDS_BOUNDS, &|m| m.lds_bounds(groups));
+        run(&mut self.m, super::switched::SRV_GVN, &|m| m.srv_gvn().0);
+        run(&mut self.m, super::switched::TYPED_FUSE, &|m| {
+            let (moved, joined) = m.typed_fuse();
+            moved + joined
+        });
+        run(&mut self.m, super::switched::DECIDED_SELECTS, &|m| m.decided_selects());
+        // (Before the checks, so that a read behind a branch has its check there.)
+        run(&mut self.m, super::switched::JOINT_GUARDS, &|m| m.joint_arms());
+        run(&mut self.m, super::switched::GUARDED_WORK, &|m| m.guard_arms());
+        // And the checks of its buffer reads, in it: last, over what the
+        // passes above left.
+        let own_checks = (OWN_CHECKS.with(std::cell::Cell::get) && compute).then(|| self.m.check_own_reads());
+        // Mac: and addresses next to one another, which nothing after this
+        // has to tell for sums.
+        run(&mut self.m, super::switched::LOW_OR, &|m| m.low_or());
+        // Mac: and barriers with nothing left between them.
+        run(&mut self.m, super::switched::BARRIER_PAIRS, &|m| m.barrier_pairs());
+        // Mac: and slopes taken by hand. Last: nothing after this moves what
+        // sees the lanes beside.
+        if QUAD_SLOPES.with(std::cell::Cell::get) && self.pixel {
+            SLOPES_MADE.store(self.m.quad_slopes(), std::sync::atomic::Ordering::Relaxed);
+        }
         // The flags of what lowering made, as the module writes it: what only
         // unread values or never-taken edges used is not written.
         let uses = self.m.uses();
@@ -874,6 +1091,7 @@ impl Shader {
             (flags::SAMPLER_HEAP, uses.sampler_heap),
             (flags::WAVE_OPS, uses.wave),
             (flags::INT64, uses.int64),
+            (flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION, uses.native_half),
         ] {
             self.flags = if used { self.flags | flag } else { self.flags & !flag };
         }
@@ -1216,6 +1434,14 @@ impl Shader {
         if let Some(before) = check {
             opt::check::after(&self.m, before, &bitcode, clean_in_tests() != 0);
         }
+        #[cfg(test)]
+        if super::bitcode::simt::armed()
+            && compute
+            && let Some(threads) = self.threads
+        {
+            let ran = super::bitcode::simt::run(&self.m, threads, self.wave_size.unwrap_or(32));
+            super::bitcode::simt::keep(ran, &bitcode);
+        }
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
@@ -1290,6 +1516,13 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
+        if let Some(own) = &own_checks {
+            let why: &[u8] = match own {
+                Ok(_) => &[],
+                Err(why) => why.as_bytes(),
+            };
+            parts.push((&OWN_CHECKS_PART, why));
+        }
         container::build(&parts)
     }
 

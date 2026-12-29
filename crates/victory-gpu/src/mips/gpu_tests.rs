@@ -678,6 +678,52 @@ fn reads_that_never_land_leave_nothing_behind() {
     none_left(name);
 }
 
+/// `VICTORY_MIP_GAP_REPAIR=1`: a growth that lost a read leaves the texture
+/// before it shown, whole; the next one says which levels to read again, and
+/// every level it shows is the image's.
+#[test]
+fn the_growth_after_a_failed_one_shows_every_level() {
+    let name = "the_growth_after_a_failed_one_shows_every_level";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x1357_9BDF_0246_8ACE);
+    for slices in [1, 3] {
+        let image = Image::new(71, (256, 256), slices, 9, 0, 7);
+        let handle = hand_out(&image.range(Kind::InPlace, 5, None));
+        with_mips(|all| mip_record(all, handle).expect("the handle").gap.on = true);
+        let reads = image.reads(handle, 5, 9);
+        issued(handle);
+        image.land(&reads, &mut random);
+        submit(m, |_| {});
+        check(m, handle, &image, 5, "at first");
+        // The last slice's read fails.
+        assert_eq!(set_levels(handle, 3), None);
+        let reads = image.reads(handle, 3, 5);
+        issued(handle);
+        let (&(to, _, len), good) = reads.split_last().expect("a read a slice");
+        image.land(good, &mut random);
+        landed(destination(to, len), false);
+        assert!(!reads_pending(handle));
+        submit(m, |_| {});
+        check(m, handle, &image, 5, "after the growth that failed");
+        assert_eq!(set_levels(handle, 1), Some(5), "levels 3 and 4 are read again");
+        let reads = image.reads(handle, 1, 5);
+        issued(handle);
+        image.land(&reads, &mut random);
+        submit(m, |_| {});
+        check(m, handle, &image, 1, "after the next growth");
+        assert_eq!(set_levels(handle, 0), None);
+        let reads = image.reads(handle, 0, 1);
+        issued(handle);
+        image.land(&reads, &mut random);
+        submit(m, |_| {});
+        check(m, handle, &image, 0, "nothing missing any more");
+        release(handle);
+        submit(m, |_| {});
+    }
+    none_left(name);
+    assert_eq!(BUFFERS.load(Relaxed), 0);
+}
+
 /// Random growths and drops of many handles on several threads, their reads
 /// landing on others, with submissions of several threads beside: every
 /// handle ends with the image's levels, and nothing is left.

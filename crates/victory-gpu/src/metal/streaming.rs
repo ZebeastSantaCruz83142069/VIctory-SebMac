@@ -150,6 +150,12 @@ fn states() -> &'static [bool; SWITCHES] {
             std::array::from_fn(|i| said(i, std::env::var_os(NAMES[i]).as_deref(), all.as_deref()));
         // The detiler's switch is `victory_formats`' own.
         victory_formats::texture::set_macrotiles(on[Switch::DetileMacro as usize]);
+        // So is this one, which none of the others stands for.
+        let row_ends = crate::switch::on("VICTORY_ROW_BOUNDS");
+        victory_formats::texture::set_row_ends(row_ends);
+        if row_ends {
+            tracing::info!("VICTORY_ROW_BOUNDS=1: which rows of a texture were written is told by each row's two ends (from WinMac #497)");
+        }
         if on[Switch::TakeDirtyBatch as usize] {
             tracing::info!(
                 together = crate::watch::take_many_allowed(),

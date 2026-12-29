@@ -323,9 +323,9 @@ impl Shader {
     /// what hangs on its stage.
     fn options(&self) -> victory_shader::emit::Options {
         let mut options = self.options.unwrap_or_else(crate::translation_options);
-        // mac: a compute program built without bounds checks guards its writes.
-        options.store_guard_all = self.stage == "compute" && crate::mac_switches::nobounds_all_hash(&self.hash);
-        options
+        options.decided_selects |= crate::mac_switches::decided_selects_for(&self.hash);
+        options.lds_order |= crate::mac_switches::lds_order_for(&self.hash);
+        crate::shader_cache::first_options(self.stage == "compute", &self.hash, options)
     }
 
     /// mac (`VICTORY_METAL_RECT_VERTEX=1`): vertex program `self` translated to
@@ -405,6 +405,7 @@ impl Shader {
                             kernel_ms,
                             "shader translated"
                         );
+                        crate::mac_switches::walk_copies_met(&self.hash, cached, &t.host.dxil);
                         // D3DMetal makes such a pipeline and marks it a no-op:
                         // its draws are dropped without an error (#132).
                         use victory_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs};
@@ -1272,15 +1273,21 @@ pub(crate) struct Pulled {
 /// `VICTORY_METAL_MESH_PULL`: mesh shader `ms` translated as a compute
 /// program with its vertex program; `None` where its outputs have no such
 /// form yet, its container is gone or that fails. `merged`: the form for a
-/// run of draws ([`pull_merge`]).
+/// run of draws ([`pull_merge`]). `keep`: the lean form that writes these
+/// channels of a vertex alone ([`pull_lean_reads`]; none: every channel);
+/// two pixel programs that read the same runs of channels share one.
 #[cfg(windows)]
-pub(crate) fn translate_pull(ms: &Shader, merged: bool) -> Option<Arc<Pulled>> {
-    static PULL: LazyLock<VariantSlots<([u8; 32], bool), Arc<Pulled>>> = LazyLock::new(Mutex::default);
-    variant(&PULL, (ms.full_hash, merged), || pull_form(ms, merged))
+pub(crate) fn translate_pull(ms: &Shader, merged: bool, keep: Option<victory_shader::emit::PullKeep>) -> Option<Arc<Pulled>> {
+    type Key = ([u8; 32], bool, Option<victory_shader::emit::PullKeep>);
+    static PULL: LazyLock<VariantSlots<Key, Arc<Pulled>>> = LazyLock::new(Mutex::default);
+    if merged && keep.is_some() {
+        return None;
+    }
+    variant(&PULL, (ms.full_hash, merged, keep), || pull_form(ms, merged, keep))
 }
 
 #[cfg(windows)]
-fn pull_form(ms: &Shader, merged: bool) -> Result<Option<Arc<Pulled>>, MissingSource> {
+fn pull_form(ms: &Shader, merged: bool, keep: Option<victory_shader::emit::PullKeep>) -> Result<Option<Arc<Pulled>>, MissingSource> {
     let base = ms.translated().ok_or(MissingSource)?;
     // A program with clip distances only with the switch, and only such a
     // program is translated with the option: the others' forms, and their
@@ -1295,6 +1302,7 @@ fn pull_form(ms: &Shader, merged: bool) -> Result<Option<Arc<Pulled>>, MissingSo
         options.mesh_pull = true;
         options.mesh_pull_clip = clip;
         options.mesh_pull_merged = merged;
+        options.pull_keep = keep;
         options.mesh_pull_once = pull_once();
         if container.is_empty() {
             tracing::info!(mesh = %ms.hash, "mesh pull: the container is gone; no pull variant");
@@ -1310,6 +1318,9 @@ fn pull_form(ms: &Shader, merged: bool) -> Result<Option<Arc<Pulled>>, MissingSo
             match made {
                 Ok((t, vertex, stride)) => {
                     tracing::debug!(mesh = %ms.hash, from_cache, stride, "mesh pull: compute form translated");
+                    if keep.is_some() {
+                        metal::lean_form_made();
+                    }
                     Some(Arc::new(Pulled { compute: ms.with_translation(t), plain: Mutex::default(), vertex, stride }))
                 }
                 Err(e) => {
@@ -1319,6 +1330,78 @@ fn pull_form(ms: &Shader, merged: bool) -> Result<Option<Arc<Pulled>>, MissingSo
             }
         }
     })
+}
+
+/// mac: `VICTORY_METAL_PULL_LEAN=<list>` (unset: none; series 4, the game
+/// side's MM1 to MM3): what a pull variant's compute form is spared. `reads`:
+/// it writes to the ring only the channels of a vertex the pair's pixel
+/// program reads (`victory_shader::emit::Options::pull_keep`); the vertex
+/// is shorter by the rest. `f16` (with `reads`; series 5, MM2,
+/// [`pull_lean_f16`]): in such a form an element the console holds as 16-bit
+/// floats is in the ring as its 16 bits, two channels a dword, and the
+/// vertex program widens them. `once` is not made yet. With
+/// `VICTORY_METAL_AB=lean` only in the lists recorded in every other 64
+/// frames ([`pull_lean_halves`]), and then a pipeline has both variants;
+/// without, the lean one alone where there is one. Merged draws,
+/// conservative geometry and wire replay retain their original layout.
+#[cfg(windows)]
+pub(crate) fn pull_lean_reads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let list = std::env::var("VICTORY_METAL_PULL_LEAN").unwrap_or_default();
+        let (reads, f16, other) = pull_lean_of(&list);
+        if !other.is_empty() {
+            tracing::warn!(?other, "VICTORY_METAL_PULL_LEAN: only reads and f16 are made so far; these do nothing");
+        }
+        if f16 && !reads {
+            tracing::warn!("VICTORY_METAL_PULL_LEAN=f16 does nothing without reads: it is the lean forms that hold 16-bit elements as they are");
+        }
+        let on = reads && mesh_pull() && !pull_merge();
+        if reads && pull_merge() {
+            tracing::warn!("VICTORY_METAL_PULL_MERGE keeps the full vertex layout");
+        }
+        if on {
+            tracing::info!(
+                halves = pull_lean_halves(),
+                "VICTORY_METAL_PULL_LEAN=reads: a pulled mesh program writes only the channels of a vertex its pixel program reads"
+            );
+        }
+        on
+    })
+}
+
+/// The switch's list: whether it names `reads`, whether `f16`, and the
+/// names it has besides.
+#[cfg(any(windows, test))]
+fn pull_lean_of(list: &str) -> (bool, bool, Vec<&str>) {
+    let names: Vec<&str> = list.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+    (names.contains(&"reads"), names.contains(&"f16"), names.into_iter().filter(|&n| n != "reads" && n != "f16").collect())
+}
+
+/// mac: `VICTORY_METAL_PULL_LEAN=reads,f16`: the lean forms hold the
+/// console's 16-bit elements as they are (`victory_shader::emit::PullKeep`'s
+/// `half`). Only with [`pull_lean_reads`]. A program whose exports write the
+/// two channels of a dword apart has its lean form without it
+/// (`pipeline::metal::lean_form`).
+#[cfg(windows)]
+pub(crate) fn pull_lean_f16() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let list = std::env::var("VICTORY_METAL_PULL_LEAN").unwrap_or_default();
+        let on = pull_lean_of(&list).1 && pull_lean_reads();
+        if on {
+            tracing::info!("VICTORY_METAL_PULL_LEAN=f16: a lean form holds 16-bit elements as their 16 bits, two channels a dword; the vertex program widens them");
+        }
+        on
+    })
+}
+
+/// Whether the halves of this run differ by [`pull_lean_reads`]
+/// (`VICTORY_METAL_AB=lean`).
+#[cfg(windows)]
+pub(crate) fn pull_lean_halves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_METAL_AB").is_ok_and(|ab| ab.trim() == "lean"))
 }
 
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs
@@ -1910,9 +1993,16 @@ pub(crate) mod layout;
 #[cfg(windows)]
 pub(crate) mod metal;
 #[cfg(windows)]
+mod shadow_pairs;
+#[cfg(windows)]
 mod library;
 #[cfg(windows)]
 mod make;
+// ZverDVD 0.6.5, WinMac #718. Reuse the existing absolute screen deadline.
+#[cfg(windows)]
+mod once;
+#[cfg(windows)]
+mod short_first;
 // mac: a frame's waiting for pipelines, for all its threads together.
 #[cfg(windows)]
 mod frame_wait;
@@ -2134,6 +2224,13 @@ pub fn early_place(key: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn lean_pull_channels_and_packing_are_requested_separately() {
+        assert_eq!(super::pull_lean_of(""), (false, false, vec![]));
+        assert_eq!(super::pull_lean_of(" reads, f16 "), (true, true, vec![]));
+        assert_eq!(super::pull_lean_of("f16, other"), (false, true, vec!["other"]));
+    }
     /// `VICTORY_METAL_CONSERVATIVE_GRID`: 1, or a grid's size in cells.
     #[test]
     fn a_grid_is_on_or_has_a_size() {

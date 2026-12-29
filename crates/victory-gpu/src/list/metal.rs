@@ -40,6 +40,7 @@ use victory_shader::emit::root::{ParamKind, Visibility};
 use victory_shader::native::RootType;
 
 pub(crate) mod plan;
+pub(crate) mod small_passes;
 
 /// Expanded vertex buffer for a rectangle-list draw with an input layout:
 /// filled at submission time via `crate::primitive::expand_rects` so updates
@@ -504,6 +505,9 @@ pub(crate) struct Recording {
     colors: Vec<Option<RtvRecord>>,
     depth: Option<RtvRecord>,
     viewports: Vec<[f32; 6]>,
+    pass_layers: u32,
+    /// mac (`VICTORY_WIRE_OVERLAY`, `crate::metal::wire_overlay`): its draws of overhead wires, drawn again when it ends.
+    pass_wires: Vec<crate::metal::wire_overlay::Capture>,
     scissors: Vec<[u32; 4]>,
     topology: u32,
     blend: [f32; 4],
@@ -567,6 +571,7 @@ pub(crate) struct Recording {
     /// are drawn by their vertex programs ([`Recording::rects_by_vertices`]),
     /// and whether the draw being bound is.
     rect_vertex: Option<bool>,
+    lean_pulls: Option<bool>,
     rect_draw: bool,
     /// Tests: the switch for this recording alone.
     #[cfg(test)]
@@ -803,7 +808,7 @@ pub(crate) struct Upscale {
 
 /// Records `asked` in list `this` where it stands. Gives each texture's
 /// Metal format, width and height (colour, depth, motion vectors, exposure,
-/// output; zeros for none), or why nothing was recorded.
+/// output; zeros for none), or why the picture could not be written.
 pub(crate) fn upscale(this: This, asked: &Upscale) -> Result<[[u64; 3]; 5], &'static str> {
     if this.is_null() {
         return Err("the upscaling names no list");
@@ -816,8 +821,27 @@ pub(crate) fn upscale(this: This, asked: &Upscale) -> Result<[[u64; 3]; 5], &'st
     done
 }
 
+// The overlay shader reads a depth2d<float>. A colour texture holding
+// linear depth is usable for a copy, but cannot be bound as depth2d.
+fn wire_depth_readable(kind: u64, pixel: u64, usage: u64) -> bool {
+    kind == crate::metal::texture::kind::TWO && usage & 1 != 0 && format::has_depth(pixel)
+}
+
 impl Recording {
     fn upscale(&mut self, asked: &Upscale) -> Result<[[u64; 3]; 5], &'static str> {
+        let result = self.record_upscale(asked);
+        if result.is_err() {
+            // An earlier upscale may already have supplied inputs for this
+            // present. Invalidate them without touching the open encoder,
+            // emitting an overlay or attaching the rejected resources.
+            self.pass_wires.clear();
+            crate::metal::wire_overlay::missing_upscale();
+            self.current.stream.missing_upscale();
+        }
+        result
+    }
+
+    fn record_upscale(&mut self, asked: &Upscale) -> Result<[[u64; 3]; 5], &'static str> {
         use crate::metal::texture::{DEPTH, kind, texture};
         let given = [asked.color, asked.depth, asked.motion, asked.exposure, asked.output];
         let missing = [
@@ -829,6 +853,7 @@ impl Recording {
         ];
         let mut textures: [Option<Arc<MetalTexture>>; 5] = Default::default();
         let mut handles = [0; 5];
+        let mut wire_depth = 0;
         let mut said = [[0u64; 3]; 5];
         for (i, &resource) in given.iter().enumerate() {
             if resource.is_null() {
@@ -843,7 +868,12 @@ impl Recording {
             }
             let view = t
                 .view((t.format, kind::TWO, 0, 1, 0, 1, 0))
+                .filter(|v| v.handle != 0)
                 .ok_or("one of its textures has no 2D view of its first level")?;
+            if i == 1 && wire_depth_readable(t.kind, t.format, t.usage) {
+                // Use the same view the upscaler sees, including after promotion.
+                wire_depth = view.resource_id;
+            }
             handles[i] = view.handle;
             said[i] = [t.format, u64::from(t.width), u64::from(t.height)];
             textures[i] = Some(t);
@@ -859,6 +889,24 @@ impl Recording {
         }
         let bytes: Vec<u8> = asked.constants.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.current.stream.upscale(handles, &bytes);
+        // The depth view and upscale constants of this frame are the wire pass reference.
+        if let (Some(d), Some(o)) = (&textures[1], &textures[4]) {
+            let c = &asked.constants;
+            let wires = crate::metal::wire_overlay::Upscale {
+                view: crate::metal::wire_overlay::View {
+                    input: [c[0], c[1]],
+                    output: [c[2], c[3]],
+                    reversed: c[8] & 2 != 0,
+                    near: f32::from_bits(c[16]),
+                },
+                jitter: [f32::from_bits(c[4]), f32::from_bits(c[5])],
+                depth_resource_id: wire_depth,
+            };
+            let fits = o.usage & 3 == 3 && o.samples == 1 && d.samples == 1
+                && o.drop == 0 && d.drop == 0
+                && [o.width, o.height] == wires.view.output && d.width >= c[0] && d.height >= c[1];
+            crate::metal::wire_overlay::over(&mut self.current.stream, handles[4], o.format, fits, &wires);
+        }
         self.current.keep.extend(textures.into_iter().flatten());
         Ok(said)
     }
@@ -1142,8 +1190,16 @@ impl Recording {
             .get_or_insert_with(|| crate::mac_switches::rect_vertex() && (!rect_halves() || half_b(crate::frame::current())))
     }
 
-    /// With `VICTORY_METAL_AB=clearpass` or `=rects`, has the passes recorded
-    /// from here on say their half.
+    /// `VICTORY_METAL_PULL_LEAN` with `VICTORY_METAL_AB=lean`: whether this
+    /// list's pulled draws take the lean variants. Decided once a list, by
+    /// the frame now, as [`Recording::rects_by_vertices`]: a draw's compute
+    /// form, vertex and render pipeline are of one variant either way.
+    fn lean_pulls(&mut self) -> bool {
+        *self.lean_pulls.get_or_insert_with(|| half_b(crate::frame::current()))
+    }
+
+    /// With `VICTORY_METAL_AB=clearpass`, `=rects` or `=lean`, has the passes
+    /// recorded from here on say their half.
     #[inline]
     fn mark_half(&mut self) {
         if clear_past_pass() == PastPass::Halves {
@@ -1151,6 +1207,9 @@ impl Recording {
             self.current.stream.set_half_b(b);
         } else if rect_halves() {
             let b = self.rects_by_vertices();
+            self.current.stream.set_half_b(b);
+        } else if crate::pipeline::pull_lean_halves() {
+            let b = self.lean_pulls();
             self.current.stream.set_half_b(b);
         }
     }
@@ -1173,6 +1232,10 @@ impl Recording {
     fn end_pass_only(&mut self) {
         if self.pass.take().is_some() {
             self.current.stream.end_pass();
+            if !self.pass_wires.is_empty() {
+                let wires = std::mem::take(&mut self.pass_wires);
+                crate::metal::wire_overlay::cover(&mut self.current.stream, &wires);
+            }
             self.reset_pass_state();
         }
     }
@@ -2358,9 +2421,33 @@ impl Recording {
         if read_only & 2 != 0 && depth.as_ref().is_some_and(|(_, _, stencil)| stencil.is_some()) {
             self.current.stream.pass_reads_stencil();
         }
+        self.pass_layers = layers;
         self.pass = Some(key);
         self.reset_pass_state();
         true
+    }
+
+    /// mac (`VICTORY_WIRE_OVERLAY`, one look at the pipeline without it; from WinMac 0e60f97, d58509e1 and af8e61b8,
+    /// GPL-3.0-or-later): keeps a draw of overhead wires of `p` (its non-fragment arguments as just bound, and the draw
+    /// `emit` records) until the open pass ends. Whether the caller is to leave the draw itself out of the scene. Call
+    /// right after the draw was bound and only for one that is not pulled. What it names is this segment's: a segment
+    /// is closed with no pass open.
+    fn keep_wire(&mut self, p: &crate::pipeline::metal::MetalPipeline, indirect: bool, emit: &dyn Fn(&mut crate::metal::Stream)) -> bool {
+        let Some(overlay) = &p.wire else { return false };
+        let Some(view) = crate::metal::wire_overlay::takes(&self.viewports, &self.scissors, self.pass_layers, &self.pass_wires, indirect) else {
+            return false;
+        };
+        let heaps = self.heap_handles();
+        let mut s = crate::metal::Stream::default();
+        for (stage, args, fixes) in &self.stage_args[..p.stages.len().min(self.stage_args.len())] {
+            if *stage != RenderStage::Fragment {
+                s.args(*stage, heaps, args);
+                s.fix_bytes(fixes);
+            }
+        }
+        emit(&mut s);
+        self.pass_wires.push(crate::metal::wire_overlay::Capture { view, pipeline: overlay.handle, raster: p.raster, viewports: self.viewports.clone(), stream: s });
+        crate::metal::wire_overlay::once()
     }
 
     /// Records the draw's state and arguments; false if it cannot draw.
@@ -2401,7 +2488,10 @@ impl Recording {
                 return None;
             }
         }
-        Some(pull)
+        match pull.lean.as_deref() {
+            Some(lean) if self.lean_pulls() => Some(lean),
+            _ => Some(pull),
+        }
     }
 
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
@@ -2449,7 +2539,7 @@ impl Recording {
         // VICTORY_METAL_CONSERVATIVE_GRID: a draw that is no triangle list goes
         // without the grid's geometry program, as `geometry_draw` has it.
         let plain = (p.grid_plain != 0 && !matches!(self.geometry_draw(), Ok(Some(_)))).then_some(p.grid_plain);
-        let mut pull = if pullable && p.mesh { self.pull_variant(lod.and_then(|pair| pair.1.as_ref())) } else { None };
+        let mut pull = if may_pull(pullable, p.mesh, p.wire.is_some()) { self.pull_variant(lod.and_then(|pair| pair.1.as_ref())) } else { None };
         // Isolate vertex attributes on the lamp surface while keeping
         // depth and unrelated mesh draws on the same path.
         let scope = if pull.is_some() { crate::pipeline::pull_scope() } else { 0 };
@@ -3591,16 +3681,32 @@ impl Recording {
         let Some(kind) = primitive(self.topology).or(geometry.map(|_| 3)) else {
             return;
         };
+        let small = if geometry.is_none() && first_instance == 0 && small_passes::on() {
+            self.small_pass(vertices, instances, first)
+        } else {
+            small_passes::Small::No
+        };
+        if small == small_passes::Small::Kernel {
+            return;
+        }
         self.rect_draw = geometry.is_some() && self.rectangles_by_vertices();
-        let bound = self.bind_draw().is_some();
+        let bound = self.bind_draw();
         if std::mem::take(&mut self.rect_draw) {
-            if bound && vertices >= 3 && instances > 0 {
+            if bound.is_some() && vertices >= 3 && instances > 0 {
                 self.current.stream.draw(3, 0, vertices / 3 * 6, instances, first_instance);
             }
-        } else if bound {
+        } else if let Some(p) = bound {
             match geometry {
                 Some(sizes) => self.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
-                None => self.current.stream.draw(kind, first, vertices, instances, first_instance),
+                None => {
+                    let draw = |stream: &mut crate::metal::Stream| stream.draw(kind, first, vertices, instances, first_instance);
+                    if !self.keep_wire(p, false, &draw) {
+                        draw(&mut self.current.stream);
+                        if small == small_passes::Small::Pass {
+                            self.current.stream.small_pass_left();
+                        }
+                    }
+                }
             }
         }
     }
@@ -3618,6 +3724,16 @@ impl Recording {
             _ => Ok(None),
         }
     }
+}
+
+/// Whether a draw may run as its pipeline's pull variant (`VICTORY_METAL_MESH_PULL`): a mesh draw of
+/// the shape the pull takes (`pullable`). mac (`VICTORY_WIRE_OVERLAY=1`): but for one of a pipeline that
+/// has an overlay variant (`wire`: only with that switch): pulled, its arguments would be the compute
+/// form's and its vertices would live in the scratch ring for its own pass alone, so it could not be drawn
+/// again behind it (an owner's run of 22 December: the title's wires are 218 to 278 direct mesh draws a
+/// frame of one pipeline, all pulled, none kept).
+fn may_pull(pullable: bool, mesh: bool, wire: bool) -> bool {
+    pullable && mesh && !wire
 }
 
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
@@ -3641,7 +3757,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
         // R16_UINT (57) or R32_UINT (42).
         let wide = format == 42;
         let Some(place) = r.translate_cached(address, u64::from(size)) else { return };
-        if r.bind_draw().is_some() {
+        if let Some(bound_pipeline) = r.bind_draw() {
             match geometry {
                 // The converter's emulation reads the indices from their
                 // start, at the first index.
@@ -3653,8 +3769,15 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                 None => {
                     let skip = u64::from(first) * if wide { 4 } else { 2 };
                     let offset = place.offset + skip;
-                    r.current.stream.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
-                    r.current.stream.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
+                    let draw = |s: &mut crate::metal::Stream| {
+                        s.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
+                        s.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
+                    };
+                    // mac (`VICTORY_WIRE_OVERLAY`).
+                    if r.keep_wire(bound_pipeline, false, &draw) {
+                        return;
+                    }
+                    draw(&mut r.current.stream);
                 }
             }
         }
@@ -3671,7 +3794,10 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
             // alone: the merged grid is one-dimensional.
             // (A pulled draw runs through its compute form instead:
             // VICTORY_METAL_MESH_PULL.)
-            if y == 1 && z == 1 && !pulled && merge_direct() {
+            if !pulled && r.keep_wire(p, false, &|s| s.draw_mesh([x, y, z], p.threads)) {
+                return;
+            }
+            if y == 1 && z == 1 && !pulled && p.wire.is_none() && merge_direct() {
                 r.merge_args();
             }
             r.current.stream.draw_mesh([x, y, z], p.threads);
@@ -3954,6 +4080,9 @@ fn barrier_for(this: This, count: u32, barriers: *const super::Barrier, groups: 
 /// sahib453/WinMac #652 (aa76840395df, GPL-3.0). Preserve the existing full
 /// barrier, including its pending-clear behavior when no copy is required.
 /// The ordinary transition path above already handles the ungrouped form.
+/// ZverDVD 0.6.5 / WinMac 78110c5b also recognize the second leg of a
+/// handoff through NO_ACCESS. Keep the existing volume, split, discard,
+/// alignment and allocation checks for both routes.
 ///
 /// # Safety
 /// Non-null, in-bounds arrays must have count live D3D12_BARRIER_GROUPs
@@ -3974,6 +4103,8 @@ unsafe fn visit_group_depth_candidates(count: u32, groups: *const u8, mut visit:
     }
     let uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
     let none = D3D12_BARRIER_ACCESS_NO_ACCESS.0;
+    // Depth read, shader resource, copy source and resolve source.
+    const READS: u32 = 0x40 | 0x80 | 0x800 | 0x2000;
     for i in 0..count as usize {
         // SAFETY: live group array as above, no alignment required.
         let g = unsafe { groups.cast::<D3D12_BARRIER_GROUP>().add(i).read_unaligned() };
@@ -3992,7 +4123,9 @@ unsafe fn visit_group_depth_candidates(count: u32, groups: *const u8, mut visit:
                 let p = records.add(j);
                 let before = (&raw const (*p).AccessBefore).read_unaligned().0;
                 let after = (&raw const (*p).AccessAfter).read_unaligned().0;
-                if before & (uav | none) != uav || after & (uav | none) != 0 {
+                let direct = before & (uav | none) == uav;
+                let handed_on = before == none && (after as u32) & READS != 0;
+                if !(direct || handed_on) || after & (uav | none) != 0 {
                     continue;
                 }
                 // A split begins without a consumer. A discarded map has no
@@ -4369,7 +4502,7 @@ impl Recording {
         let bound = self.bind_mesh(kind == 3 && count.is_null() && max == 1);
         let rects = std::mem::take(&mut self.rect_draw);
         let Some((p, pulled)) = bound else { return true };
-        if kind == 3 && p.mesh && count.is_null() && max == 1 && !pulled && crate::pipeline::merge_draws() {
+        if kind == 3 && p.mesh && count.is_null() && max == 1 && !pulled && p.wire.is_none() && crate::pipeline::merge_draws() {
             self.merge_args();
         }
         let what = match (kind, geometry, primitive, index) {
@@ -4385,16 +4518,24 @@ impl Recording {
             (3, _, _, _) if p.mesh => Indirect::Mesh { threads: p.threads },
             _ => return why(7, "topology or non-mesh mismatch"),
         };
-        self.current.stream.indirect(what, at, stride, max, counted, widest);
-        fix_indirect(&mut self.current.stream);
-        // An indexed one's index buffer: operands 10 and 11 (plain) or operand 12 (geometry GPU address).
-        if let Some((_, _, _, _, va, len)) = index {
-            if geometry.is_some() {
-                self.current.stream.fix_gpu(12, va, len);
-            } else {
-                self.current.stream.fix_place(10, 11, va, len);
+        let emit = |s: &mut crate::metal::Stream| {
+            s.indirect(what, at, stride, max, counted, widest);
+            fix_indirect(s);
+            // An indexed one's index buffer: operands 10 and 11 (plain) or operand 12 (geometry GPU address).
+            if let Some((_, _, _, _, va, len)) = index {
+                if geometry.is_some() {
+                    s.fix_gpu(12, va, len);
+                } else {
+                    s.fix_place(10, 11, va, len);
+                }
             }
+        };
+        let plain = matches!(what, Indirect::Draw { .. } | Indirect::Indexed { .. });
+        // mac (`VICTORY_WIRE_OVERLAY`).
+        if (plain || matches!(what, Indirect::Mesh { .. })) && !pulled && self.keep_wire(p, true, &emit) {
+            return true;
         }
+        emit(&mut self.current.stream);
         true
     }
 }
@@ -5387,6 +5528,32 @@ mod tests {
     }
 
     #[test]
+    fn grouped_depth_only_finishes_handoffs_to_a_reader() {
+        const NONE: u32 = 0x8000_0000;
+        let mut records = [
+            twin_record(0x1000, 16, NONE),
+            twin_record(0x2000, NONE, 0x40),
+            twin_record(0x3000, NONE, 0x80),
+            twin_record(0x4000, NONE, 0x800),
+            twin_record(0x5000, NONE, 0x2000),
+            twin_record(0x6000, NONE, 0x20),
+            twin_record(0x7000, NONE, 0x90),
+            twin_record(0x8000, NONE, 0x80),
+            twin_record(0x9000, NONE, 0x80),
+            twin_record(0xa000, NONE, NONE | 0x80),
+        ];
+        records[7][4..8].copy_from_slice(&NONE.to_le_bytes()); // split before a consumer
+        records[8][56..60].copy_from_slice(&1u32.to_le_bytes()); // discarded
+        let group = twin_group(&records);
+        let mut seen = Vec::new();
+        // SAFETY: only the records are read, never the synthetic resource ids.
+        unsafe {
+            visit_group_depth_candidates(1, std::ptr::from_ref(&group).cast(), |p| seen.push(p as usize));
+        }
+        assert_eq!(seen, [0x2000, 0x3000, 0x4000, 0x5000]);
+    }
+
+    #[test]
     fn grouped_depth_syncs_once_and_preserves_the_global_barrier() {
         use crate::metal::stream::Kind;
         use crate::metal::texture::{BOTH, DEPTH, TWIN};
@@ -5454,6 +5621,15 @@ mod tests {
     /// the stale-value control with VICTORY_DEPTH_TWIN_GROUPS disabled.
     #[test]
     fn grouped_depth_reaches_a_bindless_reader_on_metal() {
+        grouped_depth_readback(false);
+    }
+
+    #[test]
+    fn grouped_depth_reaches_a_bindless_reader_after_no_access_on_metal() {
+        grouped_depth_readback(true);
+    }
+
+    fn grouped_depth_readback(through_no_access: bool) {
         use super::super::{ALLOCATOR_IIDS, LIST_IIDS, allocator_release, create_allocator, create_list, list_release};
         use crate::metal::stream::Kind;
         use crate::metal::texture::{TWIN, existing_group_depth, kind, texture};
@@ -5486,7 +5662,19 @@ mod tests {
             fill(s, 0x7fff);
             r.use_depth_twin(&tex, TWIN, true);
         });
-        let records = [twin_record(map as usize, 16, 128), twin_record(other as usize, 16, 128)];
+        let before = if through_no_access {
+            let release = [twin_record(map as usize, 16, 0x8000_0000)];
+            let group = twin_group(&release);
+            barrier_groups(list, 1, std::ptr::from_ref(&group).cast());
+            with_state(list, |r| {
+                let ops = r.current.stream.kinds();
+                assert_eq!(ops.iter().filter(|&&k| k == Kind::SyncDepth as u64).count(), 1);
+            });
+            0x8000_0000
+        } else {
+            16
+        };
+        let records = [twin_record(map as usize, before, 128), twin_record(other as usize, before, 128)];
         let group = twin_group(&records);
         for _ in 0..2 {
             barrier_groups(list, 1, std::ptr::from_ref(&group).cast());
@@ -5911,6 +6099,66 @@ mod tests {
         assert_eq!(first_blend(true), [1.0; 4]);
         assert_eq!(first_blend(false), [0.0; 4]);
         assert_eq!(Recording::default().blend, [0.0; 4], "without the switch, as before");
+    }
+
+    /// `VICTORY_WIRE_OVERLAY=1`: a mesh draw of a pipeline with an overlay variant is not pulled (it is
+    /// kept instead); without a variant (so without the switch) every draw is pulled as before.
+    #[test]
+    fn a_wire_pipelines_mesh_draw_is_not_pulled() {
+        assert!(may_pull(true, true, false), "no overlay variant: as before");
+        assert!(!may_pull(false, true, false) && !may_pull(true, false, false), "as before");
+        assert!(!may_pull(true, true, true), "a wire pipeline's");
+        assert!(!may_pull(false, true, true) && !may_pull(true, false, true));
+    }
+
+    #[test]
+    fn wire_resolve_requires_a_readable_depth_plane() {
+        use crate::metal::{format::mtl, texture::kind};
+        for depth in [mtl::DEPTH16_UNORM, mtl::DEPTH32_FLOAT, mtl::DEPTH32_FLOAT_STENCIL8] {
+            assert!(wire_depth_readable(kind::TWO, depth, 1 | 4));
+            assert!(!wire_depth_readable(kind::TWO, depth, 4));
+            assert!(!wire_depth_readable(kind::TWO_ARRAY, depth, 1));
+            assert!(!wire_depth_readable(kind::TWO_MULTISAMPLE, depth, 1));
+        }
+        for other in [mtl::R32_FLOAT, mtl::R32_UINT, mtl::STENCIL8, mtl::X32_STENCIL8] {
+            assert!(!wire_depth_readable(kind::TWO, other, 1 | 4));
+        }
+    }
+
+    #[test]
+    fn a_rejected_upscale_invalidates_prior_inputs_without_a_picture_or_wires() {
+        use crate::metal::stream::Kind;
+        use crate::metal::wire_overlay::{Capture, View};
+        let mut r = Recording::default();
+        // A preceding upscale has a real constants patch. These dummy
+        // handles are only inspected as stream words, never submitted.
+        r.current.stream.upscale([1, 2, 3, 0, 5], &[0; 80]);
+        r.pass_wires.push(Capture {
+            view: View { input: [4, 4], output: [8, 8], reversed: true, near: 0.1 },
+            pipeline: 7,
+            raster: Default::default(),
+            viewports: Vec::new(),
+            stream: Stream::default(),
+        });
+        let null = std::ptr::null();
+        let asked = Upscale { color: null, depth: null, motion: null, exposure: null, output: null, constants: [0; 20] };
+        assert_eq!(r.upscale(&asked), Err("its colour is no Metal texture"));
+        assert!(r.pass_wires.is_empty() && r.current.keep.is_empty());
+        let mut replay = Stream::default();
+        replay.barrier();
+        replay.append(&r.current.stream);
+        replay.barrier();
+        assert!(replay.wire_marks().is_empty());
+        let got = commands(replay.sealed()).collect::<Vec<_>>();
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0].0, Kind::Barrier as u64);
+        assert_eq!(got[1].0, Kind::Upscale as u64);
+        assert_eq!(&got[1].1[..5], &[1, 2, 3, 0, 5]);
+        assert_ne!(got[1].1[5], 0);
+        assert_eq!(got[1].1[6], 80);
+        assert_eq!(got[2].0, Kind::Upscale as u64);
+        assert_eq!(got[2].1, &[0u64; 7]);
+        assert_eq!(got[3].0, Kind::Barrier as u64);
     }
 
     /// Texture copies as the recorder records them, run on the GPU (under

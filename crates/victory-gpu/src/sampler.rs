@@ -48,6 +48,13 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
 /// and threshold, comparison, border color, then tuning words.
 /// `aniso_point_mip`: as [`aniso_point_mip`] says.
 pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+    console_with(words, aniso_point_mip, false)
+}
+
+/// [`console`]; `second`: the second LOD bias (word 12) is added to the
+/// first (`VICTORY_SAMPLER_SECOND_BIAS=1`, [`second_bias_now`]), where it is
+/// a number; the sum is kept in D3D12's bounds as the first alone is.
+pub(crate) fn console_with(words: &[u32; 27], aniso_point_mip: bool, second: bool) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     // Point 0, bilinear 1, anisotropic point 2, anisotropic bilinear 3.
     let (mag, min) = (words[1], words[2]);
@@ -55,7 +62,10 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
     // maximum 2.
     let (mip, mode) = (words[3], words[5]);
     let (anisotropy, compare) = (words[13], words[16]);
-    let bias = f(11);
+    let mut bias = f(11);
+    if second && has_second_bias(words) && f(12).is_finite() {
+        bias += f(12);
+    }
     let linear = |x: u32| u32::from(x == 1 || x == 3);
     let aniso = mag >= 2 || min >= 2;
     // The console compares when the instruction says so, with the
@@ -107,9 +117,59 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
     }
 }
 
+/// Whether the console's description has a second LOD bias (word 12, not 0
+/// nor -0), which [`console`] leaves out.
+pub(crate) fn has_second_bias(words: &[u32; 27]) -> bool {
+    words[12] << 1 != 0
+}
+
+/// The heap and its cached entries use one immutable setting per run.
+/// Static samplers and native D3D12 keep their existing decoding.
+pub(crate) fn second_bias_now() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SAMPLER_SECOND_BIAS"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_second_bias_is_added_only_when_asked_and_kept_in_bounds() {
+        let mut words = [0u32; 27];
+        words[12] = (-1.585f32).to_bits();
+        assert_eq!(console(&words, true).MipLODBias, 0.0);
+        assert_eq!(console_with(&words, true, false).MipLODBias, 0.0);
+        assert_eq!(console_with(&words, true, true).MipLODBias, -1.585);
+        words[11] = 0.5f32.to_bits();
+        assert_eq!(console_with(&words, true, true).MipLODBias, 0.5 - 1.585);
+        // Out of D3D12's bounds: kept in them, as the first alone is.
+        words[11] = (-12.0f32).to_bits();
+        words[12] = (-12.0f32).to_bits();
+        assert_eq!(console_with(&words, true, true).MipLODBias, D3D12_MIP_LOD_BIAS_MIN);
+        // Not a number: left out.
+        words[11] = 1.0f32.to_bits();
+        words[12] = f32::NAN.to_bits();
+        assert_eq!(console_with(&words, true, true).MipLODBias, 1.0);
+        words[12] = f32::INFINITY.to_bits();
+        assert_eq!(console_with(&words, true, true).MipLODBias, 1.0);
+        // A sampler without one is the same either way.
+        words[12] = 0;
+        assert_eq!(console_with(&words, true, true), console(&words, true));
+    }
+
+    #[test]
+    fn a_second_bias_is_word_12_when_it_is_not_zero() {
+        let mut words = [0u32; 27];
+        assert!(!has_second_bias(&words));
+        words[12] = (-0.0f32).to_bits();
+        assert!(!has_second_bias(&words), "minus zero is none");
+        words[12] = (-1.585f32).to_bits();
+        assert!(has_second_bias(&words));
+        words[11] = 1.0f32.to_bits();
+        words[12] = 0;
+        assert!(!has_second_bias(&words), "the first bias alone");
+    }
 
     #[test]
     fn console_descriptions_decode() {

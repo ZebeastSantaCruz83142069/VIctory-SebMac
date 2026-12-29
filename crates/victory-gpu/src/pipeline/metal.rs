@@ -42,12 +42,20 @@ pub(crate) struct Raster {
     pub(crate) fill: u64,
     pub(crate) bias: [f32; 3],
     pub(crate) clip: u64,
+    /// mac (`VICTORY_WIRE_OVERLAY`): opaque scene geometry the title draws with conservative
+    /// rasterization ([`scene_wire`]): overhead wires and the like, drawn over the upscaled picture.
+    pub(crate) scene_wire: bool,
+    /// mac (`VICTORY_METAL_SMALL_PASSES`): what its programs are in the list of short passes
+    /// (`crate::list::metal::small_passes::of`; 0: not in it), and the first target's blend word.
+    pub(crate) small: u8,
+    pub(crate) blend: u64,
 }
 
 /// A title pipeline on Metal.
 pub(crate) struct MetalPipeline {
     pub(crate) compute: bool,
     pub(crate) mesh: bool,
+    pub(crate) wire: Option<WireOverlay>,
     /// The compute or render pipeline.
     pub(crate) handle: Handle,
     /// A compute program's or a mesh program's thread-group size.
@@ -86,6 +94,54 @@ pub(crate) struct MetalPipeline {
     /// mac (`VICTORY_ARGS_PLAN`): what binding each stage takes (in `stages`' order), each worked out at
     /// its first draw or dispatch.
     pub(crate) plans: Vec<std::sync::OnceLock<crate::list::metal::plan::StagePlan>>,
+}
+
+/// mac (`VICTORY_WIRE_OVERLAY`): a wire pipeline's variant with the library's coverage fragment program
+/// in place of the title's pixel program (`crate::metal::wire_overlay`'s two targets, no depth), made with
+/// the pipeline, not at the first wire. Its draws are drawn again in the title's own list.
+pub(crate) struct WireOverlay {
+    pub(crate) handle: Handle,
+}
+
+impl Drop for WireOverlay {
+    // Command buffers in flight may still use it: released frames on, as a pipeline's own.
+    fn drop(&mut self) {
+        crate::metal::memory::bury(self.handle);
+    }
+}
+
+/// Stencil operations a second draw of the same geometry repeats harmlessly: keep, zero, replace.
+fn replay_safe_stencil(f: &D3D12_DEPTH_STENCILOP_DESC) -> bool {
+    [f.StencilFailOp, f.StencilDepthFailOp, f.StencilPassOp].iter().all(|op| matches!(op.0, 1..=3))
+}
+
+/// mac (`VICTORY_WIRE_OVERLAY`; the rule is WinMac's, 0e60f97): whether a pipeline draws opaque scene
+/// geometry with conservative rasterization: at least three colour targets and a depth target, no
+/// blending, and stencil off or only replay-safe ([`replay_safe_stencil`]). Apple GPUs have no
+/// conservative rasterization, so a wire thinner than a pixel of the render size loses most of its
+/// pixels there.
+fn scene_wire(g: &GraphicsState, blend: &D3D12_BLEND_DESC, stencil_on: bool) -> bool {
+    let independent = blend.IndependentBlendEnable.as_bool();
+    let d = &g.depth;
+    g.rasterizer.ConservativeRaster.0 != 0
+        && !blend.AlphaToCoverageEnable.as_bool()
+        && g.targets.NumRenderTargets >= 3
+        && g.depth_format.0 != 0
+        && (!stencil_on || [&d.FrontFace, &d.BackFace].iter().all(|f| replay_safe_stencil(f)))
+        && (0..(g.targets.NumRenderTargets as usize).min(8)).all(|i| {
+            let b = &blend.RenderTarget[if independent { i } else { 0 }];
+            !b.BlendEnable.as_bool() && !b.LogicOpEnable.as_bool()
+        })
+}
+
+/// mac (`VICTORY_WIRE_OVERLAY`, log only with it): pipelines made that the rule takes for wires, and of
+/// them those left out (a program that writes memory or a heap or has root UAVs, an input layout, a
+/// geometry program, a merged variant).
+static WIRE_PIPELINES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// (taken for wires, of them left out) so far.
+pub(crate) fn wire_pipelines() -> [u64; 2] {
+    [WIRE_PIPELINES[0].load(Ordering::Relaxed), WIRE_PIPELINES[1].load(Ordering::Relaxed)]
 }
 
 /// An input layout as the bridge takes it, its slots, and per-vertex
@@ -208,6 +264,55 @@ fn write_mask(m: u8) -> u64 {
     u64::from(m & 1) << 3 | u64::from(m & 2) << 1 | u64::from(m & 4) >> 1 | u64::from(m & 8) >> 3
 }
 
+/// Whether `VICTORY_D16S8_BIAS=1` (off by default).
+fn d16s8_bias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_D16S8_BIAS");
+        if on {
+            tracing::info!("VICTORY_D16S8_BIAS=1: the depth bias of pipelines for the console's 16-bit depth with stencil is scaled by 256; each is counted in a line, and with no such line after this one there is none and the switch changes nothing");
+        }
+        on
+    })
+}
+
+/// Whether the switch makes the constant depth bias of `g` another one.
+pub(super) fn bias_scaled(g: &GraphicsState) -> bool {
+    g.title_d16_s8 && g.rasterizer.DepthBias != 0 && d16s8_bias_on()
+}
+
+/// The constant depth bias of `g` for Metal. With `scale`
+/// (`VICTORY_D16S8_BIAS=1`) that of a pipeline for the console's 16-bit depth
+/// with stencil is taken 256 times: the title counts it in steps of that
+/// format, 1/65535, and on the 32-bit float depth that stands in for it
+/// (`crate::resource::pc_format`) it counts in steps of the float, 2^-24
+/// where a triangle's farthest depth is from 0.5 to 1, which is 256 times
+/// less. Nearer 0 the float's steps are finer still (2^-25 from 0.25 to 0.5,
+/// and so on), so there the bias stays smaller than the console's: this is
+/// exact only for depths from 0.5 to 1. The slope's part and the clamp are
+/// not in steps and stay.
+///
+/// From larp-macos 5866f17d (GPL-3.0-or-later, its 93c1b0f8,
+/// `apply_d16_s8_depth_bias`), where 24-bit depth stands in and the factor is
+/// right at every depth.
+fn depth_bias(g: &GraphicsState, scale: bool) -> f32 {
+    let bias = g.rasterizer.DepthBias as f32;
+    if scale && g.title_d16_s8 { bias * 256.0 } else { bias }
+}
+
+/// Says how many pipelines had their bias scaled: at the first, and as
+/// their number doubles.
+fn note_bias_scaled(g: &GraphicsState) {
+    static SCALED: AtomicU64 = AtomicU64::new(0);
+    if !bias_scaled(g) {
+        return;
+    }
+    let pipelines = SCALED.fetch_add(1, Ordering::Relaxed) + 1;
+    if pipelines.is_power_of_two() {
+        tracing::info!(pipelines, bias = g.rasterizer.DepthBias, slope = g.rasterizer.SlopeScaledDepthBias, "VICTORY_D16S8_BIAS: the fix is applied: pipelines for 16-bit depth with stencil and a constant bias so far (this one's bias is the title's)");
+    }
+}
+
 /// The targets, blending, depth state and raster state of `g`.
 fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster), &'static str> {
     let mut t = RenderTargets { samples: u64::from(g.samples.Count.max(1)), ..Default::default() };
@@ -258,6 +363,7 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
         ..Default::default()
     };
     let r = &g.rasterizer;
+    note_bias_scaled(g);
     let raster = Raster {
         cull: match r.CullMode.0 {
             2 => 1,
@@ -266,8 +372,11 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
         },
         winding: u64::from(r.FrontCounterClockwise.as_bool()),
         fill: u64::from(r.FillMode == D3D12_FILL_MODE_WIREFRAME),
-        bias: [r.DepthBias as f32, r.SlopeScaledDepthBias, r.DepthBiasClamp],
+        bias: [depth_bias(g, d16s8_bias_on()), r.SlopeScaledDepthBias, r.DepthBiasClamp],
         clip: u64::from(!r.DepthClipEnable.as_bool()),
+        scene_wire: scene_wire(g, &blend, stencil_on),
+        small: 0,
+        blend: t.blend[0],
     };
     Ok((t, depth, depth_on || stencil_on, raster))
 }
@@ -391,11 +500,15 @@ impl MetalPipeline {
                     m.leave_out(p.handle, stops);
                 }
                 second_half(m, cs, p, &layout, *actual);
+                if stops == 0 && compute_samplers.first().is_some_and(|&table| table != 0) {
+                    super::shadow_pairs::made(m, cs, p.handle);
+                }
             }
             return match made {
                 Ok((p, _)) => Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
+                    wire: None,
                     handle: p.handle,
                     threads: p.threads,
                     depth: 0,
@@ -548,9 +661,45 @@ impl MetalPipeline {
         }
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
+        // mac (`VICTORY_WIRE_OVERLAY`): a wire pipeline with no input layout and no geometry program, whose
+        // programs write no memory, heap or root UAV (counters are not scene geometry), and that is no merged
+        // variant, gets its overlay variant here. Counted either way while the switch is on.
+        let mut raster = raster;
+        if inputs.is_empty() && geometry.is_none() && !merged && stops == 0
+            && let (Some(ps), Some(vs), None) = (find("pixel"), find("vertex"), mesh) {
+            raster.small = crate::list::metal::small_passes::of(&ps.hash, &vs.hash);
+            crate::list::metal::small_passes::prepare(raster.small);
+        }
+        let mut wire = None;
+        if raster.scene_wire && crate::metal::wire_overlay::on() {
+            let writes = stages.iter().any(|(s, _)| s.translated().is_none_or(|t| t.host.memory_writes || t.host.heap_writes || !t.host.root_uavs.is_empty()));
+            WIRE_PIPELINES[0].fetch_add(1, Ordering::Relaxed);
+            let left_out = writes || !inputs.is_empty() || geometry.is_some() || merged;
+            let mut why = if left_out { "left out" } else { "kept" };
+            if !left_out {
+                let started = std::time::Instant::now();
+                match m.wire_overlay_pipeline(&containers[0], is_mesh, targets.topology) {
+                    Ok(handle) => {
+                        note_graphics(shaders, handle, "wires' coverage over the upscale", merged);
+                        tracing::info!(?shaders, mesh = is_mesh, build_ms = started.elapsed().as_millis() as u64, "VICTORY_WIRE_OVERLAY: overlay pipeline made");
+                        wire = Some(WireOverlay { handle });
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "VICTORY_WIRE_OVERLAY: overlay pipeline refused");
+                        why = "its overlay pipeline was refused";
+                    }
+                }
+            }
+            if wire.is_none() {
+                WIRE_PIPELINES[1].fetch_add(1, Ordering::Relaxed);
+            }
+            tracing::info!(?shaders, why, writes, inputs = inputs.len(), "VICTORY_WIRE_OVERLAY: a pipeline of conservative rasterization over the scene's targets");
+        }
+        raster.scene_wire = wire.is_some();
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
             mesh: is_mesh,
+            wire,
             handle: pipeline.handle,
             threads: pipeline.threads,
             depth,
@@ -601,6 +750,9 @@ pub(crate) struct PullPipeline {
     /// program is the one of conservative draws, which draws without indices
     /// and takes more arguments (`victory_shader::emit::touched_root`).
     pub(crate) touched: bool,
+    /// Only in an explicit A/B comparison. All stages and the ring
+    /// stride must be selected from the same variant for a draw.
+    pub(crate) lean: Option<Box<PullPipeline>>,
 }
 
 /// Whether a pipeline with rasterizer state `r` and targets `t` sorts volumes
@@ -665,6 +817,48 @@ impl Drop for PullPipeline {
 /// Pull variants made and refused (by the compute pipeline, the render
 /// pipeline).
 static PULL_MADE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `VICTORY_METAL_PULL_LEAN`: pull variants with a lean form, those whose
+/// pixel program reads every channel (none needed), lean forms refused, the
+/// different lean forms translated, and of the variants with one the bytes
+/// of a vertex before and after, summed.
+static LEAN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// `VICTORY_METAL_PULL_LEAN=f16`: lean forms made without it, as the form
+/// with it was not translated (after `LEAN_BYTES`' two), and those made
+/// with it, which hold a 16-bit element as its 16 bits.
+const LEAN_F16_WIDE: usize = 6;
+const LEAN_F16_PACKED: usize = 7;
+const LEAN_MADE: usize = 0;
+const LEAN_WHOLE: usize = 1;
+const LEAN_REFUSED: usize = 2;
+const LEAN_FORMS: usize = 3;
+const LEAN_BYTES: usize = 4;
+
+/// A lean form was translated for the first time (`super::translate_pull`).
+pub(crate) fn lean_form_made() {
+    LEAN[LEAN_FORMS].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `VICTORY_METAL_PULL_LEAN`: the counts so far as the line says them.
+pub(crate) fn lean_text() -> String {
+    let n = LEAN.each_ref().map(|r| r.load(Ordering::Relaxed));
+    let per = |bytes: u64| if n[LEAN_MADE] == 0 { 0.0 } else { bytes as f64 / n[LEAN_MADE] as f64 };
+    // (`f16`: named only where a form was left without it.)
+    let wide = if n[LEAN_F16_WIDE] + n[LEAN_F16_PACKED] == 0 {
+        String::new()
+    } else {
+        format!(", lean forms with 16-bit elements packed {}, left without f16 {}", n[LEAN_F16_PACKED], n[LEAN_F16_WIDE])
+    };
+    format!(
+        "pull variants with a lean form {} ({} different forms; a vertex {:.1} bytes, {:.1} before), with every channel read {}, lean forms refused {}{wide}",
+        n[LEAN_MADE],
+        n[LEAN_FORMS],
+        per(n[LEAN_BYTES + 1]),
+        per(n[LEAN_BYTES]),
+        n[LEAN_WHOLE],
+        n[LEAN_REFUSED]
+    )
+}
 
 /// `VICTORY_METAL_MESH_PULL`: (made, compute pipeline refused, render
 /// pipeline refused) pull variants so far.
@@ -797,9 +991,8 @@ impl PullPipeline {
     /// outputs) without `VICTORY_METAL_MESH_PULL_MORE=linked`, and where a
     /// pipeline is refused.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, base: &MetalPipeline) -> Option<PullPipeline> {
-        let m = crate::metal::metal()?;
         let g = g?;
-        if !base.mesh {
+        if !base.mesh || base.wire.is_some() {
             return None;
         }
         let none = |why: usize| {
@@ -824,8 +1017,53 @@ impl PullPipeline {
         } else {
             None
         };
-        let Some(pulled) = super::translate_pull(ms, false) else {
+        let Some(plain) = super::translate_pull(ms, false, None) else {
             return none(ms.translated().map_or(NONE_OTHER, |t| pull_reason(&t.host.dxil)));
+        };
+        // The title pipeline's pixel program as that pipeline has it; of a
+        // linked pair, the title's own instead, with the pipeline's root
+        // signature (the two bind alike: `unlinked_pixel`).
+        let pixel = if linked { own_pixel } else { base.stages.iter().find(|(_, v)| *v == Visibility::Pixel).map(|(ps, _)| ps) };
+        let conservative = wants_conservative(shaders, g);
+        let build = |program: &Arc<super::Pulled>, lean: bool| {
+            Self::build_form(shaders, ms, g, base, pixel, program, conservative, lean)
+        };
+        if lean_allowed(conservative, asks_conservative(g), super::pull_merge())
+            && let Some(lean) = lean_form(ms, &plain, pixel)
+        {
+            if let Some(made) = build(&lean, true) {
+                LEAN[LEAN_MADE].fetch_add(1, Ordering::Relaxed);
+                LEAN[LEAN_BYTES].fetch_add(u64::from(plain.stride), Ordering::Relaxed);
+                LEAN[LEAN_BYTES + 1].fetch_add(made.stride, Ordering::Relaxed);
+                if !super::pull_lean_halves() {
+                    return Some(made);
+                }
+                let mut both = build(&plain, false)?;
+                both.lean = Some(Box::new(made));
+                return Some(both);
+            }
+            LEAN[LEAN_REFUSED].fetch_add(1, Ordering::Relaxed);
+            tracing::info!(mesh = %ms.hash, "lean pipeline refused, retrying the full vertex layout");
+        }
+        build(&plain, false)
+    }
+
+    /// Make one complete draw variant. Refused optimized compute or render
+    /// pipelines fall back together. A title shader always keeps bounds checks.
+    fn build_form(
+        shaders: &[Arc<Shader>],
+        ms: &Arc<Shader>,
+        g: &GraphicsState,
+        base: &MetalPipeline,
+        pixel: Option<&Arc<Shader>>,
+        pulled: &Arc<super::Pulled>,
+        conservative: bool,
+        lean: bool,
+    ) -> Option<PullPipeline> {
+        let m = crate::metal::metal()?;
+        let none = |why: usize| {
+            PULL_NONE[why].fetch_add(1, Ordering::Relaxed);
+            None
         };
         let pull = pulled.compute.clone();
         let host = &pull.translated()?.host;
@@ -892,9 +1130,14 @@ impl PullPipeline {
                 if !s.is_empty() && address == 0 { complete = false; }
                 vec![address]
             };
+            if lean && !complete {
+                crate::metal::memory::bury(compute.handle);
+                return None;
+            }
             let compute = MetalPipeline {
                 compute: true,
                 mesh: false,
+                wire: None,
                 handle: compute.handle,
                 threads: compute.threads,
                 depth: 0,
@@ -912,11 +1155,7 @@ impl PullPipeline {
             };
             Some((compute, complete))
         })?;
-        let merged = if super::pull_merge() { merged_pull(ms, &pulled, &compute, m) } else { None };
-        // The title pipeline's pixel program as that pipeline has it; of a
-        // linked pair, the title's own instead, with the pipeline's root
-        // signature (the two bind alike: `unlinked_pixel`).
-        let pixel = if linked { own_pixel } else { base.stages.iter().find(|(_, v)| *v == Visibility::Pixel).map(|(ps, _)| ps) };
+        let merged = if !lean && super::pull_merge() { merged_pull(ms, pulled, &compute, m) } else { None };
         let fragment = match pixel {
             Some(ps) => Some(
                 with_root_signature(&ps.translated()?.host.dxil, &base.layout.root.for_stage(Visibility::Pixel).serialize()).ok()?,
@@ -928,10 +1167,10 @@ impl PullPipeline {
         targets.topology = 3;
         let made = |render: Handle, touched: bool, compute: Arc<MetalPipeline>, merged: Option<MetalPipeline>| {
             PULL_MADE[0].fetch_add(1, Ordering::Relaxed);
-            note_graphics(shaders, render, if touched { "mesh pull, conservative" } else { "mesh pull" }, false);
-            Some(PullPipeline { compute, render, record_at, ring_at, stride: u64::from(pulled.stride), merged, user, touched })
+            note_graphics(shaders, render, if touched { "mesh pull, conservative" } else if lean { "mesh pull, lean" } else { "mesh pull" }, false);
+            Some(PullPipeline { compute, render, record_at, ring_at, stride: u64::from(pulled.stride), merged, user, touched, lean: None })
         };
-        if wants_conservative(shaders, g) {
+        if conservative {
             // (`fragment` is the program that reads the vertices, of a linked
             // pair the title's own. One whose console code is gone may read
             // where it is in its triangle.)
@@ -974,6 +1213,84 @@ impl PullPipeline {
     }
 }
 
+/// Conservative vertex expansion reads the complete scratch ring.
+fn lean_allowed(touched: bool, conservative: bool, merged: bool) -> bool {
+    !touched && !conservative && !merged
+}
+
+/// `VICTORY_METAL_PULL_LEAN=reads`: the form of mesh program `ms` that writes
+/// only what `pixel` reads of its vertex (none: a pipeline without a pixel
+/// program), whose plain form is `plain`; `None` with the switch off, where
+/// every channel is read (the plain form is the one), and where the lean
+/// form is not translated or does not bind as the plain one (it takes the
+/// same root arguments, as a run's form does).
+fn lean_form(ms: &Shader, plain: &Arc<super::Pulled>, pixel: Option<&Arc<Shader>>) -> Option<Arc<super::Pulled>> {
+    if !super::pull_lean_reads() {
+        return None;
+    }
+    let refused = |why: &str| {
+        LEAN[LEAN_REFUSED].fetch_add(1, Ordering::Relaxed);
+        tracing::info!(mesh = %ms.hash, why, "VICTORY_METAL_PULL_LEAN: no lean form; the plain one runs");
+        None
+    };
+    let reads = match pixel {
+        Some(ps) => match ps.translated() {
+            Some(t) => Some(t.host.dxil.as_slice()),
+            None => return refused("the pixel program is not translated"),
+        },
+        None => None,
+    };
+    use victory_shader::emit::PullKept;
+    let keep = match victory_shader::emit::pull_keep(&plain.vertex, reads) {
+        // (`f16`: with the 16-bit elements as they are, where it has one.)
+        PullKept::Lean(keep) => victory_shader::emit::PullKeep {
+            half: super::pull_lean_f16() && victory_shader::emit::pull_packs(&ms.console_container(), &keep),
+            ..keep
+        },
+        PullKept::Whole => {
+            LEAN[LEAN_WHOLE].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        PullKept::Refused(why) => return refused(why),
+    };
+    // (`f16`: a form not translated with it is tried without: a program
+    // may write the two channels of a dword by different exports.)
+    let with_f16 = super::translate_pull(ms, false, Some(keep));
+    let lean = match with_f16 {
+        Some(lean) => {
+            if keep.half {
+                LEAN[LEAN_F16_PACKED].fetch_add(1, Ordering::Relaxed);
+            }
+            Some(lean)
+        }
+        None if keep.half => {
+            let wide = super::translate_pull(ms, false, Some(victory_shader::emit::PullKeep { half: false, ..keep }));
+            if wide.is_some() {
+                // (Said for the first 16; the line counts them all.)
+                if LEAN[LEAN_F16_WIDE].fetch_add(1, Ordering::Relaxed) < 16 {
+                    tracing::info!(mesh = %ms.hash, "VICTORY_METAL_PULL_LEAN=f16: the form with 16-bit elements as they are is not translated; the lean form is without it (said for the first 16)");
+                }
+            }
+            wide
+        }
+        None => None,
+    };
+    let Some(lean) = lean else {
+        return refused("it is not translated");
+    };
+    let alike = match (lean.compute.translated(), plain.compute.translated()) {
+        (Some(a), Some(b)) => binds_alike(&a.host, &b.host),
+        _ => false,
+    };
+    if !alike {
+        return refused("it does not bind as the plain form");
+    }
+    if lean.stride >= plain.stride {
+        return refused("its vertex is no shorter");
+    }
+    Some(lean)
+}
+
 /// `VICTORY_METAL_PULL_MERGE`: (merged compute forms made, refused).
 static PULL_MERGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -993,6 +1310,7 @@ fn pull_compute(name: &str, pulled: &super::Pulled, m: &crate::metal::Metal) -> 
     Ok(MetalPipeline {
         compute: true,
         mesh: false,
+        wire: None,
         handle: p.handle,
         threads: p.threads,
         depth: 0,
@@ -1016,7 +1334,7 @@ fn pull_compute(name: &str, pulled: &super::Pulled, m: &crate::metal::Metal) -> 
 /// same, with the same layout, thread group and vertex in the ring.
 fn merged_pull(ms: &Shader, pulled: &super::Pulled, plain: &MetalPipeline, m: &crate::metal::Metal) -> Option<MetalPipeline> {
     let made = || -> Result<MetalPipeline, String> {
-        let run = super::translate_pull(ms, true).ok_or("not translated")?;
+        let run = super::translate_pull(ms, true, None).ok_or("not translated")?;
         let alike = match (run.compute.translated(), pulled.compute.translated()) {
             (Some(a), Some(b)) => binds_alike(&a.host, &b.host) && run.stride == pulled.stride,
             _ => false,
@@ -1201,6 +1519,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_plain_unmerged_vertex_layouts_can_be_shortened() {
+        assert!(lean_allowed(false, false, false));
+        assert!(!lean_allowed(true, false, false));
+        assert!(!lean_allowed(false, true, false));
+        assert!(!lean_allowed(false, false, true));
+    }
+
+    #[test]
     fn compute_reuse_is_per_translation_and_only_while_alive() {
         use std::sync::{Barrier, Mutex, Weak};
         let slot = Mutex::<Weak<u32>>::default();
@@ -1362,7 +1688,7 @@ mod tests {
         for path in &files {
             let bytes = std::fs::read(path).expect("a program");
             let ms = Shader::new("mesh", &bytes);
-            let Some(pulled) = super::super::translate_pull(&ms, false) else {
+            let Some(pulled) = super::super::translate_pull(&ms, false, None) else {
                 no_form += 1;
                 continue;
             };
@@ -1424,6 +1750,64 @@ mod tests {
         assert_eq!(t.blend[0], blend_word(true, [1, 15, 0], [1, 17, 0], 15));
         assert_eq!(t.colors[0], mtl::RGBA8_UNORM);
         assert_eq!(t.colors[1..], [0; 7]);
+    }
+
+    /// `VICTORY_D16S8_BIAS`: the bias of a pipeline for the console's 16-bit
+    /// depth with stencil is 256 times the title's, whichever of the two
+    /// subobjects comes first, and of no other; without it none is.
+    #[test]
+    fn the_bias_of_16_bit_depth_with_stencil_is_scaled() {
+        #[repr(C)]
+        struct RasterSub(u32, D3D12_RASTERIZER_DESC);
+        let raster = RasterSub(10, D3D12_RASTERIZER_DESC { DepthBias: -12, DepthBiasClamp: 0.25, SlopeScaledDepthBias: -1.5, ..Default::default() });
+        for (format, raster_first, want) in [(118u32, true, -3072.0), (118, false, -3072.0), (20, true, -12.0), (40, false, -12.0)] {
+            let mut g = GraphicsState::default();
+            let depth = [16u32, format];
+            // SAFETY: whole subobjects of types 10 and 16.
+            unsafe {
+                if raster_first {
+                    g.read(10, (&raw const raster).cast());
+                }
+                g.read(16, depth.as_ptr().cast());
+                if !raster_first {
+                    g.read(10, (&raw const raster).cast());
+                }
+            }
+            assert_eq!(depth_bias(&g, true), want, "format {format}");
+            assert_eq!(depth_bias(&g, false), -12.0, "format {format}, without the switch");
+            assert_eq!((g.rasterizer.DepthBias, g.rasterizer.DepthBiasClamp, g.rasterizer.SlopeScaledDepthBias), (-12, 0.25, -1.5));
+            assert_eq!(g.depth_format.0, if format == 40 { 40 } else { 20 });
+        }
+    }
+
+    #[test]
+    fn wire_replay_excludes_blended_cutout_and_order_dependent_draws() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 3;
+        g.depth_format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(20);
+        assert!(!scene_wire(&g, &g.blend, false));
+        g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+        assert!(scene_wire(&g, &g.blend, false));
+        g.blend.IndependentBlendEnable = true.into();
+        g.blend.RenderTarget[2].BlendEnable = true.into();
+        assert!(!scene_wire(&g, &g.blend, false));
+        g.blend.RenderTarget[2].BlendEnable = false.into();
+        g.blend.RenderTarget[2].LogicOpEnable = true.into();
+        assert!(!scene_wire(&g, &g.blend, false));
+        g.blend.RenderTarget[2].LogicOpEnable = false.into();
+        g.blend.AlphaToCoverageEnable = true.into();
+        assert!(!scene_wire(&g, &g.blend, false));
+        g.blend.AlphaToCoverageEnable = false.into();
+        for face in [&mut g.depth.FrontFace, &mut g.depth.BackFace] {
+            face.StencilFailOp = D3D12_STENCIL_OP_KEEP;
+            face.StencilDepthFailOp = D3D12_STENCIL_OP_ZERO;
+            face.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+        }
+        assert!(scene_wire(&g, &g.blend, true));
+        g.depth.FrontFace.StencilPassOp = D3D12_STENCIL_OP_INCR;
+        assert!(!scene_wire(&g, &g.blend, true));
+        g.targets.NumRenderTargets = 2;
+        assert!(!scene_wire(&g, &g.blend, false));
     }
 
     #[test]

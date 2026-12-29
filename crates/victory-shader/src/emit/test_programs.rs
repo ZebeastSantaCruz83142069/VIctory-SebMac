@@ -21,45 +21,100 @@ fn element(name: &str, kind: u8, interp: u8, row: u32) -> SigElement {
 /// group `g` writes the vertex `(x + size * (t & 1), y + size * (t & 2), z,
 /// 1)` with the attribute `(tint, g, t, size)`, and the primitive `(t, 1, 2)`.
 pub fn mesh(z: f32, options: Options) -> Result<HostShader, ShaderError> {
-    mesh_built(z, Primitive::All, options)
+    mesh_of(z, false, options)
+}
+
+/// [`mesh`] with a product that both the position and the attribute take:
+/// the vertex is `(x + size * (t & 1), y + size * t, z, 1)` and the attribute
+/// `(tint, size * t, t, size)`, the two `size * t` one multiply. A compute
+/// form that writes the attribute keeps that product for it; one that does
+/// not has it for the position's add alone, where a compiler that fuses a
+/// multiply and an add would round once, not twice.
+pub fn mesh_sharing_a_product(z: f32, options: Options) -> Result<HostShader, ShaderError> {
+    mesh_of(z, true, options)
+}
+
+/// [`mesh`] whose attribute the console holds as 16-bit floats, one a dword
+/// (its stage data `fp16`, its signature's type 6): each channel is the low
+/// half of the dword exported for it, so the first is the low half of the
+/// tint's bits and the last of the size's (the high halves are no part of
+/// it). For `VICTORY_METAL_PULL_LEAN=f16` (`Options::pull_keep`'s `half`).
+pub fn mesh_of_halves(z: f32, options: Options) -> Result<HostShader, ShaderError> {
+    mesh_built(z, false, true, Primitive::All, options)
 }
 
 /// [`mesh`] whose odd threads export no primitive: they branch past the
 /// export. For `VICTORY_METAL_PULL_ONCE` (`Options::mesh_pull_once`).
 pub fn mesh_branching_past_the_primitive(z: f32, options: Options) -> Result<HostShader, ShaderError> {
-    mesh_built(z, Primitive::Branch, options)
+    mesh_built(z, false, false, Primitive::Branch, options)
 }
 
 /// The same primitives, but every thread runs up to the export and past it,
 /// the odd ones outside EXEC there.
 pub fn mesh_guarding_the_primitive(z: f32, options: Options) -> Result<HostShader, ShaderError> {
-    mesh_built(z, Primitive::Guard, options)
+    mesh_built(z, false, false, Primitive::Guard, options)
 }
 
 /// [`mesh`] with two exports of a primitive, as the title's programs have
 /// them: the even threads' (`t`, 1, 2) and, past a branch round that, the
 /// odd threads' (`t`, 2, 1).
 pub fn mesh_with_a_primitive_on_either_side(z: f32, options: Options) -> Result<HostShader, ShaderError> {
-    mesh_built(z, Primitive::EitherSide, options)
+    mesh_built(z, false, false, Primitive::EitherSide, options)
 }
 
 /// [`mesh_branching_past_the_primitive`], but the branch leads to a block that
 /// one after the export leads to too: a store past the last export is made on
 /// the ways there, not where they meet.
 pub fn mesh_branching_far_past_the_primitive(z: f32, options: Options) -> Result<HostShader, ShaderError> {
-    mesh_built(z, Primitive::FarBranch, options)
+    mesh_built(z, false, false, Primitive::FarBranch, options)
 }
 
 /// [`mesh`] with a loop of three rounds before the primitive's export, whose
 /// last block always goes back (so the loop limit stops a lane there).
 pub fn mesh_looping_before_the_primitive(z: f32, options: Options) -> Result<HostShader, ShaderError> {
-    mesh_built(z, Primitive::AfterLoop, options)
+    mesh_built(z, false, false, Primitive::AfterLoop, options)
 }
 
 /// [`mesh`] that exports its primitive in a loop, three times the same.
 pub fn mesh_looping_over_the_primitive(z: f32, options: Options) -> Result<HostShader, ShaderError> {
-    mesh_built(z, Primitive::InLoop, options)
+    mesh_built(z, false, false, Primitive::InLoop, options)
 }
+
+/// [`mesh_with_a_primitive_on_either_side`] in groups of `THREADS`, more than
+/// one wave: thread `t` is the group's, and the vertices of wave `t / 32` lie
+/// that many times [`WAVE_APART`] to the right. (The primitives of every wave
+/// name the first wave's vertices 1 and 2.) For the form that leaves out
+/// thread groups whose waves must agree.
+pub fn wide_mesh_with_a_primitive_on_either_side<const THREADS: u32>(z: f32, options: Options) -> Result<HostShader, ShaderError> {
+    mesh_of_threads(z, THREADS, false, false, Primitive::EitherSide, options)
+}
+
+/// [`mesh_looping_over_the_primitive`], as
+/// [`wide_mesh_with_a_primitive_on_either_side`].
+pub fn wide_mesh_looping_over_the_primitive<const THREADS: u32>(z: f32, options: Options) -> Result<HostShader, ShaderError> {
+    mesh_of_threads(z, THREADS, false, false, Primitive::InLoop, options)
+}
+
+/// The ways round a primitive's export, each in groups of `threads` as
+/// [`wide_mesh_with_a_primitive_on_either_side`] has them (32: the programs
+/// of [`MESH_THREADS`] themselves), with a name.
+#[cfg(test)]
+pub(crate) fn meshes_of_all_ways(z: f32, threads: u32, options: Options) -> Vec<(&'static str, Result<HostShader, ShaderError>)> {
+    [
+        ("all", Primitive::All),
+        ("a branch", Primitive::Branch),
+        ("a guard", Primitive::Guard),
+        ("either side", Primitive::EitherSide),
+        ("a far branch", Primitive::FarBranch),
+        ("after a loop", Primitive::AfterLoop),
+        ("in a loop", Primitive::InLoop),
+    ]
+    .map(|(name, primitive)| (name, mesh_of_threads(z, threads, false, false, primitive, options)))
+    .into()
+}
+
+/// How far to the right of the wave before it a wave of a wide mesh lies.
+pub const WAVE_APART: f32 = 0.75;
 
 /// What is round the primitive's export of a [`mesh_built`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,21 +129,65 @@ enum Primitive {
     InLoop,
 }
 
-fn mesh_built(z: f32, primitive: Primitive, options: Options) -> Result<HostShader, ShaderError> {
+fn mesh_of(z: f32, shared: bool, options: Options) -> Result<HostShader, ShaderError> {
+    mesh_built(z, shared, false, Primitive::All, options)
+}
+
+fn mesh_built(z: f32, shared: bool, halves: bool, primitive: Primitive, options: Options) -> Result<HostShader, ShaderError> {
+    mesh_of_threads(z, MESH_THREADS, shared, halves, primitive, options)
+}
+
+fn mesh_of_threads(z: f32, threads: u32, shared: bool, halves: bool, primitive: Primitive, options: Options) -> Result<HostShader, ShaderError> {
+    assert!(threads.is_power_of_two() && (32..=128).contains(&threads));
+    // The vertex's y: `s10 + s8 * v3`, or `s10 + v14` with `v14 = s8 * t`.
+    let y: &[u32] = if shared {
+        &[
+            0x7E16_0D01, // v_cvt_f32_u32 v11, v1
+            0x101C_1608, // v_mul_f32 v14, s8, v11
+            0x0610_1C0A, // v_add_f32 v8, s10, v14
+        ]
+    } else {
+        &[
+            0x1010_0608, // v_mul_f32 v8, s8, v3
+            0x0610_100A, // v_add_f32 v8, s10, v8
+        ]
+    };
+    // The thread: its lane, and in a wide mesh 32 for each wave before its.
+    let thread: &[u32] = if threads == 32 {
+        &[
+            0xD765_0001, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0x0001_00C1,
+        ]
+    } else {
+        &[
+            0x900D_9303, // s_lshr_b32 s13, s3, 19: the wave's number (bits 24-27) times 32
+            0xD765_0001, // v_mbcnt_lo_u32_b32 v1, -1, s13
+            0x0000_1AC1,
+        ]
+    };
+    let step = (WAVE_APART / 32.0).to_bits();
+    let apart: &[u32] = if threads == 32 {
+        &[]
+    } else {
+        &[
+            0x7E1E_0C0D, // v_cvt_f32_u32 v15, s13
+            0x101E_1EFF, // v_mul_f32 v15, step, v15
+            step,
+            0x0608_090F, // v_add_f32 v4, v15, v4
+        ]
+    };
     let head = [
-        0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
-        0x0001_00C1,
-        0x7E04_0505, // v_readfirstlane_b32 s2, v5: the group times the stride
-        0x9002_8502, // s_lshr_b32 s2, s2, 5
+        0x7E04_0505u32, // v_readfirstlane_b32 s2, v5: the group times the stride
+        0x9002_8002 | threads.trailing_zeros() << 8, // s_lshr_b32 s2, s2, 5 (6, 7)
         0x3604_0281, // v_and_b32 v2, 1, v1
         0x3606_0282, // v_and_b32 v3, 2, v1
         0x7E04_0D02, // v_cvt_f32_u32 v2, v2
         0x7E06_0D03, // v_cvt_f32_u32 v3, v3
         0x1008_0408, // v_mul_f32 v4, s8, v2
         0x0608_0809, // v_add_f32 v4, s9, v4
-        0x1010_0608, // v_mul_f32 v8, s8, v3
-        0x0610_100A, // v_add_f32 v8, s10, v8
-        0x7E0C_02FF, // v_mov_b32 v6, z
+    ];
+    let tail = [
+        0x7E0C_02FFu32, // v_mov_b32 v6, z
         z.to_bits(),
         0x7E0E_02F2, // v_mov_b32 v7, 1.0
         0x7E14_0C02, // v_cvt_f32_u32 v10, s2
@@ -97,8 +196,8 @@ fn mesh_built(z: f32, primitive: Primitive, options: Options) -> Result<HostShad
         0x7E1A_0208, // v_mov_b32 v13, s8
         0x3812_02FF, // v_or_b32 v9, 1 << 10 | 2 << 20, v1
         0x0020_0400,
-        0xF800_020F, // exp param0 v12, v10, v11, v13
-        0x0D0B_0A0C,
+        0xF800_020F, // exp param0 v12, v10 (the group) or v14 (the product), v11, v13
+        if shared { 0x0D0B_0E0C } else { 0x0D0B_0A0C },
     ];
     // exp prim v9, off, off, off done
     const PRIM: [u32; 2] = [0xF800_0941, 0x0000_0009];
@@ -170,7 +269,7 @@ fn mesh_built(z: f32, primitive: Primitive, options: Options) -> Result<HostShad
         0x0706_0804,
         0xBF81_0000, // s_endpgm
     ];
-    let words: Vec<u32> = head.iter().chain(prim).chain(&end).copied().collect();
+    let words: Vec<u32> = thread.iter().chain(&head).chain(apart).chain(y).chain(&tail).chain(prim).chain(&end).copied().collect();
     let native = NativeProgram {
         stage: HwStage::Ms,
         wave64: false,
@@ -178,17 +277,21 @@ fn mesh_built(z: f32, primitive: Primitive, options: Options) -> Result<HostShad
         layout: vec![RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 }],
         used: vec![],
         io: StageIo::Ms(MeshIo {
-            outputs: vec![VsOutput { usage: Usage::Generic, row: 1, param: 0, fp16: false, pack2: false }],
+            outputs: vec![VsOutput { usage: Usage::Generic, row: 1, param: 0, fp16: halves, pack2: false }],
             clip_cntl: 0,
-            threads: MESH_THREADS,
-            max_vertices: MESH_THREADS,
-            max_primitives: MESH_THREADS,
+            threads,
+            max_vertices: threads,
+            max_primitives: threads,
             topology: 2,
             lds_bytes: 0,
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
-    let osg1 = container::signature(&[element("SV_Position", 3, 0, 0), element("TEXCOORD", 0, 0, 1)], false);
+    let mut osg1 = container::signature(&[element("SV_Position", 3, 0, 0), element("TEXCOORD", 0, 0, 1)], false);
+    if halves {
+        // The attribute's row (the second, by register) a 16-bit float, as the console writes it.
+        osg1[8 + 32 + 16..8 + 32 + 20].copy_from_slice(&6u32.to_le_bytes());
+    }
     let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
     let c = Container::parse(&bytes)?;
     let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
@@ -392,8 +495,303 @@ fn read_make_and_store(make: &[u32], options: Options) -> Result<HostShader, Sha
     read_and(&words, options)
 }
 
+/// The numbers [`number_chain`] asks for in turn, and what it stores for each.
+pub const CHAIN: [(u32, u32); 12] =
+    [(1, 1), (2, 4), (3, 2), (4, 64), (5, 16), (28, 262_144), (29, 8224), (13, 5), (14, 32769), (6, 128), (31, 98305), (8, 4096)];
+/// What [`number_chain`] stores for any other number.
+pub const CHAIN_ELSE: u32 = 33280;
+
+/// [`read_and_store`] of what a chain of comparisons with constants
+/// ([`CHAIN`]) gives for the first thread's dword, as a float, and three
+/// zeros (`Options::number_chains`).
+pub fn number_chain(options: Options) -> Result<HostShader, ShaderError> {
+    let mut words = vec![0x7E38_0502u32]; // v_readfirstlane_b32 s28, v2
+    for (left, (x, gives)) in (0..CHAIN.len() as u32).rev().zip(CHAIN) {
+        words.extend([
+            0xBF06_801C | x << 8, // s_cmp_eq_u32 s28, x
+            0xBF84_0003,          // s_cbranch_scc0 to the next one
+            0xBE9D_03FF,
+            gives,                      // s_mov_b32 s29, what it gives
+            0xBF82_0000 | (left * 5 + 2), // s_branch past the last
+        ]);
+    }
+    words.extend([
+        0xBE9D_03FF,
+        CHAIN_ELSE,  // s_mov_b32 s29, CHAIN_ELSE
+        0x7E04_0C1D, // v_cvt_f32_u32 v2, s29
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xE01C_2000,
+        0x8002_0206, // buffer_store_format_xyzw v[2:5], v6, s[8:11], 0 idxen
+    ]);
+    read_and_with(&words, 8, options)
+}
+
+/// The masks of `v_cmp_class` that `Options::class_bits` knows: an infinity,
+/// a NaN, either, neither, a zero. A number of five bits of [`classes`] and
+/// [`class_sweep`] has the first one's answer highest.
+pub const CLASS_MASKS: [u32; 5] = [0x204, 0x003, 0x207, 0x1F8, 0x060];
+
+const V_CMP_CLASS_F32: u32 = 0x88;
+const V_CMP_CLASS_F16: u32 = 0x8F;
+
+/// `v_cmp_class` (`op`, VOP3) of v`src` and mask operand `mask` into vcc_lo,
+/// with `abs`, `neg` and the high half (`high`, of a 16-bit one).
+fn class_of(op: u32, src: u32, mask: u32, [abs, neg, high]: [bool; 3]) -> [u32; 2] {
+    [0xD400_006A | op << 16 | u32::from(abs) << 8 | u32::from(high) << 11, 0x100 | src | mask << 9 | u32::from(neg) << 29]
+}
+
+/// `v_add_co_ci_u32 v<to>, vcc_lo, v<to>, v<to>, vcc_lo`: twice it and the bit.
+const fn append_vcc(to: u32) -> u32 {
+    0x5000_0100 | to << 17 | to << 9 | to
+}
+
+/// [`read_and_store`] of the dword read, `x`, and of the classes of what is
+/// made of it: numbers of five bits a value ([`CLASS_MASKS`], constants all),
+/// as many in a float, the first highest. In turn: those of `x` by
+/// `v_cmpx_class_f32`; of `1 / x`, `x * (1 / x)`, `x * x` and `sqrt(x)`; of
+/// `x`, `|x|`, `-x` and `-|x|`; of `fma(x, x, 1 / x)`, `x * x + 1 / x`, `x` as
+/// an f16 and, from a high half, that negated.
+pub fn classes(options: Options) -> Result<HostShader, ShaderError> {
+    let mut words = vec![
+        0x7E10_5502u32, // v_rcp_f32 v8, v2
+        0x1012_1102,    // v_mul_f32 v9, v2, v8
+        0x1014_0502,    // v_mul_f32 v10, v2, v2
+        0x7E16_6702,    // v_sqrt_f32 v11, v2
+        0xD54B_000C,
+        0x0422_0502, // v_fma_f32 v12, v2, v2, v8
+        0x061A_110A, // v_add_f32 v13, v10, v8
+        0x7E1C_1502, // v_cvt_f16_f32 v14, v2
+        0x341E_1C90, // v_lshlrev_b32 v15, 16, v14
+        0x7E20_0280, // v_mov_b32 v16, 0
+        0x7E22_0280, // v_mov_b32 v17, 0
+        0x7E24_0280, // v_mov_b32 v18, 0
+        0x7E26_0280, // v_mov_b32 v19, 0
+    ];
+    let plain = [false; 3];
+    for (to, op, src, how) in [
+        (16, V_CMP_CLASS_F32, 8, plain),
+        (16, V_CMP_CLASS_F32, 9, plain),
+        (16, V_CMP_CLASS_F32, 10, plain),
+        (16, V_CMP_CLASS_F32, 11, plain),
+        (17, V_CMP_CLASS_F32, 2, plain),
+        (17, V_CMP_CLASS_F32, 2, [true, false, false]),
+        (17, V_CMP_CLASS_F32, 2, [false, true, false]),
+        (17, V_CMP_CLASS_F32, 2, [true, true, false]),
+        (18, V_CMP_CLASS_F32, 12, plain),
+        (18, V_CMP_CLASS_F32, 13, plain),
+        (18, V_CMP_CLASS_F16, 14, plain),
+        (18, V_CMP_CLASS_F16, 15, [false, true, true]),
+    ] {
+        for mask in CLASS_MASKS {
+            // (255: the literal that follows.)
+            words.extend(class_of(op, src, 255, how));
+            words.extend([mask, append_vcc(to)]);
+        }
+    }
+    for (k, mask) in (0u32..).zip(CLASS_MASKS) {
+        words.extend([
+            0x7E28_02FF,
+            mask,                               // v_mov_b32 v20, mask
+            0xBE9C_037E,                        // s_mov_b32 s28, exec_lo
+            0x7D30_2902,                        // v_cmpx_class_f32 v2, v20
+            0x3826_2600 | (128 + (0x10 >> k)),  // v_or_b32 v19, 16 >> k, v19
+            0xBEFE_031C,                        // s_mov_b32 exec_lo, s28
+        ]);
+    }
+    words.extend([
+        0x7E04_0D13, // v_cvt_f32_u32 v2, v19
+        0x7E06_0D10, // v_cvt_f32_u32 v3, v16
+        0x7E08_0D11, // v_cvt_f32_u32 v4, v17
+        0x7E0A_0D12, // v_cvt_f32_u32 v5, v18
+        0xE01C_2000,
+        0x8002_0206, // buffer_store_format_xyzw v[2:5], v6, s[8:11], 0 idxen
+    ]);
+    read_and_with(&words, 21, options)
+}
+
+/// How many numbers a thread of [`class_sweep`] looks at (`half`: f16s).
+pub const fn class_sweep_length(half: bool) -> u32 {
+    if half { 1 << 12 } else { 1 << 20 }
+}
+
+/// Every number of a run of [`class_sweep_length`]`(half)` a thread, thread
+/// `t`'s from the raw view's first dword plus `t` of its lengths on, by its
+/// bits (`half`: the low 16, as an f16): asked of [`CLASS_MASKS`] as constants
+/// and of the same five masks read from the view's second to sixth dword,
+/// which a translator can not know. What it stores: how many answered the two
+/// differently, and, of the constants' answers, how many were an infinity or
+/// a zero, a NaN, and neither infinity nor NaN.
+pub fn class_sweep(half: bool, options: Options) -> Result<HostShader, ShaderError> {
+    // What the thread counts: v9 differ, v10 infinity or zero, v11 NaN, v12 neither.
+    let mut words = vec![
+        0x7E1A_0280u32, // v_mov_b32 v13, 0
+        0x7E1C_0280,    // v_mov_b32 v14, 0
+    ];
+    let op = if half { V_CMP_CLASS_F16 } else { V_CMP_CLASS_F32 };
+    for (sgpr, mask) in (21u32..).zip(CLASS_MASKS) {
+        words.extend(class_of(op, 8, 255, [false; 3]));
+        words.extend([mask, append_vcc(13)]);
+        words.extend(class_of(op, 8, sgpr, [false; 3]));
+        words.push(append_vcc(14));
+    }
+    // v_cmp_ne_u32 vcc_lo, v13, v14; v_add_co_ci_u32 v9, vcc_lo, 0, v9, vcc_lo
+    words.extend([0x7D8A_1D0D, 0x5012_1280]);
+    for (to, bits) in [(10u32, 0x11u32), (11, 0x08), (12, 0x02)] {
+        words.extend([
+            0x361E_1A80 | bits,                     // v_and_b32 v15, bits, v13
+            0x7D8A_1E80,                            // v_cmp_ne_u32 vcc_lo, 0, v15
+            0x5000_0080 | to << 17 | to << 9,       // v_add_co_ci_u32 v<to>, vcc_lo, 0, v<to>, vcc_lo
+        ]);
+    }
+    swept(&words, class_sweep_length(half), options)
+}
+
+/// What a thread makes of `length` numbers in a row (4,096 times a power of
+/// two): `each` for every one, in v8, thread `t`'s from the raw view's first
+/// dword plus `t * length` on. v9 to v12 begin as 0 and are stored in the
+/// end, as floats; s21 to s25 are the view's next dwords, v13 to v15 free.
+fn swept(each: &[u32], length: u32, options: Options) -> Result<HostShader, ShaderError> {
+    // s_buffer_load_dword s<20 + k>, s[16:19], 4 k
+    let mut words: Vec<u32> = (0..6u32).flat_map(|k| [0xF420_0008 | (20 + k) << 6, 0xFA00_0000 | 4 * k]).collect();
+    words.extend([
+        0xBF8C_C07Fu32,                         // s_waitcnt lgkmcnt(0)
+        0x3410_0080 | length.trailing_zeros(),  // v_lshlrev_b32 v8, log2(length), v0
+        0x4A10_1014,                            // v_add_nc_u32 v8, s20, v8
+        0x7E12_0280,                            // v_mov_b32 v9, 0
+        0x7E14_0280,                            // v_mov_b32 v10, 0
+        0x7E16_0280,                            // v_mov_b32 v11, 0
+        0x7E18_0280,                            // v_mov_b32 v12, 0
+        0xBE9B_0380,                            // s_mov_b32 s27, 0
+    ]);
+    let outer = words.len();
+    words.push(0xBE9A_0380); // s_mov_b32 s26, 0
+    let inner = words.len();
+    words.extend(each);
+    words.extend([
+        0x4A10_1081, // v_add_nc_u32 v8, 1, v8
+        0x801A_811A, // s_add_u32 s26, s26, 1
+        0xBF0A_FF1A,
+        1 << 12, // s_cmp_lt_u32 s26, 4096
+    ]);
+    // s_cbranch_scc1 back to word `to`.
+    let back = |words: &mut Vec<u32>, to: usize| {
+        let by = to as i32 - (words.len() as i32 + 1);
+        words.push(0xBF85_0000 | u32::from(by as i16 as u16));
+    };
+    back(&mut words, inner);
+    words.extend([
+        0x801B_811Bu32, // s_add_u32 s27, s27, 1
+        0xBF0A_FF1B,
+        length >> 12, // s_cmp_lt_u32 s27, the rounds
+    ]);
+    back(&mut words, outer);
+    words.extend([
+        0x7E04_0D09u32, // v_cvt_f32_u32 v2, v9
+        0x7E06_0D0A,    // v_cvt_f32_u32 v3, v10
+        0x7E08_0D0B,    // v_cvt_f32_u32 v4, v11
+        0x7E0A_0D0C,    // v_cvt_f32_u32 v5, v12
+        0xE01C_2000,
+        0x8002_0206, // buffer_store_format_xyzw v[2:5], v6, s[8:11], 0 idxen
+    ]);
+    read_and_with(&words, 16, options)
+}
+
+/// How many numbers a thread of [`halves_sweep`] narrows.
+pub const HALVES_SWEEP_LENGTH: u32 = 1 << 20;
+
+/// `s_round_mode`: 16-bit results toward zero.
+const ROUND_TOWARD_ZERO: u32 = 0xBFA4_000C;
+
+/// Every f32 of a run of [`HALVES_SWEEP_LENGTH`] a thread, by its bits, made
+/// an f16 by `v_cvt_f16_f32` (`toward_zero`: in that round mode), and all of
+/// them folded by [`fold_halves`]: the low and the high 16 bits of the fold
+/// are the second and the third float stored.
+pub fn halves_sweep(toward_zero: bool, options: Options) -> Result<HostShader, ShaderError> {
+    let mut words = if toward_zero { vec![ROUND_TOWARD_ZERO] } else { Vec::new() };
+    words.extend([
+        0x7E1A_0280u32, // v_mov_b32 v13, 0
+        0x7E1A_1508,    // v_cvt_f16_f32 v13, v8
+        0x7E1C_02FF,
+        0x7E00, // v_mov_b32 v14, 0x7E00
+    ]);
+    words.extend(class_of(V_CMP_CLASS_F16, 13, 255, [false; 3]));
+    words.extend([
+        0x003,       // (a NaN)
+        0x021A_1D0D, // v_cndmask_b32 v13, v13, v14, vcc_lo
+        0xD746_000F,
+        0x0425_0B09, // v_lshl_add_u32 v15, v9, 5, v9
+        0x4A12_1F0D, // v_add_nc_u32 v9, v13, v15
+        0x3614_12FF,
+        0xFFFF,      // v_and_b32 v10, 0xFFFF, v9
+        0x2C16_1290, // v_lshrrev_b32 v11, 16, v9
+    ]);
+    swept(&words, HALVES_SWEEP_LENGTH, options)
+}
+
+/// The fold of [`halves_sweep`] over the f32s of bits `xs`, whose f16s are
+/// `half`'s: its 32 bits.
+pub fn fold_halves(xs: impl Iterator<Item = u32>, half: impl Fn(u32) -> u32) -> u32 {
+    xs.fold(0, |fold: u32, x| fold.wrapping_mul(33).wrapping_add(half(x)))
+}
+
+/// [`half_of`] to nearest even, but no finite number an infinity: 65,504 of
+/// its sign (without `Options::f16_unbounded`).
+pub fn limited_half_of(x: u32) -> u32 {
+    let half = half_of(x, false);
+    half - u32::from(half & 0x7FFF == 0x7C00 && x & 0x7FFF_FFFF != 0x7F80_0000)
+}
+
+/// The f16 of the f32 of bits `x`, rounded to nearest even or toward zero, as
+/// IEEE 754 has it; an f32 denormal is a zero, a NaN 0x7E00.
+pub fn half_of(x: u32, toward_zero: bool) -> u32 {
+    let (sign, size) = (x >> 16 & 0x8000, x & 0x7FFF_FFFF);
+    match size {
+        0x7F80_0001.. => return 0x7E00,
+        0x7F80_0000 => return sign | 0x7C00,
+        0..=0x007F_FFFF => return sign,
+        _ => {}
+    }
+    // Units of the f16's last place: 13 bits of the f32's 24 go, and one more
+    // for each power of two below 2^-14.
+    let power = (size >> 23) as i32 - 127;
+    let normal = power >= -14;
+    let gone = if normal { 13 } else { (-1 - power).min(25) as u32 };
+    let digits = size & 0x007F_FFFF | 0x0080_0000;
+    let (kept, rest, half) = (digits >> gone, digits & ((1 << gone) - 1), 1 << (gone - 1));
+    let up = !toward_zero && (rest > half || rest == half && kept & 1 == 1);
+    let units = kept + u32::from(up) + if normal { ((power + 14) as u32) << 10 } else { 0 };
+    sign | units.min(if toward_zero { 0x7BFF } else { 0x7C00 })
+}
+
+/// [`read_and_store`] of the dword read, `x`, and as numbers the bits of the
+/// f16s of `x`, of `x * x` and, by `v_mul_f16`, of the product of the first
+/// with itself (`toward_zero`: in that round mode).
+pub fn halves(toward_zero: bool, options: Options) -> Result<HostShader, ShaderError> {
+    let mut words = if toward_zero { vec![ROUND_TOWARD_ZERO] } else { Vec::new() };
+    words.extend([
+        0x7E06_0280u32, // v_mov_b32 v3, 0
+        0x7E08_0280,    // v_mov_b32 v4, 0
+        0x7E0A_0280,    // v_mov_b32 v5, 0
+        0x100E_0502,    // v_mul_f32 v7, v2, v2
+        0x7E06_1502,    // v_cvt_f16_f32 v3, v2
+        0x7E08_1507,    // v_cvt_f16_f32 v4, v7
+        0x6A0A_0703,    // v_mul_f16 v5, v3, v3
+        0x7E06_0D03,    // v_cvt_f32_u32 v3, v3
+        0x7E08_0D04,    // v_cvt_f32_u32 v4, v4
+        0x7E0A_0D05,    // v_cvt_f32_u32 v5, v5
+    ]);
+    read_make_and_store(&words, options)
+}
+
 /// What [`read_and_store`] reads, then `rest`.
 fn read_and(rest: &[u32], options: Options) -> Result<HostShader, ShaderError> {
+    read_and_with(rest, 8, options)
+}
+
+/// [`read_and`] of a program of `vgprs` vector registers.
+fn read_and_with(rest: &[u32], vgprs: u16, options: Options) -> Result<HostShader, ShaderError> {
     let mut words = vec![
         0xBE86_0300u32, // s_mov_b32 s6, s0
         0xBE87_0380,    // s_mov_b32 s7, 0
@@ -413,7 +811,7 @@ fn read_and(rest: &[u32], options: Options) -> Result<HostShader, ShaderError> {
     ];
     words.extend(rest);
     words.push(0xBF81_0000); // s_endpgm
-    over_two_views(&words, ResourceType::Srv, options)
+    over_two_views(&words, ResourceType::Srv, vgprs, options)
 }
 
 /// A program of [`read_and_store`]'s user data whose raw view is an unordered
@@ -453,13 +851,13 @@ pub fn count_and_store_parts(options: Options) -> Result<HostShader, ShaderError
         0x8002_0206, // buffer_store_format_xyzw v[2:5], v6, s[8:11], 0 idxen
         0xBF81_0000, // s_endpgm
     ];
-    over_two_views(&words, ResourceType::Uav, options)
+    over_two_views(&words, ResourceType::Uav, 16, options)
 }
 
 /// The compute program of `words`, one group of [`STORE_THREADS`], whose user
 /// data are the table of a typed unordered buffer view, the table of a raw
 /// buffer view of kind `raw`, and two dwords.
-fn over_two_views(words: &[u32], raw: ResourceType, options: Options) -> Result<HostShader, ShaderError> {
+fn over_two_views(words: &[u32], raw: ResourceType, vgprs: u16, options: Options) -> Result<HostShader, ShaderError> {
     let param = |slot: u8, root| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: slot, slot };
     let view = |slot: u8, kind| UsedResource {
         kind,
@@ -474,7 +872,7 @@ fn over_two_views(words: &[u32], raw: ResourceType, options: Options) -> Result<
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
-        vgprs: 16,
+        vgprs,
         layout: vec![param(0, RootType::Table), param(1, RootType::Table), param(2, RootType::Constants), param(3, RootType::Constants)],
         used: vec![view(0, ResourceType::Uav), view(1, raw)],
         io: StageIo::Cs(ComputeIo { rsrc2: 4 << 1, threads: [STORE_THREADS, 1, 1] }),
@@ -721,6 +1119,66 @@ pub fn reads_its_own_texture(own_reads: bool) -> Vec<u8> {
     s.finish()
 }
 
+/// The threads of [`raw_reads`]'s group, the views it reads, the dwords a
+/// thread stores for each of them and those it stores in all.
+pub const RAW_READ_THREADS: usize = 32;
+pub const RAW_READ_VIEWS: usize = 6;
+pub const RAW_READ_DWORDS: usize = 28;
+pub const RAW_READ_ROW: usize = RAW_READ_VIEWS * RAW_READ_DWORDS + 4;
+
+/// The container of a compute program that reads the buffer views at places
+/// 1 to [`RAW_READ_VIEWS`] of the resource heap, four dwords a read: as raw
+/// ones thread `t` at byte `4 t`, at byte 40 and at byte 16384; as ones of
+/// 12-byte elements at byte 8 of element `t`, at byte 4 of elements 3 and
+/// 1365, and with `wild` of element `0x55555555 + t`, whose bytes wrap to
+/// the view's start in 32 bits (without, of element `t`). Last it reads
+/// element `t` of the typed view at the next place. It stores them, a view
+/// after another and a thread after another, to root UAV `u0` in
+/// [`super::ROOT_CBV_SPACE`]. `own_checks`: as
+/// `Options::mesh_pull_own_checks` has a compute form, with the part
+/// `emit::own_checks` takes out.
+pub fn raw_reads(own_checks: bool, wild: bool) -> Vec<u8> {
+    let _checks = super::shader::OwnChecksScope::new(own_checks);
+    let mut s = Shader::new(false);
+    s.threads = Some([RAW_READ_THREADS as u32, 1, 1]);
+    let (b, i32t, void, ret) = (s.entry, s.t.i32, s.t.void, s.t.res_ret);
+    let thread = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+    let [two, four, eight, near, far] = [2, 4, 8, 40, 1 << 14].map(|k| s.m.i32(k));
+    let [third, last, wraps] = [3, 1365, if wild { 0x5555_5555 } else { 0 }].map(|k| s.m.i32(k));
+    let (undef, all) = (s.m.undef(i32t), s.m.i8(15));
+    let own = s.m.bin(b, Bin::Shl, thread, two);
+    let wraps = s.m.bin(b, Bin::Add, thread, wraps);
+    let row = s.m.i32((RAW_READ_ROW * 4) as u32);
+    let row = s.m.bin(b, Bin::Mul, thread, row);
+    let out = s.root_uav_handle(0, false);
+    let store = |s: &mut Shader, r: V, dword: usize| {
+        let [x, y, z, w]: [V; 4] = std::array::from_fn(|c| {
+            let x = s.m.extract(b, r, c as u32);
+            s.m.cast(b, Cast::Bitcast, x, i32t)
+        });
+        let to = s.m.i32(4 * dword as u32);
+        let to = s.m.bin(b, Bin::Add, row, to);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[out, to, undef, x, y, z, w, all, four]);
+    };
+    for view in 0..RAW_READ_VIEWS {
+        let place = s.m.i32(1 + view as u32);
+        let raw = s.heap_handle(b, place, false, false, (11, 0));
+        let rows = s.heap_handle(b, place, false, false, (12, 12));
+        let reads = [(raw, own, undef), (raw, near, undef), (raw, far, undef), (rows, thread, eight), (rows, third, four), (rows, last, four), (rows, wraps, four)];
+        for (k, (h, at, element)) in reads.into_iter().enumerate() {
+            let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[h, at, element, all, four]);
+            store(&mut s, r, view * RAW_READ_DWORDS + 4 * k);
+        }
+    }
+    let place = s.m.i32(1 + RAW_READ_VIEWS as u32);
+    // (Kind 10, a typed buffer; four float channels.)
+    let typed = s.heap_handle(b, place, false, false, (10, 0x409));
+    let r = s.op(b, "bufferLoad.f32", Attr::ReadOnly, ret, 68, &[typed, thread, undef]);
+    store(&mut s, r, RAW_READ_VIEWS * RAW_READ_DWORDS);
+    s.m.terminate(b, Term::Ret);
+    s.finish()
+}
+
 /// The container of a pixel program whose colour is [`mesh`]'s attribute.
 pub fn pixel() -> Vec<u8> {
     let mut s = Shader::new(true);
@@ -731,6 +1189,41 @@ pub fn pixel() -> Vec<u8> {
         let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), s.m.undef(s.t.i32)];
         let v = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
         let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), v];
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+    }
+    s.m.terminate(b, Term::Ret);
+    s.finish()
+}
+
+/// The container of a pixel program whose colour is the channels `read` of
+/// [`mesh`]'s attribute (bit `c`: channel `c`), and 0 in the others, which
+/// it does not read.
+pub fn pixel_reading(read: u8) -> Vec<u8> {
+    pixel_reading_as(read, 2)
+}
+
+/// [`pixel_reading`] of the attribute not interpolated (the provoking
+/// vertex's), so that a texel holds a vertex's value bit for bit.
+pub fn pixel_reading_flat(read: u8) -> Vec<u8> {
+    pixel_reading_as(read, 1)
+}
+
+fn pixel_reading_as(read: u8, interp: u8) -> Vec<u8> {
+    let mut s = Shader::new(true);
+    s.inputs.push(SigElement { usage: read & 0xF, ..element("TEXCOORD", 0, interp, 1) });
+    s.outputs.push(element("SV_Target", 16, 0, 0));
+    let b = s.entry;
+    let mut values = Vec::new();
+    for c in 0..4u8 {
+        values.push(if read >> c & 1 != 0 {
+            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), s.m.undef(s.t.i32)];
+            s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args)
+        } else {
+            s.m.f32(0)
+        });
+    }
+    for (c, v) in values.into_iter().enumerate() {
+        let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c as u8), v];
         s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
     }
     s.m.terminate(b, Term::Ret);

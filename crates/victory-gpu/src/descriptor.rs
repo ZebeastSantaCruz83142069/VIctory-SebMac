@@ -1280,6 +1280,11 @@ impl RtvRecord {
         RtvRecord { tag: RTV_TAG, described: 0, resource, desc: [0; 6] }
     }
 
+    /// Tests: a render target view of one level of a 2D texture.
+    pub(crate) fn level(resource: This, format: u32, level: u32) -> Self {
+        RtvRecord { tag: RTV_TAG, described: 1, resource, desc: [format, 4, level, 0, 0, 0] }
+    }
+
     /// Tests: a render target view of `count` slices from `first` of one
     /// level of a 2D array.
     pub(crate) fn slices(resource: This, format: u32, level: u32, first: u32, count: u32) -> Self {

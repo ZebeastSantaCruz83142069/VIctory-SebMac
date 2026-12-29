@@ -44,7 +44,7 @@ fn value16_of(h: u16) -> f64 {
 }
 
 /// `f16tof32`: exact for every f16 (D3D, and `legacyF16ToF32`).
-fn widen(h: u16) -> f32 {
+pub(super) fn widen(h: u16) -> f32 {
     if h & 0x7FFF > 0x7C00 {
         // A NaN keeps its payload's top bits.
         return f32::from_bits(
@@ -132,7 +132,7 @@ fn rtz16(x: f32) -> u16 {
 
 /// `Lower::narrow16`, the exact form, operation for operation (`rtz`: its
 /// toward-zero form).
-fn exact_narrow16(x: u32, rtz: bool) -> u16 {
+pub(super) fn exact_narrow16(x: u32, rtz: bool) -> u16 {
     let sign = x >> 16 & 0x8000;
     let a = x & 0x7FFF_FFFF;
     let rebased = a.wrapping_sub(0x3800_0000);
@@ -763,6 +763,52 @@ fn the_switch_narrows_through_the_hosts_conversion() {
             exact.shape.instructions,
             host.shape.instructions
         );
+    }
+}
+
+/// `Mac::f16_nearest`: a result rounded to nearest is a native narrowing and
+/// no conversion of D3D's; toward zero, without `f16_host`, and in programs
+/// without f16 results the translation is the one without it.
+#[test]
+fn the_nearest_switch_narrows_natively_where_the_program_rounds_to_nearest() {
+    let on = |f16_host| Mac { f16_nearest: true, ..mac(f16_host) };
+    let (v1, v2, v3) = (v(1), v(2), v(3));
+    let nearest = [
+        ("v_cvt_f16_f32", vec![vop1(0x00A, 0, v1)], 0),
+        ("v_mul_f16", vop3(0x135, 0, [v1, v2, 0], false).to_vec(), 0),
+        ("v_fma_f16", vop3(0x34B, 0, [v1, v2, v3], false).to_vec(), 1),
+        ("v_pk_fma_f16", vop3p(0x0E, 0, [v1, v2, v3]).to_vec(), 2),
+    ];
+    for (what, body, fmads) in nearest {
+        let (before, after) = (lowered(&body, mac(true)), lowered(&body, on(true)));
+        assert!(before.dxil != after.dxil, "{what}");
+        assert_eq!(after.f16_calls, [0, fmads], "{what}");
+        let unbounded = |of: Mac| Mac { f16_unbounded: true, ..of };
+        assert!(after.dxil != lowered(&body, unbounded(on(true))).dxil, "{what} without the limit");
+        assert!(before.dxil == lowered(&body, unbounded(mac(true))).dxil, "{what} without the switch");
+        let toward_zero = [&[ROUND16_TOWARD_ZERO][..], &body[..]].concat();
+        for of in [on(true), unbounded(on(true))] {
+            assert!(lowered(&toward_zero, mac(true)).dxil == lowered(&toward_zero, of).dxil, "{what} toward zero");
+        }
+        if !forced() {
+            assert!(lowered(&body, mac(false)).dxil == lowered(&body, on(false)).dxil, "{what} without the host's conversion");
+        }
+    }
+    for body in [vop3(0x103, 0, [v1, v2, 0], false).to_vec(), vec![vop1(0x00B, 0, v1)]] {
+        assert!(lowered(&body, mac(true)).dxil == lowered(&body, on(true)).dxil, "{body:08x?}");
+    }
+}
+
+/// The reference of the GPU's sweep (`test_programs::half_of`) is the exact
+/// form, but for a NaN's payload.
+#[test]
+fn the_sweeps_reference_is_the_exact_form() {
+    for x in conversion_inputs().into_iter().chain((0..=u32::MAX).step_by(4_099)) {
+        for toward_zero in [false, true] {
+            let exact = u32::from(exact_narrow16(x, toward_zero));
+            let exact = if exact & 0x7FFF > 0x7C00 { 0x7E00 } else { exact };
+            assert_eq!(super::test_programs::half_of(x, toward_zero), exact, "{x:#010x}, toward zero: {toward_zero}");
+        }
     }
 }
 

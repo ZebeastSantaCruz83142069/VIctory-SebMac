@@ -355,7 +355,7 @@ impl Ops for Program<'_> {
 /// console loads them, so that does not say.) A program that cannot be read
 /// counts as one that does.
 pub fn reads_barycentrics(container: &[u8]) -> bool {
-    super::prepare_for(container, false, super::Strips::default(), false, false)
+    super::prepare_for(container, false, super::Strips::default(), false, false, None)
         .map_or(true, |p| p.io.reads_barycentrics(&p.p, p.native.wave64))
 }
 

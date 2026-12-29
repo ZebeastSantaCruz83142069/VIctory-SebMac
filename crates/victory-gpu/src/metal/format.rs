@@ -269,9 +269,32 @@ pub(crate) fn shader_writable(f: u64) -> bool {
         && !has_stencil(f)
 }
 
+/// The channels a colour target of format `f` keeps, as `MTLColorWriteMask`
+/// has them (red 8, green 4, blue 2, alpha 1). Any format not known to keep
+/// fewer is said to keep all four.
+pub(crate) fn channels(f: u64) -> u64 {
+    use mtl::*;
+    match f {
+        R8_UNORM | R8_SNORM | R8_UINT | R8_SINT | R16_UNORM | R16_SNORM | R16_UINT | R16_SINT | R16_FLOAT | R32_UINT | R32_SINT | R32_FLOAT => 8,
+        RG8_UNORM | RG8_SNORM | RG8_UINT | RG8_SINT | RG16_UNORM | RG16_SNORM | RG16_UINT | RG16_SINT | RG16_FLOAT | RG32_UINT | RG32_SINT | RG32_FLOAT => 12,
+        RG11B10_FLOAT => 14,
+        _ => 15,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_targets_channels_are_those_its_format_keeps() {
+        let of = |dxgi| channels(pixel(dxgi));
+        assert_eq!([54, 61, 41].map(of), [8; 3], "R16F, R8, R32F: red");
+        assert_eq!([34, 49, 16].map(of), [12; 3], "RG16F, RG8, RG32F: red and green");
+        assert_eq!(of(26), 14, "RG11B10F: no alpha");
+        assert_eq!([24, 28, 87, 10, 2].map(of), [15; 5], "RGB10A2, RGBA8, BGRA8, RGBA16F, RGBA32F: with alpha");
+        assert_eq!([channels(mtl::INVALID), channels(mtl::A8_UNORM)], [15; 2], "not known to keep fewer");
+    }
 
     #[test]
     fn metal_views_block_formats_only_as_their_srgb_twins() {

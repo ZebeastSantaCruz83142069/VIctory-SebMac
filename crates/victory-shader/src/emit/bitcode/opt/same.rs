@@ -7,9 +7,12 @@
 //! A value is the same in the lanes a set of conditions holds in ([`Same::is`]) when it is made of values that are:
 //!
 //! - constants, the group's id, handles, and what a hand-over gives (both halves of a wave load the same slots);
-//! - what a read-only view gives at such an address. Two lanes may read at different times; that nothing writes
-//!   there meanwhile is what `lower::together` rests on for the scalar loads it lets a group branch on. Not a view
-//!   the program could write through, and not title memory by address in a program that stores by address;
+//! - what a read-only view gives at such an address, of a buffer in a program that stores to no buffer, of a texture
+//!   in one that stores to no texture ([`Stored`]). Two lanes may read at different times, and a view the program can
+//!   only read through may be of memory it writes through another (the title's culling programs read and write one
+//!   buffer by two descriptors). `lockstep` takes the same care for the scalar loads it lets a group branch on. That
+//!   no other program writes there meanwhile is what both rest on. Not seen here: a program that writes the memory
+//!   its own constant buffer lies in, or a buffer under a texture it reads (none is known);
 //! - arithmetic on them, and a select between them on a condition that is the same, or that the conditions given
 //!   settle (the value a lane's EXEC bit guards, asked for in the lanes with that bit);
 //! - a join of them where every lane came the same way: the branches since the ways parted are on such conditions too.
@@ -35,8 +38,16 @@ pub(super) struct Same<'a, 'b> {
     pub slots: HashSet<u32>,
     /// Whether what one lane handed over is, too ([`Module::lane_reads`]).
     pub lanes: bool,
-    /// Whether the program stores to title memory by address.
-    pub by_address: bool,
+    /// What the program stores to.
+    pub stored: Stored,
+}
+
+/// Whether a program has an instruction that writes a buffer, and one that writes a texture. Which one it is cannot be
+/// told: two descriptors may be of the same memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Stored {
+    pub buffers: bool,
+    pub textures: bool,
 }
 
 /// One question: the block it is asked in, the conditions the lanes asked about have in common, and the answers so far.
@@ -134,9 +145,11 @@ impl Same<'_, '_> {
                     Effect::Pure | Effect::Reads => match kind {
                         "groupId" | "createHandleFromBinding" | "createHandleFromHeap" | "annotateHandle" => true,
                         "cbufferLoad" | "cbufferLoadLegacy" => true,
-                        "rawBufferLoad" | "bufferLoad" | "textureLoad" | "sampleLevel" | "getDimensions" => {
+                        "rawBufferLoad" | "bufferLoad" | "textureLoad" | "sampleLevel" => {
                             args.get(1).is_some_and(|&h| self.read_only(h))
                         }
+                        // (A size, which no program writes.)
+                        "getDimensions" => args.get(1).and_then(|&h| m.view_of(h)).is_some_and(|(uav, _)| !uav),
                         // The derivatives (unary operations 83 to 86) are a quad's.
                         _ => {
                             arithmetic(name)
@@ -194,53 +207,67 @@ impl Same<'_, '_> {
         true
     }
 
-    /// Whether the program can only read through handle `h`, and nothing it stores by address is seen there.
+    /// Whether nothing the program stores can be seen through handle `h` ([`Stored`]).
     fn read_only(&self, h: V) -> bool {
         let m: &Module = self.n.m;
-        let V::Inst(i) = h else { return false };
-        let Op::Call(f, args) = &m.insts[i as usize].op else {
-            return false;
-        };
-        if m.funcs[*f as usize].name != "dx.op.annotateHandle" {
-            return false;
-        }
-        let Some(&V::Const(k)) = args.get(2) else { return false };
-        let Const::Aggregate(fields) = &m.consts[k as usize].1 else {
-            return false;
-        };
-        // The properties' first dword: bit 12 is a view to write through.
-        let uav = match fields.first().map(|&k| &m.consts[k as usize].1) {
-            Some(Const::Int(p)) => p & 0x1000 != 0,
-            _ => true,
-        };
-        !uav && !(self.by_address && m.by_address(args[1]))
+        // (The host's own tables are no title memory.)
+        m.host_tables.contains(&h)
+            || match m.view_of(h) {
+                Some((false, Kind::Buffer)) => !self.stored.buffers,
+                Some((false, Kind::Texture)) => !self.stored.textures,
+                _ => false,
+            }
     }
 }
 
+/// What a view is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Buffer,
+    Texture,
+    Other,
+}
+
 impl Module {
-    /// Whether handle `h` is one of title memory by address: its place in the heap comes from the page table.
-    pub(super) fn by_address(&self, h: V) -> bool {
-        let mut seen = HashSet::new();
-        let mut work = vec![h];
-        while let Some(V::Inst(i)) = work.pop() {
-            if !seen.insert(i) {
+    /// Whether handle `h` is one to write through, and what it is of; `None` if that is not written in the module.
+    fn view_of(&self, h: V) -> Option<(bool, Kind)> {
+        let V::Inst(i) = h else { return None };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let Some(&V::Const(k)) = args.get(2) else { return None };
+        let Const::Aggregate(fields) = &self.consts[k as usize].1 else {
+            return None;
+        };
+        // The properties' first dword: the low byte is the kind, bit 12 a view to write through.
+        let Const::Int(p) = &self.consts[*fields.first()? as usize].1 else {
+            return None;
+        };
+        let kind = match p & 0xFF {
+            1..=9 => Kind::Texture,
+            10..=12 => Kind::Buffer,
+            _ => Kind::Other,
+        };
+        Some((p & 0x1000 != 0, kind))
+    }
+
+    /// What the instructions with an effect write: both where one does not say.
+    pub(super) fn stored(&self, effects: &[Effect]) -> Stored {
+        let mut stored = Stored::default();
+        for &i in self.blocks.iter().flat_map(|b| &b.body) {
+            let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+            let name = &self.funcs[*f as usize].name;
+            // (Nor does a pixel program's result go into memory, or a lane that ends.)
+            if effects[*f as usize] != Effect::Writes || name == "dx.op.barrier" || name == "dx.op.discard" || name.starts_with("dx.op.storeOutput.") {
                 continue;
             }
-            // Too far to follow: it may be.
-            if seen.len() > 200 {
-                return true;
-            }
-            if let Op::Call(_, args) = &self.insts[i as usize].op
-                && args.iter().any(|a| self.host_tables.contains(a))
-            {
-                return true;
-            }
-            super::super::for_each_operand(&self.insts[i as usize].op, |v| {
-                if matches!(v, V::Inst(_)) {
-                    work.push(v);
-                }
-            });
+            let kind = args.get(1).and_then(|&h| self.view_of(h)).map(|v| v.1);
+            stored.buffers |= kind != Some(Kind::Texture);
+            stored.textures |= kind != Some(Kind::Buffer);
         }
-        false
+        stored
     }
 }

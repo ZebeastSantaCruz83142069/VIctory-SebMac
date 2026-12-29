@@ -30,10 +30,12 @@
 //!   back to the branch, where the target merges no scalar register or SCC
 //!   that the region changed with the value from before. A lane that went
 //!   round arrived there with the old scalars; now it arrives with the
-//!   region's, and nothing after can tell.
+//!   region's, and nothing after can tell. With
+//!   `emit::Options::halves_walk_copies` a scalar moved away and put back is
+//!   no change ([`Roots`]).
 //!
 //! Only the skips around the blocks asked for are left out
-//! ([`walked_with`]): every other region is still gone round, so a lane walks no
+//! ([`walked`]): every other region is still gone round, so a lane walks no
 //! more than the way to the hand-overs.
 //!
 //! What the caller still has to check, with the lane masks of the new
@@ -44,13 +46,15 @@
 //!
 //! The idea is hyphennn's (fxceless/victory-fork 578d459, `without_early_outs`
 //! and `without_skips`) with avatarmanz 4fd34fdd's far early-out; the code
-//! here chooses skips and gives the caller the EXEC values for its check.
-//! The scalar proof follows WinMac a8574df / 69070bf (GPL-3.0-or-later).
+//! here is new: chosen skips only, the stricter rule for a region (no
+//! scalar followed through copies, no join left unread), and the EXEC
+//! values a caller needs for the check.
+
 
 use super::*;
 use crate::structure::Map;
 
-/// A branch [`walked_with`] left out.
+/// A branch [`walked`] left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Skip {
     /// The block that ended in it.
@@ -67,6 +71,9 @@ pub(crate) struct Skip {
     /// The block where the region's way out joins the code that went round
     /// it; none for an early-out (mac: `emit::walk`, whole-wave code).
     pub join: Option<usize>,
+    /// Whether it can be left out only because copies of scalars were
+    /// followed ([`Roots`]).
+    pub copies: bool,
 }
 
 /// The VGPRs `inst` reads as operands: its reads without the old values of
@@ -223,13 +230,13 @@ impl Copies {
 
 /// The skip block `b` ends in, if it is one that can be left out (the
 /// module notes): where the code goes on, the region, and the region's join
-/// (none for an early-out).
+/// (none for an early-out), and whether a scalar copy proof was needed.
 fn skip(
     p: &Program,
     b: usize,
-    restored: &Map<Value, Value>,
+    restored: Option<&Map<Value, Value>>,
     copies: &mut Option<Copies>,
-) -> Option<(usize, Vec<bool>, Option<usize>)> {
+) -> Option<(usize, Vec<bool>, Option<usize>, bool)> {
     let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
         return None;
     };
@@ -262,7 +269,7 @@ fn skip(
         }
     }
     let Some(j) = join else {
-        return Some((next, inside, None));
+        return Some((next, inside, None, false));
     };
     // One way in.
     let side = |x: usize| p.blocks[x].preds.iter().any(|&q| q != b && !inside[q]);
@@ -271,6 +278,7 @@ fn skip(
     }
     // The join merges no scalar the region changed.
     let join = &p.blocks[j];
+    let mut through = false;
     for phi in &join.phis {
         let scalar = match phi.reg {
             Reg::S(c) => c != EXEC && c != EXEC + 1,
@@ -287,6 +295,8 @@ fn skip(
                 if !sgpr(phi.reg) {
                     return None;
                 }
+                let restored = restored?;
+                through = true;
                 let proof = copies.get_or_insert_with(|| Copies::new(p, restored));
                 let root = proof.root(*a)?;
                 if !before.iter().any(|&v| proof.root(v) == Some(root)) {
@@ -295,7 +305,7 @@ fn skip(
             }
         }
     }
-    Some((next, inside, Some(j)))
+    Some((next, inside, Some(j), through))
 }
 
 /// `p` without the skips ([`skip`]) that go round a block of `wanted`, and
@@ -303,11 +313,12 @@ fn skip(
 /// would need blocks copied.
 #[cfg(test)]
 pub(crate) fn walked(p: &Program, wanted: &[bool]) -> Option<(Program, Vec<Skip>)> {
-    walked_with(p, wanted, false, &Map::default())
+    walked_with(p, wanted, None, false)
 }
 
-/// Open the requested regions using the restored spills of this SSA form.
-/// With `keep` (mac, `emit::Options::halves_group_skip`):
+/// [`walked`]; with `restored` (`emit::Options::halves_walk_copies`: the
+/// SGPRs the structure pass found parked in VGPR lanes and read back) copies
+/// of a scalar are followed; or with `keep` (mac, `emit::Options::halves_group_skip`):
 /// the same skips found and checked, but each branch kept where it is, so
 /// that the caller can lower it as one the whole thread group takes
 /// together (`emit::walk`, "Group skips"): the program is then `p` with
@@ -316,22 +327,22 @@ pub(crate) fn walked(p: &Program, wanted: &[bool]) -> Option<(Program, Vec<Skip>
 pub(crate) fn walked_with(
     p: &Program,
     wanted: &[bool],
+    restored: Option<&Map<Value, Value>>,
     keep: bool,
-    restored: &Map<Value, Value>,
 ) -> Option<(Program, Vec<Skip>)> {
     let n = p.blocks.len();
     let mut blocks = p.blocks.clone();
     let mut left = Vec::new();
     let mut copies = None;
     for b in 0..n {
-        if let Some((next, inside, join)) = skip(p, b, restored, &mut copies)
+        if let Some((next, inside, join, copies)) = skip(p, b, restored, &mut copies)
             && inside.iter().zip(wanted).any(|(i, w)| *i && *w)
         {
             // (the branch instruction stays until its EXEC has its new name)
             if !keep {
                 blocks[b].exit = Exit::Jump(next);
             }
-            left.push((b, inside, join));
+            left.push((b, inside, join, copies));
         }
     }
     if left.is_empty() {
@@ -372,7 +383,7 @@ pub(crate) fn walked_with(
     let order = reverse_postorder(&q.blocks);
     let (live_in, _) = liveness(&q.blocks, &order);
     let mut skips = Vec::new();
-    for ((at, inside, join), exec) in left.into_iter().zip(tested) {
+    for ((at, inside, join, copies), exec) in left.into_iter().zip(tested) {
         let mut leaves = Vec::new();
         if let Some(j) = join
             && contains(&live_in[j], Reg::S(EXEC))
@@ -387,16 +398,17 @@ pub(crate) fn walked_with(
             exec,
             leaves,
             join,
+            copies,
         });
     }
     Some((q, skips))
 }
 
-/// The [`Skip`] of the branch at `at` where `p` still has it (none was left
-/// out): for a skip the thread group takes together (`emit::lockstep`; from
-/// WinMac c227f1c, GPL-3.0-or-later).
-pub(crate) fn kept_skip(p: &Program, at: usize, restored: &Map<Value, Value>) -> Option<Skip> {
-    let (_, inside, join) = skip(p, at, restored, &mut None)?;
+/// The [`Skip`] the branch at the end of block `at` is, still in its place
+/// in `p` (`emit::lockstep`; from WinMac, its `ir/walk.rs`); `restored` as
+/// [`walked_with`] takes it.
+pub(crate) fn kept_skip(p: &Program, at: usize, restored: Option<&Map<Value, Value>>) -> Option<Skip> {
+    let (_, inside, join, copies) = skip(p, at, restored, &mut None)?;
     let exec = p.blocks[at].insts.last()?.read(Reg::S(EXEC))?;
     let order = reverse_postorder(&p.blocks);
     let (live_in, _) = liveness(&p.blocks, &order);
@@ -408,7 +420,14 @@ pub(crate) fn kept_skip(p: &Program, at: usize, restored: &Map<Value, Value>) ->
             leaves.push((x, exec_at_end(p, x)?));
         }
     }
-    Some(Skip { at, inside, exec, leaves, join })
+    Some(Skip {
+        at,
+        inside,
+        exec,
+        leaves,
+        join,
+        copies,
+    })
 }
 
 /// EXEC's low dword at the end of block `b`, where it is live: the block's
@@ -653,7 +672,7 @@ mod tests {
                 (&[0xBE84_037E], false), // EXEC
             ] {
                 let p = scalar_if(body);
-                let result = walked_with(&p, &all(&p), keep, &Map::default());
+                let result = walked_with(&p, &all(&p), Some(&Map::default()), keep);
                 assert_eq!(result.is_some(), ok, "body={body:x?} keep={keep}");
             }
         }
@@ -669,8 +688,8 @@ mod tests {
         let st = crate::structure::structure(&p).unwrap();
         assert_eq!(st.restored.len(), 1);
         for keep in [false, true] {
-            assert!(walked_with(&p, &all(&p), keep, &Map::default()).is_none());
-            assert!(walked_with(&p, &all(&p), keep, &st.restored).is_some());
+            assert!(walked_with(&p, &all(&p), Some(&Map::default()), keep).is_none());
+            assert!(walked_with(&p, &all(&p), Some(&st.restored), keep).is_some());
         }
     }
 
@@ -684,6 +703,124 @@ mod tests {
         proof.0.insert(Value(5), Value(6));
         proof.0.insert(Value(6), Value(5));
         assert_eq!(proof.join(&phi(vec![Value(5), Value(4)])), None);
+    }
+
+    /// A scalar the region moves through another register and puts back (the
+    /// register allocator's swaps) is not changed: the region is walked. One
+    /// that comes back with another value is (WinMac a8574df's test).
+    #[test]
+    fn a_scalar_moved_and_put_back_is_not_changed() {
+        let moved = |first: u32| {
+            build_words(&[
+                0xBE84_0381, // s_mov_b32 s4, 1
+                SAVE,
+                CMPX,
+                execz(2),
+                first,
+                0xBE84_0305, // s_mov_b32 s4, s5
+                RESTORE,
+                0x7E04_0204, // v_mov_b32 v2, s4
+                S_ENDPGM,
+            ])
+        };
+        let through = |p: &Program| walked_with(p, &all(p), Some(&Map::default()), false).is_some();
+        let p = moved(0xBE85_0304); // s_mov_b32 s5, s4
+        assert!(p.blocks[2].phis.iter().any(|f| f.reg == Reg::S(4)));
+        assert!(through(&p));
+        assert!(walked(&p, &all(&p)).is_none(), "without the switch it is refused as before");
+        let p = moved(0xBE85_0380); // s_mov_b32 s5, 0
+        assert!(!through(&p));
+    }
+
+    /// Put back on one way through the region only: it is changed on the
+    /// other.
+    #[test]
+    fn a_scalar_put_back_on_one_way_only_is_changed() {
+        let body = |other: u32| {
+            build_words(&[
+                0xBE84_0381, // s_mov_b32 s4, 1
+                SAVE,
+                CMPX,
+                execz(6),
+                0xBE85_0304, // s_mov_b32 s5, s4
+                0xBF06_8006, // s_cmp_eq_u32 s6, 0
+                0xBF84_0002, // s_cbranch_scc0 +2
+                0xBE84_0305, // s_mov_b32 s4, s5
+                0xBF82_0001, // s_branch +1
+                other,
+                RESTORE,
+                0x7E04_0204, // v_mov_b32 v2, s4
+                S_ENDPGM,
+            ])
+        };
+        let through = |p: &Program| walked_with(p, &all(p), Some(&Map::default()), false).is_some();
+        assert!(through(&body(0xBE84_0305))); // s_mov_b32 s4, s5: on both ways
+        assert!(!through(&body(0xBE84_0380))); // s_mov_b32 s4, 0: on one another value
+    }
+
+    /// In a loop that counts s4: the region puts back this round's value from
+    /// its copy (walked), the value of the round before from a copy that
+    /// copy was moved to (a change), or a copy taken before this round's
+    /// count (a change).
+    #[test]
+    fn a_value_of_the_round_before_is_a_change() {
+        let round = |after: u32, back: u32| {
+            build_words(&[
+                0xBE84_0381, // s_mov_b32 s4, 1
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xBE86_0305, // s_mov_b32 s6, s5 (the loop)
+                0xBE85_0304, // s_mov_b32 s5, s4
+                after,
+                SAVE,
+                CMPX,
+                execz(1),
+                back,
+                RESTORE,
+                0x7E04_0204, // v_mov_b32 v2, s4
+                0x8004_8104, // s_add_u32 s4, s4, 1
+                0xBF0A_8A04, // s_cmp_lt_u32 s4, 10
+                0xBF85_FFF4, // s_cbranch_scc1 -12
+                S_ENDPGM,
+            ])
+        };
+        const NOP: u32 = 0xBF80_0000;
+        let through = |p: &Program| walked_with(p, &all(p), Some(&Map::default()), false).is_some();
+        let p = round(NOP, 0xBE84_0305); // s_mov_b32 s4, s5
+        assert!(p.blocks.iter().any(|b| b.preds.len() == 2 && b.phis.iter().any(|f| f.reg == Reg::S(6) || f.reg == Reg::S(5))), "a loop");
+        assert!(through(&p));
+        assert!(!through(&round(NOP, 0xBE84_0306))); // s_mov_b32 s4, s6
+        assert!(!through(&round(0x8004_8104, 0xBE84_0305))); // counted after the copy was taken
+    }
+
+    /// A scalar parked in a VGPR lane and read back is not changed, by what
+    /// the structure pass says of the lane; one read from another lane is.
+    #[test]
+    fn a_scalar_parked_in_a_vgpr_lane_and_read_back_is_not_changed() {
+        let parked = |lane: u32| {
+            build_words(&[
+                0xBE84_0381, // s_mov_b32 s4, 1
+                SAVE,
+                CMPX,
+                execz(5),
+                0xD761_0005,
+                0x0001_0604, // v_writelane_b32 v5, s4, 3
+                0xBE84_0380, // s_mov_b32 s4, 0
+                0xD760_0004,
+                0x0001_0105 | lane << 9, // v_readlane_b32 s4, v5, <lane>
+                RESTORE,
+                0x7E04_0204, // v_mov_b32 v2, s4
+                S_ENDPGM,
+            ])
+        };
+        let p = parked(3);
+        let restored = crate::structure::structure(&p).unwrap().restored;
+        assert_eq!(restored.len(), 1);
+        let (_, skips) = walked_with(&p, &all(&p), Some(&restored), false).expect("walked");
+        assert!(skips[0].copies);
+        assert!(walked_with(&p, &all(&p), Some(&Map::default()), false).is_none());
+        let p = parked(2);
+        let restored = crate::structure::structure(&p).unwrap().restored;
+        assert!(walked_with(&p, &all(&p), Some(&restored), false).is_none());
     }
 
     /// The early-out: the branch to the end is left out and the lanes that
