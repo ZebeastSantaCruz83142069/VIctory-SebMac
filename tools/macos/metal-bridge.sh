@@ -216,6 +216,20 @@ static int arc_new_segment(void);
 static void arc_say(int now);
 static void save_archive_at_exit(void);
 static int archive_saved_at_exit; // that is asked for (`process_exit` runs no atexit function)
+// One damaged or incompatible Metal segment must not prevent other segments
+// from loading, or stop the first launch. Empty writers use the same path.
+// Adapted from ZverDVD 0.6.5 arc_open_some.
+static id<MTLBinaryArchive> arc_open_safe(MTLBinaryArchiveDescriptor *d, NSError **error)
+{
+    if (error) *error = nil;
+    @try {
+        return [device newBinaryArchiveWithDescriptor:d error:error];
+    } @catch (NSException *exception) {
+        if (error) *error = [NSError errorWithDomain:@"VIctory.Metal" code:1
+                                          userInfo:@{NSLocalizedDescriptionKey: exception.name ?: @"Metal refused this archive"}];
+        return nil;
+    }
+}
 static void init_cache(void)
 {
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
@@ -274,7 +288,7 @@ static void init_cache(void)
         if (![f hasPrefix:@"pipelines"] || ![f hasSuffix:@".metallib"]) continue;
         MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
         bd.url = [NSURL fileURLWithPath:[root stringByAppendingPathComponent:f]];
-        id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        id<MTLBinaryArchive> a = arc_open_safe(bd, &err);
         if (!a) {
             fprintf(stderr, "victory_metal: pipeline archive %s not loaded (%s)\n", f.UTF8String, err.localizedDescription.UTF8String ?: "?");
             continue;
@@ -314,7 +328,7 @@ static NSArray *arc_lookup(void)
 // A new archive for the adds from here on (on the queue, or at the start), with a file of its own.
 static int arc_new_segment(void)
 {
-    id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil];
+    id<MTLBinaryArchive> a = arc_open_safe([MTLBinaryArchiveDescriptor new], NULL);
     // The previous writer may already be published in arc_all. Even if
     // allocation fails, never append to it or overwrite its file again.
     binary_archive = a;
@@ -11424,9 +11438,171 @@ static struct lc_report *lc_attach(MTLRenderPassDescriptor *pass, id<MTLCommandB
     }];
     return buffer.contents;
 }
+// VICTORY_METAL_SHADOW_PAIRS=1 (off by default; victory-gpu `pipeline::shadow_pairs`): the title's two programs that blur a
+// shadow's density into 256x256, along x and along y, take each sample twice: the weights are a tent of whole steps, so a
+// texel and its neighbour read the same places but one. Our kernel does the two at once, with half the samples. It looks at
+// what is bound first, on the GPU: a source of 256x256 or 512x512 with one level, a target of 256x256, and the step and the
+// radius the pairing holds for. If anything is else it writes nothing, and the title's program runs as it would have: its
+// dispatch comes after ours, indirect, of no groups or of all. A size that does not fit usually lasts: after three
+// refusals and no pair the axis is left alone for 60 dispatches. After WinMac's WINMAC_SHADOW_26
+// (tools/metal/bridge/shadow-blur.h, 313d6f9, GPL-3.0-or-later); not theirs: counters on the GPU for a handler a command
+// buffer, one barrier for three (the title's own stand before and after), the program known by the title's hash.
+static const char *SHADOW_PAIRS_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct SeenImage { ulong address; texture2d<float> image; ulong metadata; };\n"
+    "struct SeenOutput { ulong address; texture2d<float, access::write> image; ulong metadata; };\n"
+    "struct SeenData { device const float *data; ulong view, length; };\n"
+    "kernel void shadow_pair(device const SeenImage *images [[buffer(0)]], constant uint *root [[buffer(2)]],\n"
+    "                        device uint *route [[buffer(3)]], constant uint &vertical [[buffer(4)]],\n"
+    "                        device const SeenOutput *outputs [[buffer(5)]], device const SeenData *data [[buffer(6)]],\n"
+    "                        device atomic_uint *counts [[buffer(7)]], uint2 at [[thread_position_in_grid]]) {\n"
+    "    uint slot = root[5] >> 5;\n"
+    "    auto input = images[slot].image;\n"
+    "    auto output = outputs[slot + 1].image;\n"
+    "    auto set = data + (root[4] >> 5) + 101;\n"
+    "    uint why = 0;\n"
+    "    float radius = 0;\n"
+    "    if (uint(set->length) < 1092 || !set->data) why = 1;\n"
+    "    else {\n"
+    "        radius = set->data[271];\n"
+    "        uint side = input.get_width();\n"
+    "        if ((side != 256 && side != 512) || input.get_height() != side || output.get_width() != 256 ||\n"
+    "            output.get_height() != 256 || input.get_num_mip_levels() != 1) why = 2;\n"
+    "        else if (set->data[272] != 1.0f / 512.0f || !(radius >= 1 && radius <= 16) || floor(radius * 2) != radius * 2) why = 3;\n"
+    "    }\n"
+    "    if (all(at == 0)) {\n"
+    "        route[0] = why ? 32 : 0; route[1] = 32; route[2] = 1;\n"
+    "        atomic_fetch_add_explicit(&counts[vertical * 4 + why], 1, memory_order_relaxed);\n"
+    "        if (why == 2) {\n"
+    "            atomic_store_explicit(&counts[8 + vertical * 2], input.get_width() << 16 | input.get_height(), memory_order_relaxed);\n"
+    "            atomic_store_explicit(&counts[9 + vertical * 2], output.get_width() << 16 | output.get_height(), memory_order_relaxed);\n"
+    "        }\n"
+    "    }\n"
+    "    if (why) return;\n"
+    "    uint2 along = vertical ? uint2(0, 1) : uint2(1, 0), pos = at + along * at;\n"
+    "    float3 first = 0, second = 0;\n"
+    "    float total = 0;\n"
+    "    constexpr sampler edge(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    "    for (uint n = 1; n <= uint(2 * radius); n++) {\n"
+    "        float off = float(n) - radius, weight = radius - abs(off);\n"
+    "        float3 taken = input.sample(edge, (float2(pos) + 0.5f + float2(along) * off) / 256.0f, level(0)).xyz;\n"
+    "        first = fma(float3(weight), taken, first);\n"
+    "        second = fma(float3(radius - abs(off - 1)), taken, second);\n"
+    "        total += weight;\n"
+    "    }\n"
+    "    float part = 1.0f / total;\n"
+    "    output.write(float4(first * part, 0), pos);\n"
+    "    output.write(float4(second * part, 0), pos + along);\n"
+    "}\n";
+enum { SB_MOST = 16, SB_ROUTES = 256, SB_AWAY = 60 };
+static struct { _Atomic u64 handle; _Atomic int axis; } sb_list[SB_MOST]; // written under conc_lock
+static _Atomic int sb_n;
+static id<MTLComputePipelineState> sb_pipeline;
+// The dispatches' groups, three words each, a ring; and the kernel's counts: an axis' four (paired; refused by data, by size,
+// by the filter's numbers), then an axis' last sizes refused.
+static id<MTLBuffer> sb_routes, sb_counts;
+static _Atomic unsigned sb_at, sb_away[2], sb_left[2], sb_unread;
+static int sb_make(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        MTLCompileOptions *co = [MTLCompileOptions new];
+        co.mathMode = MTLMathModeSafe;
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:SHADOW_PAIRS_SOURCE] options:co error:&e];
+        id<MTLFunction> f = [l newFunctionWithName:@"shadow_pair"];
+        id<MTLComputePipelineState> p = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        sb_routes = [device newBufferWithLength:SB_ROUTES * 16 options:MTLResourceStorageModePrivate];
+        sb_counts = [device newBufferWithLength:48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (sb_counts) memset(sb_counts.contents, 0, sb_counts.length);
+        if (sb_routes && sb_counts && p.maxTotalThreadsPerThreadgroup >= 64) sb_pipeline = p;
+        if (!sb_pipeline) fprintf(stderr, "victory_metal: VICTORY_METAL_SHADOW_PAIRS: NOT applied, its kernel did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+    });
+    return sb_pipeline != nil;
+}
+static void sb_add(u64 handle, int axis)
+{
+    os_unfair_lock_lock(&conc_lock);
+    int i = 0;
+    while (i < atomic_load(&sb_n) && atomic_load(&sb_list[i].handle)) i++;
+    if (i < SB_MOST) {
+        sb_list[i].axis = axis;
+        atomic_store(&sb_list[i].handle, handle);
+        if (i == atomic_load(&sb_n)) atomic_store(&sb_n, i + 1);
+    }
+    os_unfair_lock_unlock(&conc_lock);
+}
+static void sb_drop(u64 handle)
+{
+    for (int i = 0; i < atomic_load(&sb_n); i++) {
+        u64 was = handle;
+        atomic_compare_exchange_strong(&sb_list[i].handle, &was, 0);
+    }
+}
+static void sb_say(void)
+{
+    static _Atomic u64 last;
+    static unsigned said[8];
+    u64 was = atomic_load(&last), now = now_ns();
+    if (!was) { atomic_compare_exchange_strong(&last, &was, now); return; }
+    if (now - was < 5000000000ull || !atomic_compare_exchange_strong(&last, &was, now)) return;
+    const unsigned *c = sb_counts.contents;
+    unsigned n[8];
+    for (int i = 0; i < 8; i++) { const unsigned v = c[i]; n[i] = v - said[i]; said[i] = v; }
+    fprintf(stderr, "victory_metal: shadow pairs (VICTORY_METAL_SHADOW_PAIRS=1), 5 s: paired %u along x, %u along y; the title's own program after all: data %u, "
+            "size %u (the last %ux%u into %ux%u along x, %ux%u into %ux%u along y), filter %u; not tried %u, of them bound another way %u\n",
+            n[0], n[4], n[1] + n[5], n[2] + n[6], c[8] >> 16, c[8] & 0xffff, c[9] >> 16, c[9] & 0xffff, c[10] >> 16, c[10] & 0xffff, c[11] >> 16, c[11] & 0xffff,
+            n[3] + n[7], atomic_exchange(&sb_left[0], 0) + atomic_exchange(&sb_left[1], 0), atomic_exchange(&sb_unread, 0));
+}
+// The slots the title's program reads: data at 101 past its first word's, the source at the second's, the target after it.
+// Only that there is something to look at; what it is, the kernel sees.
+static int sb_bound(const u64 *o, id<MTLBuffer> heap)
+{
+    if (!heap || !o[3] || o[4] != 40 || o[5] != 32 || o[6] != 32 || o[7] != 1 || o[8] != 8 || o[9] != 8 || o[10] != 1 || heap.storageMode != MTLStorageModeShared) return 0;
+    uint32_t root[10];
+    memcpy(root, (const void *)(uintptr_t)o[3], sizeof root);
+    const u64 data = (u64)(root[4] >> 5) + 101, source = root[5] >> 5, slots = heap.length / 24;
+    if ((root[4] | root[5]) & 31 || data >= slots || source + 1 >= slots || data == source || data == source + 1) return 0;
+    const u64 *e = heap.contents;
+    return e && (uint32_t)e[3 * data + 2] >= 1092 && e[3 * data] && !(e[3 * data] & 3) && e[3 * source + 1] && e[3 * source + 4] && e[3 * source + 1] != e[3 * source + 4];
+}
+// Dispatch `o` (K_DISPATCH's words), the title's `pipeline`, its heaps and arguments set: 1 if it was recorded here, with the
+// title's pipeline set again.
+static int sb_dispatch(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipeline, const u64 *o)
+{
+    int axis = -1;
+    for (int i = 0; i < atomic_load(&sb_n) && axis < 0; i++) if (atomic_load(&sb_list[i].handle) == o[0]) axis = sb_list[i].axis;
+    if ((unsigned)axis > 1 || !o[0] || !o[1]) return 0;
+    sb_say();
+    unsigned away = atomic_load(&sb_away[axis]);
+    while (away) if (atomic_compare_exchange_weak(&sb_away[axis], &away, away - 1)) { atomic_fetch_add(&sb_left[axis], 1); return 0; }
+    if (!sb_bound(o, OBJ(o[1]))) { atomic_fetch_add(&sb_left[axis], 1); atomic_fetch_add(&sb_unread, 1); return 0; }
+    // (Counts of command buffers done: late by a frame or two, and enough to see that a size lasts.)
+    static _Atomic unsigned paired[2], refused[2];
+    const unsigned *c = sb_counts.contents;
+    const unsigned good = c[4 * axis], bad = c[4 * axis + 2];
+    if (good != atomic_load(&paired[axis])) { atomic_store(&paired[axis], good); atomic_store(&refused[axis], bad); }
+    else if (bad - atomic_load(&refused[axis]) >= 3) { atomic_store(&refused[axis], bad); atomic_store(&sb_away[axis], SB_AWAY); }
+    const NSUInteger route = (atomic_fetch_add(&sb_at, 1) % SB_ROUTES) * 16;
+    const uint32_t vertical = (uint32_t)axis;
+    [enc setComputePipelineState:sb_pipeline];
+    [enc setBuffer:sb_routes offset:route atIndex:3];
+    [enc setBytes:&vertical length:4 atIndex:4];
+    [enc setBuffer:OBJ(o[1]) offset:0 atIndex:5];
+    [enc setBuffer:OBJ(o[1]) offset:0 atIndex:6];
+    [enc setBuffer:sb_counts offset:0 atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(axis ? 32 : 16, axis ? 16 : 32, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    // (The one or the other writes the target: only the groups are waited for.)
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [enc setComputePipelineState:pipeline];
+    [enc dispatchThreadgroupsWithIndirectBuffer:sb_routes indirectBufferOffset:route threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    return 1;
+}
 static void conc_drop(u64 handle)
 {
     nb_drop(handle);
+    if (atomic_load(&sb_n)) sb_drop(handle);
     if (atomic_load_explicit(&cull_pipe, memory_order_relaxed) == handle) {
         u64 old = handle;
         atomic_compare_exchange_strong(&cull_pipe, &old, 0);
@@ -11557,6 +11733,50 @@ static u64 pf_find(u64 handle)
     return fnv;
 }
 
+// VICTORY_METAL_GROUP_SIZE=1 (off by default): a compute pipeline is told its program's thread group size when it is made
+// (macOS 26 and on), as FDS_METAL_REQ_TPG of florida-driving-sim 0.10.2 (`apply_compute_hints`, GPL-3.0-or-later; WinMac
+// has the same). Metal then takes no other size from a dispatch: the title's carry the size the converter gave for the
+// first pipeline (`three`), so a second one (`first`, its handle) is told its own only where the first was told the
+// same. More threads than the device allows end the process in Metal: such a size is not told. The converted functions
+// and their cache keys stay; the binary archive tells a pipeline with a size from one without (both are misses in the
+// other's), so the first run with the switch builds the compute pipelines again.
+@protocol victory_group_size // (declared here: the SDK has it since macOS 26's)
+@property (readwrite, nonatomic) MTLSize requiredThreadsPerThreadgroup;
+@end
+static _Atomic u64 gs_n[4]; // told; no size, or too large; a second pipeline unlike its first; refused, and made without
+static int group_size_on(void)
+{
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("VICTORY_METAL_GROUP_SIZE");
+        on = v && !strcmp(v, "1") && [[MTLComputePipelineDescriptor new] respondsToSelector:@selector(setRequiredThreadsPerThreadgroup:)]; // (the class itself says no)
+        if (v && *v) fprintf(stderr, "victory_metal: VICTORY_METAL_GROUP_SIZE=%s: compute pipelines are %stold their thread group size\n", v, on ? "" : "not ");
+    });
+    return on;
+}
+static MTLSize gs_of(u64 handle)
+{
+    id<victory_group_size> p = (__bridge id)(void *)(uintptr_t)handle;
+    return [(id)p respondsToSelector:@selector(requiredThreadsPerThreadgroup)] ? p.requiredThreadsPerThreadgroup : MTLSizeMake(0, 0, 0);
+}
+static int gs_tell(MTLComputePipelineDescriptor *cd, const u64 t[3], u64 first)
+{
+    if (!group_size_on()) return 0;
+    const MTLSize most = device.maxThreadsPerThreadgroup;
+    int why = !t[0] || !t[1] || !t[2] || t[0] > most.width || t[1] > most.height || t[2] > most.depth || t[0] > most.width / t[1] / t[2];
+    if (!why && first) {
+        const MTLSize f = gs_of(first);
+        if (f.width != t[0] || f.height != t[1] || f.depth != t[2]) why = 2;
+    }
+    if (!why) ((id<victory_group_size>)(id)cd).requiredThreadsPerThreadgroup = MTLSizeMake(t[0], t[1], t[2]);
+    const u64 n = atomic_fetch_add(&gs_n[why], 1) + 1;
+    if (!(n & (n - 1))) // the first of each, and every doubling
+        fprintf(stderr, "victory_metal: VICTORY_METAL_GROUP_SIZE: told %llu (now %llux%llux%llu); no size or too large %llu, second unlike its first %llu, refused %llu\n",
+                atomic_load(&gs_n[0]), t[0], t[1], t[2], atomic_load(&gs_n[1]), atomic_load(&gs_n[2]), atomic_load(&gs_n[3]));
+    return !why;
+}
+
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
@@ -11566,6 +11786,11 @@ static NTSTATUS make_pipeline(void *p)
     if (a->kind == 0x200 || a->kind == 0x300) {
         nb_chain_add(a->handle, a->kind == 0x300);
         a->ok = 1;
+        return 0;
+    }
+    if (a->kind == 0x900) {
+        a->ok = a->handle && a->threads_x <= 1 && sb_make();
+        if (a->ok) sb_add(a->handle, (int)a->threads_x);
         return 0;
     }
     if (a->kind == 0x600 && (a->threads_y == 2 || a->threads_y == 3)) {
@@ -11629,6 +11854,10 @@ static NTSTATUS make_pipeline(void *p)
         t = now_ns();
         NSError *error = nil;
         id<MTLComputePipelineState> pipeline = nil;
+        u64 group[3] = {0, 0, 0}; // (`threads_x` keeps the caller's words where the converter gave none)
+        if (group_size_on()) three(json, "tg_size", group);
+        const u64 first = nobounds || second ? plain : 0;
+        int told = 0;
         // VICTORY_METAL_LABELS=1: the pipeline's label is its container's FNV-1a (as the log line below gives it).
         NSString *label = nil;
         if (metal_labels()) {
@@ -11636,15 +11865,17 @@ static NTSTATUS make_pipeline(void *p)
             for (u64 i = 0; i < a->len; i++) lh = (lh ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
             label = [NSString stringWithFormat:@"c %016llx", (unsigned long long)lh];
         }
-        if (label && !use_binary_archive()) {
+        if ((label || group_size_on()) && !use_binary_archive()) {
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
-            cd.label = label;
+            if (label) cd.label = label;
+            told = gs_tell(cd, group, first);
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
         } else if (use_binary_archive()) {
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
             if (label) cd.label = label;
+            told = gs_tell(cd, group, first);
             cd.binaryArchives = arc_lookup();
             if (cd.binaryArchives) pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
             arc_note(pipeline ? 0 : 1, nil);
@@ -11654,6 +11885,12 @@ static NTSTATUS make_pipeline(void *p)
                 if (pipeline) arc_add(cd);
             }
         } else {
+            pipeline = [device newComputePipelineStateWithFunction:function error:&error];
+        }
+        if (!pipeline && told) { // as without the switch
+            atomic_fetch_add(&gs_n[3], 1);
+            fprintf(stderr, "victory_metal: VICTORY_METAL_GROUP_SIZE: %llux%llux%llu refused (%s), made without\n", group[0], group[1], group[2], error.localizedDescription.UTF8String ?: "?");
+            error = nil;
             pipeline = [device newComputePipelineStateWithFunction:function error:&error];
         }
         a->build_us = (now_ns() - t) / 1000;
@@ -17303,8 +17540,9 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                     [compute setBytes:(const void *)(uintptr_t)o[3] length:o[4] atIndex:2];
                     cur_ctlab = 0;
                 }
-                [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
-                        threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
+                if (!atomic_load(&sb_n) || !sb_dispatch(compute, OBJ(run_), o))
+                    [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
+                            threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                 compute_dirty = 3;
                 const int direct_cull = cull && o[0] == cull && o[5] && o[6] && o[7];
                 if (direct_cull) atomic_fetch_add(&direct_culls, 1);

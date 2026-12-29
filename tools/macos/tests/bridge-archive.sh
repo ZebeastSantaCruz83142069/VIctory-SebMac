@@ -22,7 +22,7 @@ trap 'rm -rf "$tmp"' EXIT
 typedef uint64_t u64;
 
 static u64 now_ns(void) { return 1; }
-static unsigned fail_alloc, fail_save, refuse_add, mutated, stored;
+static unsigned throw_alloc, fail_alloc, fail_save, refuse_add, mutated, stored;
 static NSMutableArray *saved_ids;
 static NSMutableDictionary *labels;
 
@@ -57,6 +57,7 @@ static NSMutableDictionary *labels;
 @end
 @implementation Device
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)e {
+    if (throw_alloc) { throw_alloc--; [NSException raise:@"TestArchiveRejected" format:@"bad segment"]; }
     if (fail_alloc) { fail_alloc--; return nil; }
     Archive *segment = [Archive new];
     segment.ids = [NSMutableArray new];
@@ -67,6 +68,7 @@ static Device *device;
 static NSString *archive_path;
 OBJC
     sed -n '/^static id<MTLBinaryArchive> binary_archive;/,/^static int gpu_family;$/p;
+            /^static id<MTLBinaryArchive> arc_open_safe(/,/^}$/p;
             /^static u64 arc_loaded, arc_size/,/^static int archive_saved_at_exit;/p;
             /^\/\/ The archive.s line (VICTORY_METAL_CACHE,/,/^\/\/ Serials are taken and committed/p' "$src"
     cat <<'OBJC'
@@ -89,7 +91,15 @@ int main(int argc, char **argv) { @autoreleasepool {
     archive_save_queue = dispatch_queue_create("test.archive", DISPATCH_QUEUE_SERIAL);
     arc_pending = [NSMutableArray new];
     arc_all = @[];
+    NSError *error = nil;
+    throw_alloc = 1;
+    REQUIRE(!arc_open_safe([MTLBinaryArchiveDescriptor new], &error));
+    REQUIRE([error.localizedDescription isEqualToString:@"TestArchiveRejected"]);
+    REQUIRE(arc_open_safe([MTLBinaryArchiveDescriptor new], &error) && !error);
+    throw_alloc = 1;
+    REQUIRE(!arc_new_segment() && !binary_archive && !archive_path);
     REQUIRE(arc_new_segment());
+    puts("A rejected archive leaves the following segment usable.");
     add([MTLRenderPipelineDescriptor new], 1);
     fail_alloc = 1; // a save succeeds, but Metal cannot start a fresh segment
     save();
