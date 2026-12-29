@@ -34,6 +34,16 @@ pub(super) fn on() -> bool {
 /// The title's polls of a status entry that was still pending.
 static PENDING_POLLS: AtomicU64 = AtomicU64::new(0);
 
+/// Second file reads begun in this reporting window, including cache
+/// fallbacks. A declined retry or another look at a page list is no read.
+static FILE_RETRIES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn file_retry() {
+    if on() {
+        FILE_RETRIES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Counts a poll that found the entry pending.
 pub(super) fn pending_poll() {
     if on() {
@@ -130,6 +140,10 @@ impl Stats {
     /// The line for a window of `elapsed`, and a fresh window (reads still
     /// open stay).
     pub(super) fn line(&mut self, elapsed: Duration, now: &Now) -> String {
+        self.line_with_retries(elapsed, now, &FILE_RETRIES)
+    }
+
+    fn line_with_retries(&mut self, elapsed: Duration, now: &Now, retries: &AtomicU64) -> String {
         let secs = elapsed.as_secs_f64().max(1e-3);
         let oldest = self
             .open
@@ -157,12 +171,14 @@ impl Stats {
             )
         };
         let polls = PENDING_POLLS.swap(0, Ordering::Relaxed);
+        let retried = retries.swap(0, Ordering::Relaxed);
+        let label = if retried == 0 { "no retries" } else { "file reads" };
         let line = format!(
             "dstorage lag ({secs:.1} s): reads {} ({:.0}/s), in {:.1} MB/s, out {:.1} MB/s; \
              latency ms p50 {:.1} p95 {:.1} max {:.1}; by class (low, normal, high: n p95/max) {} | {} | {}; \
              worker ms p50 {:.2} p95 {:.2} max {:.1}; waiting {} (most on one queue {}), running {}, held for Submit {}, \
-             oldest open {:.0} ms; staging {:.1}/{:.0} MiB, waits for staging {}; failed {}, dropped {}, retried 0 \
-             (no retries); title polls of a pending status {:.0}/s; status entries ms from queued to written (n p50/p95/max): \
+             oldest open {:.0} ms; staging {:.1}/{:.0} MiB, waits for staging {}; failed {}, dropped {}, retried {retried} \
+             ({label}); title polls of a pending status {:.0}/s; status entries ms from queued to written (n p50/p95/max): \
              after batches under 1 MiB {}, after others {}",
             all.len(),
             all.len() as f64 / secs,
@@ -212,6 +228,18 @@ mod tests {
         assert_eq!(quantile_ms(&v, 1.0), 100.0);
         assert_eq!(quantile_ms(&[], 0.95), 0.0);
         assert_eq!(quantile_ms(&[7000], 0.5), 7.0);
+    }
+
+    #[test]
+    fn file_retries_are_reported_once_per_window() {
+        let mut stats = Stats::default();
+        let now = Now { waiting: 0, running: 0, held: 0, staged: 0, staging: 0, staging_waits: 0 };
+        let retries = AtomicU64::new(3);
+        let mut line = || stats.line_with_retries(Duration::from_secs(5), &now, &retries);
+        assert!(line().contains("failed 0, dropped 0, retried 3 (file reads); title polls"));
+        assert!(line().contains("failed 0, dropped 0, retried 0 (no retries); title polls"));
+        retries.fetch_add(1, Ordering::Relaxed);
+        assert!(line().contains("retried 1 (file reads); title polls"));
     }
 
     #[test]

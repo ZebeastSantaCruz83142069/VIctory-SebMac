@@ -1557,6 +1557,10 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
     } else {
         None
     };
+    if cache_tried {
+        // A hit or a successful first fill already returned above.
+        stats::file_retry();
+    }
     let source = read_source(request, input).map_err(|hr| fail(hr, "reading the source"))?;
     let done = || {
         tracing::trace!(
@@ -1626,9 +1630,6 @@ fn unpack_bc(bc: u8, src: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), 
         Ok("check") => BcMode::Check,
         _ => BcMode::Scalar,
     });
-    if mode == BcMode::Scalar || FAILED.load(Ordering::Relaxed) {
-        return bcpack::decode(bc, src, out, tables);
-    }
     unpack_bc_as(bc, src, out, tables, mode, &FAILED)
 }
 
@@ -1640,13 +1641,44 @@ fn unpack_bc_as(
     mode: BcMode,
     failed: &AtomicBool,
 ) -> Result<(), bcpack::Error> {
+    unpack_bc_with(bc, src, out, tables, mode, failed, |dst| bcpack::decode_wide(bc, src, dst, tables))
+}
+
+/// ZverDVD 0.6.5 catches Rust panics in the optional wide decoder. Keep
+/// an unwind from stranding the worker and its ordered request. The guard
+/// uses the decoder's existing staging. Only comparison adds a trial image.
+/// The original decoder owns all final error decisions.
+fn unpack_bc_with(
+    bc: u8,
+    src: &[u8],
+    out: &mut [u8],
+    tables: &Tables,
+    mode: BcMode,
+    failed: &AtomicBool,
+    wide: impl FnOnce(&mut [u8]) -> Result<(), bcpack::Error>,
+) -> Result<(), bcpack::Error> {
+    if mode == BcMode::Scalar || failed.load(Ordering::Relaxed) {
+        return bcpack::decode(bc, src, out, tables);
+    }
+    let attempt = |dst: &mut [u8]| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wide(dst))) {
+            Ok(result) => result.is_ok(),
+            Err(_) => {
+                if !failed.swap(true, Ordering::Relaxed) {
+                    tracing::error!(bc, "BCPack wide decoder panicked, disabling it and using scalar decoding");
+                }
+                false
+            }
+        }
+    };
     if mode == BcMode::Check {
         // Check mode always publishes the established decoder's bytes.
         bcpack::decode(bc, src, out, tables)?;
         let mut trial = vec![0; out.len()];
-        if bcpack::decode_wide(bc, src, &mut trial, tables).is_err() || trial.as_slice() != out {
-            failed.store(true, Ordering::Relaxed);
-            tracing::error!(bc, "BCPack comparison failed, disabling wide decoder");
+        if !attempt(&mut trial) || trial.as_slice() != out {
+            if !failed.swap(true, Ordering::Relaxed) {
+                tracing::error!(bc, "BCPack comparison failed, disabling wide decoder");
+            }
         } else {
             static CHECKED: AtomicU64 = AtomicU64::new(0);
             let checked = CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1656,14 +1688,13 @@ fn unpack_bc_as(
         }
         return Ok(());
     }
-    if mode == BcMode::Wide && bcpack::decode_wide(bc, src, out, tables).is_ok() {
+    if attempt(out) {
         return Ok(());
     }
     // Preserve request error handling on malformed data. A valid stream
     // refused by the new path disables it for the rest of this process.
     bcpack::decode(bc, src, out, tables)?;
-    if mode == BcMode::Wide {
-        failed.store(true, Ordering::Relaxed);
+    if !failed.swap(true, Ordering::Relaxed) {
         tracing::warn!(bc, "BCPack wide decoder refused a valid stream, using scalar decoding");
     }
     Ok(())
@@ -3509,6 +3540,47 @@ mod tests {
             assert_eq!(out, bc4_blocks());
             assert!(!failed.load(Ordering::Relaxed));
         }
+    }
+
+    #[test]
+    fn bcpack_decoder_unwind_latches_off_and_keeps_scalar_bytes() {
+        with_test_tables();
+        let tables = bcpack_tables().unwrap();
+        for mode in [BcMode::Wide, BcMode::Check] {
+            let failed = AtomicBool::new(false);
+            let mut out = [0xaa; 16];
+            unpack_bc_with(4, &BC4_STREAM, &mut out, tables, mode, &failed, |dst| {
+                dst[..8].fill(0xff);
+                panic!("synthetic wide decoder failure")
+            }).unwrap();
+            assert!(failed.load(Ordering::Relaxed));
+            assert_eq!(out, bc4_blocks());
+            let mut attempted = false;
+            out.fill(0);
+            unpack_bc_with(4, &BC4_STREAM, &mut out, tables, mode, &failed, |_| {
+                attempted = true;
+                Ok(())
+            }).unwrap();
+            assert!(!attempted);
+            assert_eq!(out, bc4_blocks());
+        }
+    }
+
+    #[test]
+    fn bcpack_decoder_unwind_does_not_mask_an_invalid_stream() {
+        with_test_tables();
+        let tables = bcpack_tables().unwrap();
+        let failed = AtomicBool::new(false);
+        let mut out = [0xaa; 16];
+        let short = &BC4_STREAM[..10];
+        let mut expected = out;
+        let error = bcpack::decode(4, short, &mut expected, tables).unwrap_err();
+        let result = unpack_bc_with(4, short, &mut out, tables, BcMode::Wide, &failed, |_| {
+            panic!("synthetic wide decoder failure")
+        });
+        assert!(failed.load(Ordering::Relaxed));
+        assert_eq!(result, Err(error));
+        assert_eq!(out, expected);
     }
 
     #[test]

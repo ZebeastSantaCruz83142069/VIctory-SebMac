@@ -38,7 +38,7 @@
 //! - commands handed on, and the time the thread that queued them spent on that, by the clock, the waits for our
 //!   locks in it;
 //! - the time they took to decode: by the clock, which counts the time a decoding thread stood without a core, and
-//!   the processor time where the Metal bridge can tell it. The second is what the title's thread no longer spends;
+//!   processor time for Process commands when VICTORY_CPU_LOAD=1 and the Metal bridge can report it;
 //! - the longest queue of one thread as a command was added, that command with it (1: the thread was free, or busy
 //!   with one);
 //! - from a command's queueing until its result could be taken (it and all before it done): the longest, and how many
@@ -209,7 +209,7 @@ struct Job {
     floats: u64,
     /// Permission to borrow a packet or output outside this connection.
     /// Allocated only when the enqueue call has to wait.
-    external: Option<Arc<Mutex<bool>>>,
+    external: Option<Arc<External>>,
 }
 
 /// Whether `length` bytes at `at` lie in `memory` (start and end). Nothing at all lies anywhere: such a command reads
@@ -270,7 +270,7 @@ struct Counts {
     /// From a command's queueing to its result: the longest, and how many were later than each of [`LATE`].
     slowest_ns: AtomicU64,
     late: [AtomicU64; 2],
-    /// The decoding threads' processor time, and for how many commands it could be told.
+    /// Sampled processor time and the number of Process commands sampled.
     decode_cpu_ns: AtomicU64,
     decode_cpu_of: AtomicU64,
     /// Results the title asked for before they were done, and how long it was from the asking until they were.
@@ -392,8 +392,8 @@ impl Pool {
             }
             _ => false,
         };
-        let external = outside.then(|| Arc::new(Mutex::new(true)));
-        let (length, wake, ticket) = {
+        let external = outside.then(|| Arc::new(External::default()));
+        let (length, wake) = {
             let mut order = lock(&shared.order);
             if stream >= order.queued.len() {
                 return INVALID_STREAM;
@@ -417,7 +417,7 @@ impl Pool {
             // the switch (Nina's review). No thread that decodes takes the results' lock while it holds its queue's.
             let mut jobs = lock(&queue.jobs);
             jobs.list.push_back(Job { ticket, id, work, floats: floats.0, external: external.clone() });
-            (jobs.list.len() as u32, std::mem::take(&mut jobs.sleeping), ticket)
+            (jobs.list.len() as u32, std::mem::take(&mut jobs.sleeping))
         };
         // (Woken behind both locks.)
         if wake {
@@ -431,16 +431,8 @@ impl Pool {
             if shared.counts.outside.fetch_add(1, Ordering::Relaxed) == 0 {
                 tracing::warn!("{SWITCH}: a command's packet or output is outside the connection's memory: the queueing waits for such a command (said once; the line counts them)");
             }
-            let finished = |order: &Order| ticket < order.first || order.slots[(ticket - order.first) as usize].done;
-            while !finished(&lock(&shared.order)) {
-                if began.elapsed() > WAIT_AT_MOST {
-                    // Either the decoder has already finished with this
-                    // memory, or it will see its permission is gone.
-                    *lock(&permit) = false;
-                    tracing::error!("{SWITCH}: external audio buffer wait exceeded {WAIT_AT_MOST:?}");
-                    break;
-                }
-                std::thread::yield_now();
+            if !permit.wait(began, WAIT_AT_MOST) {
+                tracing::error!("{SWITCH}: external audio buffer wait exceeded {WAIT_AT_MOST:?}");
             }
         }
         shared.counts.queueing_ns.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -532,20 +524,69 @@ impl Pool {
     }
 }
 
+/// A single caller waits on its own job, never on another stream or a
+/// global result lock. Both parties drop the lock before touching Order.
+#[derive(Default)]
+struct External {
+    state: Mutex<BufferState>,
+    wake: Condvar,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum BufferState {
+    #[default]
+    Pending,
+    Revoked,
+    Published,
+}
+
+impl External {
+    fn wait(&self, began: Instant, limit: Duration) -> bool {
+        let mut state = lock(&self.state);
+        while *state == BufferState::Pending {
+            let left = limit.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                // The decoder either finished using the buffers before
+                // we acquired the lock or must skip them from now on.
+                *state = BufferState::Revoked;
+                return false;
+            }
+            state = self.wake.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        *state == BufferState::Published
+    }
+
+    fn published(&self) {
+        let mut state = lock(&self.state);
+        if *state == BufferState::Pending {
+            *state = BufferState::Published;
+            drop(state);
+            self.wake.notify_one();
+        }
+    }
+}
+
 /// If the caller timed out before this job got its turn, reject the job
 /// before touching either buffer. Keep the guard through the last write.
-fn with_buffers(permit: Option<&Mutex<bool>>, run: impl FnOnce()) -> bool {
-    let guard = permit.map(lock);
-    if guard.as_deref() == Some(&false) {
+fn with_buffers(permit: Option<&External>, run: impl FnOnce()) -> bool {
+    let guard = permit.map(|permit| lock(&permit.state));
+    if guard.as_deref().is_some_and(|state| *state != BufferState::Pending) {
         return false;
     }
     run();
     true
 }
 
+/// Reading processor time crosses the Metal bridge. Keep both probes
+/// off the normal playback path and skip commands that do no decoding.
+fn start_cpu(enabled: bool, work: &Work, probe: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    (enabled && matches!(work, Work::Process(_))).then(probe).flatten()
+}
+
 /// A decoding thread: the jobs of its queue, one after another, each with the float control word of who queued it.
 fn work(shared: &Shared, index: usize, streams: usize) {
     super::super::priority::feed_thread("APU decoder");
+    let measure_cpu = std::env::var("VICTORY_CPU_LOAD").as_deref() == Ok("1");
     let queue = &shared.queues[index];
     let mut decoders: Vec<Option<Opus>> = (0..streams).map(|_| None).collect();
     // (As long as any packet asks for: no memory is asked for between the control word and the decoding.)
@@ -564,7 +605,8 @@ fn work(shared: &Shared, index: usize, streams: usize) {
                 jobs = queue.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let (began, cpu) = (Instant::now(), victory_gpu::metal_thread_cpu_ns());
+        let began = Instant::now();
+        let cpu = start_cpu(measure_cpu, &job.work, victory_gpu::metal_thread_cpu_ns);
         let mut result = fresh(job.id);
         let stream = job.id.stream as usize;
         // (The lock of the connection's results is not held while this runs.)
@@ -583,12 +625,20 @@ fn work(shared: &Shared, index: usize, streams: usize) {
             result.error = BAD_PACKET;
         }
         shared.counts.decode_ns.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        if let (Some(before), Some(after)) = (cpu, victory_gpu::metal_thread_cpu_ns()) {
+        if let Some(before) = cpu
+            && let Some(after) = victory_gpu::metal_thread_cpu_ns()
+        {
             shared.counts.decode_cpu_ns.fetch_add(after.saturating_sub(before), Ordering::Relaxed);
             shared.counts.decode_cpu_of.fetch_add(1, Ordering::Relaxed);
         }
         // (What the decoder wrote is written; only then is the result done.)
         done(shared, job.ticket, result);
+        // Publication fills this slot, even if an earlier command still
+        // keeps the game from dequeuing it. The caller can reclaim its
+        // buffers now. Decoder failures follow the same handshake.
+        if let Some(permit) = job.external {
+            permit.published();
+        }
         if shared.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 && shared.closing.load(Ordering::Acquire) {
             let _idle = lock(&shared.idle_lock);
             shared.idle.notify_all();
@@ -690,7 +740,7 @@ fn say(shared: &Shared, last: bool) {
     let (cpu, cpu_of) = (take(&counts.decode_cpu_ns), take(&counts.decode_cpu_of));
     let processor = match cpu_of {
         0 => "their processor time is not known here".to_owned(),
-        n => format!("{:.1} ms of processor time for {n} of them", ms(cpu)),
+        n => format!("{:.1} ms of processor time for {n} Process commands", ms(cpu)),
     };
     tracing::info!(
         "{SWITCH}: connection {}, in {:.1} s: {handed_on} commands went to {} threads; the thread that queued them spent {:.1} ms on it by the clock; decoding took {:.1} ms by the clock, {processor}; the longest queue {}; from queueing until the result could be taken {:.2} ms at most, {} over 2 ms, {} over 5.33 ms; {} results were asked for before they were done and came {:.1} ms later together, {:.2} ms at most; {} commands had a place outside the connection's memory",
@@ -716,11 +766,75 @@ mod tests {
 
     #[test]
     fn external_buffers_are_locked_until_consumed_or_revoked() {
-        let gate = Mutex::new(true);
-        assert!(with_buffers(Some(&gate), || assert!(gate.try_lock().is_err())));
-        *lock(&gate) = false;
+        let gate = External::default();
+        assert!(with_buffers(Some(&gate), || assert!(gate.state.try_lock().is_err())));
+        assert!(!gate.wait(Instant::now(), Duration::ZERO));
         assert!(!with_buffers(Some(&gate), || panic!("used after timeout")));
+        gate.published();
+        assert!(!gate.wait(Instant::now(), Duration::ZERO));
         assert!(with_buffers(None, || {}));
+    }
+
+    #[test]
+    fn external_publication_survives_early_wake_and_decoder_panic() {
+        let gate = External::default();
+        let failed = catch_unwind(|| with_buffers(Some(&gate), || panic!("decoder")));
+        assert!(failed.is_err());
+        gate.published();
+        assert!(gate.wait(Instant::now(), Duration::ZERO));
+        assert!(!with_buffers(Some(&gate), || panic!("used after publication")));
+    }
+
+    fn packet(id: CommandId, byte: &u8) -> Work {
+        Work::Process(Process {
+            id,
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: 1,
+            input_length: 1,
+            input: byte,
+            output_length: 0,
+            output: std::ptr::null_mut(),
+        })
+    }
+
+    #[test]
+    fn external_completion_publishes_its_slot_without_reordering_other_streams() {
+        let pool = Pool::new(2, 2, std::ptr::null_mut(), 0, 2, (0, 0)).unwrap();
+        let first = CommandId { kind: 0, stream: 0, sequence: 1, options: 0, context: 0 };
+        let second = CommandId { stream: 1, sequence: 2, ..first };
+        // Hold an earlier result back until the external job returns.
+        {
+            let mut order = lock(&pool.shared.order);
+            order.slots.push_back(Slot { result: fresh(first), done: false, asked: None, queued: Instant::now() });
+            order.queued[0] = 1;
+            order.commands = 1;
+        }
+        let byte = 42;
+        assert_eq!(pool.enqueue(second, Some(packet(second, &byte)), std::ptr::null_mut()), S_OK);
+        assert_eq!(pool.shared.counts.outside.load(Ordering::Relaxed), 1);
+        assert!(lock(&pool.shared.order).slots[1].done);
+        assert_eq!(pool.result_count(std::ptr::null_mut()), 0);
+        done(&pool.shared, 0, fresh(first));
+        assert_eq!(pool.result_count(std::ptr::null_mut()), 2);
+        let mut result = fresh(first);
+        assert_eq!(pool.dequeue(&mut result), S_OK);
+        assert_eq!({ result.id.sequence }, 1);
+        assert_eq!(pool.dequeue(&mut result), S_OK);
+        assert_eq!({ result.id.sequence }, 2);
+        assert_eq!({ result.error }, INVALID_STREAM);
+        assert!(pool.close());
+    }
+
+    #[test]
+    fn cpu_probe_only_runs_for_profiled_process_commands() {
+        let id = CommandId { kind: 0, stream: 0, sequence: 1, options: 0, context: 0 };
+        let command = packet(id, &42);
+        assert_eq!(start_cpu(false, &command, || panic!("profiling off")), None);
+        assert_eq!(start_cpu(true, &Work::Notify, || panic!("no decode")), None);
+        assert_eq!(start_cpu(true, &command, || Some(12)), Some(12));
+        assert_eq!(start_cpu(true, &command, || None), None);
     }
 
     #[test]

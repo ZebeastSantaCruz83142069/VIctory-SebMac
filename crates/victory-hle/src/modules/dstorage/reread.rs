@@ -70,6 +70,8 @@ fn retry(scheduler: &Scheduler, request: &Request, source: &[u8], out: &mut [u8]
     scratch.try_reserve_exact(size).ok()?;
     scratch.resize(size, 0);
     let (again, data) = scratch.split_at_mut(source.len());
+    // Count the attempt only after staging and allocation succeeded.
+    super::stats::file_retry();
     super::read_into(request, again).ok()?;
     let options = zlib::Options { check_adler: true, ..super::inflate_options() };
     let recovered = zlib::inflate(again, data, options).is_ok_and(|n| n == data.len());
