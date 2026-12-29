@@ -14189,6 +14189,70 @@ static u64 tile16_max(void)
     return (u64)v;
 }
 static _Atomic u64 tile16_passes; // in the mesh pull window
+
+// Adapted from Animacustoms/ZverDVD 098a8d38, GPL-3.0-or-later. Keep
+// multi-sample and unmatched passes on the existing R7 tile policy.
+// tile kinds: begin (tools/macos/tests/tile-kinds.sh takes it from here)
+#define TK_ROWS 24
+#define TK_OWN 3
+static struct { uint16_t w, h; uint8_t colors, depth; } tk_rows[TK_ROWS] = {
+    {1280, 720, 6, 1}, // 0.595 +-0.054 ms a frame, 13.8 passes
+    {1280, 720, 1, 1}, // 0.155 +-0.021, 12.9
+    {1280, 720, 3, 1}, // 0.152 +-0.016, 3.5
+};
+static int tk_on, tk_count = TK_OWN; // written once, by tk_read
+// A number of digits alone, from `lo` to `hi`, and the character `end` behind it (0: the end or a comma, which stays).
+static int tk_number(const char **p, unsigned lo, unsigned hi, char end, unsigned *n)
+{
+    unsigned v = 0;
+    const char *c = *p;
+    for (; *c >= '0' && *c <= '9' && c - *p < 5; c++) v = 10 * v + (unsigned)(*c - '0');
+    if (c == *p || v < lo || v > hi || (end ? *c != end : *c && *c != ',')) return 0;
+    *p = end ? c + 1 : c;
+    *n = v;
+    return 1;
+}
+static void tk_read(void)
+{
+    const char *e = getenv("VICTORY_METAL_TILE_KINDS");
+    if (!e || e[0] != '1' || (e[1] && e[1] != ',')) return;
+    for (const char *p = e + 1; *p;) {
+        unsigned w, h, colors, depth;
+        p++; // the comma
+        if (tk_count == TK_ROWS || !tk_number(&p, 1, 16384, 'x', &w) || !tk_number(&p, 1, 16384, ':', &h) || !tk_number(&p, 0, 8, ':', &colors) ||
+            !tk_number(&p, 0, 1, 0, &depth)) {
+            tk_count = TK_OWN; // Reject the whole extension on a bad row.
+            fprintf(stderr, "victory_metal: VICTORY_METAL_TILE_KINDS=%s is not 1,<width>x<height>:<colour targets>:<depth, 0 or 1>,... with at most %d "
+                            "kinds: OFF\n", e, TK_ROWS - TK_OWN);
+            return;
+        }
+        tk_rows[tk_count].w = (uint16_t)w;
+        tk_rows[tk_count].h = (uint16_t)h;
+        tk_rows[tk_count].colors = (uint8_t)colors;
+        tk_rows[tk_count].depth = (uint8_t)depth;
+        tk_count++;
+    }
+    tk_on = 1;
+    fprintf(stderr, "victory_metal: VICTORY_METAL_TILE_KINDS=1: render passes of %d kinds take 16x16 tiles (the mesh pull line counts them by kind)\n", tk_count);
+}
+static int tile_kinds(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, tk_read);
+    return tk_on;
+}
+// Which kind in the table the pass `o` is of; -1: none.
+static int tk_row(const u64 *o)
+{
+    if (o[50] > 1) return -1;
+    unsigned colors = 0;
+    for (int i = 0; i < 8; i++) colors += o[5 * i] != 0;
+    for (int i = 0; i < tk_count; i++)
+        if (tk_rows[i].w == o[48] && tk_rows[i].h == o[49] && tk_rows[i].colors == colors && tk_rows[i].depth == (o[40] != 0)) return i;
+    return -1;
+}
+// tile kinds: end
+static _Atomic u64 tk_passes[TK_ROWS]; // in the mesh pull window
 // VICTORY_METAL_AB=clearpass (with VICTORY_METAL_CLEAR_PAST_PASS=1) and =rects (with VICTORY_METAL_RECT_VERTEX=1), which
 // need VICTORY_METAL_GPU_TIMES: the halves are
 // victory-gpu's (`HALF_FRAMES`, 64 each), and not the mesh pull windows: every pass says its own (K_PASS_HALF_B), and a
@@ -15988,6 +16052,13 @@ static void pull_say(void)
                       tile16_max(), t16, presents ? (double)t16 / (double)presents : 0.0);
     }
     if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
+    if (tile_kinds()) {
+        n += snprintf(line + n, sizeof line - n, "; VICTORY_METAL_TILE_KINDS 1: passes with 16x16 tiles a present");
+        for (int i = 0; i < tk_count && n < (int)sizeof line - 1; i++)
+            n += snprintf(line + n, sizeof line - n, "%s %ux%u colors %u depth %u: %.1f", i ? "," : "", tk_rows[i].w, tk_rows[i].h, tk_rows[i].colors,
+                          tk_rows[i].depth, (double)atomic_exchange(&tk_passes[i], 0) / (double)(presents ? presents : 1));
+    }
+    if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
     if (pull_merge_on()) {
         u64 pm[PM_COUNTERS];
         for (int q = 0; q < PM_COUNTERS; q++) pm[q] = atomic_exchange(&pull_merge_n[q], 0);
@@ -17785,7 +17856,12 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 pass.renderTargetHeight = o[49];
                 pass.defaultRasterSampleCount = o[50] ? o[50] : 1;
                 // VICTORY_METAL_TILE16: a small pass's tiles.
-                if (tile16_max() && o[48] * o[49] <= tile16_max() && ab_for("tile16")) {
+                const int tk = tile_kinds() && ab_for("tilekinds") ? tk_row(o) : -1;
+                if (tk >= 0) {
+                    pass.tileWidth = 16;
+                    pass.tileHeight = 16;
+                    atomic_fetch_add(&tk_passes[tk], 1);
+                } else if (tile16_max() && o[48] * o[49] <= tile16_max() && ab_for("tile16")) {
                     pass.tileWidth = 16;
                     pass.tileHeight = 16;
                     atomic_fetch_add(&tile16_passes, 1);
