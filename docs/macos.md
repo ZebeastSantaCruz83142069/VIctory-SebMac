@@ -606,6 +606,34 @@ done
 
 The pane tests include a varying windshield streak and an opaque stripe. Check both, since applying a glass correction to painted trim can reveal the road through it.
 
+## Checking trails behind the car in Preview5
+
+These controls affect different stages of rendering. Keep the same render size, sharpness, route and camera. Test one change at a time. The [R7 profile](../tools/macos/zver-r7.sh) and the bridge supply the defaults. An older launcher may lack their individual controls.
+
+| Setting | Standard | What to compare |
+| --- | --- | --- |
+| `VICTORY_FRAMEGEN_TRAIL` | `1` with stable road generation | Lane paint and the shadow below the tires in generated pictures. Set `0` to restore the previous road history. |
+| `VICTORY_METALFX_EDGE_BOUNDS` | `0` | Try `4` to limit color left on the road at the lower edge of the body in real frames. Check generated frames for new edge errors. `2` uses a shorter history. `0` leaves the normal sharpened result alone. |
+| `VICTORY_FRAMEGEN_WIRES` | `1` | Overhead wires moving against open sky in generated pictures. Set `0` to keep the standard wire overlay alone. |
+
+The edge check uses a prepared color input, reversed depth, motion and exposure. It supports 1.5× through 2× scaling. It runs after MetalFX on the sharpening path with the wire or shadow preparation pass active. With the 1280 × 720 render grid, two R32Uint history textures occupy about 7 MiB before alignment. Ambiguous surfaces keep the original result. Wire tracking requires camera fitting, separate HUD composition, the wire overlay and compatible SDR targets through 1920 × 1080. It skips the pair on a cut, incompatible capture, failed camera fit or overflow.
+
+These synthetic checks exercise the two rendering stages. A finer reference compares each changed pixel with 256 independent samples. The rear test also checks moving traffic, visible lamp changes, poles and the inside of the bumper.
+
+```sh
+sh tools/macos/tests/fg-trailing.sh
+sh tools/macos/tests/fg-rear.sh --r7-lamps --cross --scale 1.5
+sh tools/macos/tests/wire-overlay.sh
+sh tools/macos/tests/wire-motion.sh
+for width in 1280 1152 1024 960; do
+    EDGE_WIDTH=$width EDGE_TRUTH=16 EDGE_PACKED=1 VICTORY_METALFX_FAST_PACK=1 \
+        VICTORY_METAL_SHARPEN_TILE=1 sh tools/macos/tests/upscale-edge.sh cyan slide halton
+done
+EDGE_CASES="cut exposure motion stairs lock turn lamp" sh tools/macos/tests/upscale-edge.sh cyan slide r2
+```
+
+For the rear test, `ghost_pct` uses only cases where the endpoint is already far from the reference midpoint. A pixel can qualify for either or both endpoints. The percentage describes the difficult samples in that region. In the edge test, a return code of 2 signals a missing test condition, including an edge with no coverage.
+
 ## Selected ZverDVD changes
 
 For the next preview, see [v0.1.9 changes and test scope](changes-v0.1.9.md).
@@ -624,6 +652,7 @@ predict SebMac frame times.
 | `VICTORY_METAL_RECT_VERTEX=1` | Rectangle lists whose vertex program allows it (tiled lighting, weathering) are completed by that program and drawn as triangles. Before, a mesh program completed them, and an M1 Max waits before a pass that draws meshes indirectly after compute work. | GPU −1.7 ± 0.3 ms |
 | `VICTORY_METAL_NOBOUNDS_ALL=1` | Every compute program of the title is built without the converter's bounds checks. Its writes to buffer views stay inside the view, an access of title memory that no page holds stays in our own empty page, other reads are not checked. `VICTORY_METAL_BOUNDS_KEEP=<hash>,...` keeps the checks of the programs it names, and graphics programs keep theirs. Part of the shader cache's key. | GPU −0.8 to −1.0 ms |
 | `VICTORY_NOFENCE=1` | The 32 programs that gather the volumetric light read a texture through a read-only view until they first write it, so the converter puts no fence there. `all` or a list of hashes takes other programs. Part of the shader cache's key. | −0.75 ± 0.08 ms in those programs |
+| `VICTORY_METAL_COPY_OVERLAP=1` | On in Standard from v0.1.9. With compute copies enabled, two Metal buffers referring to the same range of game memory receive a barrier if one copy writes bytes used by the other. Separate game addresses remain distinct. Use `count` to observe without adding barriers or `0` to use only buffer identity. |
 | `VICTORY_METAL_COPIES_IN_COMPUTE=1` | A run of small buffer copies (whole words, 1 MiB at most each) beside compute work is made by a kernel in the compute encoder that is open, not in a blit encoder between two others. Memory barriers keep the order. | −0.46 ± 0.07 ms between encoders |
 | `VICTORY_METAL_PULL_ONE_ENC=1` | The kernels that prepare a pass's pulled meshes share one encoder with the preparation before them. | −0.29 ± 0.08 ms between encoders |
 | `VICTORY_HALVES_SITE_SLOTS=1` | One barrier fewer in the two programs of the sun's shadows; see the table above. | −0.16 ± 0.10 ms |
