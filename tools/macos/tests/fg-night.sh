@@ -377,7 +377,10 @@ static BOOL exit_score(const struct scene *s, const uint8_t *q, const uint8_t *b
         // Even without a reference, protect the newly visible wall at
         // both scales and exposures. Score the moving post separately.
         if (k==NX_GAP && ga==gb) pass &= 20*r.miss<r.n && r.error<5*r.n;
-        if (base && pole) pass &= r.lost==0;
+        // Across a lighting transition the revealed surface should take
+        // the intermediate exposure. Keep markings and post edges intact.
+        if (k==NX_GAP && ga!=gb) pass &= 5*r.miss<r.n && r.error<9*r.n;
+        if (base && (pole || (ga!=gb && k==NX_LINE))) pass &= r.lost==0;
         if (base && ga==gb) {
             if (k==NX_FLAT || k==NX_LINE) pass &= (k==NX_FLAT && r.prior ? confirmed>r.lost : r.miss<=r.prior);
             if (k==NX_GAP) pass &= (r.prior ? r.fixed>r.lost && r.error<r.before : !r.miss);
