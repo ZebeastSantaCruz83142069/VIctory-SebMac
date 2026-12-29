@@ -1115,7 +1115,8 @@ static double tl_slow_at, tl_slow_gap, tl_slow_before[3];
 static double tl_now(void)
 {
     static mach_timebase_info_data_t base;
-    if (!base.denom) mach_timebase_info(&base);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mach_timebase_info(&base); });
     return (double)mach_absolute_time() * base.numer / base.denom / 1e9;
 }
 static int tl_on(void)
@@ -1163,7 +1164,8 @@ static _Atomic u64 *gpu_word;
 static u64 now_ns(void)
 {
     static mach_timebase_info_data_t base;
-    if (!base.denom) mach_timebase_info(&base);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mach_timebase_info(&base); });
     return mach_absolute_time() * base.numer / base.denom;
 }
 
@@ -3360,7 +3362,17 @@ static void fg_delivery_report(void)
 // GPU ran it (start and end) and when it reached the display, in seconds of one clock; and what came before: when the
 // title's present had told of the frame, when the display thread began with it, had a drawable, and was past the submit
 // lock (`side`: the half of VICTORY_METAL_AB).
-static int fg_times(void) { static int on = -1; if (on < 0) { const char *v = getenv("VICTORY_FRAMEGEN_TIMES"); on = v && strcmp(v, "1") == 0; } return on; }
+static int fg_times(void)
+{
+    // Timing is read by the display, submit and preparation threads.
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *v = getenv("VICTORY_FRAMEGEN_TIMES");
+        enabled = v && !strcmp(v, "1");
+    });
+    return enabled;
+}
 static void fg_presented(int generated, int paired, double at)
 {
     os_unfair_lock_lock(&fg_pace_lock);
@@ -9687,6 +9699,7 @@ static void ui_sequence(u64 frame, int w)
 }
 
 static void missing_picture_locked(void);
+static void upscale_prepare_r7(void);
 
 static void fg_submit(struct present_args *a)
 {
@@ -9734,7 +9747,12 @@ static void fg_submit(struct present_args *a)
     int gen = 0;
     struct shot_item shots[5]; int nshots = 0;
     id<MTLCommandBuffer> shot_commands = nil;
-    if (fg_mode() == 2) fg_pipelines(); // asked for from the first present on
+    if (fg_mode() == 2) {
+        fg_pipelines(); // asked for from the first present on
+        // Only a real picture, once, under submit_lock. Do not compile or encode here.
+        static BOOL asked;
+        if (!asked && cur && cur.width == 1920 && cur.height == 1080) { asked = YES; upscale_prepare_r7(); }
+    }
     if (fg_mvfg()) {
         // The frame's inputs: what its upscaling left since the present before (none: nothing is generated to it).
         id<MTLTexture> td = fg_depth[w], tm = fg_motion[w];
@@ -12958,19 +12976,31 @@ static id<MTLFXTemporalScaler> up_scaler;
 static id<MTLTexture> up_scratch;
 static u64 up_made[10], up_ticket;
 static int up_content, up_state;
+// The first actual request must own the descriptor before it can use the early scaler.
+// up_lock protects the ticket, descriptor, state, pending hint and published objects.
+static BOOL up_early;
+struct upscale_key { u64 v[10]; };
+struct upscale_use { unsigned long mw, mh, ow, oh, u0, u1, u2, u3; uint32_t rw, rh; };
 // UPSCALE_HISTORY_BEGIN
 // One temporal history for the title queue. State changes only under submit_lock.
 struct upscale_history {
     u64 at_ns, present, context;
     const void *scaler;
 };
-static int upscale_discontinuity(struct upscale_history *history, u64 now, u64 frame, u64 context,
+static unsigned upscale_discontinuity(struct upscale_history *history, u64 now, u64 frame, u64 context,
                                  const void *scaler, int cut)
 {
     // A missing upscale can mean a skipped world frame or a different
     // render path. A second encode within one present is still contiguous.
-    int restart = cut || !history->at_ns || history->context != context || history->scaler != scaler ||
-                  frame - history->present > 1 || now - history->at_ns >= 500000000ull;
+    // Return the same reset decision and keep its causes for the timing log.
+    unsigned restart = cut ? 1u : 0u;
+    if (!history->at_ns) restart |= 2u;
+    else {
+        if (history->context != context) restart |= 4u;
+        if (history->scaler != scaler) restart |= 8u;
+        if (frame - history->present > 1) restart |= 16u;
+        if (now - history->at_ns >= 500000000ull) restart |= 32u;
+    }
     *history = (struct upscale_history){now, frame, context, scaler};
     return restart;
 }
@@ -13577,17 +13607,13 @@ static const char *UPSCALE_SOURCE =
     "    dst.write(uint4(pack9995(sane(enlarged(src, k, tid).rgb)), 0u, 0u, 0u), tid);\n"
     "}\n";
 
-// The pass that writes the title's output of this format: the sharpening of the upscaler's picture, or (plain) the
-// bilinear enlargement of the title's own picture while there is no upscaler. Floats are written as they are; a
-// 32-bit integer texture holds the picture packed as 9-9-9-5 shared-exponent words (the title's upscaler output:
-// written as R32_UINT, read as RGB9E5), as the ambient light's passes write the title's light. nil, said once, for
-// any other format.
 static id<MTLComputePipelineState> upscale_pipeline(MTLPixelFormat format, int plain)
 {
     static id<MTLComputePipelineState> made[4];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
+        const u64 trace_up_begin = fg_times() ? now_ns() : 0;
         // VIctory Metal 404 (3ac803c2): bound the sharpening lobe using
         // the five samples already in registers, before the inverse HDR transform.
         const char *limit = getenv("VICTORY_METAL_SHARPEN_LIMIT");
@@ -13618,6 +13644,11 @@ static id<MTLComputePipelineState> upscale_pipeline(MTLPixelFormat format, int p
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!made[i]) fprintf(stderr, "victory_metal: the upscaler's pass %d did not build: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
+        if (trace_up_begin) {
+            const u64 t = now_ns();
+            const unsigned mask = (made[0] != nil) | ((made[1] != nil) << 1) | ((made[2] != nil) << 2) | ((made[3] != nil) << 3);
+            fprintf(stderr, "victory_metal: UPMODE sharpen ns=%llu elapsed_ns=%llu mask=%u\n", t, t - trace_up_begin, mask);
+        }
     });
     switch (format) {
         case MTLPixelFormatRGBA16Float: case MTLPixelFormatRGBA32Float: case MTLPixelFormatRG11B10Float:
@@ -13634,6 +13665,8 @@ static id<MTLComputePipelineState> upscale_pipeline(MTLPixelFormat format, int p
     }
 }
 
+static void upscale_start(struct upscale_key want, u64 ticket, int early, struct upscale_use use);
+
 // The upscaler for these textures and constants (c: K_UPSCALE's) and the picture it writes (*scratch), or nil while
 // it is being made or after MetalFX refused it. A size or a format that changes asks for a new one, made on another
 // thread; what it was made for, or that it was not, is said once for each.
@@ -13641,13 +13674,17 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
                                               id<MTLTexture> out, const uint32_t *c, id<MTLTexture> __strong *scratch)
 {
     if (c[0] != color.width || c[1] != color.height) up_content = 1;
-    struct { u64 v[10]; } want = {{ color.width, color.height, c[2], c[3], color.pixelFormat, depth.pixelFormat,
+    struct upscale_key want = {{ color.width, color.height, c[2], c[3], color.pixelFormat, depth.pixelFormat,
                                     motion.pixelFormat, out.pixelFormat, (c[8] & 4) != 0, (u64)up_content }};
     os_unfair_lock_lock(&up_lock);
+    const BOOL first = up_early;
+    up_early = NO;
+    if (first) up_previous = (struct upscale_history){0};
     if (up_state && !memcmp(want.v, up_made, sizeof up_made)) {
         id<MTLFXTemporalScaler> s = up_state == 2 ? up_scaler : nil;
         *scratch = s ? up_scratch : nil;
         os_unfair_lock_unlock(&up_lock);
+        if (first) fprintf(stderr, "victory_metal: R7 early scaler matched (%s) at %llu ns\n", s ? "ready" : "pending", now_ns());
         return s;
     }
     // The same dimensions can return before an earlier build finishes.
@@ -13662,19 +13699,34 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
     up_scratch = nil;
     up_state = 1;
     os_unfair_lock_unlock(&up_lock);
-    unsigned long mw = motion.width, mh = motion.height, ow = out.width, oh = out.height;
-    unsigned long usages[4] = { color.usage, depth.usage, motion.usage, out.usage };
-    unsigned long u0 = usages[0], u1 = usages[1], u2 = usages[2], u3 = usages[3];
-    uint32_t rw = c[0], rh = c[1];
-    int content = up_content;
+    if (first) fprintf(stderr, "victory_metal: R7 early scaler mismatch at %llu ns\n", now_ns());
+    if (upscale_tidy_on() && upscale_tidy_fits(color, depth, motion, c)) (void)upscale_tidy_ready();
+    upscale_start(want, ticket, 0, (struct upscale_use){motion.width, motion.height, out.width, out.height,
+                  color.usage, depth.usage, motion.usage, out.usage, c[0], c[1]});
+    *scratch = nil;
+    return nil;
+}
+
+static BOOL upscale_current(u64 ticket)
+{
+    os_unfair_lock_lock(&up_lock);
+    const BOOL current = ticket == up_ticket && up_state == 1;
+    os_unfair_lock_unlock(&up_lock);
+    return current;
+}
+
+// Called under submit_lock. Use a descriptor and scalar metadata only. Retaining
+// the title's textures through asynchronous compilation would extend their lives.
+static void upscale_start(struct upscale_key want, u64 ticket, int early, struct upscale_use use)
+{
+    const int content = want.v[9] != 0;
     // Capture the queue while submit_lock protects it. Recovery can swap
     // the global queue while this block is still making the scaler.
     id<MTLCommandQueue> warm_queue = queue;
-    const int clean = color.pixelFormat == MTLPixelFormatRGBA16Float && upscale_clean_on();
+    const int clean = want.v[4] == MTLPixelFormatRGBA16Float && upscale_clean_on();
     const int react = upscale_react_on();
-    // Prepare compatible wire and shadow kernels while the scaler compiles.
-    if (upscale_tidy_on() && upscale_tidy_fits(color, depth, motion, c)) (void)upscale_tidy_ready();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (early && !upscale_current(ticket)) return;
         uint64_t t0 = mach_absolute_time();
         if (clean) (void)upscale_clean_pipeline();
         id<MTLFXTemporalScaler> s = nil;
@@ -13705,6 +13757,7 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
                 d.inputContentMinScale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
                 d.inputContentMaxScale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
             }
+            if (early && !upscale_current(ticket)) return;
             @try {
                 s = [d newTemporalScalerWithDevice:device];
             } @catch (NSException *x) {
@@ -13727,7 +13780,7 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
         // picture and in the upscaler's history is dropped: a new upscaler's first real use resets it.
         double warm_ms = 0;
         BOOL warmed = NO;
-        if (s && picture) {
+        if (s && picture && (!early || upscale_current(ticket))) {
             uint64_t w0 = mach_absolute_time();
             @try {
                 MTLTextureDescriptor *wd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)want.v[4]
@@ -13758,7 +13811,7 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
                     // A configured reactive mask is required on every encode,
                     // including this disposable first run.
                     BOOL ready = !react || !upscale_react_pipeline() || s.reactiveMaskTexture != nil;
-                    id<MTLCommandBuffer> wb = ready ? [warm_queue commandBuffer] : nil;
+                    id<MTLCommandBuffer> wb = ready && (!early || upscale_current(ticket)) ? [warm_queue commandBuffer] : nil;
                     if (wb) {
                         [s encodeToCommandBuffer:wb];
                         [wb commit];
@@ -13773,6 +13826,7 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
                     if (react) s.reactiveMaskTexture = nil;
                 }
             } @catch (NSException *x) {
+                warmed = NO; // Clearing a texture binding can throw after completion.
                 fprintf(stderr, "victory_metal: the upscaler's first run on textures of our own was refused: %s\n", x.reason.UTF8String ?: "?");
             }
             warm_ms = (double)(mach_absolute_time() - w0) * tb.numer / tb.denom / 1e6;
@@ -13783,22 +13837,64 @@ static id<MTLFXTemporalScaler> upscale_scaler(id<MTLTexture> color, id<MTLTextur
         if (current) {
             up_scaler = made ? s : nil;
             up_scratch = made ? picture : nil;
-            up_state = made ? 2 : 3;
+            // A speculative failure must never poison the first real request.
+            up_state = made ? 2 : (early ? 0 : 3);
+            if (!made) up_early = NO;
         }
         os_unfair_lock_unlock(&up_lock);
+        if (early) {
+            fprintf(stderr, "victory_metal: R7 early scaler %s in %.0f ms and first run in %.0f ms at %llu ns\n",
+                    current ? (made ? "ready" : "failed") : "discarded", ms, warm_ms, now_ns());
+            return;
+        }
         fprintf(stderr, "victory_metal: MetalFX temporal upscaler %s in %.0f ms and first run in %.0f ms%s: colour %llux%llu format %llu, depth format %llu, "
                         "motion vectors %lux%lu format %llu, its picture %llux%llu RGBA16Float for the title's output of format %llu "
                         "(%lux%lu), render %ux%u, exposure %s, input content sizes %s, usages colour %#lx depth %#lx motion %#lx "
                         "output %#lx (the textures' %#lx %#lx %#lx %#lx)\n",
                 made ? "made" : "NOT made (the title's picture is enlarged by a plain bilinear pass instead)", ms, warm_ms,
                 current ? "" : " (for sizes or formats that changed meanwhile: not used)",
-                want.v[0], want.v[1], want.v[4], want.v[5], mw, mh, want.v[6], want.v[2], want.v[3], want.v[7], ow, oh, rw, rh,
+                want.v[0], want.v[1], want.v[4], want.v[5], use.mw, use.mh, want.v[6], want.v[2], want.v[3], want.v[7],
+                use.ow, use.oh, use.rw, use.rh,
                 want.v[8] ? "found by the upscaler" : "the title's texture", content ? "on" : "off",
                 (unsigned long)(s ? s.colorTextureUsage : 0), (unsigned long)(s ? s.depthTextureUsage : 0),
-                (unsigned long)(s ? s.motionTextureUsage : 0), (unsigned long)(s ? s.outputTextureUsage : 0), u0, u1, u2, u3);
+                (unsigned long)(s ? s.motionTextureUsage : 0), (unsigned long)(s ? s.outputTextureUsage : 0),
+                use.u0, use.u1, use.u2, use.u3);
     });
-    *scratch = nil;
-    return nil;
+}
+
+static BOOL upscale_standard_r7(void)
+{
+    const char *profile = getenv("VICTORY_METAL_PREPARE_R7");
+    const char *output = getenv("VICTORY_OUTPUT"), *render = getenv("VICTORY_RENDER_SIZE");
+    const char *scaler = getenv("VICTORY_METAL_UPSCALER"), *mode = getenv("VICTORY_FRAMEGEN");
+    return profile && !strcmp(profile, "1") && scaler && !strcmp(scaler, "metalfx") &&
+           mode && !strcmp(mode, "mvfg") && output && !strcmp(output, "1920x1080") &&
+           (!render || !strcmp(render, "1280x720")) && !qhd_requested();
+}
+
+// First R7 menu picture, under submit_lock. The title usually requests this
+// exact scaler on world entry. The existing ten-word descriptor check still
+// controls adoption. A different real request supersedes it without waiting.
+static void upscale_prepare_r7(void)
+{
+    if (!queue || !device || up_content || !upscale_standard_r7()) return;
+    const struct upscale_key want = {{1280, 720, 1920, 1080, MTLPixelFormatRGBA16Float,
+          MTLPixelFormatDepth32Float_Stencil8, MTLPixelFormatRG16Float, MTLPixelFormatR32Uint, 1, 0}};
+    os_unfair_lock_lock(&up_lock);
+    if (up_state || up_ticket) { os_unfair_lock_unlock(&up_lock); return; }
+    const u64 ticket = ++up_ticket;
+    memcpy(up_made, want.v, sizeof up_made);
+    up_early = YES;
+    up_state = 1;
+    os_unfair_lock_unlock(&up_lock);
+    fprintf(stderr, "victory_metal: R7 early scaler requested at %llu ns\n", now_ns());
+    // The normal pipeline's dispatch_once constructs all four output paths.
+    // Keep that independent of the slower scaler creation.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        (void)upscale_pipeline(MTLPixelFormatR32Uint, 0);
+    });
+    if (upscale_tidy_on()) (void)upscale_tidy_ready();
+    upscale_start(want, ticket, 1, (struct upscale_use){0});
 }
 
 // VICTORY_METAL_CUT_COUNT=1: what the clamp's kernel counts up (records of draws, of dispatches), and its line.
@@ -14763,9 +14859,15 @@ static void recover_queue_locked(void)
         memset(&fg_pin, 0, sizeof fg_pin);
         up_previous = (struct upscale_history){0};
         os_unfair_lock_lock(&up_lock);
-        if (up_state == 1 || up_state == 3) {
+        if (up_state == 1 || up_state == 3 || up_early) {
             ++up_ticket;
             up_state = 0;
+            if (up_early) {
+                // No title frame has used these speculative objects.
+                up_scaler = nil;
+                up_scratch = nil;
+                up_early = NO;
+            }
         }
         os_unfair_lock_unlock(&up_lock);
         // (The dead queue runs nothing more: no vertex stage of its passes is left to wait for.)
@@ -18138,13 +18240,19 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 id<MTLTexture> ucolor = TOBJ(o[0]), udepth = TOBJ(o[1]), umotion = TOBJ(o[2]), uout = TOBJ(o[4]);
                 id<MTLTexture> uexposure = o[3] ? TOBJ(o[3]) : nil;
                 id<MTLTexture> uscratch = nil;
+                const u64 trace_up_start = fg_times() ? now_ns() : 0;
                 id<MTLFXTemporalScaler> us = upscale_scaler(ucolor, udepth, umotion, uout, uc, &uscratch);
                 // Without an upscaler (being made, or refused): the plain enlargement of the title's picture.
                 id<MTLComputePipelineState> up = upscale_pipeline(uout.pixelFormat, us == nil);
                 // A refused sharpening pipeline must not discard the
                 // scaler's image. The plain pass can copy and pack it 1:1.
+                const BOOL trace_up_copy = !up && us;
                 if (!up && us) up = upscale_pipeline(uout.pixelFormat, 1);
-                if (!up) break;
+                const u64 trace_up_ready = trace_up_start ? now_ns() : 0;
+                if (!up) {
+                    if (trace_up_start) fprintf(stderr, "victory_metal: UPMODE lost ns=%llu\n", trace_up_start);
+                    break;
+                }
                 union { uint32_t u; float f; } uf[11];
                 for (int i = 0; i < 11; i++) uf[i].u = uc[i];
                 id<MTLTexture> utitle = ucolor;
@@ -18186,8 +18294,10 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 }
                 // Consecutive depth planes must have the same convention.
                 const u64 history_context = (u64)uc[11] | ((u64)(uc[8] & 2) << 32);
-                const int history_cut = upscale_discontinuity(&up_previous, now_ns(), atomic_load(&present_no),
-                                                              history_context, (__bridge void *)us, (uc[8] & 8) != 0);
+                const u64 trace_up_now = now_ns(), trace_up_present = atomic_load(&present_no);
+                const unsigned history_reason = upscale_discontinuity(&up_previous, trace_up_now, trace_up_present,
+                                                                    history_context, (__bridge void *)us, (uc[8] & 8) != 0);
+                const int history_cut = history_reason != 0;
                 if (us && upscale_react_on() && upscale_react_pipeline()) {
                     const MTLTextureUsage uneed = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | us.reactiveTextureUsage;
                     if (!up_react || up_react.width != ucolor.width || up_react.height != ucolor.height || (up_react.usage & uneed) != uneed) {
@@ -18267,6 +18377,22 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                 compute_dirty &= ~2; // (a buffer written before in this encoder still waits for its barrier)
                 up_number++;
+                if (trace_up_start) {
+                    static int trace_up_previous = -1;
+                    static u64 trace_up_plain, trace_up_resets, trace_up_copies;
+                    // 0 enlarges the source, 1 sharpens MetalFX output, 2 packs it directly.
+                    const int mode = !us ? 0 : trace_up_copy ? 2 : 1;
+                    const int reset = us && history_cut;
+                    trace_up_plain += mode == 0;
+                    trace_up_copies += mode == 2;
+                    trace_up_resets += reset;
+                    if (mode != trace_up_previous || reset || up_number % 300 == 0 || trace_up_ready - trace_up_start >= 5000000ull) {
+                        fprintf(stderr, "victory_metal: UPMODE use ns=%llu seq=%llu present=%llu mode=%d reset=%d reason=%u plain=%llu resets=%llu copies=%llu tidy=%d setup_ns=%llu\n",
+                                trace_up_start, up_number, trace_up_present, mode, reset, history_reason, trace_up_plain, trace_up_resets, trace_up_copies,
+                                (int)utidy, trace_up_ready - trace_up_start);
+                    }
+                    trace_up_previous = mode;
+                }
                 if (blink_on() && us && blink_ready()) { // VICTORY_METAL_BLINK_METER
                     const u64 bid = ++bm_number; struct bm_frame *bf = &bm_frames[bid % BM_FRAMES]; const int bside = tour_stops() ? (tour_fresh ? -1 : tour_now) : ab_by_frames() && ab_now;
                     const uint32_t bw = uc[0], bh = uc[1]; bm_size[0] = bw; bm_size[1] = bh;

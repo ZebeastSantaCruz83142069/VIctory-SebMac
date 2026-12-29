@@ -52,16 +52,16 @@ int main(void) {
     assert(!fg_motion_grid(c,1280,720));
     struct upscale_history h = {0};
     char scaler[2];
-    assert(upscale_discontinuity(&h, 1, 40, 1, scaler, 0));
+    assert(upscale_discontinuity(&h, 1, 40, 1, scaler, 0) == 2u);
     assert(!upscale_discontinuity(&h, 2, 40, 1, scaler, 0));
     assert(!upscale_discontinuity(&h, 500000001, 41, 1, scaler, 0));
-    assert(upscale_discontinuity(&h, 1000000001, 42, 1, scaler, 0));
+    assert(upscale_discontinuity(&h, 1000000001, 42, 1, scaler, 0) == 32u);
     assert(!upscale_discontinuity(&h, 1000000002, 43, 1, scaler, 0));
-    assert(upscale_discontinuity(&h, 1000000003, 45, 1, scaler, 0));
-    assert(upscale_discontinuity(&h, 1000000004, 46, 2, scaler, 0));
-    assert(upscale_discontinuity(&h, 1000000005, 47, 2, scaler+1, 0));
-    assert(upscale_discontinuity(&h, 1000000006, 48, 2, scaler+1, 1));
-    assert(upscale_discontinuity(&h, 1000000007, 49, 2ull | (2ull << 32), scaler+1, 0));
+    assert(upscale_discontinuity(&h, 1000000003, 45, 1, scaler, 0) == 16u);
+    assert(upscale_discontinuity(&h, 1000000004, 46, 2, scaler, 0) == 4u);
+    assert(upscale_discontinuity(&h, 1000000005, 47, 2, scaler+1, 0) == 8u);
+    assert(upscale_discontinuity(&h, 1000000006, 48, 2, scaler+1, 1) == 1u);
+    assert(upscale_discontinuity(&h, 1000000007, 49, 2ull | (2ull << 32), scaler+1, 0) == 4u);
     // Even an upscale immediately before an empty present cannot seed the next pair.
     fg_pin.valid = fg_pin.reset = 1; fg_road_slot = 1; fg_mfx_last = 2;
     up_previous = h;
