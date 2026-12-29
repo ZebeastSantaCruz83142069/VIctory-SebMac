@@ -16,7 +16,7 @@ trap 'rm -rf "$tmp"' EXIT
     sed -n '/^#define FG_SLOTS /p; /^\/\/ FG_SLOT_BEGIN/,/^\/\/ FG_SLOT_END/p' "$src"
     sed -n '/^\/\/ FG_WAIT_BEGIN/,/^\/\/ FG_WAIT_END/p' "$src"
     sed -n '/^struct fg_inputs {/p' "$src"
-    echo 'static struct fg_inputs fg_pin; static int fg_road_slot, fg_mfx_last; static struct upscale_history up_previous;'
+    echo 'static struct fg_inputs fg_pin; static int fg_road_slot, fg_mfx_last; static struct upscale_history up_previous; static u64 wires_drawn, wires_depth;'
     sed -n '/^static void missing_picture_locked(void)$/,/^}$/p' "$src"
     sed -n '/^static int fg_motion_grid(/,/^}$/p' "$src"
     cat <<'C'
@@ -65,7 +65,9 @@ int main(void) {
     // Even an upscale immediately before an empty present cannot seed the next pair.
     fg_pin.valid = fg_pin.reset = 1; fg_road_slot = 1; fg_mfx_last = 2;
     up_previous = h;
+    wires_drawn = 17; wires_depth = 19;
     missing_picture_locked();
+    assert(!wires_drawn && !wires_depth);
     assert(!fg_pin.valid && !fg_pin.reset && fg_road_slot == -1 && fg_mfx_last == -1);
     assert(upscale_discontinuity(&up_previous, 1000000008, 50, 2ull | (2ull << 32), scaler+1, 0));
     _Atomic int readers[FG_SLOTS];

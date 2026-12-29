@@ -1,0 +1,131 @@
+#!/bin/sh
+# Compile the shipping coverage, compositor and small-pass programs. Render a
+# narrow band and test every output channel against a scalar coverage oracle.
+set -eu
+src="$(dirname "$0")/../metal-bridge.sh"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+{
+    cat <<'OBJC'
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <assert.h>
+#include <stdio.h>
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint64_t u64;
+static id<MTLDevice> device;
+OBJC
+    sed -n '/^struct vertex_input {/,/^};/p
+            /^#define WIRE_OVERLAY_KIND /,/^static NTSTATUS make_graphics(/{ /^static NTSTATUS make_graphics(/!p; }
+            /^static const char \*SMALL_PASS_SOURCE =/,/^}$/p' "$src"
+    cat <<'OBJC'
+enum { W=70, H=37, L=13, R=19 };
+static id<MTLTexture> make(MTLPixelFormat format, int samples, BOOL writable) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:W height:H mipmapped:NO];
+    if (samples > 1) d.textureType = MTLTextureType2DMultisample;
+    d.sampleCount = samples;
+    d.storageMode = writable ? MTLStorageModeShared : MTLStorageModePrivate;
+    d.usage = MTLTextureUsageShaderRead | (writable ? MTLTextureUsageShaderWrite : MTLTextureUsageRenderTarget);
+    id<MTLTexture> t = [device newTextureWithDescriptor:d]; assert(t); return t;
+}
+static u64 pair(float a, float b) {
+    float f[] = {a,b}; u64 result; memcpy(&result, f, 8); return result;
+}
+static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed, int reversed, int behind, float shift) {
+    id<MTLTexture> coverage = make(MTLPixelFormatR16Float,4,NO), wires = make(MTLPixelFormatR32Float,4,NO);
+    id<MTLTexture> scene = make(MTLPixelFormatDepth32Float,1,NO);
+    id<MTLTexture> dst = make(packed ? MTLPixelFormatR32Uint : MTLPixelFormatRGBA16Float,1,YES);
+    const uint32_t white = (16u << 27) | (256u << 18) | (256u << 9) | 256u;
+    uint32_t words[W*H]; __fp16 colors[W*H][4];
+    for (int i=0; i<W*H; i++) {
+        words[i] = white;
+        for (int c=0; c<4; c++) colors[i][c] = c == 3 ? .25f : 1;
+    }
+    MTLRegion all = MTLRegionMake2D(0,0,W,H);
+    void *data = packed ? (void *)words : (void *)colors;
+    const int pitch = W * (packed ? 4 : 8);
+    [dst replaceRegion:all mipmapLevel:0 withBytes:data bytesPerRow:pitch];
+    id<MTLCommandBuffer> b = [q commandBuffer];
+    MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor new];
+    clear.depthAttachment.texture = scene;
+    clear.depthAttachment.loadAction = MTLLoadActionClear;
+    clear.depthAttachment.storeAction = MTLStoreActionStore;
+    clear.depthAttachment.clearDepth = (behind == reversed) ? .9 : .1;
+    [[b renderCommandEncoderWithDescriptor:clear] endEncoding];
+    MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor new];
+    for (int i=0; i<2; i++) {
+        p.colorAttachments[i].texture = i ? wires : coverage;
+        p.colorAttachments[i].loadAction = MTLLoadActionClear;
+        p.colorAttachments[i].storeAction = MTLStoreActionStore;
+    }
+    id<MTLRenderCommandEncoder> r = [b renderCommandEncoderWithDescriptor:p];
+    [r setRenderPipelineState:ps];
+    [r setScissorRect:(MTLScissorRect){L,0,R-L,H}];
+    struct { float near, fade, weight, opacity; uint32_t reversed, pad[3]; } args = {.near=.1f, .weight=.75f, .opacity=1, .reversed=reversed};
+    [r setFragmentBytes:&args length:sizeof args atIndex:2];
+    [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [r endEncoding];
+    id<MTLComputeCommandEncoder> c = [b computeCommandEncoder];
+    [c useResource:scene usage:MTLResourceUsageRead];
+    const u64 size = W | (u64)H<<32;
+    u64 o[] = {0,0,0,size,pair(1,reversed ? 1 : 0),pair(.25f,.25f),pair(.25f,0)|((u64)reversed<<32),
+               pair(shift+.25f,0),pair(1,1),0,0};
+    wires_moved = pair(.25f,0);
+    assert(!wire_resolve(c,coverage,wires,dst,o)); // no scene depth
+    o[9] = scene.gpuResourceID._impl;
+    o[3]++; assert(!wire_resolve(c,coverage,wires,dst,o)); o[3]--;
+    assert(wire_resolve(c,coverage,wires,dst,o));
+    [c endEncoding]; [b commit]; [b waitUntilCompleted];
+    assert(!b.error && b.status == MTLCommandBufferStatusCompleted);
+    [dst getBytes:data bytesPerRow:pitch fromRegion:all mipmapLevel:0];
+    for (int i=0; i<W*H; i++) {
+        const int x = i%W;
+        const float f = behind ? 0 : .75f*((1-shift)*(x>=L && x<R) + shift*(x+1>=L && x+1<R));
+        const float mapped = (1-f)*.5f + f*.2f, want = mapped/(1-mapped);
+        if (packed && f==0) assert(words[i] == white);
+        if (!packed) assert(colors[i][3] == .25f);
+        for (unsigned channel=0; channel<3; channel++) {
+            float got = packed ? ldexpf((words[i] >> (9*channel))&511, (int)(words[i]>>27)-24) : colors[i][channel];
+            if (fabsf(got-want) > .002f) {
+                fprintf(stderr, "wire mismatch at %d channel %u packed=%d reversed=%d behind=%d shift=%.2f got %.6f want %.6f\n",
+                        i, channel, packed, reversed, behind, shift, got, want);
+                abort();
+            }
+        }
+    }
+}
+int main(void) {
+    @autoreleasepool {
+        device = MTLCreateSystemDefaultDevice(); assert(device);
+        id<MTLCommandQueue> q = [device newCommandQueue]; assert(q);
+        assert(small_pass_pipeline());
+        assert(!wire_current(0,0,0));
+        wires_drawn=11; wires_depth=15; wires_since=7;
+        assert(wire_current(11,15,7));
+        assert(!wire_current(12,15,7) && !wire_current(11,16,7) && !wire_current(11,15,8));
+        NSError *err=nil;
+        NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct Out { float4 pos [[position]]; float4 tex [[user(texcoord0)]]; };\n"
+        "vertex Out band(uint i [[vertex_id]]) { float2 p = float2(i==1 ? 3 : -1, i==2 ? 3 : -1);"
+        " return {float4(p,.5f,1), float4(1)}; }\n";
+        id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&err];
+        if (!lib) fprintf(stderr,"%s\n",err.localizedDescription.UTF8String);
+        assert(lib);
+        struct graphics_args p = { .colors={MTLPixelFormatR16Float, MTLPixelFormatR32Float}, .samples=4,
+                                   .blend={15ull<<27,15ull<<27}, .topology=MTLPrimitiveTopologyClassTriangle };
+        id<MTLFunction> vs = [lib newFunctionWithName:@"band"]; assert(vs);
+        id<MTLRenderPipelineState> ps = wire_overlay_pipeline_of(vs,1,0,&p,p.err,sizeof p.err);
+        if (!ps) fprintf(stderr,"%s\n",p.err);
+        assert(ps && wire_overlay_fragment(0,p.err,sizeof p.err));
+        for (int i=0; i<16; i++) @autoreleasepool { one(q,ps,i&1,(i>>1)&1,(i>>2)&1,(i>>3)*.5f); }
+        assert(wires_steady==8 && wires_shifted==8);
+        printf("wire-overlay: %d pixels passed, both depth conventions, packed and float, visible and hidden, whole and half steps\n", 16*W*H);
+    }
+}
+OBJC
+} > "$tmp/test.m"
+clang -arch x86_64 -mmacosx-version-min=15.0 -fobjc-arc -Wall -Werror -Wno-unused-function -Wno-unused-variable \
+    -framework Metal -framework Foundation "$tmp/test.m" -o "$tmp/test"
+"$tmp/test"

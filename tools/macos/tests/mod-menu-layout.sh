@@ -23,8 +23,19 @@ assert offsets == numbers(bridge,'mod_shift[]','{','}')
 assert counts[2] == 4
 counts[2] += 1   # Custom can be displayed, not selected as a preset.
 assert counts == numbers(bridge,'mod_count[]','{','}')
-assert re.search(r'const ABI: u64 = 54;', gpu)
-assert re.search(r'^#define ABI 54$', bridge, re.M)
+assert re.search(r'const ABI: u64 = 65;', gpu)
+assert re.search(r'^#define ABI 65$', bridge, re.M)
+# The Rust indices must match the append-only Wine call table. A working
+# F7 layout does not, by itself, verify the new renderer entries.
+calls = bridge.split('const void *__wine_unix_call_funcs[] = {',1)[1].split('};',1)[0]
+calls = [s.strip() for s in calls.split(',') if s.strip()]
+assert len(calls) == 30 and calls[27:] == ['memory_writable', 'layer_ready', 'small_pass_ready']
+for name,number in [('RainReady',28),('SmallPassReady',29)]:
+    assert re.search(r'\b' + name + r'\s*=\s*' + str(number) + r'\b',gpu)
+stream = Path('crates/victory-gpu/src/metal/stream.rs').read_text()
+for rust, metal, number in [('WireResolve','K_WIRE_RESOLVE',30),('SmallPass','K_SMALL_PASS',31)]:
+    assert re.search(r'\b' + rust + r'\s*=\s*' + str(number) + r'\b',stream)
+    assert re.search(r'\b' + metal + r'\s*=\s*' + str(number) + r'\b',bridge)
 assert '(u64)row << 56' in Path("tools/macos/tests/mod-menu.sh").read_text()
 print(f"F7 schema agrees across Rust and Metal, {len(pages)} pages, {len(counts)} rows")
 PY

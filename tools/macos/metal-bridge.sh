@@ -83,7 +83,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 54
+#define ABI 65
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -11745,9 +11745,283 @@ struct graphics_args {
     u64 ok, handle, threads[3], convert_us, build_us;
     char err[256];
 };
+// Adapted from Animacustoms/ZverDVD 098a8d38, GPL-3.0-or-later.
+// VICTORY_WIRE_OVERLAY (victory-gpu `metal/wire_overlay.rs`; from WinMac 0e60f97, d58509e1, 624fbad2, 07e5f471, 165692b1
+// and af8e61b8 by sahib453 and 2vv22mchg6-star, GPL-3.0-or-later, which names earlier GPL-3.0-or-later projects as its
+// source): overhead wires drawn again at the output's size and put over the picture behind the temporal upscale.
+//
+// make_graphics with kind flag WIRE_OVERLAY_KIND builds the title's vertex or mesh program with the coverage fragment
+// program below in place of the title's, for two targets of several samples a pixel. It writes a coverage weight, faded
+// with view distance near / z when fade > 0, and the wire's depth (1 - depth unless flags bit 0, reversed: the nearest is
+// the largest either way). It runs for each sample, whose depth it works out from the pixel's: a wire thinner than a pixel
+// covers samples far beside the pixel's middle. The title's mesh program hands its pixel program the wire's opacity in
+// TEXCOORD0.w, and that one drops pixels by it against a noise pattern, so the weight is also scaled by saturate(TEXCOORD0.w
+// * opacity) (opacity > 0), as the title's cable programs (the only ones seen here) have it; where the pipeline is refused
+// with it, it is made without. Its arguments are the fragment root arguments (buffer 2). K_WIRE_RESOLVE then darkens the
+// upscaled output by the coverage where the wire is not behind the scene. (Bit 34 is K_BARRIER_BUFFERS in a barrier's
+// header: another command's flags, no meeting.)
+#define WIRE_OVERLAY_KIND (1ull << 34)
+
+static const char *WIRE_OVERLAY_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "constant bool has_opacity [[function_constant(0)]];\n"
+    "struct WireIn { float4 pos [[position]]; float4 tex0 [[user(texcoord0), centroid_perspective, function_constant(has_opacity)]]; };\n"
+    "struct WireArgs { float near_z; float fade; float weight; float opacity; uint flags; uint pad[3]; };\n"
+    "struct WireOut { half4 coverage [[color(0)]]; float depth [[color(1)]]; };\n"
+    "fragment WireOut victory_wire_overlay(WireIn in [[stage_in]], uint at [[sample_id]], constant WireArgs &a [[buffer(2)]]) {\n"
+    // (From where the depth was taken, the pixel's middle or the sample itself.)
+    "    float2 off = get_sample_position(at) - fract(in.pos.xy);\n"
+    "    float z = saturate(in.pos.z + dfdx(in.pos.z) * off.x + dfdy(in.pos.z) * off.y);\n"
+    "    float w = a.weight;\n"
+    "    if (a.fade > 0.0f && z > 0.0f) w *= saturate((a.fade - a.near_z / z) / (0.5f * a.fade));\n"
+    "    if (has_opacity && a.opacity > 0.0f) w *= saturate(in.tex0.w * a.opacity);\n"
+    "    if (!(w > 0.0f)) discard_fragment();\n"
+    "    return { half4(half(w), 0.0h, 0.0h, 0.0h), (a.flags & 1u) != 0u ? z : 1.0f - z };\n"
+    "}\n";
+
+static id<MTLFunction> wire_overlay_fragment(int opacity, char *err, size_t errlen)
+{
+    static id<MTLFunction> fns[2];
+    static dispatch_once_t once;
+    static char why[200];
+    dispatch_once(&once, ^{
+        MTLCompileOptions *o = [MTLCompileOptions new];
+        o.languageVersion = MTLLanguageVersion3_1;
+        NSError *e = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:@(WIRE_OVERLAY_SOURCE) options:o error:&e];
+        for (int i = 0; i < 2; i++) {
+            bool on = i != 0;
+            MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+            [v setConstantValue:&on type:MTLDataTypeBool atIndex:0];
+            fns[i] = [lib newFunctionWithName:@"victory_wire_overlay" constantValues:v error:&e];
+            if (!fns[i]) snprintf(why, sizeof(why), "wire overlay fragment: %s", e.localizedDescription.UTF8String ?: "no function");
+        }
+    });
+    if (!fns[opacity]) snprintf(err, errlen, "%s", why);
+    return fns[opacity];
+}
+
+// The overlay's render pipeline: `first` (a vertex program, or a mesh program when `mesh`) with the coverage fragment
+// program (`opacity`: the one that reads the title's opacity), the caller's two targets (coverage, wire depth), blending
+// and samples, no depth. Built directly, never through the pipeline archive.
+static id<MTLRenderPipelineState> wire_overlay_pipeline_of(id<MTLFunction> first, int opacity, int mesh, const struct graphics_args *a, char *err, size_t errlen)
+{
+    id<MTLFunction> fragment = wire_overlay_fragment(opacity, err, errlen);
+    if (!fragment) return nil;
+    NSError *e = nil;
+    id<MTLRenderPipelineState> pipeline = nil;
+    void (^target)(MTLRenderPipelineColorAttachmentDescriptor *, int) = ^(MTLRenderPipelineColorAttachmentDescriptor *c, int i) {
+        const u64 blend = a->blend[i];
+        c.pixelFormat = (MTLPixelFormat)a->colors[i];
+        c.blendingEnabled = blend & 1;
+        c.sourceRGBBlendFactor = (MTLBlendFactor)(blend >> 1 & 31);
+        c.destinationRGBBlendFactor = (MTLBlendFactor)(blend >> 6 & 31);
+        c.rgbBlendOperation = (MTLBlendOperation)(blend >> 11 & 7);
+        c.sourceAlphaBlendFactor = (MTLBlendFactor)(blend >> 14 & 31);
+        c.destinationAlphaBlendFactor = (MTLBlendFactor)(blend >> 19 & 31);
+        c.alphaBlendOperation = (MTLBlendOperation)(blend >> 24 & 7);
+        c.writeMask = (MTLColorWriteMask)(blend >> 27 & 15);
+    };
+    if (!mesh) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = first;
+        d.fragmentFunction = fragment;
+        for (int i = 0; i < 2; i++) target(d.colorAttachments[i], i);
+        d.rasterSampleCount = a->samples ? a->samples : 1;
+        d.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
+        pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    } else {
+        MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
+        d.meshFunction = first;
+        d.fragmentFunction = fragment;
+        for (int i = 0; i < 2; i++) target(d.colorAttachments[i], i);
+        d.rasterSampleCount = a->samples ? a->samples : 1;
+        const u64 *threads = a->threads;
+        u64 n = threads[0] * (threads[1] ? threads[1] : 1) * (threads[2] ? threads[2] : 1);
+        if (n) d.maxTotalThreadsPerMeshThreadgroup = n;
+        pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e];
+    }
+    if (!pipeline) snprintf(err, errlen, "wire overlay pipeline: %s", e.localizedDescription.UTF8String ?: "?");
+    return pipeline;
+}
+
+static id<MTLRenderPipelineState> wire_overlay_pipeline(id<MTLFunction> first, int mesh, const struct graphics_args *a, char *err, size_t errlen)
+{
+    id<MTLRenderPipelineState> p = wire_overlay_pipeline_of(first, 1, mesh, a, err, errlen);
+    if (p) return p;
+    fprintf(stderr, "victory_metal: VICTORY_WIRE_OVERLAY: a pipeline without the title's opacity: %.200s\n", err);
+    p = wire_overlay_pipeline_of(first, 0, mesh, a, err, errlen);
+    if (p) err[0] = 0;
+    return p;
+}
+
+// K_WIRE_RESOLVE: darkens the output toward the wire colour by the coverage, each sample of a pixel counting alike and none
+// more than whole. Output pixel p is at p + shift in the coverage (read between its pixels; 0 when it was drawn without the
+// upscaler's jitter) and at (p + look + 0.5) * scale in the scene depth, which has the jitter, and whose nearest of the 4
+// texels around hides the wire (reversed: k a factor, else an absolute bias). A wire is at most `dark` times as bright as
+// what is behind it (0: the wire colour alone, which is no darker than a sky at dawn or by night). Blending is in
+// tone-mapped (Reinhard, v / (1 + v)) space so sub-pixel edges against bright linear HDR sky stay smooth after the title's
+// tone mapping. The output is a float format (ours after the sharpening: RGBA16Float), or RGB9E5 packed in R32Uint.
+static const char *WIRE_RESOLVE_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct P { uint2 size; float gain; float k; packed_float3 color; uint reversed; float2 shift; float2 scale;\n"
+    "    depth2d<float, access::read> depth; float2 look; float dark; float pad; };\n"
+    "static inline float covered(texture2d_ms<half, access::read> cov, texture2d_ms<float, access::read> wire, constant P &a, uint2 p) {\n"
+    "    float2 q = float2(p) + a.shift, f = fract(q);\n"
+    "    int2 b = int2(floor(q));\n"
+    "    const uint n = cov.get_num_samples();\n"
+    "    float c = 0.0f, near = 0.0f;\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        int2 o = int2(i & 1, i >> 1);\n"
+    "        float w = (o.x ? f.x : 1.0f - f.x) * (o.y ? f.y : 1.0f - f.y);\n"
+    "        if (!(w > 0.0f)) continue;\n"
+    "        uint2 t = uint2(clamp(b + o, int2(0), int2(a.size) - 1));\n"
+    "        for (uint s = 0; s < n; s++) {\n"
+    "            float v = min(float(cov.read(t, s).r), 1.0f);\n"
+    "            if (v > 0.0f) { c += w * v; near = max(near, wire.read(t, s).r); }\n"
+    "        }\n"
+    "    }\n"
+    "    c = saturate(c / float(n) * a.gain);\n"
+    "    if (c <= 0.0f) return 0.0f;\n"
+    "    int2 base = int2(floor((float2(p) + a.look + 0.5f) * a.scale - 0.5f));\n"
+    "    int2 hi = int2(int(a.depth.get_width()) - 1, int(a.depth.get_height()) - 1);\n"
+    "    float scene = a.reversed ? 0.0f : 1.0f;\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        float d = a.depth.read(uint2(clamp(base + int2(i & 1, i >> 1), int2(0), hi)));\n"
+    "        scene = a.reversed ? max(scene, d) : min(scene, d);\n"
+    "    }\n"
+    "    return (a.reversed ? near * a.k < scene : 1.0f - near > scene + a.k) ? 0.0f : c;\n"
+    "}\n"
+    "static inline float3 blend_wire(float3 v, float3 target, float dark, float c) {\n"
+    "    float3 vt = max(v, float3(0.0f));\n"
+    "    float3 d = min(v, dark > 0.0f ? min(target, vt * dark) : target);\n"
+    "    float3 tv = vt / (1.0f + vt);\n"
+    "    float3 td = max(d, float3(0.0f)) / (1.0f + max(d, float3(0.0f)));\n"
+    "    float3 tm = mix(tv, min(tv, td), c);\n"
+    "    return min(v, tm / max(1.0f - tm, 1e-4f));\n"
+    "}\n"
+    "static inline float3 unpack_rgb9e5(uint v) {\n"
+    "    float s = exp2(float(int(v >> 27u)) - 24.0f);\n"
+    "    return float3(float(v & 511u), float((v >> 9u) & 511u), float((v >> 18u) & 511u)) * s;\n"
+    "}\n"
+    "static inline uint pack_rgb9e5(float3 v) {\n"
+    "    float3 c = clamp(select(float3(0.0f), v, isfinite(v)), float3(0.0f), float3(65408.0f));\n"
+    "    float max_c = max(c.r, max(c.g, c.b));\n"
+    "    int exp_shared = max(-16, (max_c > 0.0f) ? int(floor(log2(max_c))) : -16) + 16;\n"
+    "    float denom = exp2(float(exp_shared - 24));\n"
+    "    int max_m = int(floor(max_c / denom + 0.5f));\n"
+    "    if (max_m == 512) { denom *= 2.0f; exp_shared += 1; }\n"
+    "    uint r = min(511u, uint(floor(c.r / denom + 0.5f)));\n"
+    "    uint g = min(511u, uint(floor(c.g / denom + 0.5f)));\n"
+    "    uint b = min(511u, uint(floor(c.b / denom + 0.5f)));\n"
+    "    return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u);\n"
+    "}\n"
+    "kernel void wire_resolve(texture2d_ms<half, access::read> cov [[texture(0)]],\n"
+    "    texture2d<float, access::read_write> dst [[texture(1)]],\n"
+    "    texture2d_ms<float, access::read> wire [[texture(2)]], constant P &a [[buffer(0)]],\n"
+    "    uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (any(p >= a.size)) return;\n"
+    "    float c = covered(cov, wire, a, p);\n"
+    "    if (c <= 0.0f) return;\n"
+    "    float4 v = dst.read(p);\n"
+    "    v.rgb = blend_wire(v.rgb, float3(a.color), a.dark, c);\n"
+    "    dst.write(v, p);\n"
+    "}\n"
+    "kernel void wire_resolve_rgb9e5(texture2d_ms<half, access::read> cov [[texture(0)]],\n"
+    "    texture2d<uint, access::read_write> dst [[texture(1)]],\n"
+    "    texture2d_ms<float, access::read> wire [[texture(2)]], constant P &a [[buffer(0)]],\n"
+    "    uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (any(p >= a.size)) return;\n"
+    "    float c = covered(cov, wire, a, p);\n"
+    "    if (c <= 0.0f) return;\n"
+    "    float3 v = unpack_rgb9e5(dst.read(p).r);\n"
+    "    v = blend_wire(v, float3(a.color), a.dark, c);\n"
+    "    dst.write(uint4(pack_rgb9e5(v), 0u, 0u, 0u), p);\n"
+    "}\n";
+
+// Coverage and depth targets for this present, the predicted jitter as
+// two packed floats, and counters for the difference at resolve time.
+static u64 wires_drawn, wires_depth, wires_since, wires_moved, wires_passes, wires_steady, wires_shifted, wires_mixed;
+
+// Called under submit_lock. A new pair of targets or a different present
+// must never inherit the previous frame's coverage.
+static int wire_current(u64 coverage, u64 depth, u64 present)
+{
+    return coverage && depth && wires_drawn == coverage && wires_depth == depth && wires_since == present;
+}
+
+struct wire_resolve_params { uint32_t size[2]; float gain, k; float color[3]; uint32_t reversed; float shift[2], scale[2]; u64 depth; float look[2], dark, pad; };
+_Static_assert(sizeof(struct wire_resolve_params) == 72, "the kernel's struct P");
+
+static id<MTLComputePipelineState> wire_resolve_pipeline(int packed)
+{
+    static id<MTLComputePipelineState> pipelines[2];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:@(WIRE_RESOLVE_SOURCE) options:nil error:&e];
+        NSString *names[2] = { @"wire_resolve", @"wire_resolve_rgb9e5" };
+        for (int i = 0; i < 2; i++) {
+            id<MTLFunction> f = [lib newFunctionWithName:names[i]];
+            if (f) pipelines[i] = [device newComputePipelineStateWithFunction:f error:&e];
+            if (!pipelines[i]) fprintf(stderr, "victory_metal: wire overlay resolve (%s): %s\n", names[i].UTF8String, e.localizedDescription.UTF8String ?: "?");
+        }
+    });
+    return pipelines[packed ? 1 : 0];
+}
+
+// Encodes K_WIRE_RESOLVE's operands `o` on `compute`; 1 when dispatched.
+static int wire_resolve(id<MTLComputeCommandEncoder> compute, id<MTLTexture> cov, id<MTLTexture> wire, id<MTLTexture> dst, const u64 *o)
+{
+    const uint32_t w = (uint32_t)o[3], h = (uint32_t)(o[3] >> 32);
+    if (!cov || !wire || !dst || !o[9] || !w || !h ||
+        cov.textureType != MTLTextureType2DMultisample || cov.sampleCount != 4 ||
+        wire.textureType != cov.textureType || wire.sampleCount != cov.sampleCount ||
+        cov.pixelFormat != MTLPixelFormatR16Float || wire.pixelFormat != MTLPixelFormatR32Float ||
+        dst.textureType != MTLTextureType2D ||
+        (dst.pixelFormat != MTLPixelFormatR32Uint && dst.pixelFormat != MTLPixelFormatRGBA16Float && dst.pixelFormat != MTLPixelFormatRGBA32Float) ||
+        cov.width != w || cov.height != h || wire.width != w || wire.height != h || dst.width != w || dst.height != h) return 0;
+    // (The layer asks for it over R32Uint, RGBA16Float and RGBA32Float alone. Not RG11B10Float: the kernel opens the
+    // output read_write, which that format has no tier of.)
+    id<MTLComputePipelineState> pipeline = wire_resolve_pipeline(dst.pixelFormat == MTLPixelFormatR32Uint);
+    if (!pipeline) return 0;
+    struct wire_resolve_params wp = { .depth = o[9] };
+    wp.size[0] = w;
+    wp.size[1] = h;
+    memcpy(&wp.gain, &o[4], 8);
+    memcpy(wp.color, &o[5], sizeof wp.color);
+    wp.reversed = (uint32_t)(o[6] >> 32);
+    memcpy(wp.look, &o[7], 8);
+    memcpy(wp.scale, &o[8], 8);
+    memcpy(&wp.dark, &o[10], 4);
+    // The jitter the draws were not moved by is still in the coverage.
+    float moved[2];
+    memcpy(moved, &wires_moved, 8);
+    const float left[2] = { wp.look[0] - moved[0], wp.look[1] - moved[1] };
+    if (fabsf(left[0]) < 1e-3f && fabsf(left[1]) < 1e-3f) wires_steady++;
+    else { memcpy(wp.shift, left, 8); wires_shifted++; }
+    const u64 n = wires_steady + wires_shifted;
+    if (n == 1 || n % 600 == 0)
+        fprintf(stderr, "victory_metal: VICTORY_WIRE_OVERLAY: wires over %llu pictures so far, from %llu passes: the jitter foretold in %llu, "
+                "shifted between pixels in %llu; passes moved unlike their frame's first %llu\n", n, wires_passes, wires_steady, wires_shifted, wires_mixed);
+    [compute setComputePipelineState:pipeline];
+    [compute setTexture:cov atIndex:0];
+    [compute setTexture:dst atIndex:1];
+    [compute setTexture:wire atIndex:2];
+    [compute setBytes:&wp length:sizeof(wp) atIndex:0];
+    [compute dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+    return 1;
+}
+
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
+    // VICTORY_WIRE_OVERLAY: the title's first program with the coverage fragment program (kind bit 34).
+    const int wire = (a->kind & WIRE_OVERLAY_KIND) != 0;
+    a->kind &= ~WIRE_OVERLAY_KIND;
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
@@ -11755,6 +12029,20 @@ static NTSTATUS make_graphics(void *p)
         id<MTLFunction> first = a->kind == 3
             ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, 0, a->err, sizeof(a->err), NULL)
             : convert(a->first, a->first_len, 0, a->err, sizeof(a->err), &json);
+        // VICTORY_WIRE_OVERLAY: the title's vertex or mesh program with the coverage fragment program.
+        if (wire) {
+            if (!first || (a->kind != 1 && a->kind != 2)) {
+                if (first) SAY(a->err, "wire overlay: graphics kind %llu", a->kind);
+                return 0;
+            }
+            if (a->kind == 2) three(json, "num_threads", a->threads);
+            id<MTLRenderPipelineState> wire_pipeline = wire_overlay_pipeline(first, a->kind == 2, a, a->err, sizeof(a->err));
+            a->convert_us = (now_ns() - t) / 1000;
+            if (!wire_pipeline) return 0;
+            a->handle = hand_out(wire_pipeline);
+            a->ok = 1;
+            return 0;
+        }
         id<MTLFunction> geometry = first && a->kind == 3
             ? convert_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, 0, a->err, sizeof(a->err), &json)
             : nil;
@@ -12024,6 +12312,13 @@ enum {
                      // context's number, largest render w h, largest output w h; then, for what follows the
                      // upscaler, the camera's near and far planes, vertical field of view and the frame's time
                      // in ms as float bits: 20 dwords, of which the upscaling reads the first 16)
+    K_WIRE_RESOLVE = 30, // VICTORY_WIRE_OVERLAY (SebMac ABI 65; `wire_resolve` above), behind an upscale: the wires' coverage and their
+                     // depth, the output, width | height << 32, gain | depth bias, red | green, blue | reversed (1), the
+                     // jitter x y in output pixels, scale x y (float bits), the scene depth's resource id, dark | 0
+    K_SMALL_PASS = 31, // VICTORY_METAL_SMALL_PASSES (SebMac ABI 65), a full-target pass of the title's as
+                     // a kernel (SMALL_PASS_SOURCE): which (0 along x, 1 along y), resource heap, the pixel stage's static
+                     // samplers (a GPU address), the program's user data word, target view (2D, one level),
+                     // width | height << 32; or 2 alone: the pass just drawn is one of them, left a pass
 };
 
 // Hints in a K_BARRIER header (victory-gpu `Stream::BARRIER_*_BIT`, VICTORY_METAL_ENHANCED_BARRIERS; none: the barrier
@@ -12049,6 +12344,8 @@ static const u64 K_BARRIER_TEXTURES = 1ull << 33, K_BARRIER_BUFFERS = 1ull << 34
 //   fork does (a measurement: wrong where the pass does sample that depth).
 // Counted per 5 s on the VICTORY_METAL_CPU_TIMES line, or on a line of its own without it (`mp_say`).
 static const u64 K_PASS_DEPTH_READ_ONLY = 1ull << 16; // in each aspect's own K_PASS actions (depth 42, stencil 46)
+static const u64 K_PASS_WIRES = 1ull << 21; // there too, with no depth target: overhead wires into theirs (`Stream::pass_of_wires`;
+                                            // `wires_drawn`); the depth's clear word: what the draws were moved by
 static const u64 K_PASS_HALF_B = 1ull << 17; // there too, with a depth target or not: VICTORY_METAL_AB=clearpass, half B (`Stream::pass`)
 static _Atomic u64 mp_merged, mp_prep, mp_store, mp_state, mp_depth, mp_said_ns;
 // VICTORY_METAL_PULL_BATCH, with the counters above: runs of passes prepared at once, their passes with a prep, and the
@@ -12083,6 +12380,7 @@ static int mp_continues(const u64 *w, u64 words, u64 at, const u64 *cur, int vp_
     if ((w[at] & 0xffff) != K_PASS || len != 53 || at + len > words) return 0;
     const u64 *o = w + at + 1;
     int clear = 0;
+    if ((o[42] | cur[42]) & K_PASS_WIRES) return 0; // Each wire pass may have a new jitter offset.
     if (!bpx_same_targets(o, cur, &clear) || clear) return 0;
     for (int q = 0; q < 10; q++) {
         const int i = q < 8 ? 5 * q : q == 8 ? 40 : 44;
@@ -12354,6 +12652,63 @@ static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
         }
     });
     return mode < 11 ? made[mode] : nil;
+}
+
+// Adapted from Animacustoms/ZverDVD a7111f90, GPL-3.0-or-later.
+// VICTORY_METAL_SMALL_PASSES=1 (K_SMALL_PASS): what two of the title's pixel programs draw over a whole small target,
+// by a kernel: up to 97 pairs of samples of a texture either side of the texel, along x or along y, each pair weighted,
+// alpha 1. The resources are the ones the program takes: at the user data word the weights (distance and weight a pair),
+// 32 bytes on (a slot each) the texture, 64 on the constants (0 and 1 the step, 2 the pairs, 30 the level). As the
+// converter's fragment program: the sampler's bias added to the level, 0 for a read past a view, each multiply and add of
+// the sum fused, nothing reordered (the safe math mode). The coordinate is the texel's middle, which a pass interpolates.
+// A store rounds to the target's format as a pass's colour does (the test of the two compares every texel).
+static const char *SMALL_PASS_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct View { device const uint *p; texture2d<float> t; ulong meta; };\n"
+    "struct Static { sampler s; ulong none; ulong bias; };\n"
+    "struct SmallPass { constant Static *samplers; uint user; uint which; uint w; uint h; };\n"
+    "static constant View &view(constant View *heap, uint at) { return heap[min(at >> 5, 2097151u)]; }\n"
+    "static uint word(constant View &v, uint i) { return i < uint(v.meta) >> 2 ? v.p[i] : 0u; }\n"
+    "static float number(constant View &v, uint i) { return as_type<float>(word(v, i)); }\n"
+    "kernel void small_pass(constant View *heap [[buffer(0)]], constant SmallPass &a [[buffer(1)]],\n"
+    "                       texture2d<float, access::write> to [[texture(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (p.x >= a.w || p.y >= a.h) return;\n"
+    "    constant View &weights = view(heap, a.user), &from = view(heap, a.user + 32), &c = view(heap, a.user + 64);\n"
+    "    constant Static &sampled = a.samplers[0];\n"
+    "    const int pairs = min(int(word(c, 2)), 97);\n"
+    "    const float2 uv = (float2(p) + 0.5f) / float2(a.w, a.h);\n"
+    "    const float step = number(c, a.which);\n"
+    "    const float lod = number(c, 30) + as_type<float>(uint(sampled.bias));\n"
+    "    float3 sum = 0;\n"
+    "    for (int i = 0; i < pairs; i++) {\n"
+    "        const float far = number(weights, 2 * i), weight = number(weights, 2 * i + 1);\n"
+    "        float2 one = uv, other = uv;\n"
+    "        one[a.which] = fma(step, far, uv[a.which]);\n"
+    "        other[a.which] = fma(step, -far, uv[a.which]);\n"
+    "        const float3 pair = from.t.sample(sampled.s, other, level(lod)).rgb + from.t.sample(sampled.s, one, level(lod)).rgb;\n"
+    "        sum = fma(float3(weight), pair, sum);\n"
+    "    }\n"
+    "    to.write(float4(sum, 1), p);\n"
+    "}\n";
+
+// (As `struct SmallPass` of SMALL_PASS_SOURCE.)
+struct small_pass_args { u64 samplers; uint32_t user, which, w, h; };
+
+static id<MTLComputePipelineState> small_pass_pipeline(void)
+{
+    static id<MTLComputePipelineState> made;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        MTLCompileOptions *co = [MTLCompileOptions new];
+        co.mathMode = MTLMathModeSafe;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:SMALL_PASS_SOURCE] options:co error:&e];
+        id<MTLFunction> f = [l newFunctionWithName:@"small_pass"];
+        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (!made) fprintf(stderr, "victory_metal: VICTORY_METAL_SMALL_PASSES: the kernel failed, its passes stay passes: %s\n", e.localizedDescription.UTF8String ?: "?");
+    });
+    return made;
 }
 
 // Compute kernels for GPU-side indirect RECTANGLE_LIST vertex expansion (3 corners -> 6 triangle vertices).
@@ -13065,6 +13420,7 @@ static struct upscale_history up_previous;
 static void missing_picture_locked(void)
 {
     memset(&fg_pin, 0, sizeof fg_pin);
+    wires_drawn = wires_depth = 0;
     fg_road_slot = fg_mfx_last = -1;
     up_previous = (struct upscale_history){0};
 }
@@ -14967,6 +15323,7 @@ static NSMutableArray *dead_queues;
 static void recover_queue_locked(void)
 {
     if (!atomic_load(&queue_dead)) return;
+    wires_drawn = wires_depth = 0;
     static int made, gave_up;
     static u64 last_ns;
     if (gave_up) return;
@@ -16543,6 +16900,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
             if (!bpx_open && kind != K_PASS && kind != K_END_PASS)
                 bpx_between |= kind == K_BARRIER ? 1u
                              : kind == K_DISPATCH || kind == K_SYNC_DEPTH || kind == K_AMBIENT || kind == K_CLEAR_UAV || kind == K_UPSCALE
+                               || kind == K_WIRE_RESOLVE || (kind == K_SMALL_PASS && len != 2)
                                || (kind == K_INDIRECT && len == 17 && o[0] == 2) ? 2u
                              : kind == K_COPY || kind == K_FILL || kind == K_UPLOAD || kind == K_DOWNLOAD || kind == K_COPY_TEXTURE ? 4u : 8u;
             if (gt_cur && gt_cur->kind == 1 && render
@@ -17831,6 +18189,16 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                     d.storeAction = stores[(c[2] >> 8 & 0xff) % 2];
                     d.clearColor = MTLClearColorMake(as_float(c[3]), as_float(c[3] >> 32), as_float(c[4]), as_float(c[4] >> 32));
                 }
+                if (o[42] & K_PASS_WIRES) {
+                    const u64 now = atomic_load(&present_no);
+                    if (wire_current(o[0], o[5], now)) {
+                        for (int i = 0; i < 2; i++) pass.colorAttachments[i].loadAction = MTLLoadActionLoad;
+                        if (wires_moved != o[43]) wires_mixed++;
+                    } else { wires_since = now; wires_moved = o[43]; }
+                    wires_drawn = o[0];
+                    wires_depth = o[5];
+                    wires_passes++;
+                }
                 const u64 *dp = o + 40, *st = o + 44;
                 if (dp[0]) {
                     __unsafe_unretained MTLRenderPassDepthAttachmentDescriptor *da = pass.depthAttachment;
@@ -18383,6 +18751,57 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 [compute dispatchThreadgroups:ag threadsPerThreadgroup:at_];
                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 compute_dirty = 0;
+                break;
+            }
+            case K_SMALL_PASS: {
+                if (len == 2 && o[0] == 2) break; // Timing marker for a pass kept on the render path.
+                if (len != 7 || o[0] > 1) { ok = 0; break; }
+                __unsafe_unretained id<MTLComputePipelineState> sp = small_pass_pipeline();
+                if (!sp || !o[1] || !o[2] || !o[4] || o[3] > UINT32_MAX) { ok = 0; break; }
+                const struct small_pass_args sa = { .samplers = o[2], .user = (uint32_t)o[3], .which = (uint32_t)o[0],
+                    .w = (uint32_t)o[5], .h = (uint32_t)(o[5] >> 32) };
+                __unsafe_unretained id<MTLTexture> target = TOBJ(o[4]);
+                __unsafe_unretained id<MTLBuffer> heap = OBJ(o[1]);
+                if (!sa.w || !sa.h || !target || target.width != sa.w || target.height != sa.h ||
+                    target.textureType != MTLTextureType2D || !(target.usage & MTLTextureUsageShaderWrite) ||
+                    // The byte address selects a 32-byte title slot. The
+                    // converted heap packs three words per slot instead.
+                    (u64)(sa.user >> 5) * 24 + 72 > heap.length || sa.user > UINT32_MAX - 64 || (sa.user & 31)) {
+                    ok = 0;
+                    break;
+                }
+                want_conc = 0;
+                compute_cause = ENC_CLEAR_UAV;
+                COMPUTE
+                // Behind everything before it and before everything behind it, as the pass was (its own encoder): the
+                // title's barriers around a target of a pass may have been left out of the stream.
+                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                [compute setComputePipelineState:sp];
+                RESET_COMPUTE_CACHE();
+                [compute setBuffer:heap offset:0 atIndex:0];
+                [compute setBytes:&sa length:sizeof sa atIndex:1];
+                [compute setTexture:target atIndex:0];
+                [compute dispatchThreadgroups:MTLSizeMake((sa.w + 7) / 8, (sa.h + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                compute_dirty = 0;
+                break;
+            }
+            case K_WIRE_RESOLVE: {
+                // VICTORY_WIRE_OVERLAY: the upscaled output darkened by the wires, if any were drawn since the last.
+                if (len != 12) { ok = 0; break; }
+                const int current = wire_current(o[0], o[1], atomic_load(&present_no));
+                wires_drawn = wires_depth = 0;
+                if (!current || !o[2]) break;
+                want_conc = 0;
+                compute_cause = ENC_CLEAR_UAV;
+                COMPUTE
+                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                RESET_COMPUTE_CACHE();
+                if (wire_resolve(compute, TOBJ(o[0]), TOBJ(o[1]), TOBJ(o[2]), o)) compute_dirty = 0;
+                else {
+                    static int warned;
+                    if (!warned) { warned = 1; fprintf(stderr, "victory_metal: wire overlay target mismatch, kept base picture\n"); }
+                }
                 break;
             }
             case K_UPSCALE: {
@@ -19504,6 +19923,21 @@ static NTSTATUS process_exit(void *p)
     _exit(code);
     return 0;
 }
+// 28 (SebMac ABI 65): layer 1 is the overhead wire overlay. Other
+// layer selectors stay off and leave the original draws in place.
+static NTSTATUS layer_ready(void *p)
+{
+    @autoreleasepool {
+        *(u64 *)p = device && *(u64 *)p == 1 && wire_resolve_pipeline(0) && wire_resolve_pipeline(1);
+    }
+    return 0;
+}
+// 29 (SebMac ABI 65): keep the original render pass when preparation fails.
+static NTSTATUS small_pass_ready(void *p)
+{
+    @autoreleasepool { *(u64 *)p = device && small_pass_pipeline() != nil; }
+    return 0;
+}
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init_ct,
     nop_ct,
@@ -19533,6 +19967,8 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     thread_rank,
     thread_level,
     memory_writable,
+    layer_ready,
+    small_pass_ready,
 };
 OBJC
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \
