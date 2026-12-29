@@ -1,3 +1,5 @@
+// Indirect counts adapted 2026-12-29 from HybridMac by bobaknabe (17f0c32)
+// via ZverDVD 0.6.5, GPL-3.0-or-later. See the HybridMac notice.
 //! mac: the title's command lists recorded for Metal (`VICTORY_GPU=metal`).
 //!
 //! A list gets its own method table here ([`table`]): the same slots as
@@ -4339,10 +4341,9 @@ impl Recording {
         // Resolved again at submission: the records (operands 1 and 2) and
         // the count (5 and 6).
         let fix_indirect = |s: &mut crate::metal::Stream| {
-            s.fix_place(1, 2, records_va, len);
-            if let Some(va) = count_va {
-                s.fix_place(5, 6, va, 4);
-            }
+            static ZEROS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let zeros = *ZEROS.get_or_init(|| crate::switch::on("VICTORY_METAL_INDIRECT_ZEROS"));
+            s.fix_indirect_counts(records_va, len, count_va, zeros);
         };
         let widest = crate::indirect::widest();
         if kind == 2 && held_back(self.pipeline as This) {

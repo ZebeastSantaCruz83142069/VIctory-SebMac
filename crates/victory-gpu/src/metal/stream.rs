@@ -1,3 +1,5 @@
+// Indirect counts adapted 2026-12-29 from HybridMac by bobaknabe (17f0c32)
+// via ZverDVD 0.6.5, GPL-3.0-or-later. See the HybridMac notice.
 //! mac: the plain command stream the Metal library encodes
 //! (tools/macos/metal-bridge.sh, `submit`): 64-bit words, each command a
 //! header word (kind in bits 0-15, its length in words, header included, in
@@ -171,6 +173,9 @@ pub(crate) type Handle = u64;
 pub(crate) enum Fix {
     /// `words[handle]` a buffer, `words[offset]` the byte offset in it.
     Place { handle: usize, offset: usize },
+    /// An indirect record or its count word. If its mapping is gone, a
+    /// prior write to scratch must not supply a new group or vertex count.
+    Counts { handle: usize, offset: usize },
     /// `words[word]` a GPU address.
     Gpu { word: usize },
     /// The 8 bytes at byte `byte` of argument unit `unit`: a GPU address.
@@ -747,6 +752,7 @@ impl Stream {
         self.fixups.extend(other.fixups.iter().map(|f| Fixup {
             fix: match f.fix {
                 Fix::Place { handle, offset } => Fix::Place { handle: handle + w, offset: offset + w },
+                Fix::Counts { handle, offset } => Fix::Counts { handle: handle + w, offset: offset + w },
                 Fix::Gpu { word } => Fix::Gpu { word: word + w },
                 Fix::Bytes { unit, byte } => Fix::Bytes { unit: unit + u, byte },
                 Fix::PairIndex { unit, byte, first, uav } => Fix::PairIndex { unit: unit + u, byte, first, uav },
@@ -1043,6 +1049,21 @@ impl Stream {
         self.fixups.push(Fixup { va, len, fix });
     }
 
+    /// Only these two addresses can supply the counts in the most recent
+    /// indirect command. Index and vertex data retain their usual fixups.
+    pub(crate) fn fix_indirect_counts(&mut self, records: u64, len: u64, count: Option<u64>, zeros: bool) {
+        let mut add = |slot: usize, va, len| {
+            let handle = self.last_op + slot;
+            let offset = handle + 1;
+            let fix = if zeros { Fix::Counts { handle, offset } } else { Fix::Place { handle, offset } };
+            self.fixups.push(Fixup { va, len, fix });
+        };
+        add(1, records, len);
+        if let Some(va) = count {
+            add(5, va, 4);
+        }
+    }
+
     /// The last command's operand `operand` holds title address `va`'s GPU
     /// address.
     pub(crate) fn fix_gpu(&mut self, operand: usize, va: u64, len: u64) {
@@ -1069,6 +1090,15 @@ impl Stream {
     /// argument addresses sealed to those bytes; `None` when nothing moved.
     /// Valid while the returned bytes live.
     pub(crate) fn resolved(&self, resolve: impl Fn(u64, u64, bool) -> (Handle, u64, u64, u64, Option<u32>)) -> Option<(Vec<u64>, Vec<u128>)> {
+        self.resolved_with_counts(resolve, super::pages::scratch_handle, super::pages::zeros)
+    }
+
+    fn resolved_with_counts(
+        &self,
+        resolve: impl Fn(u64, u64, bool) -> (Handle, u64, u64, u64, Option<u32>),
+        scratch: impl Fn() -> Option<Handle>,
+        zeros: impl Fn() -> Option<Handle>,
+    ) -> Option<(Vec<u64>, Vec<u128>)> {
         if self.fixups.is_empty() {
             return None;
         }
@@ -1103,12 +1133,28 @@ impl Stream {
                 } else {
                     resolve(f.va, f.len, false)
                 };
+            // Resolve once and compare the actual substitute. The existing
+            // scratch path still covers long ranges or refused allocations.
+            let (handle, offset) = if matches!(f.fix, Fix::Counts { .. })
+                && f.len <= super::pages::ZERO_BYTES
+                && (handle == 0 || Some(handle) == scratch())
+                && let Some(zero) = zeros().filter(|&z| z != 0)
+            {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static MISSED: AtomicU64 = AtomicU64::new(0);
+                let n = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(n, bytes = f.len, "VICTORY_METAL_INDIRECT_ZEROS: released indirect counts read as zero");
+                }
+                (zero, 0)
+            } else {
+                (handle, offset)
+            };
             if patched.is_none() {
                 let moved = match f.fix {
-                    Fix::Place {
-                        handle: h,
-                        offset: o,
-                    } => self.words[h] != handle || self.words[o] != offset,
+                    Fix::Place { handle: h, offset: o } | Fix::Counts { handle: h, offset: o } => {
+                        self.words[h] != handle || self.words[o] != offset
+                    }
                     Fix::Gpu { word } => self.words[word] != gpu,
                     Fix::Bytes { unit, byte } => read_u64(&self.bytes, unit, byte) != gpu,
                     Fix::PairIndex {
@@ -1130,7 +1176,9 @@ impl Stream {
             }
             let (words, bytes) = patched.get_or_insert_with(|| (self.words.clone(), self.bytes.clone()));
             match f.fix {
-                Fix::Place { handle: h, offset: o } => (words[h], words[o]) = (handle, offset),
+                Fix::Place { handle: h, offset: o } | Fix::Counts { handle: h, offset: o } => {
+                    (words[h], words[o]) = (handle, offset)
+                }
                 Fix::Gpu { word } => words[word] = gpu,
                 // SAFETY: as in `read_u64`.
                 Fix::Bytes { unit, byte } => unsafe {
@@ -1264,6 +1312,85 @@ mod tests {
         assert_eq!(marked[43], plain[43] | Stream::PASS_DEPTH_READ_ONLY_BIT);
         assert_eq!(marked[43] & 0xffff, 1);
         assert!(plain.iter().zip(marked).enumerate().all(|(i, (a, b))| i == 43 || a == b));
+    }
+
+    #[test]
+    fn indirect_counts_redirect_only_lost_records_and_count_words_on_replay() {
+        let mut draw = Stream::default();
+        draw.indirect(
+            Indirect::Indexed { primitive: 3, wide: true, index: (9, 96) },
+            (7, 32), 20, 3, Some((8, 64)), 65535,
+        );
+        draw.fix_indirect_counts(0x1000, 60, Some(0x2000), true);
+        draw.fix_place(10, 11, 0x3000, 80);
+        // The overlay can append one draw multiple times behind other work.
+        let mut s = Stream::default();
+        s.barrier();
+        s.append(&draw);
+        s.append(&draw);
+        let original = s.sealed().to_vec();
+        let live = |va: u64, len: u64, root: bool| -> (Handle, u64, u64, u64, Option<u32>) {
+            assert!(!root);
+            match (va, len) {
+                (0x1000, 60) => (7, 32, 0, 0, None),
+                (0x2000, 4) => (8, 64, 0, 0, None),
+                (0x3000, 80) => (9, 96, 0, 0, None),
+                _ => panic!("unexpected lookup"),
+            }
+        };
+        assert!(s.resolved_with_counts(live, || None, || panic!("live counts")).is_none());
+        for (records, count) in [(true, false), (false, true), (true, true)] {
+            let resolve = |va, len, root| match va {
+                0x1000 if records => (31, 0, 0, 0, None), // writable scratch
+                0x2000 if count => (0, 0, 0, 0, None),    // scratch unavailable
+                0x3000 => (31, 0, 0, 0, None),            // ordinary index data
+                _ => live(va, len, root),
+            };
+            let (words, _) = s.resolved_with_counts(resolve, || Some(31), || Some(32)).expect("moved");
+            let mut expected = original.clone();
+            for op in [2, 19] {
+                if records {
+                    expected[op + 1..op + 3].copy_from_slice(&[32, 0]);
+                }
+                if count {
+                    expected[op + 5..op + 7].copy_from_slice(&[32, 0]);
+                }
+                expected[op + 10..op + 12].copy_from_slice(&[31, 0]);
+            }
+            assert_eq!(words, expected);
+        }
+        assert_eq!(s.words(), original.as_slice());
+        assert!(s.resolved_with_counts(live, || Some(31), || panic!("restored counts")).is_none());
+    }
+
+    #[test]
+    fn indirect_counts_respect_the_zero_buffer_limit_and_keep_live_remaps() {
+        let limit = super::super::pages::ZERO_BYTES;
+        for (len, on, mapped, zeros, expected) in [
+            (limit, true, (31, 0), Some(32), (32, 0)),
+            (limit + 16, true, (31, 0), Some(32), (31, 0)),
+            (16, false, (31, 0), Some(32), (31, 0)),
+            (16, true, (31, 0), None, (31, 0)),
+            (16, true, (31, 0), Some(0), (31, 0)),
+            (16, true, (41, 128), Some(32), (41, 128)),
+        ] {
+            let mut s = Stream::default();
+            s.indirect(Indirect::Draw { primitive: 3 }, (7, 32), 16, (len / 16) as u32, None, 65535);
+            s.fix_indirect_counts(0x1000, len, None, on);
+            let (words, _) = s.resolved_with_counts(
+                |va, bytes, root| {
+                    assert_eq!((va, bytes, root), (0x1000, len, false));
+                    (mapped.0, mapped.1, 0, 0, None)
+                },
+                || Some(31),
+                || {
+                    assert!(on && len <= limit && mapped.0 == 31);
+                    zeros
+                },
+            ).expect("moved");
+            assert_eq!((words[2], words[3]), expected);
+            assert_eq!(&words[6..8], &[0, 0], "no count buffer");
+        }
     }
 
     #[test]

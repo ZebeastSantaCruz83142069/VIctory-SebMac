@@ -1,3 +1,5 @@
+// Indirect counts adapted 2026-12-29 from HybridMac by bobaknabe (17f0c32)
+// via ZverDVD 0.6.5, GPL-3.0-or-later. See the HybridMac notice.
 //! mac: the title-memory page table on Metal (`VICTORY_GPU=metal`), to the
 //! contract of `victory_shader::emit` ("Title memory"): per 64 KiB page
 //! below 2^40, the resource-heap index of a pair of raw views (SRV, then
@@ -697,11 +699,14 @@ pub(crate) fn view_writes() -> Option<u64> {
     VIEW_WRITES_BUF.get_or_init(|| Ours::new(bytes)).as_ref().map(|w| w.gpu)
 }
 
+/// Bound every redirected indirect read by the actual zero allocation.
+pub(super) const ZERO_BYTES: u64 = 1 << 16;
+
 /// A zeroed buffer nothing writes: what a vertex buffer slot the title left
 /// unbound reads (D3D12 reads zeros there).
 pub(crate) fn zeros() -> Option<Handle> {
     static ZEROS: OnceLock<Option<Ours>> = OnceLock::new();
-    ZEROS.get_or_init(|| Ours::new(1 << 16)).as_ref().map(|z| z.handle)
+    ZEROS.get_or_init(|| Ours::new(ZERO_BYTES as usize)).as_ref().map(|z| z.handle)
 }
 
 /// What a root view with no memory of the title's behind it is bound to:
@@ -744,12 +749,19 @@ pub(crate) fn null_gpu(unordered: bool) -> u64 {
     if null_guard() { no_memory(unordered).unwrap_or(0) } else { 0 }
 }
 
+static COMMAND_SCRATCH: OnceLock<Option<Ours>> = OnceLock::new();
+
+/// Check the resolver's fallback without creating a scratch allocation
+/// just to recognize it on a valid indirect read.
+pub(super) fn scratch_handle() -> Option<Handle> {
+    COMMAND_SCRATCH.get()?.as_ref().map(Ours::handle)
+}
+
 /// What a recorded command naming title memory no longer mapped is given
 /// at submission (`memory::resolve`): 1 MiB of ours, its handle and GPU
 /// address; reads find what earlier such writes left.
 pub(crate) fn scratch() -> Option<(Handle, u64)> {
-    static SCRATCH: OnceLock<Option<Ours>> = OnceLock::new();
-    SCRATCH.get_or_init(|| Ours::new(1 << 20)).as_ref().map(|s| (s.handle(), s.gpu))
+    COMMAND_SCRATCH.get_or_init(|| Ours::new(1 << 20)).as_ref().map(|s| (s.handle(), s.gpu))
 }
 
 /// A view heap twin's view marks (the root SRV `VIEW_MARKS`): two dwords
