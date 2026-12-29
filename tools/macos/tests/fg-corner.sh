@@ -53,16 +53,28 @@ int main(void) {
         if (!pipe[i]) { NSLog(@"%@: %@",names[i],error); return 1; }
     }
     id<MTLBuffer> keys=[dev newBufferWithLength:TOTAL*4 options:MTLResourceStorageModeShared]; assert(keys);
-    enum { covered, opposite, sentinel, unconfirmed, multiple, tooDeep, noCorner, reset, cut, hud, speck, spoke, crossing, flashing, shutter, disabled, exits };
+    enum { covered, opposite, sentinel, unconfirmed, multiple, tooDeep, noCorner, reset, cut, hud, speck, spoke, crossing, flashing, shutter, disabled,
+           lightPulse, witnessPulse, landingPulse, exits };
     int passed[exits]={0},count[exits]={0};
     const int sizes[]={144,160,180,192};
     for (int size=0;size<4;size++) for (int vertical=0;vertical<2;vertical++)
     for (int s=-1;s<=1;s+=2) for (int t=-1;t<=1;t+=2)
-    for (int kind=covered;kind<exits;kind++) for (int dark=0;dark<2;dark++) @autoreleasepool {
+    for (int kind=covered;kind<exits;kind++) for (int dark=0;dark<2;dark++) {
+        // Probe the old discontinuities with fixed coverage. Vary only the
+        // diagonal's illumination in B or a single motion witness in A.
+        // The pulse cases use all signs and both contrasts at a 2x scale.
+        const BOOL pulse=kind>=lightPulse, prepare=kind==covered || pulse;
+        if (pulse && sizes[size]!=W) continue;
+        int previous=0;
+        for (int step=0;step<=(pulse ? 12 : 0);step++) @autoreleasepool {
         const int side=sizes[size],x=vertical ? side/4 : side/2,y=vertical ? side/2 : side/4;
         const int speed=size==2 ? 16 : 12,dx=vertical ? 0 : speed*s,dy=vertical ? speed*t : 0;
         const int rx=x*R/side,ry=y*R/side,ax=rx+dx/2,ay=ry+dy/2,bx=rx-dx/2,by=ry-dy/2;
-        const uint32_t car=dark ? 0xff302018u : 0xff1020ffu, wall=dark ? 0xffdceff8u : 0xff000000u;
+        const int fg=dark ? 24 : 232, bg=dark ? 232 : 24;
+        const int lit=fg+(dark ? 1 : -1)*(38+2*step);
+        const uint32_t car=pulse ? 0xff000000u|fg*0x010101u : dark ? 0xff302018u : 0xff1020ffu;
+        const uint32_t wall=pulse ? 0xff000000u|bg*0x010101u : dark ? 0xffdceff8u : 0xff000000u;
+        const uint32_t carB=kind==lightPulse ? 0xff000000u|lit*0x010101u : car;
         static uint32_t a[W*W],b[W*W];
         static float da[R*R],db[R*R],ma[R*R][2],mb[R*R][2],direct[R*R][4];
         // The depth and color pictures share the same continuous moving corner.
@@ -71,7 +83,7 @@ int main(void) {
         for (int j=0;j<side;j++) for (int i=0;i<side;i++) {
             const float u=(i+0.5f)*R/side-0.5f,v=(j+0.5f)*R/side-0.5f;
             a[j*side+i]=s*(u-ax)>-1.5f && t*(v-ay)>-1.5f ? car : wall;
-            b[j*side+i]=s*(u-bx)>0.5f && t*(v-by)>0.5f ? car : wall;
+            b[j*side+i]=s*(u-bx)>0.5f && t*(v-by)>0.5f ? carB : wall;
         }
         for (int j=0;j<R;j++) for (int i=0;i<R;i++) {
             int n=j*R+i;
@@ -80,6 +92,10 @@ int main(void) {
             ma[n][0]=aCar ? dx : 0; ma[n][1]=aCar ? dy : 0;
             mb[n][0]=bCar ? dx : 0; mb[n][1]=bCar ? dy : 0;
             direct[n][0]=dx; direct[n][1]=dy; direct[n][2]=0.03f; direct[n][3]=1;
+        }
+        if (kind==witnessPulse || kind==landingPulse) {
+            const int sample=kind==witnessPulse ? (ay-t)*R+ax-s : ay*R+ax;
+            ma[sample][vertical ? 1 : 0]+=(0.95f+0.05f*step)*(vertical ? t : s);
         }
         // Negative controls isolate resolve from whichever field preparation
         // would choose. Keep the normal two taps or the cut/reset behavior.
@@ -111,10 +127,10 @@ int main(void) {
             tex(dev,R,MTLPixelFormatR32Float,db,4),tex(dev,R,MTLPixelFormatRG32Float,mb,8),
             tex(dev,R,MTLPixelFormatR32Float,da,4),tex(dev,R,MTLPixelFormatRG32Float,ma,8),
             tex(dev,R,MTLPixelFormatRGBA16Float,NULL,0),
-            kind==covered ? tex(dev,R,MTLPixelFormatRGBA16Float,NULL,0) : tex(dev,R,MTLPixelFormatRGBA32Float,direct,16),
+            prepare ? tex(dev,R,MTLPixelFormatRGBA16Float,NULL,0) : tex(dev,R,MTLPixelFormatRGBA32Float,direct,16),
             tex(dev,side,MTLPixelFormatRGBA8Unorm,NULL,0)};
         uint32_t *w=keys.contents;memset(w,0,TOTAL*4);
-        if (kind==covered) {
+        if (prepare) {
             id<MTLCommandBuffer> cb=[queue commandBuffer];
             id<MTLComputeCommandEncoder> c=[cb computeCommandEncoder];
             [c setBytes:&k length:sizeof k atIndex:0];[c setBuffer:keys offset:0 atIndex:1];
@@ -146,15 +162,30 @@ int main(void) {
         [c endEncoding];if(!finished(cb))return 1;
         uint8_t p[4];[bound[8] getBytes:p bytesPerRow:4 fromRegion:MTLRegionMake2D(x,y,1,1) mipmapLevel:0];
         int err=0;
-        for(int n=0;n<4;n++){
+        if (pulse) {
+            // Both a constant blend and a relocated hard cutoff fail. As
+            // evidence weakens, move smoothly from the supported foreground
+            // to the ordinary two-tap blend. Allow one code of rounding.
+            const int value=p[0];
+            err=p[1]!=value || p[2]!=value || p[3]!=255;
+            if (!step) err|=abs(value-fg)>1;
+            else {
+                const int change=(value-previous)*(dark ? 1 : -1);
+                err|=change < -1 || change > 20;
+            }
+            if (step==12) err|=abs(value-(fg+bg)/2)>1;
+            previous=value;
+        } else for(int n=0;n<4;n++){
             const int f=car>>(8*n)&255, g=wall>>(8*n)&255;
             const int want=kind==covered ? f : kind==reset || kind==cut ? g : (f+g+1)/2;
             err|=abs(p[n]-want)>1;
         }
         if(!err) ++passed[kind];
         else if(passed[kind]==count[kind])
-            fprintf(stderr,"case %d output %d dark %d signs %d,%d vertical %d got %d,%d,%d,%d\n",kind,side,dark,s,t,vertical,p[0],p[1],p[2],p[3]);
+            fprintf(stderr,"case %d output %d dark %d signs %d,%d vertical %d step %d got %d,%d,%d,%d\n",
+                kind,side,dark,s,t,vertical,step,p[0],p[1],p[2],p[3]);
         ++count[kind];
+        }
     }
     int failed=0;
     for(int i=0;i<exits;i++) {printf("corner case %d: %d/%d\n",i,passed[i],count[i]);failed+=count[i]-passed[i];}
