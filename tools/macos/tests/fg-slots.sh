@@ -12,6 +12,7 @@ trap 'rm -rf "$tmp"' EXIT
     echo '#include <stdint.h>'
     echo '#include <string.h>'
     echo 'typedef unsigned long long u64;'
+    sed -n '/^static double fg_five\[5\]/,/^}$/p' "$src"
     sed -n '/^\/\/ UPSCALE_HISTORY_BEGIN/,/^\/\/ UPSCALE_HISTORY_END/p' "$src"
     sed -n '/^#define FG_SLOTS /p; /^\/\/ FG_SLOT_BEGIN/,/^\/\/ FG_SLOT_END/p' "$src"
     sed -n '/^\/\/ FG_WAIT_BEGIN/,/^\/\/ FG_WAIT_END/p' "$src"
@@ -40,6 +41,26 @@ int main(void) {
     }
     assert(!fg_short(0.0221, limit, brief));
     assert(!fg_short(0.021, limit, 0));
+
+    // Match the real MVFG cadence, including the newest interval.
+    const double gaps[5]={0.061,0.059,0.060,0.058,0.150};
+    memcpy(fg_five, gaps, sizeof gaps);
+    assert(fg_middle()==0.060 && fg_five[4]==0.150);
+    assert(fg_gap_reset(2,1,fg_five[4],fg_middle()));
+    assert(!fg_gap_reset(2,0,0.150,0.060));
+    assert(!fg_gap_reset(1,1,0.150,0.060));
+    assert(!fg_gap_reset(3,1,0.150,0.060));
+    assert(!fg_gap_reset(2,1,0.095,0.030));
+    assert(fg_gap_reset(2,1,0.096,0.030));
+    assert(!fg_gap_reset(2,1,0.060*2.2,0.060));
+    assert(!fg_gap_reset(2,1,0.150,0.0));
+    assert(!fg_gap_reset(2,1,0.150,NAN));
+    // The next healthy pair is immediately eligible. Sustained slow
+    // frames also keep generating once they are the usual cadence.
+    fg_five[4]=0.062;
+    assert(!fg_gap_reset(2,1,fg_five[4],fg_middle()));
+    fg_five[2]=fg_five[3]=fg_five[4]=0.150;
+    assert(!fg_gap_reset(2,1,fg_five[4],fg_middle()));
 
     uint32_t c[20] = {1280,720,1920,1080};
     assert(fg_motion_grid(c,1280,720) && fg_motion_grid(c,1920,1080)); // padded render grid

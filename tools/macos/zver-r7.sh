@@ -174,6 +174,7 @@ export VICTORY_METAL_UPSCALER_SHARPEN=0.6  # drawn drives keep 2 to 5 % more of 
 export VICTORY_METALFX_REACTIVE=1  # road that a car or its shadow has just left keeps no trail of them
 export VICTORY_FRAMEGEN_QUEUE=1
 export VICTORY_FRAMEGEN_PACE=seen
+export VICTORY_FRAMEGEN_HITCH=1
 # Allow 14–35 ms for the display callback after the generated frame is ready and due.
 export VICTORY_FRAMEGEN_HAND=1
 # Real frames as in v0.1.7. With 1 two of them wait their turn: they reached the screen 8 ms later in drives (22 ms in the

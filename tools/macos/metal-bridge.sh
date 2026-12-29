@@ -3775,7 +3775,23 @@ static int fg_short(double dt, double least, int was)
     // A sustained recovery must clear the boundary by ten percent.
     return dt <= (was ? least * 1.1 : least);
 }
+// Adapted from ZverDVD 0.6.5's severe hitch rule (Florida Driving Sim
+// v0.10.2 after WinMac #145). Use the same five-sample median as the
+// display thread. A run of consistently slow frames is not a single gap.
+static int fg_gap_reset(int mode, int enabled, double dt, double middle)
+{
+    return mode == 2 && enabled && middle > 0.0 && dt > 0.095 && dt > 2.2 * middle;
+}
 // FG_LIMIT_END
+static int fg_hitch_on(void)
+{
+    static int on = -1; // submitter only
+    if (on < 0) {
+        const char *v = getenv("VICTORY_FRAMEGEN_HITCH");
+        on = v && !strcmp(v, "1");
+    }
+    return on;
+}
 // Called only by the submitter under submit_lock. Apple interpolation and
 // the plain blend path keep their original thresholds.
 static int fg_too_fast(double dt)
@@ -3822,6 +3838,7 @@ static id<MTLBuffer> fg_pbuf, fg_keys;
 static struct fg_inputs fg_in[FG_SLOTS], fg_pin;
 static u64 bm_number; // VICTORY_METAL_BLINK_METER: the number of the last upscaling
 static u64 fg_context = ~0ull;
+static _Atomic u64 fg_n_hitch;
 static _Atomic u64 fg_n_real, fg_n_gen, fg_n_reset, fg_n_noin, fg_n_fast, fg_n_wait, fg_n_skipped, fg_gpu_ns, fg_gpu_n;
 
 // R4: among candidates with equal depth and motion keys, take the closest
@@ -9453,6 +9470,8 @@ static void fg_report(void)
 {
     u64 real = atomic_load(&fg_n_real), n = atomic_load(&fg_gpu_n);
     if (!real || real % 300) return;
+    if (atomic_load(&fg_n_hitch))
+        fprintf(stderr, "victory_metal: framegen: %llu MVFG resets after long frame gaps\n", atomic_load(&fg_n_hitch));
     if (fg_fill() && fg_cut_log() && fg_mode() == 2) fprintf(stderr, "victory_metal: framegen: cuts found: %llu (the newer frame shown in place of a generated one); of %llu pairs the camera's step was known in %llu, 0.12 m and more in %llu, the ground in %llu\n",
                                                                              atomic_load(&fg_n_cut), atomic_load(&fg_n_step[0]), atomic_load(&fg_n_step[1]), atomic_load(&fg_n_step[2]), atomic_load(&fg_n_step[3]));
     fprintf(stderr, "victory_metal: framegen: %s, %llu frames of the title's, %llu generated to; none at %llu resets or first frames, %llu without "
@@ -9840,6 +9859,7 @@ static void fg_submit(struct present_args *a)
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, fg_start);
     fg_tick();
+    const double middle = fg_middle();
     // One title present, irrespective of how many generated frames reach
     // the panel. The plain present path already counts its own.
     atomic_fetch_add(&pull_presents, 1);
@@ -9907,6 +9927,14 @@ static void fg_submit(struct present_args *a)
         BOOL reset = fg_in[w].reset || l < 0 || fresh || !fg_in[l].valid;
         if (!fg_in[w].valid) { atomic_fetch_add(&fg_n_noin, 1); fg_mfx_last = -1; }
         else if (fg_too_fast(fg_dt)) { atomic_fetch_add(&fg_n_fast, 1); fg_mfx_last = -1; }
+        else if (fg_gap_reset(fg_mode(), fg_hitch_on(), fg_five[4], middle)) {
+            // Still publish the real picture below. For the next pair,
+            // motion in this slot cannot take us across the old gap.
+            fg_in[w].reset = 1;
+            fg_mfx_last = -1;
+            if (!reset) atomic_fetch_add(&fg_n_hitch, 1);
+            atomic_fetch_add(&fg_n_reset, 1);
+        }
         else if (fg_nogen()) { atomic_fetch_add(&fg_n_wait, 1); fg_mfx_last = -1; }
         else if (fg_mode() == 3) {
             // MetalFX keeps a history: a frame it was not given the one before of starts it anew, and is not shown.
@@ -9954,7 +9982,7 @@ static void fg_submit(struct present_args *a)
     atomic_store(&fg_ready_at[fg_seq % 8], atomic_load(gen ? &fg_made_at[w] : &fg_title_at[w]));
     atomic_store(&fg_newest, fg_seq);
     const struct fg_frame told = { .seq = fg_seq, .slot = w, .previous = fg_prevslot, .generated = gen, .order = order,
-                                   .dt = fg_dt, .middle = fg_middle(), .put = (double)now_ns() * 1e-9 };
+                                   .dt = fg_dt, .middle = middle, .put = (double)now_ns() * 1e-9 };
     fg_wait_put(told, order ? FG_WAITING : 1, fg_reading);
     pthread_cond_signal(&fg_cv);
     pthread_mutex_unlock(&fg_mu);

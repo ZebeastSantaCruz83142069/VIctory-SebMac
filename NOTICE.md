@@ -276,7 +276,8 @@ patches for Wine, which are under Wine's licence.
 - [Florida Driving Sim](https://codeberg.org/RobinWithoutBatman/florida-driving-sim)
   v0.9.1 and v0.10.2 supplied address and typed-buffer optimizations,
   the basis for shared-memory bounds and view reuse, and Metal threadgroup
-  sizing. [BareMetalVI](https://github.com/BareMetalVI/BareMetalVI)
+  sizing. The long frame gap rule adapts Florida v0.10.2 after WinMac #145
+  through ZverDVD 0.6.5. [BareMetalVI](https://github.com/BareMetalVI/BareMetalVI)
   supplied lakshan's shader buffer checks (`82d2c157`, `6dfc190e`, `e51943b9`).
   The existing streaming and shader code also draws on
   [macbox-gdk](https://github.com/srt54558/macbox-gdk).

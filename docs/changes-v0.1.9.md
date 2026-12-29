@@ -6,6 +6,7 @@ This is a local preview based on v0.1.8. The R7 compatibility label stays at v0.
 
 Keep **Standard** and the same camera, save, render size and display settings for comparisons. Standard still renders at 1280 × 720 and presents at 1920 × 1080 with MetalFX and motion interpolation. Allow a first pass to populate new shader caches. Compare subsequent passes on power, recording actual rendered frames, presented frames and the longest gaps separately.
 
+- After a stall, look for a doubled silhouette. MVFG skips one interpolation if the gap exceeds both 95 ms and 2.2 times the median of the last five frame intervals. The next pair starts from the new real picture.
 - Drive past utility lines against the sky, cut to a different camera and check the next frame. The renderer draws eligible wires from current coverage and depth. When no prior resolve is available it keeps them in the scene. A skipped view drops its old coverage.
 - Pass a thin pole in front of a lamp or the edge of a headlight beam. The lighting grid keeps separate depths and follows nearby surfaces in the same frame. Watch for jumps at cell boundaries and check brake lights at night.
 - Check glass, window trim and vehicle shadows from chase and cockpit views. Texture comparison now catches changes to alpha alone. Compatible shadow operations can run together, with the original path available for other inputs.

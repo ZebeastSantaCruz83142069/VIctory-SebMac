@@ -65,6 +65,7 @@ PRESENT_COMPOSITE | 1;0 | Lays the game's HUD picture over the 3D picture. Witho
 PRESENT_MAX | WIDTHxHEIGHT | The finished picture is fitted into this size. |
 FRAMEGEN | mvfg;metalfx;0 | Shows one generated frame between two real ones: with the layer's own generator (mvfg), Apple's (metalfx) or not at all (0). |
 FRAMEGEN_MAX | 24 to 480 | Caps the refresh rate used to decide when to interpolate. MVFG normally uses the display rate. |
+FRAMEGEN_HITCH | 1;0 | Show the real frame immediately after a long gap. | MVFG skips interpolation above both 95 ms and 2.2 times the median of the last five frame times.
 FRAMEGEN_PACE | seen;even;0.1 to 1 | The rhythm the frames are shown in: seen and even keep it regular, a number like 0.80 shows real frames sooner but less evenly. |
 FRAMEGEN_PAIR | 1;0 | Real and generated frame are handed to the display as a pair, in the right order. |
 FRAMEGEN_QUEUE | 1;0 | Frames go to the display by a queue of their own, so that none is left out. | It cannot be compared by GPU time, only by real frames a second.
