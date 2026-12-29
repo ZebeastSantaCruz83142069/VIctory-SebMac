@@ -20,7 +20,7 @@ The preview adapts [ZverDVD v0.6.5](https://github.com/Animacustoms/ZverDVD/rele
 - Streaming work includes batched page mapping, priority for older storage requests, bounded recovery of failed reads, vectorized texture decoding and fewer duplicate copies during shader preparation. Audio changes include vectorized sample conversion and a leaner XMA decode path.
 - The launcher checks the three game settings for an explicit 30 or 60 FPS request together. An invalid or incomplete request leaves them alone. A requested cap is not a guaranteed frame rate. This check requires a launcher built from this source.
 
-The preview does not force a title clock, change the player's chosen FPS limit, lower default detail, remove crowds or disable interpolation. Explicit 4K output and experimental texture preallocation remain optional. Native ARM desktop audio changes do not apply to this Wine path.
+The preview does not force a title clock, change the player's chosen FPS limit, lower default detail, remove crowds or disable interpolation. Explicit 4K output and experimental texture preallocation remain optional. The extra controls for B8G8R8X8 alpha and higher anisotropy on existing anisotropic samplers are also off by default. Native ARM desktop audio changes do not apply to this Wine path.
 
 ## Scope of testing
 

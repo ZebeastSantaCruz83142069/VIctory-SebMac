@@ -260,7 +260,8 @@ patches for Wine, which are under Wine's licence.
   GPL-3.0-or-later. The wire overlay follows sahib453 (`0e60f97`, `d58509e1`,
   `07e5f471`, `219b658d`) and 2vv22mchg6-star (`624fbad2`, `165692b1`,
   `af8e61b8`), building on earlier GPL projects identified by WinMac. Other
-  contributions include shadow pairs (`313d6f9`), sampler bias (#300),
+  contributions include the optional B8G8R8X8 alpha mapping by Alyx-ML (`9aca9480`),
+  the optional anisotropy floor by Petre (`7d2b6d9f`, #719), shadow pairs (`313d6f9`), sampler bias (#300),
   descriptor initialization by dartersfloss (#571), the grouped depth update
   by bgrishin (#652, `78110c5b`), one-time draws (#718), streaming (`525a124`),
   App Nap control (`267d93b`), buffer heap sizing, row bounds (#497) and

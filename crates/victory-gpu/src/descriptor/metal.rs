@@ -4179,13 +4179,13 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         }
         View::Sampler(words) if sampler => {
             meta.kind = kind::SAMPLER;
-            sampler_entry(*words)
+            heap_sampler_entry(*words)
         }
         View::ConsoleSampler(words) if sampler => {
             meta.kind = kind::SAMPLER;
             let d = crate::sampler::console_with(words, true, crate::sampler::second_bias_now());
             let b = d.BorderColor;
-            sampler_entry([
+            heap_sampler_entry([
                 d.Filter.0 as u32,
                 d.AddressU.0 as u32,
                 d.AddressV.0 as u32,
@@ -4348,10 +4348,56 @@ fn note_placed_miss(resource: &[u32; 14], desc: &[u32; 16]) {
     }
 }
 
+// B8G8R8X8 SRVs adapted 2026-12-29 from WinMac 9aca9480 by Alyx-ML
+// (GPL-3.0-or-later) via Animacustoms/ZverDVD 0.6.5, 098a8d38.
+fn bgrx_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NO_ALPHA_IS_ONE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Requested swizzle and the original swizzle to retry if Metal refuses it.
+/// Only consult the resource for inherited formats. BGRA and BGRX aliases
+/// can share a Metal texture, while an explicit view selects its own format.
+fn view_swizzles(
+    format: u64,
+    mapping: u32,
+    unordered: bool,
+    dxgi: u32,
+    enabled: impl FnOnce() -> bool,
+    inherited: impl FnOnce() -> u32,
+) -> (u64, u64) {
+    use crate::metal::format::mtl;
+    if unordered {
+        return (0, 0);
+    }
+    let ordinary = srv_swizzle(format, mapping, false);
+    if matches!(format, mtl::BGRA8_UNORM | mtl::BGRA8_UNORM_SRGB) && enabled() {
+        let viewed = if dxgi == 0 { inherited() } else { dxgi };
+        if matches!(crate::resource::pc_format(viewed), 88 | 92 | 93) {
+            return (srv_swizzle(format, mapping, true), ordinary);
+        }
+    }
+    (ordinary, ordinary)
+}
+
+fn mapped_view<T>(swizzle: u64, ordinary: u64, mut make: impl FnMut(u64) -> Option<T>) -> Option<T> {
+    if swizzle == ordinary {
+        return make(ordinary);
+    }
+    if let Some(view) = make(swizzle) {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("VICTORY_NO_ALPHA_IS_ONE: B8G8R8X8 shader view reads one for alpha"));
+        return Some(view);
+    }
+    static REFUSED: std::sync::Once = std::sync::Once::new();
+    REFUSED.call_once(|| tracing::warn!("VICTORY_NO_ALPHA_IS_ONE: Metal refused a B8G8R8X8 view, retrying its original mapping"));
+    make(ordinary)
+}
+
 /// D3D12 `Shader4ComponentMapping` plus format channel-order differences as
 /// Metal's packed `ViewArgs.swizzle` (0 for identity; bit 32 marks a non-identity
 /// swizzle so an all-zero channel map is not mistaken for identity).
-fn srv_swizzle(format: u64, mapping: u32) -> u64 {
+fn srv_swizzle(format: u64, mapping: u32, opaque: bool) -> u64 {
     use crate::metal::format::mtl;
     // MTLTextureSwizzle: Zero=0, One=1, Red=2, Green=3, Blue=4, Alpha=5.
     let base: [u8; 4] = match format {
@@ -4360,6 +4406,8 @@ fn srv_swizzle(format: u64, mapping: u32) -> u64 {
         mtl::X32_STENCIL8 => [0, 2, 0, 1],
         // D3D12 B4G4R4A4_UNORM [B,G,R,A] vs Metal ABGR4Unorm [A,B,G,R].
         mtl::ABGR4_UNORM => [3, 4, 5, 2],
+        // Substitute one before the title remaps or replicates channels.
+        mtl::BGRA8_UNORM | mtl::BGRA8_UNORM_SRGB if opaque => [2, 3, 4, 1],
         _ => [2, 3, 4, 5],
     };
     let m = if mapping == 0 { 0x1688 } else { mapping };
@@ -4497,13 +4545,18 @@ fn texture_entry_of(
             && !res.is_null()
             && crate::resource::texture_memory(res).is_some_and(|(_, rd)| crate::resource::pc_format(rd.format) == 67)
     };
+    let channels = |format, mapping, dxgi| {
+        view_swizzles(format, mapping, unordered, dxgi, bgrx_enabled, || {
+            crate::resource::texture_memory(resource).map_or(t.console_format, |(_, rd)| rd.format)
+        })
+    };
     let Some(d) = desc else {
         crate::metal::texture::note_viewed_mip(&t, 0);
         let format = if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format };
-        let swizzle = if unordered { 0 } else { srv_swizzle(format, 0x1688) };
+        let (swizzle, ordinary) = channels(format, 0x1688, 0);
         if format != t.format || swizzle != 0 {
             let slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
-            let view = t.view((format, t.kind, 0, t.mips, 0, slices, swizzle))?;
+            let view = mapped_view(swizzle, ordinary, |s| t.view((format, t.kind, 0, t.mips, 0, slices, s)))?;
             return Some(Entry { gpu: 0, view: observe(view.resource_id), metadata: 0 });
         }
         return Some(Entry { gpu: 0, view: observe(t.resource_id), metadata: 0 });
@@ -4578,8 +4631,8 @@ fn texture_entry_of(
     } else {
         requested
     };
-    let swizzle = if unordered { 0 } else { srv_swizzle(format, d[2]) };
-    let Some(view) = t.view((format, kind, level, levels, slice, slices, swizzle)) else {
+    let (swizzle, ordinary) = channels(format, d[2], dxgi);
+    let Some(view) = mapped_view(swizzle, ordinary, |s| t.view((format, kind, level, levels, slice, slices, s))) else {
         static VIEW_FAILS: AtomicU64 = AtomicU64::new(0);
         if VIEW_FAILS.fetch_add(1, Ordering::Relaxed) < 12 {
             tracing::warn!(
@@ -5209,6 +5262,56 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
 /// Metal sampler states by D3D12 description, made once each.
 static SAMPLERS: Mutex<Option<HashMap<[u32; 13], (Handle, u64)>>> = Mutex::new(None);
 
+// Optional anisotropy floor adapted 2026-12-29 from WinMac 7d2b6d9f (#719)
+// by Petre (GPL-3.0-or-later) via Animacustoms/ZverDVD 0.6.5, 098a8d38.
+fn anisotropy_floor(value: Option<&str>) -> u32 {
+    value.map(str::trim)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u32>().ok())
+        .map_or(1, |n| n.clamp(1, 16))
+}
+
+fn heap_sampler_entry(words: [u32; 13]) -> Entry {
+    static LEAST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let least = || *LEAST.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_ANISOTROPY").ok();
+        let n = anisotropy_floor(asked.as_deref());
+        if n > 1 {
+            tracing::info!("VICTORY_METAL_ANISOTROPY: minimum {n}x on eligible anisotropic heap samplers");
+        } else if asked.is_some_and(|v| !matches!(v.trim(), "" | "0" | "1")) {
+            tracing::warn!("VICTORY_METAL_ANISOTROPY: invalid value, keeping the title's samplers");
+        }
+        n
+    });
+    heap_sampler_with(words, least, sampler_entry)
+}
+
+/// Only ordinary anisotropic heap samplers (point or linear mip filtering).
+/// A single sample can stand for a point sampler. Comparison, min/max, and
+/// unknown filters keep the title's count. Static tables bypass this path.
+fn heap_sampler_with(
+    words: [u32; 13],
+    least: impl FnOnce() -> u32,
+    mut make: impl FnMut([u32; 13]) -> Entry,
+) -> Entry {
+    if matches!(words[0], 0x54 | 0x55) && (2..16).contains(&words[5]) {
+        let n = least().min(16);
+        if n > words[5] {
+            // Key the cache by the effective description. Retry the original
+            // on refusal so a quality option cannot replace a valid sampler with null.
+            let mut raised = words;
+            raised[5] = n;
+            let entry = make(raised);
+            if entry.gpu != 0 {
+                return entry;
+            }
+            static REFUSED: std::sync::Once = std::sync::Once::new();
+            REFUSED.call_once(|| tracing::warn!("VICTORY_METAL_ANISOTROPY: retrying the title's original sampler"));
+        }
+    }
+    make(words)
+}
+
 /// A sampler entry for a D3D12 sampler description (as 13 words: filter,
 /// address U V W, LOD bias, anisotropy, compare, border RGBA, LOD min and
 /// max): the Metal sampler's id, and its LOD bias in the metadata.
@@ -5358,6 +5461,64 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bgrx_only_overrides_shader_views_of_the_selected_format() {
+        use crate::metal::format::mtl;
+        let opaque = (0x1_0104_0302, 0);
+        for (dxgi, format) in [(88, mtl::BGRA8_UNORM), (92, mtl::BGRA8_UNORM), (93, mtl::BGRA8_UNORM_SRGB)] {
+            assert_eq!(view_swizzles(format, 0, false, 0, || true, || dxgi), opaque);
+            assert_eq!(view_swizzles(format, 0x1688, false, dxgi, || true, || panic!()), opaque);
+            assert_eq!(view_swizzles(format, 0, false, 0, || false, || panic!()), (0, 0));
+            assert_eq!(view_swizzles(format, 0x16db, true, dxgi, || panic!(), || panic!()), (0, 0));
+        }
+        for dxgi in [87, 90, 91, 999] {
+            let format = if dxgi == 91 { mtl::BGRA8_UNORM_SRGB } else { mtl::BGRA8_UNORM };
+            assert_eq!(view_swizzles(format, 0, false, dxgi, || true, || 88), (0, 0));
+        }
+        let stencil = 0x1_0100_0200;
+        assert_eq!(view_swizzles(mtl::X32_STENCIL8, 0, false, 88, || panic!(), || panic!()), (stencil, stencil));
+    }
+
+    #[test]
+    fn bgrx_substitutes_alpha_before_component_mapping() {
+        use crate::metal::format::mtl::BGRA8_UNORM;
+        let channels = |mapping, enabled| view_swizzles(BGRA8_UNORM, mapping, false, 88, || enabled, || panic!());
+        let alpha = 3 | (3 << 3) | (3 << 6) | (3 << 9) | (1 << 12);
+        assert_eq!(channels(alpha, true), (0x1_0101_0101, 0x1_0505_0505));
+        assert_eq!(channels(alpha, false), (0x1_0505_0505, 0x1_0505_0505));
+        // [alpha, force-zero, force-one, red] keeps red in the output alpha channel.
+        let mixed = 3 | (4 << 3) | (5 << 6) | (1 << 12);
+        assert_eq!(channels(mixed, true), (0x1_0201_0001, 0x1_0201_0005));
+        let zero = 4 | (4 << 3) | (4 << 6) | (4 << 9) | (1 << 12);
+        assert_eq!(channels(zero, true), (1 << 32, 1 << 32));
+    }
+
+    #[test]
+    fn bgrx_retries_only_a_refused_override() {
+        let mut attempts = Vec::new();
+        let opaque = 0x1_0104_0302;
+        let result = mapped_view(opaque, 0, |s| {
+            attempts.push(s);
+            (s == 0).then_some(17)
+        });
+        assert_eq!(result, Some(17));
+        assert_eq!(attempts, [opaque, 0]);
+        attempts.clear();
+        let result = mapped_view(opaque, 0, |s| {
+            attempts.push(s);
+            Some(s)
+        });
+        assert_eq!(result, Some(opaque));
+        assert_eq!(attempts, [opaque]);
+        attempts.clear();
+        let result = mapped_view(0, 0, |s| {
+            attempts.push(s);
+            None::<u64>
+        });
+        assert_eq!(result, None);
+        assert_eq!(attempts, [0]);
+    }
 
     /// The two allocation paths have the same zero state and independent slots.
     #[test]
@@ -8860,6 +9021,72 @@ mod tests {
         // A typed SRV of RGBA32F: 16 bytes an element; clipped to the buffer.
         let typed = [2, 1, 0x1688, 0, 4, 0, 1000, 0, 0, 0];
         assert_eq!(buffer_range(&typed, false, 1024), (64, 960));
+    }
+
+    #[test]
+    fn heap_anisotropy_clamps_the_floor_and_ignores_invalid_values() {
+        assert_eq!(anisotropy_floor(None), 1);
+        for s in ["", "0", "1", "-4", "+8", "2.5", "16x", "0x10", "4294967296", "on"] {
+            assert_eq!(anisotropy_floor(Some(s)), 1, "{s:?}");
+        }
+        for (s, n) in [("2", 2), (" 8 ", 8), ("16", 16), ("17", 16), ("4294967295", 16)] {
+            assert_eq!(anisotropy_floor(Some(s)), n, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn heap_anisotropy_only_raises_ordinary_multisample_filters() {
+        let original = [0x55, 3, 2, 1, (-1.5f32).to_bits(), 8, 1, 0, 0, 0, 0, 0, 13.0f32.to_bits()];
+        let made = Entry { gpu: 17, view: 0, metadata: u64::from(original[4]) };
+        for filter in [0x54, 0x55] {
+            let mut words = original;
+            words[0] = filter;
+            for (least, count) in [(1, 8), (2, 8), (8, 8), (12, 12), (16, 16), (u32::MAX, 16)] {
+                let mut expected = words;
+                expected[5] = count;
+                let entry = heap_sampler_with(words, || least, |got| {
+                    assert_eq!(got, expected);
+                    let args = sampler_args(&got);
+                    assert_eq!((args.anisotropy, args.mip), (u64::from(count), 1 + u64::from(filter & 1)));
+                    made
+                });
+                assert_eq!(entry, made);
+            }
+        }
+        for filter in [0x00, 0x14, 0x15, 0x40, 0x54, 0x55, 0xd4, 0xd5, 0x155, 0x1d5, 0x255, u32::MAX] {
+            for count in [0, 1, 4, 16, 17, u32::MAX] {
+                if matches!(filter, 0x54 | 0x55) && count == 4 {
+                    continue;
+                }
+                let mut words = original;
+                words[0] = filter;
+                words[5] = count;
+                let entry = heap_sampler_with(words, || panic!(), |got| {
+                    assert_eq!(got, words);
+                    made
+                });
+                assert_eq!(entry, made);
+            }
+        }
+    }
+
+    #[test]
+    fn heap_anisotropy_retries_only_a_refused_override() {
+        let original = [0x55, 1, 1, 1, 0, 4, 1, 0, 0, 0, 0, 0, 0];
+        let mut calls = Vec::new();
+        let entry = heap_sampler_with(original, || 16, |got| {
+            calls.push(got[5]);
+            Entry { gpu: if got == original { 9 } else { 0 }, ..Entry::default() }
+        });
+        assert_eq!(entry.gpu, 9);
+        assert_eq!(calls, [16, 4]);
+        calls.clear();
+        let entry = heap_sampler_with(original, || 1, |got| {
+            calls.push(got[5]);
+            Entry::default()
+        });
+        assert_eq!(entry.gpu, 0);
+        assert_eq!(calls, [4]);
     }
 
     #[test]

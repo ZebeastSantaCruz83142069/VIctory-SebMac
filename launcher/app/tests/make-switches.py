@@ -216,6 +216,8 @@ METAL_PULL_ONE_ENC | 1;0 | The preparations for a drawing step are handed to the
 METAL_PULL_SHARE | 1;0 | Reuse the compute pipeline for matching mesh translations. | Static sampler tables and sorted or merged draws keep separate pipelines.
 METAL_PULL_LEAN | reads;reads,f16 | Store only the vertex channels used to draw the surface. | The f16 option also packs values that are already 16 bits. Requires mesh pulling.
 METAL_LIGHT_EVERY | 2 | The estimate of indirect light is made for every second frame. The light is then a frame late half the time. |
+METAL_ANISOTROPY | 2;4;8;16;1 | Raise the sample count for existing anisotropic textures in the world. | Applies only to ordinary dynamic samplers that already request more than one sample. Higher values can cost GPU time. 1 keeps the original count.
+NO_ALPHA_IS_ONE | 1;0 | Read the unused channel of B8G8R8X8 as opaque. | For shader reads only. Keep real alpha on BGRA textures.
 METAL_UNORM_CLEARS | 1;0 | Clears some textures to the exact values the console would. |
 NOFENCE | 1;0;all;list of programs | Avoid an extra wait when a compute shader reads a texture before writing to it. | Use 1 for selected fog shaders.
 METAL_CONSERVATIVE_GRID | COLUMNSxROWS;1 | The grid lamps and fog are sorted into: one cell for 32x32 pixels of the 3D picture. | It has to fit VICTORY_RENDER_SIZE, or lamps flicker.
