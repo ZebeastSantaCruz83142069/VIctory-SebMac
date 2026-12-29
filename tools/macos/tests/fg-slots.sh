@@ -17,8 +17,11 @@ trap 'rm -rf "$tmp"' EXIT
     sed -n '/^\/\/ FG_WAIT_BEGIN/,/^\/\/ FG_WAIT_END/p' "$src"
     sed -n '/^struct fg_inputs {/p' "$src"
     echo 'static struct fg_inputs fg_pin; static int fg_road_slot, fg_mfx_last; static struct upscale_history up_previous; static u64 wires_drawn, wires_depth;'
+    sed -n '/^static void reset_temporal_locked(void)$/,/^}$/p' "$src"
     sed -n '/^static void missing_picture_locked(void)$/,/^}$/p' "$src"
     sed -n '/^static int fg_motion_grid(/,/^}$/p' "$src"
+    sed -n '/^static int upscale_fits(/,/^}$/p' "$src"
+    sed -n '/^static int temporal_inputs_fit(/,/^}$/p' "$src"
     cat <<'C'
 int main(void) {
     const double limit = fg_least(120, 0);
@@ -41,7 +44,25 @@ int main(void) {
     uint32_t c[20] = {1280,720,1920,1080};
     assert(fg_motion_grid(c,1280,720) && fg_motion_grid(c,1920,1080)); // padded render grid
     assert(!fg_motion_grid(c,1279,720) && !fg_motion_grid(c,1280,719));
+    c[6] = c[7] = c[9] = 0x3f800000u;
+    assert(upscale_fits(c,1280,720,1920,1080));
+    assert(!upscale_fits(c,1200,720,1920,1080) && !upscale_fits(c,1280,720,1920,1079));
+    assert(temporal_inputs_fit(c,1280,720,1280,720));
+    assert(!temporal_inputs_fit(c,1279,720,1280,720) && !temporal_inputs_fit(c,1280,719,1280,720));
+    for (int k = 4; k <= 9; k++) {
+        if (k == 8) continue;
+        uint32_t good = c[k];
+        c[k] = 0x7fc01234u;
+        assert(!temporal_inputs_fit(c,1280,720,1280,720));
+        c[k] = 0xff800000u;
+        assert(!temporal_inputs_fit(c,1280,720,1280,720));
+        c[k] = 0x80000000u;
+        assert(temporal_inputs_fit(c,1280,720,1280,720) == (k < 6));
+        c[k] = good;
+    }
     c[8] = 16u | 2u;
+    assert(!temporal_inputs_fit(c,1280,720,1920,1080));
+    assert(temporal_inputs_fit(c,1280,720,1280,720));
     assert(!fg_motion_grid(c,1920,1080) && !fg_motion_grid(c,2048,1152));
     assert(fg_motion_grid(c,1280,720)); // no display grid in this texture
     c[2] = 1280;
@@ -52,24 +73,32 @@ int main(void) {
     assert(!fg_motion_grid(c,1280,720));
     struct upscale_history h = {0};
     char scaler[2];
-    assert(upscale_discontinuity(&h, 1, 40, 1, scaler, 0) == 2u);
-    assert(!upscale_discontinuity(&h, 2, 40, 1, scaler, 0));
-    assert(!upscale_discontinuity(&h, 500000001, 41, 1, scaler, 0));
-    assert(upscale_discontinuity(&h, 1000000001, 42, 1, scaler, 0) == 32u);
-    assert(!upscale_discontinuity(&h, 1000000002, 43, 1, scaler, 0));
-    assert(upscale_discontinuity(&h, 1000000003, 45, 1, scaler, 0) == 16u);
-    assert(upscale_discontinuity(&h, 1000000004, 46, 2, scaler, 0) == 4u);
-    assert(upscale_discontinuity(&h, 1000000005, 47, 2, scaler+1, 0) == 8u);
-    assert(upscale_discontinuity(&h, 1000000006, 48, 2, scaler+1, 1) == 1u);
-    assert(upscale_discontinuity(&h, 1000000007, 49, 2ull | (2ull << 32), scaler+1, 0) == 4u);
+    assert(upscale_discontinuity(&h, 1, 40, 1, scaler, 0, 10, 11) == 2u);
+    assert(!upscale_discontinuity(&h, 2, 40, 1, scaler, 0, 10, 11));
+    assert(!upscale_discontinuity(&h, 500000001, 41, 1, scaler, 0, 10, 11));
+    assert(upscale_discontinuity(&h, 1000000001, 42, 1, scaler, 0, 10, 11) == 32u);
+    assert(!upscale_discontinuity(&h, 1000000002, 43, 1, scaler, 0, 10, 11));
+    assert(upscale_discontinuity(&h, 1000000003, 45, 1, scaler, 0, 10, 11) == 16u);
+    assert(upscale_discontinuity(&h, 1000000004, 46, 2, scaler, 0, 10, 11) == 4u);
+    assert(upscale_discontinuity(&h, 1000000005, 47, 2, scaler+1, 0, 10, 11) == 8u);
+    assert(upscale_discontinuity(&h, 1000000006, 48, 2, scaler+1, 1, 10, 11) == 1u);
+    assert(upscale_discontinuity(&h, 1000000007, 49, 2ull | (2ull << 32), scaler+1, 0, 10, 11) == 4u);
+    assert(upscale_discontinuity(&h, 1000000008, 50, 2ull | (2ull << 32), scaler+1, 0, 12, 11) == 64u);
+    assert(upscale_discontinuity(&h, 1000000009, 51, 2ull | (2ull << 32), scaler+1, 0, 12, 13) == 64u);
+    assert(!upscale_discontinuity(&h, 1000000010, 52, 2ull | (2ull << 32), scaler+1, 0, 12, 13));
     // Even an upscale immediately before an empty present cannot seed the next pair.
     fg_pin.valid = fg_pin.reset = 1; fg_road_slot = 1; fg_mfx_last = 2;
     up_previous = h;
     wires_drawn = 17; wires_depth = 19;
+    reset_temporal_locked();
+    assert(wires_drawn == 17 && wires_depth == 19);
+    assert(!fg_pin.valid && !up_previous.at_ns && fg_road_slot == -1 && fg_mfx_last == -1);
+    fg_pin.valid = fg_pin.reset = 1; fg_road_slot = 1; fg_mfx_last = 2;
+    up_previous = h;
     missing_picture_locked();
     assert(!wires_drawn && !wires_depth);
     assert(!fg_pin.valid && !fg_pin.reset && fg_road_slot == -1 && fg_mfx_last == -1);
-    assert(upscale_discontinuity(&up_previous, 1000000008, 50, 2ull | (2ull << 32), scaler+1, 0));
+    assert(upscale_discontinuity(&up_previous, 1000000011, 53, 2ull | (2ull << 32), scaler+1, 0, 12, 13));
     _Atomic int readers[FG_SLOTS];
     for (int l = -1; l < FG_SLOTS; ++l) {
         for (int p = -1; p < FG_SLOTS; ++p) {

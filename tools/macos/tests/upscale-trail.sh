@@ -157,8 +157,8 @@ static int react_test(void) {
     float *d = buf.contents;
     const int want[] = {204,102,204,0,0};
     int bad = 0;
-    for (uint32_t inv=0; inv<2; inv++) {
-        const struct { uint32_t w,h; float sx,sy,from,to,most; uint32_t inverted; } k = {RW,RH,1,1,2,8,0.8f,inv};
+    for (uint32_t padded=0; padded<2; padded++) for (uint32_t inv=0; inv<2; inv++) {
+        const struct { uint32_t w,h; float sx,sy,from,to,most; uint32_t inverted; } k = {RW-padded,RH-padded,1,1,2,8,0.8f,inv};
         __fp16 vectors[RW*RH][2] = {{0}};
         uint8_t got[RW*RH];
         for (int i=0; i<RW*RH; i++) d[i] = 0.5f;
@@ -167,6 +167,15 @@ static int react_test(void) {
             vectors[at][0] = j==3 ? 0 : j==4 ? 65504 : 8;
             vectors[at+1][0] = 5;
             if (j==1 || j==2) d[at+(j==1)] = inv ? 0.75f : 0.25f;
+        }
+        // A nearer surface in backing padding must not direct the edge
+        // pixel to another active neighbor with a different motion.
+        if (padded) {
+            for (int x=0;x<RW;x++) d[(RH-1)*RW+x] = inv ? .95f : .05f;
+            for (int y=0;y<RH;y++) d[y*RW+RW-1] = inv ? .95f : .05f;
+            vectors[Y*RW+RW-2][0]=8;
+            vectors[(RH-2)*RW+52][0]=8;
+            vectors[(RH-2)*RW+RW-2][0]=8;
         }
         [flow replaceRegion:MTLRegionMake2D(0,0,RW,RH) mipmapLevel:0 withBytes:vectors bytesPerRow:4*RW];
         id<MTLCommandBuffer> cb = [own_queue commandBuffer];
@@ -181,12 +190,16 @@ static int react_test(void) {
         [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
         if (cb.status!=MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); return 2; }
         [mask getBytes:got bytesPerRow:RW fromRegion:MTLRegionMake2D(0,0,RW,RH) mipmapLevel:0];
+        if (padded) {
+            const int edge[]={Y*RW+RW-2,(RH-2)*RW+52,(RH-2)*RW+RW-2};
+            for (int i=0;i<3;i++) if (abs((int)got[edge[i]]-204)>1) bad++;
+        }
         for (int j=0; j<5; j++) {
             int v = got[Y*RW+4+8*j];
             if (abs(v-want[j])>1) { fprintf(stderr,"reactive inverted=%u case=%d expected=%d got=%d\n",inv,j,want[j],v); bad++; }
         }
     }
-    printf("Reactive mask passed %d of 10 depth and motion checks\n",10-bad);
+    printf("Reactive mask passed %d of 26 depth, motion and padding checks\n",26-bad);
     return bad != 0;
 }
 int main(int argc, char **argv) { @autoreleasepool {

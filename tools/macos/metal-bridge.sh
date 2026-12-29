@@ -141,7 +141,8 @@ static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
 // VICTORY_METAL_AMBIENT_OPT (`ambient_opt`): the depth cache's pipelines and buffer, the shading pass's groups 32x32.
 static id<MTLBuffer> ambient_depth;
-static id<MTLComputePipelineState> ambient_cached_gather, ambient_cached_raise;
+static id<MTLComputePipelineState> ambient_cached_gather, ambient_cached_raise, ambient_cached_air, ambient_cached_hold;
+static int ambient_layers_active;
 static int ambient_large_groups;
 static NSUInteger ambient_area_width; // zero for scalar sampling, including fallback
 
@@ -1510,6 +1511,20 @@ static void mod_warm(void);
 static BOOL qhd_requested(void);
 struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; u64 mod_menu; };
 _Static_assert(offsetof(struct init_args, mod_menu) == 264 && sizeof(struct init_args) == 272, "Metal init ABI");
+// VICTORY_METAL_NO_APP_NAP=1 (from WinMac 267d93b, `WINMAC_METAL_NO_APP_NAP`, GPL-3.0-or-later): macOS is told that
+// this process does work the person waits for, so it does not put it to nap (its threads at low priority, its timers
+// late) while its window is covered or behind another: docs/SLOW-RUNS.md. For this process alone, not a setting of the
+// system; the Mac may still go to sleep by itself. It ends with the process, however that ends: nothing to undo.
+static void no_app_nap(void)
+{
+    static id activity;
+    const char *v = getenv("VICTORY_METAL_NO_APP_NAP");
+    if (activity || !v || strcmp(v, "1")) return;
+    activity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+                                                              reason:@"a game's frames"];
+    fprintf(stderr, "victory_metal: App Nap %s for this process (VICTORY_METAL_NO_APP_NAP=1)\n", activity ? "off" : "could not be turned off");
+}
+
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1521,6 +1536,7 @@ static NTSTATUS init(void *p)
         }
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
+            if (device) no_app_nap();
             fault_priority();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             atomic_store(&queue_raw, (__bridge void *)queue);
@@ -1724,7 +1740,7 @@ static NTSTATUS make_layer(void *p)
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with VICTORY_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline, blend_pipeline;
+static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline, blend_pipeline, present_one, present_one_exact, present_exact;
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
@@ -1751,17 +1767,7 @@ static NSString *const PRESENT_SOURCE = @
     "#ifndef SHARPNESS\n"
     "#define SHARPNESS 0.4f\n"
     "#endif\n"
-    "fragment float4 present_sharp_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
-    "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
-    "    float2 t = 1.0 / float2(plane.get_width(), plane.get_height());\n"
-    "    float3 c = plane.sample(lin, v.uv).rgb;\n"
-    "    float3 n = plane.sample(lin, v.uv + float2(0, -t.y)).rgb, s = plane.sample(lin, v.uv + float2(0, t.y)).rgb;\n"
-    "    float3 w = plane.sample(lin, v.uv + float2(-t.x, 0)).rgb, e = plane.sample(lin, v.uv + float2(t.x, 0)).rgb;\n"
-    "    float3 lo = min(c, min(min(n, s), min(w, e))), hi = max(c, max(max(n, s), max(w, e)));\n"
-    "    float3 r = clamp(c + SHARPNESS * (4.0f * c - n - s - w - e) * 0.25f, lo, hi);\n"
-    "    return float4(r, 1);\n"
-    "}\n"
-    "fragment float4 overlay_linear_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
+    "static inline float4 overlay_value(V v, texture2d<float> plane) {\n"
     "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
     "    // Interpolate coverage and covered colour together. Filtering straight RGB\n"
     "    // first lets the colour of invisible texels leak into lettering.\n"
@@ -1780,6 +1786,50 @@ static NSString *const PRESENT_SOURCE = @
     "    // The existing blend state takes straight alpha.\n"
     "    return float4(p.rgb / max(p.a, 1e-8f), p.a);\n"
     "}\n"
+    "static inline float3 sharp5(float3 c, float3 n, float3 s, float3 w, float3 e) {\n"
+    "    float3 lo = min(c, min(min(n, s), min(w, e))), hi = max(c, max(max(n, s), max(w, e)));\n"
+    "    return clamp(c + SHARPNESS * (4.0f * c - n - s - w - e) * 0.25f, lo, hi);\n"
+    "}\n"
+    "static inline float3 sharp_sampled(texture2d<float> plane, float2 uv) {\n"
+    "    constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
+    "    float2 t = 1.0 / float2(plane.get_width(), plane.get_height());\n"
+    "    float3 c = plane.sample(lin, uv).rgb;\n"
+    "    float3 n = plane.sample(lin, uv + float2(0, -t.y)).rgb, s = plane.sample(lin, uv + float2(0, t.y)).rgb;\n"
+    "    float3 w = plane.sample(lin, uv + float2(-t.x, 0)).rgb, e = plane.sample(lin, uv + float2(t.x, 0)).rgb;\n"
+    "    return sharp5(c, n, s, w, e);\n"
+    "}\n"
+    "static inline float3 sharp_read(texture2d<float> plane, float4 position) {\n"
+    "    int2 hi = int2(plane.get_width(), plane.get_height()) - 1, p = min(int2(position.xy), hi);\n"
+    "    float3 c = plane.read(uint2(p)).rgb;\n"
+    "    float3 n = plane.read(uint2(max(p + int2(0, -1), int2(0)))).rgb, s = plane.read(uint2(min(p + int2(0, 1), hi))).rgb;\n"
+    "    float3 w = plane.read(uint2(max(p + int2(-1, 0), int2(0)))).rgb, e = plane.read(uint2(min(p + int2(1, 0), hi))).rgb;\n"
+    "    return sharp5(c, n, s, w, e);\n"
+    "}\n"
+    "fragment float4 present_sharp_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
+    "    return float4(sharp_sampled(plane, v.uv), 1);\n"
+    "}\n"
+    "fragment float4 overlay_linear_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
+    "    return overlay_value(v, plane);\n"
+    "}\n"
+    "#if SEB_COMPOSITE\n"
+    "// Match the two-draw path's eight-bit attachment before mixing the UI.\n"
+    "// Preserve the original coverage-aware filtering on translucent edges.\n"
+    "static inline float3 over_plane(float3 scene, float4 ui) {\n"
+    "    float3 stored = rint(saturate(scene) * 255.0f) * (1.0f / 255.0f);\n"
+    "    return mix(stored, saturate(ui.rgb), saturate(ui.a));\n"
+    "}\n"
+    "fragment float4 present_sharp_exact_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
+    "    return float4(sharp_read(plane, v.position), 1);\n"
+    "}\n"
+    "fragment float4 present_one_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]], texture2d<float> over [[texture(1)]]) {\n"
+    "    float4 o = overlay_value(v, over);\n"
+    "    return float4(over_plane(sharp_sampled(plane, v.uv), o), 1);\n"
+    "}\n"
+    "fragment float4 present_one_exact_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]], texture2d<float> over [[texture(1)]]) {\n"
+    "    float4 o = overlay_value(v, over);\n"
+    "    return float4(over_plane(sharp_read(plane, v.position), o), 1);\n"
+    "}\n"
+    "#endif\n"
     "fragment float4 blend_fragment(V v [[stage_in]], texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]]) {\n"
     "    uint2 size = uint2(a.get_width(), a.get_height());\n"
     "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
@@ -1995,7 +2045,24 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 {
     if (present_pipeline) return present_pipeline;
     NSError *e = nil;
-    id<MTLLibrary> library = [device newLibraryWithSource:PRESENT_SOURCE options:fitted_sharpness() error:&e];
+    // VICTORY_METAL_PRESENT_ONE_PASS=1 adapts ZverDVD 0.6.5. Retain
+    // the player's sharpening, UI alpha, frame-pair and F7 decisions.
+    const char *one = getenv("VICTORY_METAL_PRESENT_ONE_PASS");
+    BOOL combine = one && !strcmp(one, "1");
+    present_one = present_one_exact = present_exact = nil;
+    MTLCompileOptions *options = fitted_sharpness();
+    if (combine) {
+        if (!options) options = [MTLCompileOptions new];
+        NSMutableDictionary *m = [options.preprocessorMacros mutableCopy] ?: [NSMutableDictionary dictionary];
+        m[@"SEB_COMPOSITE"] = @1;
+        options.preprocessorMacros = m;
+    }
+    id<MTLLibrary> library = [device newLibraryWithSource:PRESENT_SOURCE options:options error:&e];
+    if (!library && combine) {
+        combine = NO;
+        fprintf(stderr, "victory_metal: one-pass library unavailable, retaining separate draws\n");
+        library = [device newLibraryWithSource:PRESENT_SOURCE options:fitted_sharpness() error:&e];
+    }
     if (!library) {
         fprintf(stderr, "victory_metal: present shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         return nil;
@@ -2008,6 +2075,7 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     if (!present_pipeline && sharp) {
+        combine = NO;
         d.fragmentFunction = [library newFunctionWithName:@"present_fragment"];
         present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     }
@@ -2020,8 +2088,21 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
     overlay_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     if (!overlay_pipeline && sharp) {
+        combine = NO;
         d.fragmentFunction = [library newFunctionWithName:@"overlay_fragment"];
         overlay_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    }
+    if (combine && sharp && present_pipeline && overlay_pipeline) {
+        d.colorAttachments[0].blendingEnabled = NO;
+        NSString *names[] = {@"present_one_fragment", @"present_one_exact_fragment", @"present_sharp_exact_fragment"};
+        id<MTLRenderPipelineState> pipes[3] = {nil};
+        for (unsigned i = 0; i < 3; ++i) {
+            d.fragmentFunction = [library newFunctionWithName:names[i]];
+            if (d.fragmentFunction) pipes[i] = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        }
+        present_one = pipes[0]; present_one_exact = pipes[1]; present_exact = pipes[2];
+        fprintf(stderr, "victory_metal: VICTORY_METAL_PRESENT_ONE_PASS: scaled %d exact %d picture only %d\n",
+                !!present_one, !!present_one_exact, !!present_exact);
     }
     d.fragmentFunction = [library newFunctionWithName:@"blend_fragment"];
     d.colorAttachments[0].blendingEnabled = NO;
@@ -2986,9 +3067,22 @@ static void draw_planes(id<MTLRenderCommandEncoder> e, id<MTLTexture> target, id
 {
     if (bars) [e setViewport:view];
     if (picture) {
-        [e setRenderPipelineState:blend ? blend_pipeline : present_pipeline];
+        // A 1:1 texel read is exact only with the whole target viewport.
+        // A blended midpoint still needs both planes, and overlay-only
+        // presentation keeps its opaque black background.
+        const BOOL exact = !bars && picture.width == target.width && picture.height == target.height &&
+                           view.originX == 0 && view.originY == 0 && view.width == target.width && view.height == target.height;
+        id<MTLRenderPipelineState> combined = nil;
+        if (overlay && !blend && overlay_pipeline)
+            combined = exact && present_one_exact ? present_one_exact : present_one;
+        id<MTLRenderPipelineState> base = exact && present_exact ? present_exact : present_pipeline;
+        [e setRenderPipelineState:blend ? blend_pipeline : (combined ?: base)];
         [e setFragmentTexture:picture atIndex:0];
         if (blend) [e setFragmentTexture:blend atIndex:1];
+        else if (combined) {
+            [e setFragmentTexture:overlay atIndex:1];
+            overlay = nil;
+        }
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     }
     if (overlay && overlay_pipeline) {
@@ -8699,6 +8793,27 @@ static int fg_motion_grid(const uint32_t *c, u64 width, u64 height)
     if ((c[8] & 16u) && (c[2] > c[0] || c[3] > c[1]) && width >= c[2] && height >= c[3]) return 0;
     return 1;
 }
+// A malformed field can pollute a real frame as well as its generated
+// neighbor. Keep spatial enlargement available, with no temporal reads.
+static int upscale_fits(const uint32_t *c, u64 cw, u64 ch, u64 ow, u64 oh)
+{
+    return c[0] && c[1] && c[2] && c[3] && c[0] <= cw && c[1] <= ch && c[2] <= ow && c[3] <= oh;
+}
+static int temporal_inputs_fit(const uint32_t *c, u64 dw, u64 dh, u64 mw, u64 mh)
+{
+    if (!fg_motion_grid(c, mw, mh) || dw < c[0] || dh < c[1]) return 0;
+    for (int k = 4; k <= 7; k++)
+        if ((c[k] & 0x7f800000u) == 0x7f800000u) return 0; // exclude NaNs and infinities under fast math
+    if (!(c[6] & 0x7fffffffu) || !(c[7] & 0x7fffffffu)) return 0;
+    return c[9] > 0 && c[9] < 0x7f800000u;
+}
+static BOOL temporal_formats(MTLPixelFormat df, MTLPixelFormat mf)
+{
+    // A depth2d read (reactive mask, wire overlay or lighting probe)
+    // requires a depth plane. R32Float is only the frame generator's copy.
+    return (df == MTLPixelFormatDepth32Float || df == MTLPixelFormatDepth32Float_Stencil8 || df == MTLPixelFormatDepth16Unorm)
+        && (mf == MTLPixelFormatRG16Float || mf == MTLPixelFormatRG32Float || mf == MTLPixelFormatRGBA16Float);
+}
 static BOOL fg_capture_fit(id<MTLTexture> depth, id<MTLTexture> motion, const uint32_t *c, MTLBlitOption *option)
 {
     const uint32_t w = c[0], h = c[1];
@@ -9751,8 +9866,7 @@ static void fg_submit(struct present_args *a)
         // the published pair intact and restart history at the next real frame.
         if (w < 0) atomic_fetch_add(&fg_n_crowded, 1);
         else atomic_fetch_add(&fg_n_lost, 1);
-        memset(&fg_pin, 0, sizeof fg_pin);
-        fg_mfx_last = fg_road_slot = -1;
+        missing_picture_locked();
         discontinuity = 1;
         pthread_mutex_unlock(&submit_lock);
         CGSize sz = layer.drawableSize;
@@ -9857,7 +9971,6 @@ static NTSTATUS present(void *p)
             for (unsigned k = 0; k < 3; k++) tl_slow_before[k] = tl_phead > k + 1 ? tl_pres[(tl_phead - 1 - k) % 32] - tl_pres[(tl_phead - 2 - k) % 32] : 0; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
     struct present_args *a = p;
-    atomic_fetch_add(&present_no, 1);
     @autoreleasepool {
         if (!layer) {
             // (A test's present, and only a test's: the title's window has its layer before the first one. It
@@ -9890,6 +10003,10 @@ static NTSTATUS present(void *p)
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
         if (!drawable) {
+            pthread_mutex_lock(&submit_lock);
+            atomic_fetch_add(&present_no, 1);
+            missing_picture_locked();
+            pthread_mutex_unlock(&submit_lock);
             mod_encoded(MOD_LOST);
             a->cpu_ns = now_ns() - start;
             return 0;
@@ -9912,6 +10029,7 @@ static NTSTATUS present(void *p)
         present_half();
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         if (!commands) {
+            missing_picture_locked();
             mod_encoded(MOD_LOST);
             pthread_mutex_unlock(&submit_lock);
             a->cpu_ns = now_ns() - start;
@@ -10529,10 +10647,10 @@ static void configure(IRCompiler *compiler, u64 dxil, u64 len, int plain, int no
         fp64 = dxil_has_fp64(dxil, len);
         static _Atomic int told;
         if (!atomic_exchange(&told, 1))
-            fprintf(stderr, "victory_metal: VICTORY_MSC_STAGE_FLAGS=1: the converter is set up by stage (compute and vertex "
-                    "programs without the float-to-unorm patch and the payload read workaround, pixel programs without the "
-                    "latter, FP64 emulation only for programs with doubles; first program: kind %d, flags 0x%llx, fp64 %d)\n",
-                    kind, (unsigned long long)flags, fp64);
+            fprintf(stderr, "victory_metal: VICTORY_MSC_STAGE_FLAGS=1: compute float-to-unorm %d, vertex off, "
+                    "pixel on. No payload read workaround for these stages. FP64 emulation only for programs with doubles. "
+                    "First program: kind %d, flags 0x%llx, fp64 %d, unorm %d, payload %d\n",
+                    msc_compute_unorm(), kind, (unsigned long long)flags, fp64, unorm, payload);
     }
     if (nobounds) flags &= ~(uint64_t)1;
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
@@ -10666,6 +10784,48 @@ static NSArray *cached_ir(NSString *key, NSArray *(^build)(void))
     return module;
 }
 
+// Compute reflection is part of the dispatch contract. A partial or
+// unusable cache record must miss before entering the in-memory map.
+static int gs_fits(const u64 t[3], u64 limit);
+// COMPUTE_GROUP_BEGIN
+static const char *group_space(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    return p;
+}
+static int compute_group(NSString *json, u64 out[3])
+{
+    const char *text = json.UTF8String;
+    const char *key = "\"tg_size\"";
+    const char *found = text ? strstr(text, key) : NULL;
+    if (!found) return 0;
+    const char *p = group_space(found + strlen(key));
+    if (*p++ != ':') return 0;
+    p = group_space(p);
+    if (*p++ != '[') return 0;
+    u64 dims[3] = {0};
+    for (int i = 0; i < 3; ++i) {
+        p = group_space(p);
+        if (*p < '1' || *p > '9') return 0;
+        while (*p >= '0' && *p <= '9') {
+            dims[i] = dims[i] * 10 + (*p++ - '0');
+            if (dims[i] > UINT32_MAX) return 0;
+        }
+        p = group_space(p);
+        if (*p++ != (i < 2 ? ',' : ']')) return 0;
+    }
+    p = group_space(p);
+    if (*p != ',' && *p != '}') return 0;
+    memcpy(out, dims, sizeof dims);
+    return 1;
+}
+// COMPUTE_GROUP_END
+static int reflected_compute_ok(NSString *json)
+{
+    u64 dims[3];
+    return compute_group(json, dims) && gs_fits(dims, device.maxThreadsPerThreadgroup.width);
+}
+
 // All geometry specialization constants are applied after the cached
 // library lookup. A geometry program can have multiple vertex partners.
 static NSArray *load_ir(NSString *key, u64 dxil, u64 len, int mode, int dual, int nobounds, char *err, size_t errlen)
@@ -10673,6 +10833,7 @@ static NSArray *load_ir(NSString *key, u64 dxil, u64 len, int mode, int dual, in
     static const uint32_t IR_MAGIC = 0x564D4952u; // "VMIR"
     id<MTLLibrary> library = nil;
     NSString *entry = nil, *reflected = nil;
+    const int compute = mode == PLAIN && dxil_kind(dxil, len) == 5;
 
     // 2. On-disk IR cache lookup.
     NSString *file_path = (!library && ir_cache_dir) ? [ir_cache_dir stringByAppendingPathComponent:[key stringByAppendingString:@".ir"]] : nil;
@@ -10685,13 +10846,21 @@ static NSArray *load_ir(NSString *key, u64 dxil, u64 len, int mode, int dual, in
             if (h[0] == IR_MAGIC && (size_t)16 + h[1] + h[2] + h[3] == blob.length && h[1] > 0 && h[3] > 0) {
                 NSString *e_str = [[NSString alloc] initWithBytes:p + 16 length:h[1] encoding:NSUTF8StringEncoding];
                 NSString *j_str = h[2] ? [[NSString alloc] initWithBytes:p + 16 + h[1] length:h[2] encoding:NSUTF8StringEncoding] : nil;
-                dispatch_data_t data = dispatch_data_create(p + 16 + h[1] + h[2], h[3], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-                NSError *lib_err = nil;
-                id<MTLLibrary> lib = [device newLibraryWithData:data error:&lib_err];
-                if (lib && e_str.length && (!h[2] || j_str)) {
-                    library = lib;
-                    entry = e_str;
-                    reflected = j_str;
+                if (e_str.length && (!h[2] || j_str) && (!compute || reflected_compute_ok(j_str))) {
+                    dispatch_data_t data = dispatch_data_create(p + 16 + h[1] + h[2], h[3], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+                    @try {
+                        NSError *lib_err = nil;
+                        id<MTLLibrary> lib = [device newLibraryWithData:data error:&lib_err];
+                        if (lib && (!compute || [lib.functionNames containsObject:e_str])) {
+                            library = lib;
+                            entry = e_str;
+                            reflected = j_str;
+                        }
+                    } @catch (NSException *exception) {
+                        // The cache is disposable. Retry only this key.
+                        static _Atomic int warned;
+                        if (!atomic_exchange(&warned, 1)) fprintf(stderr, "victory_metal: Metal refused a cached library, rebuilding from source\n");
+                    }
                 }
             }
         }
@@ -10777,6 +10946,10 @@ static NSArray *load_ir(NSString *key, u64 dxil, u64 len, int mode, int dual, in
         ir.ObjectDestroy(out);
         ir.ObjectDestroy(in);
         ir.CompilerDestroy(compiler);
+        if (compute && !reflected_compute_ok(reflected)) {
+            snprintf(err, errlen, "missing or invalid compute group in reflection");
+            return nil;
+        }
         if (!bytes) {
             snprintf(err, errlen, "no metallib for stage %d", stage);
             return nil;
@@ -11760,11 +11933,24 @@ static MTLSize gs_of(u64 handle)
     id<victory_group_size> p = (__bridge id)(void *)(uintptr_t)handle;
     return [(id)p respondsToSelector:@selector(requiredThreadsPerThreadgroup)] ? p.requiredThreadsPerThreadgroup : MTLSizeMake(0, 0, 0);
 }
+// Reflection is also the dispatch geometry. Validate it independently
+// of the optional compile hint, including when the driver declines it.
+static int gs_fits(const u64 t[3], u64 limit)
+{
+    const MTLSize most = device.maxThreadsPerThreadgroup;
+    return t[0] && t[1] && t[2] && t[0] <= most.width && t[1] <= most.height
+        && t[2] <= most.depth && t[0] <= limit / t[1] / t[2];
+}
+static int gs_matches(const u64 t[3], u64 first)
+{
+    if (!first) return 1;
+    const MTLSize f = gs_of(first);
+    return (!f.width && !f.height && !f.depth) || (f.width == t[0] && f.height == t[1] && f.depth == t[2]);
+}
 static int gs_tell(MTLComputePipelineDescriptor *cd, const u64 t[3], u64 first)
 {
     if (!group_size_on()) return 0;
-    const MTLSize most = device.maxThreadsPerThreadgroup;
-    int why = !t[0] || !t[1] || !t[2] || t[0] > most.width || t[1] > most.height || t[2] > most.depth || t[0] > most.width / t[1] / t[2];
+    int why = !gs_fits(t, device.maxThreadsPerThreadgroup.width);
     if (!why && first) {
         const MTLSize f = gs_of(first);
         if (f.width != t[0] || f.height != t[1] || f.depth != t[2]) why = 2;
@@ -11780,6 +11966,7 @@ static int gs_tell(MTLComputePipelineDescriptor *cd, const u64 t[3], u64 first)
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
+    a->ok = 0;
     // About the pipeline at `handle`, made before: 0x200 and 0x300, its encoders are a chain the "ab bounds" line
     // times; 0x100, its second pipeline, of the same container, without bounds checks (`threads_x` the programs
     // VICTORY_METAL_NOBOUNDS lists, `threads_y` the title's hash of this one).
@@ -11850,13 +12037,15 @@ static NTSTATUS make_pipeline(void *p)
         id<MTLFunction> function = convert(a->dxil, a->len, unchecked, a->err, sizeof(a->err), &json);
         a->convert_us = (now_ns() - t) / 1000;
         if (!function) return 0;
-        three(json, "tg_size", &a->threads_x);
         t = now_ns();
         NSError *error = nil;
         id<MTLComputePipelineState> pipeline = nil;
-        u64 group[3] = {0, 0, 0}; // (`threads_x` keeps the caller's words where the converter gave none)
-        if (group_size_on()) three(json, "tg_size", group);
+        u64 group[3] = {0, 0, 0};
         const u64 first = nobounds || second ? plain : 0;
+        if (!compute_group(json, group) || !gs_fits(group, device.maxThreadsPerThreadgroup.width) || !gs_matches(group, first)) {
+            SAY(a->err, "invalid or mismatched compute group %llux%llux%llu", group[0], group[1], group[2]);
+            return 0;
+        }
         int told = 0;
         // VICTORY_METAL_LABELS=1: the pipeline's label is its container's FNV-1a (as the log line below gives it).
         NSString *label = nil;
@@ -11898,6 +12087,12 @@ static NTSTATUS make_pipeline(void *p)
             SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
             return 0;
         }
+        if (!gs_fits(group, pipeline.maxTotalThreadsPerThreadgroup)) {
+            SAY(a->err, "compute group %llux%llux%llu exceeds pipeline limit %lu", group[0], group[1], group[2],
+                (unsigned long)pipeline.maxTotalThreadsPerThreadgroup);
+            return 0;
+        }
+        a->threads_x = group[0]; a->threads_y = group[1]; a->threads_z = group[2];
         if (nobounds || second) {
             // Never the checked one again, from whatever cache: that would measure nothing.
             if ((u64)(uintptr_t)(__bridge void *)pipeline == plain || pipeline == nil) {
@@ -12123,7 +12318,9 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    c = saturate(c / float(n) * a.gain);\n"
     "    if (c <= 0.0f) return 0.0f;\n"
     "    int2 base = int2(floor((float2(p) + a.look + 0.5f) * a.scale - 0.5f));\n"
-    "    int2 hi = int2(int(a.depth.get_width()) - 1, int(a.depth.get_height()) - 1);\n"
+    "    // A larger backing texture may hold an unrelated view outside the active grid.\n"
+    "    int2 active = max(int2(round(float2(a.size) * a.scale)), int2(1));\n"
+    "    int2 hi = min(active, int2(a.depth.get_width(), a.depth.get_height())) - 1;\n"
     "    float scene = a.reversed ? 0.0f : 1.0f;\n"
     "    for (int i = 0; i < 4; i++) {\n"
     "        float d = a.depth.read(uint2(clamp(base + int2(i & 1, i >> 1), int2(0), hi)));\n"
@@ -12906,7 +13103,7 @@ static const char *SMALL_PASS_SOURCE =
     "struct Static { sampler s; ulong none; ulong bias; };\n"
     "struct SmallPass { constant Static *samplers; uint user; uint which; uint w; uint h; };\n"
     "static constant View &view(constant View *heap, uint at) { return heap[min(at >> 5, 2097151u)]; }\n"
-    "static uint word(constant View &v, uint i) { return i < uint(v.meta) >> 2 ? v.p[i] : 0u; }\n"
+    "static uint word(constant View &v, uint i) { return v.p != nullptr && i < (uint(v.meta) >> 2) ? v.p[i] : 0u; }\n"
     "static float number(constant View &v, uint i) { return as_type<float>(word(v, i)); }\n"
     "kernel void small_pass(constant View *heap [[buffer(0)]], constant SmallPass &a [[buffer(1)]],\n"
     "                       texture2d<float, access::write> to [[texture(0)]], uint2 p [[thread_position_in_grid]]) {\n"
@@ -13122,6 +13319,20 @@ static const char *AMBIENT_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "constant uint CX = 64u, CY = 36u, CELLS = 2304u, PX = 160u, PY = 90u, FLOOR_AT = 2u * 2304u + 1u;\n"
+    "#if AMBIENT_LAYERS\n"
+    // The far layer's light, then its places; and what a frame's placing leaves for its keeping, four float4 a cell: the
+    // near layer's place and its share of the cell, the far one's, how much of each of the 25 points is near (of 4,
+    // three bits a point, seven points a number), and the frame's number (the cell's whole light after the keeping). At
+    // COUNT_AT, how many far layers have points (then, for `light_say`: how many cells the keeping had no depth of its
+    // frame for; how many keepings had such cells; how many there were), and behind it which, four a float4: the mean's pass lists them, so that
+    // the gather walks no empty one. (Closing the layers themselves up there took 0.6 ms, each read behind a write.)
+    "constant uint FAR_AT = 2u * 2304u + 4u, NEXT_AT = 4u * 2304u + 4u, COUNT_AT = 8u * 2304u + 4u;\n"
+    "#if AMBIENT_LAYERS == 48\n"
+    "constant uint GX = 48u, GY = 27u;\n"
+    "#else\n"
+    "constant uint GX = 64u, GY = 36u;\n"
+    "#endif\n"
+    "#endif\n"
     "struct AmbientSet {\n"
     "    float level; float strength; float radius; float near_z;\n"
     "    float tan_y; float follow; float most; uint width;\n"
@@ -13144,6 +13355,24 @@ static const char *AMBIENT_SOURCE =
     "    return float3(v & 511u, (v >> 9u) & 511u, (v >> 18u) & 511u) * exp2(float(v >> 27u) - 24.0f);\n"
     "}\n"
     PACK_RGB9E5
+    "#if AMBIENT_AREA && AMBIENT_LAYERS\n"
+    "// One SIMD group owns a cell. Preserve SebMac's full-area sampling at\n"
+    "// depth edges too. Depth and radiance use identical, bounded positions.\n"
+    "constant uint MASK_AT = COUNT_AT + 1u + 576u;\n"
+    "struct Area { uint2 origin, span, count; uint inverse; };\n"
+    "static inline Area cell_area(uint2 at, uint2 dims) {\n"
+    "    uint2 grid = uint2(GX, GY);\n"
+    "    uint2 b = at * dims / grid;\n"
+    "    uint2 span = max((at + 1u) * dims / grid - b, uint2(1u));\n"
+    "    uint2 count = min(span, uint2(24u));\n"
+    "    return Area{b, span, count, 65535u / count.x + 1u};\n"
+    "}\n"
+    "static inline uint2 area_pos(Area a, uint i) {\n"
+    "    uint row = (i * a.inverse) >> 16u;\n"
+    "    uint2 off = uint2(i - row * a.count.x, row);\n"
+    "    return a.origin + select(off, ((2u * off + 1u) * a.span) / 48u, a.span > 24u);\n"
+    "}\n"
+    "#endif\n"
     "kernel void ambient_keep(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
     "                         texture2d<float, access::read> radiance [[texture(1)]],\n"
     "#if AMBIENT_AREA\n"
@@ -13152,6 +13381,113 @@ static const char *AMBIENT_SOURCE =
     "#else\n"
     "                         uint2 at [[thread_position_in_grid]]) {\n"
     "#endif\n"
+    "#if AMBIENT_LAYERS\n"
+    "    if (at.x >= GX || at.y >= GY || !s.width || !s.height) return;\n"
+    "    uint cell = at.y * GX + at.x, next = NEXT_AT + cell * 4u;\n"
+    // The frame the cell was parted in (from 1; 0: used already), beside this one: a present may lie between the two recordings.
+    "    float marked = cells[next + 3u].x, apart = abs(marked - float(s.slices));\n"
+    "    bool own = marked > 0.0f && s.slices > 0u && (apart <= 1.0f || apart >= 4095.0f);\n"
+    "    float4 parts = cells[next + 2u];\n"
+    "    float3 all = float3(0.0f), front = float3(0.0f), back = float3(0.0f), front_part = float3(0.0f), back_part = float3(0.0f);\n"
+    "    float front_n = 0.0f, back_n = 0.0f, near_n = 0.0f;\n"
+    "#if AMBIENT_AREA\n"
+    "    Area a = cell_area(at, uint2(s.width, s.height));\n"
+    "    uint samples = a.count.x * a.count.y;\n"
+    "    own = own && parts.x == float(s.width) && parts.y == float(s.height);\n"
+    "    device const uchar *mask = (device const uchar *)(cells + MASK_AT) + cell * 576u;\n"
+    "    for (uint k = lane; k < samples; k += size.x) {\n"
+    "        uint2 p = area_pos(a, k);\n"
+    "        float3 c = radiance.read(p).xyz;\n"
+    "        bool sane = c.x >= 0.0f && c.y >= 0.0f && c.z >= 0.0f && c.x < 65100.0f && c.y < 65100.0f && c.z < 65100.0f;\n"
+    "        if (!sane) c = float3(0.0f);\n"
+    "        c = c / max(1.0f, luma(c) / 20.0f);\n"
+    "        uint n = own ? min(uint(mask[k]), 4u) : 4u;\n"
+    "        float part = float(n) / 4.0f;\n"
+    "        all += c;\n"
+    "        if (n == 4u) { front += c; front_n += 1.0f; }\n"
+    "        if (n == 0u) { back += c; back_n += 1.0f; }\n"
+    "        front_part += part * c; back_part += (1.0f - part) * c; near_n += part;\n"
+    "    }\n"
+    "    all = simd_sum(all) / float(samples);\n"
+    "    front = simd_sum(front); back = simd_sum(back);\n"
+    "    front_part = simd_sum(front_part); back_part = simd_sum(back_part);\n"
+    "    front_n = simd_sum(front_n); back_n = simd_sum(back_n); near_n = simd_sum(near_n);\n"
+    "    // When an edge straddles two cells, its last half-size texel may\n"
+    "    // contain two surfaces. Find a clean continuation just across that\n"
+    "    // boundary. Only read mask and geometry, immutable during this pass.\n"
+    "    bool near_edge = front_n == 0.0f && back_n > 0.0f && near_n > 0.0f;\n"
+    "    bool far_edge = back_n == 0.0f && front_n > 0.0f && near_n < float(samples);\n"
+    "    if (own && (near_edge || far_edge) && !any(a.span != a.count)) {\n"
+    "        float4 recovered = float4(0.0f);\n"
+    "        float eye = cells[next + (near_edge ? 0u : 1u)].z;\n"
+    "        for (uint side = 0; side < 4; ++side) {\n"
+    "            uint axis = side & 1u;\n"
+    "            int step = side < 2 ? -1 : 1;\n"
+    "            int2 there = int2(at);\n"
+    "            there[axis] += step;\n"
+    "            if (there[axis] < 0 || there[axis] >= int(axis == 0u ? GX : GY) || lane >= a.count[1u-axis]) continue;\n"
+    "            uint2 last = uint2(0u);\n"
+    "            last[axis] = step < 0 ? 0u : a.count[axis] - 1u; last[1u-axis] = lane;\n"
+    "            if (uint(mask[last.y * a.count.x + last.x]) == (near_edge ? 0u : 4u)) continue;\n"
+    "            uint adjacent = uint(there.y)*GX + uint(there.x), tag = NEXT_AT + adjacent * 4u;\n"
+    "            Area b = cell_area(uint2(there), uint2(s.width, s.height));\n"
+    "            if (any(b.span != b.count) || lane >= b.count[1u-axis]) continue;\n"
+    "            last[axis] = step < 0 ? b.count[axis] - 1u : 0u;\n"
+    "            uint other = uint(((device const uchar *)(cells + MASK_AT))[adjacent*576u + last.y*b.count.x + last.x]);\n"
+    "            if (other != 4u && other != 0u) continue;\n"
+    "            float4 surface = cells[tag + (other == 0u ? 1u : 0u)];\n"
+    "            if (!(surface.w > 0.0f && abs(surface.z - eye) < 0.05f * eye)) continue;\n"
+    "            float3 value = radiance.read(b.origin + last).xyz;\n"
+    "            if (value.x >= 0.0f && value.y >= 0.0f && value.z >= 0.0f && value.x < 65100.0f && value.y < 65100.0f && value.z < 65100.0f)\n"
+    "                recovered += float4(value / max(1.0f, luma(value) / 20.0f), 1.0f);\n"
+    "        }\n"
+    "        recovered = simd_sum(recovered);\n"
+    "        if (near_edge) { front = recovered.xyz; front_n = recovered.w; }\n"
+    "        else { back = recovered.xyz; back_n = recovered.w; }\n"
+    "    }\n"
+    "    if (lane != 0) return;\n"
+    "#else\n"
+    "    uint samples = 25u;\n"
+    "    for (uint k = 0; k < 25u; k++) {\n"
+    "        uint2 p = uint2((float2(at) + (float2(k % 5u, k / 5u) + 0.5f) / 5.0f) * float2(s.width, s.height) / float2(GX, GY));\n"
+    "        p = min(p, uint2(s.width - 1, s.height - 1));\n"
+    "        float3 c = radiance.read(p).xyz;\n"
+    "        bool sane = c.x >= 0.0f && c.y >= 0.0f && c.z >= 0.0f && c.x < 65100.0f && c.y < 65100.0f && c.z < 65100.0f;\n"
+    "        if (!sane) c = float3(0.0f);\n"
+    "        c = c / max(1.0f, luma(c) / 20.0f);\n"
+    "        uint n = own ? (uint(parts[k / 7u]) >> (3u * (k % 7u))) & 7u : 4u;\n"
+    "        float part = float(n) / 4.0f;\n"
+    "        all += c;\n"
+    "        if (n == 4u) { front += c; front_n += 1.0f; }\n"
+    "        if (n == 0u) { back += c; back_n += 1.0f; }\n"
+    "        front_part += part * c; back_part += (1.0f - part) * c; near_n += part;\n"
+    "    }\n"
+    "    all /= 25.0f;\n"
+    "#endif\n"
+    // A point of the title's half-size light is the mean of four texels: at an edge it is of neither layer. So a layer's
+    // light is that of the points all its own; one without any goes to the other, unless neither has one.
+    "    float front_share = own ? cells[next].w : 1.0f, back_share = own ? cells[next + 1u].w : 0.0f;\n"
+    "    if (front_n > 0.0f && back_n == 0.0f) { front_share = 1.0f; back_share = 0.0f; }\n"
+    "    if (back_n > 0.0f && front_n == 0.0f) { front_share = 0.0f; back_share = 1.0f; }\n"
+    "    front = front_n > 0.0f ? front / front_n : front_part / max(near_n, 0.25f);\n"
+    "    back = back_n > 0.0f ? back / back_n : back_part / max(float(samples) - near_n, 0.25f);\n"
+    "    float3 front_at = cells[next].xyz, back_at = cells[next + 1u].xyz;\n"
+    "    // On grids with fractional cell widths or heights, weight solid\n"
+    "    // angle by the actual footprint. A seven-row cell receives the same\n"
+    "    // energy per pixel as the eight-row cell beside it.\n"
+    "    float angle = 1.0f;\n"
+    "#if AMBIENT_AREA\n"
+    "    if (s.width >= GX && s.height >= GY && (s.width % GX != 0u || s.height % GY != 0u))\n"
+    "        angle = float(a.span.x * a.span.y) * float(GX * GY) / (float(s.width) * float(s.height));\n"
+    "#endif\n"
+    // (No depth of this frame: one layer, with a weight below 0, that the next placing places as without the switch.)
+    "    cells[cell] = float4(front, front_share);\n"
+    "    cells[CELLS + 1u + cell] = float4(front_at, own ? front_at.z * front_at.z * front_share * angle : -1.0f);\n"
+    "    cells[FAR_AT + cell] = float4(back, back_share);\n"
+    "    cells[FAR_AT + CELLS + cell] = float4(back_at, back_at.z * back_at.z * back_share * angle);\n"
+    // (Used now: no frame's number; -1 for the mean's pass to count, where there was no depth of this frame.)
+    "    cells[next + 3u] = float4(own ? 0.0f : -1.0f, all * angle);\n"
+    "#else\n"
     "    if (at.x >= CX || at.y >= CY || !s.width || !s.height) return;\n"
     "    float3 sum = float3(0.0f);\n"
     "#if AMBIENT_AREA\n"
@@ -13186,13 +13522,34 @@ static const char *AMBIENT_SOURCE =
     "    if (lane != 0) return;\n"
     "#endif\n"
     "    cells[at.y * CX + at.x] = float4(sum / divisor, 1.0f);\n"
+    "#endif\n"
     "}\n"
     "kernel void ambient_mean(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
     "                         texture2d<float, access::read> sky [[texture(2)]]) {\n"
+    "#if AMBIENT_LAYERS\n"
+    "    threadgroup ushort far[2304];\n"
+    "#endif\n"
     "    float3 sum = float3(0.0f);\n"
+    "#if AMBIENT_LAYERS\n"
+    "    uint behind = 0u, alone = 0u;\n"
+    "    for (uint i = 0; i < GX * GY; i++) {\n"
+    "        float4 all = cells[NEXT_AT + i * 4u + 3u];\n"
+    "        sum += all.yzw;\n"
+    "        alone += all.x < 0.0f ? 1u : 0u;\n"
+    "        far[behind] = ushort(i);\n"
+    "        behind += cells[FAR_AT + CELLS + i].w > 0.0f ? 1u : 0u;\n"
+    "    }\n"
+    "    for (uint i = 0; i < behind; i += 4u)\n"
+    "        cells[COUNT_AT + 1u + i / 4u] = float4(far[i], far[min(i + 1u, behind - 1u)], far[min(i + 2u, behind - 1u)], far[min(i + 3u, behind - 1u)]);\n"
+    "    float4 count = cells[COUNT_AT];\n"
+    "    cells[COUNT_AT] = float4(float(behind), float(alone), count.z + (alone > 0u ? 1.0f : 0.0f), count.w + 1.0f);\n"
+    "    float4 was = cells[CELLS];\n"
+    "    float3 mean = sum / float(GX * GY);\n"
+    "#else\n"
     "    for (uint i = 0; i < CELLS; i++) sum += cells[i].xyz;\n"
     "    float4 was = cells[CELLS];\n"
     "    float3 mean = sum / float(CELLS);\n"
+    "#endif\n"
     "    float a = max(luma(mean), 1e-5f), b = max(luma(was.xyz), 1e-5f);\n"
     "    bool jumped = s.jump > 0.0f && max(a / b, b / a) > s.jump;\n"
     "    float age = 0.001f;\n"
@@ -13222,12 +13579,142 @@ static const char *AMBIENT_SOURCE =
     "    cells[FLOOR_AT] = float4(least_light, day);\n"
     "}\n"
     "kernel void ambient_place(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
-    "                          texture2d<float, access::read> depth [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
+    "                          texture2d<float, access::read> depth [[texture(1)]],\n"
+    "#if AMBIENT_AREA && AMBIENT_LAYERS\n"
+    "                          uint lane [[thread_index_in_threadgroup]], uint2 group [[threads_per_threadgroup]],\n"
+    "                          uint2 at [[threadgroup_position_in_grid]]) {\n"
+    "#else\n"
+    "                          uint2 at [[thread_position_in_grid]]) {\n"
+    "#endif\n"
+    "    if (!s.width || !s.height) return;\n"
+    "#if AMBIENT_LAYERS\n"
+    // (The places are the keeping's, of the frame before: here this frame's depth parts the cells, for its keeping.)
+    "    if (at.x >= GX || at.y >= GY) return;\n"
+    "    uint cell = at.y * GX + at.x, next = NEXT_AT + cell * 4u;\n"
+    "    float2 size = float2(s.width, s.height);\n"
+    // The title's light is of half the size, each of its points the mean of four texels: these.
+    "    uint2 half_size = (uint2(s.width, s.height) + 1u) / 2u;\n"
+    "#if AMBIENT_AREA\n"
+    "    Area a = cell_area(at, half_size);\n"
+    "    uint samples = a.count.x * a.count.y;\n"
+    "    float lo = 1000.0f, hi = 0.0f;\n"
+    "    for (uint k = lane; k < samples; k += group.x) {\n"
+    "        uint2 p = area_pos(a, k) * 2u;\n"
+    "        for (uint i = 0; i < 4; ++i) {\n"
+    "            int2 xy = int2(min(p + uint2(i & 1u, i >> 1u), uint2(s.width, s.height) - 1u));\n"
+    "            float z = seen(depth, xy, size, s.near_z, s.tan_y).z;\n"
+    "            lo = min(lo, z); hi = max(hi, z);\n"
+    "        }\n"
+    "    }\n"
+    "    lo = simd_min(lo); hi = simd_max(hi);\n"
+    "    float cut = hi > 1.1f * lo ? sqrt(lo * hi) : hi;\n"
+    "    float3 front_at = float3(0.0f), back_at = float3(0.0f);\n"
+    "    float front_n = 0;\n"
+    "    device uchar *mask = (device uchar *)(cells + MASK_AT) + cell * 576u;\n"
+    "    for (uint k = lane; k < samples; k += group.x) {\n"
+    "        uint2 p = area_pos(a, k) * 2u;\n"
+    "        uint near_count = 0;\n"
+    "        for (uint i = 0; i < 4; ++i) {\n"
+    "            int2 xy = int2(min(p + uint2(i & 1u, i >> 1u), uint2(s.width, s.height) - 1u));\n"
+    "            float3 there = seen(depth, xy, size, s.near_z, s.tan_y);\n"
+    "            bool front = there.z <= cut;\n"
+    "            if (front) { front_at += there; near_count++; } else back_at += there;\n"
+    "        }\n"
+    "        mask[k] = uchar(near_count);\n"
+    "        front_n += float(near_count);\n"
+    "    }\n"
+    "    front_at = simd_sum(front_at); back_at = simd_sum(back_at);\n"
+    "    front_n = simd_sum(front_n);\n"
+    "    if (lane != 0) return;\n"
+    "    float whole = 4.0f * float(samples), back_n = whole - front_n;\n"
+    "    cells[next] = float4(front_at / max(front_n, 1.0f), front_n / whole);\n"
+    "    cells[next + 1u] = float4(back_at / max(back_n, 1.0f), back_n / whole);\n"
+    "    cells[next + 2u] = float4(float2(half_size), 0, 0);\n"
+    "#else\n"
+    "    float lo = 1000.0f, hi = 0.0f;\n"
+    "    for (uint i = 0; i < 100u; i++) {\n"
+    "        uint k = i / 4u;\n"
+    "        uint2 p = min(uint2((float2(at) + (float2(k % 5u, k / 5u) + 0.5f) / 5.0f) * float2(half_size) / float2(GX, GY)), half_size - 1u);\n"
+    "        float z = seen(depth, int2(p * 2u + uint2(i & 1u, (i >> 1u) & 1u)), size, s.near_z, s.tan_y).z;\n"
+    "        lo = min(lo, z); hi = max(hi, z);\n"
+    "    }\n"
+    "    float cut = hi > 1.1f * lo ? sqrt(lo * hi) : hi;\n"
+    "    float3 front_at = float3(0.0f), back_at = float3(0.0f);\n"
+    "    float front_n = 0.0f;\n"
+    "    float4 parts = float4(0.0f);\n"
+    "    for (uint i = 0; i < 100u; i++) {\n"
+    "        uint k = i / 4u;\n"
+    "        uint2 p = min(uint2((float2(at) + (float2(k % 5u, k / 5u) + 0.5f) / 5.0f) * float2(half_size) / float2(GX, GY)), half_size - 1u);\n"
+    "        float3 there = seen(depth, int2(p * 2u + uint2(i & 1u, (i >> 1u) & 1u)), size, s.near_z, s.tan_y);\n"
+    "        float n = there.z <= cut ? 1.0f : 0.0f;\n"
+    "        front_at += n * there; back_at += (1.0f - n) * there; front_n += n;\n"
+    "        parts[k / 7u] += n * float(1u << (3u * (k % 7u)));\n"
+    "    }\n"
+    "    float back_n = 100.0f - front_n;\n"
+    "    cells[next] = float4(front_at / max(front_n, 1.0f), front_n / 100.0f);\n"
+    "    cells[next + 1u] = float4(back_at / max(back_n, 1.0f), back_n / 100.0f);\n"
+    "    cells[next + 2u] = parts;\n"
+    "#endif\n"
+    "    cells[next + 3u] = float4(float(s.slices), 0.0f, 0.0f, 0.0f);\n"
+    "    if (cells[CELLS + 1u + cell].w < 0.0f) {\n"
+    "        float3 p = seen(depth, int2((float2(at) + 0.5f) * size / float2(GX, GY)), size, s.near_z, s.tan_y);\n"
+    "        cells[CELLS + 1u + cell] = float4(p, p.z * p.z);\n"
+    "    }\n"
+    "#else\n"
     "    if (at.x >= CX || at.y >= CY) return;\n"
     "    float2 size = float2(s.width, s.height);\n"
     "    float3 p = seen(depth, int2((float2(at) + 0.5f) * size / float2(CX, CY)), size, s.near_z, s.tan_y);\n"
     "    cells[CELLS + 1u + at.y * CX + at.x] = float4(p, p.z * p.z);\n"
+    "#endif\n"
     "}\n"
+    // AMBIENT_POINTS (VICTORY_AMBIENT_POINTS, only with AMBIENT_DEPTH_CACHE): the texel a point takes its depth from (depth
+    // is reversed: the most is the nearest), and the light around a place of the picture with no depth of its own.
+    "#if AMBIENT_POINTS\n"
+    // (The inverse depth of a plane is linear over the picture: a tile whose samples lie on straight lines is a road or a
+    // wall seen at a flat angle, however far apart its ends are, and keeps its middle. `off_line`: how far the middle one of
+    // three samples in a row is from the line through the others, by the texels they were really taken at.)
+    "static inline float off_line(float a, float b, float c, int from, int at, int to) {\n"
+    "    return to > from ? abs(b - mix(a, c, float(at - from) / float(to - from))) : 0.0f;\n"
+    "}\n"
+    "static inline int2 point_texel(texture2d<float, access::read> depth, uint2 at, float2 size) {\n"
+    "    float2 tile = size / float2(PX, PY);\n"
+    "    int2 mid = int2((float2(at) + 0.5f) * tile), low = mid, high = mid;\n"
+    "    float here = depth.read(uint2(mid)).x, least = here, most = here;\n"
+    "    int x[4], y[4];\n"
+    "    float v[16];\n"
+    "    for (uint k = 0; k < 4u; k++) {\n"
+    "        int2 q = min(int2((float2(at) + (float(k) + 0.5f) / 4.0f) * tile), int2(size) - 1);\n"
+    "        x[k] = q.x; y[k] = q.y;\n"
+    "    }\n"
+    "    for (uint k = 0; k < 16u; k++) {\n"
+    "        int2 q = int2(x[k % 4u], y[k / 4u]);\n"
+    "        float d = depth.read(uint2(q)).x;\n"
+    "        v[k] = d;\n"
+    "        if (d < least) { least = d; low = q; }\n"
+    "        if (d > most) { most = d; high = q; }\n"
+    "    }\n"
+    "    if (!(most > 1.1f * least)) return mid;\n"
+    "    float bend = 0.0f;\n"
+    "    for (uint j = 0; j < 4u; j++)\n"
+    "        for (uint i = 0; i < 2u; i++) {\n"
+    "            uint row = 4u * j + i, column = 4u * i + j;\n"
+    "            bend = max(bend, off_line(v[row], v[row + 1u], v[row + 2u], x[i], x[i + 1u], x[i + 2u]));\n"
+    "            bend = max(bend, off_line(v[column], v[column + 4u], v[column + 8u], y[i], y[i + 1u], y[i + 2u]));\n"
+    "        }\n"
+    "    if (!(bend > 0.3f * (most - least))) return mid;\n"
+    "    return ((at.x + at.y) & 1u) != 0u ? high : low;\n"
+    "}\n"
+    "static inline float3 light_near(device const float4 *points, float2 part) {\n"
+    "    int2 g0 = int2(floor(part * float2(PX, PY) - 0.5f));\n"
+    "    float3 sum = float3(0.0f);\n"
+    "    for (int k = 0; k < 4; k++) {\n"
+    "        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));\n"
+    "        uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
+    "        sum += float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w);\n"
+    "    }\n"
+    "    return sum / 4.0f;\n"
+    "}\n"
+    "#endif\n"
     // VICTORY_METAL_AMBIENT_OPT (macros; none without it: the code as before): AMBIENT_DEPTH_CACHE, the gather keeps
     // its points' depth for the shading pass; AMBIENT_UNROLL, the cells' loop unrolled by 6 (2,304 = 6 x 384, same
     // order); AMBIENT_RECIP, its two divides as a reciprocal and a reciprocal square root; AMBIENT_SHADE, the same
@@ -13240,7 +13727,11 @@ static const char *AMBIENT_SOURCE =
     "                           uint2 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= PX || at.y >= PY) return;\n"
     "    float2 size = float2(s.width, s.height);\n"
+    "#if AMBIENT_POINTS\n"
+    "    float3 p = seen(depth, point_texel(depth, at, size), size, s.near_z, s.tan_y);\n"
+    "#else\n"
     "    float3 p = seen(depth, int2((float2(at) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y);\n"
+    "#endif\n"
     "#if AMBIENT_DEPTH_CACHE\n"
     "    sample_z[at.y * PX + at.x] = p.z;\n"
     "#endif\n"
@@ -13250,7 +13741,11 @@ static const char *AMBIENT_SOURCE =
     "#if AMBIENT_UNROLL\n"
     "#pragma clang loop unroll_count(6)\n"
     "#endif\n"
+    "#if AMBIENT_LAYERS\n"
+    "    for (uint i = 0; i < GX * GY; i++) {\n"
+    "#else\n"
     "    for (uint i = 0; i < CELLS; i++) {\n"
+    "#endif\n"
     "        float4 c = cells[CELLS + 1u + i];\n"
     "        float3 L = cells[i].xyz;\n"
     "        float3 d = c.xyz - p;\n"
@@ -13265,6 +13760,21 @@ static const char *AMBIENT_SOURCE =
     "        whole += w; toward += w * dir; light += w * L;\n"
     "        red += w * L.x * dir; green += w * L.y * dir; blue += w * L.z * dir;\n"
     "    }\n"
+    "#if AMBIENT_LAYERS\n"
+    // The same for what is far in its cell.
+    "    uint behind = min(uint(cells[COUNT_AT].x), GX * GY);\n"
+    "    for (uint n = 0; n < behind; n++) {\n"
+    "        uint i = uint(cells[COUNT_AT + 1u + n / 4u][n % 4u]);\n"
+    "        float4 c = cells[FAR_AT + CELLS + i];\n"
+    "        float3 L = cells[FAR_AT + i].xyz;\n"
+    "        float3 d = c.xyz - p;\n"
+    "        float dd = dot(d, d);\n"
+    "        float w = c.w / (dd + r2);\n"
+    "        float3 dir = d / sqrt(dd + 0.25f * r2);\n"
+    "        whole += w; toward += w * dir; light += w * L;\n"
+    "        red += w * L.x * dir; green += w * L.y * dir; blue += w * L.z * dir;\n"
+    "    }\n"
+    "#endif\n"
     "    whole = max(whole, 1e-6f); light /= whole; toward /= whole;\n"
     "    uint at0 = (at.y * PX + at.x) * 3u;\n"
     "    points[at0]      = float4(red / whole - light.x * toward, light.x);\n"
@@ -13304,6 +13814,11 @@ static const char *AMBIENT_SOURCE =
     "        float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;\n"
     "        float3 n = normalize(cross(dy, dx) + float3(0.0f, 0.0f, -1e-9f));\n"
     "        if (dot(n, c) > 0.0f) n = -n;\n"
+    // (AMBIENT_POINTS: what is a texel thin, nearer than both its neighbours along one way, has no slope of its own to read,
+    // only that of what stands behind it, which changes with every step: it is taken to face the eye.)
+    "#if AMBIENT_POINTS\n"
+    "        if (1.1f * c.z < min(l.z, r.z) || 1.1f * c.z < min(u.z, d.z)) n = -normalize(c);\n"
+    "#endif\n"
     "        float px = min(s.radius * size.y / (2.0f * s.tan_y * c.z), 128.0f);\n"
     "        float noise = fract(52.9829189f * fract(dot(float2(p), float2(0.06711056f, 0.00583715f))));\n"
     "        if (s.strength > 0.0f && px >= 1.5f && c.z < 400.0f) {\n"
@@ -13363,6 +13878,9 @@ static const char *AMBIENT_SOURCE =
     "        float invZ = 1.0f / c.z;\n"
     "#endif\n"
     "        float sum = 0.0f;\n"
+    "#if AMBIENT_POINTS\n"
+    "        float support = 0.0f;\n"
+    "#endif\n"
     "        for (int k = 0; k < 4; k++) {\n"
     "            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));\n"
     "#if AMBIENT_DEPTH_CACHE\n"
@@ -13372,7 +13890,20 @@ static const char *AMBIENT_SOURCE =
     "#endif\n"
     "            float bx = (k & 1) != 0 ? f.x : 1.0f - f.x;\n"
     "            float by = (k >> 1) != 0 ? f.y : 1.0f - f.y;\n"
+    "#if AMBIENT_POINTS\n"
+    "            // A corner on the right surface can have almost zero weight.\n"
+    "            // Include neighbors until this surface has real support.\n"
     "#if AMBIENT_SHADE\n"
+    "            float rel = abs(z - c.z) * invZ;\n"
+    "#else\n"
+    "            float rel = abs(z - c.z) / c.z;\n"
+    "#endif\n"
+    "            support += bx * by * (1.0f - smoothstep(0.05f, 0.1f, rel));\n"
+    "            // Keep the slope response. Attenuate distant surfaces that\n"
+    "            // would otherwise tint an edge as a point crosses it.\n"
+    "            float edge = max(0.0f, rel - 0.1f);\n"
+    "            float w = (bx * by + 1e-3f) / (0.02f + rel + 16.0f * edge * edge);\n"
+    "#elif AMBIENT_SHADE\n"
     "            float w = fast::divide(bx * by + 1e-3f, 0.02f + abs(z - c.z) * invZ);\n"
     "#else\n"
     "            float w = (bx * by + 1e-3f) / (0.02f + abs(z - c.z) / c.z);\n"
@@ -13380,6 +13911,24 @@ static const char *AMBIENT_SOURCE =
     "            uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
     "            sr += w * points[at0]; sg += w * points[at0 + 1u]; sb += w * points[at0 + 2u]; sum += w;\n"
     "        }\n"
+    "#if AMBIENT_POINTS\n"
+    "        if (support < 0.38f) {\n"
+    "            float rescue = 1.0f - smoothstep(0.03f, 0.38f, support);\n"
+    "            for (int k = 0; k < 16; k++) {\n"
+    "                int2 o = int2(k & 3, k >> 2) - 1;\n"
+    "                if (o.x >= 0 && o.x < 2 && o.y >= 0 && o.y < 2) continue;\n"
+    "                int2 q = clamp(g0 + o, int2(0, 0), int2(PX - 1, PY - 1));\n"
+    "                float z = sample_z[uint(q.y) * PX + uint(q.x)];\n"
+    "                if (abs(z - c.z) > 0.1f * c.z) continue;\n"
+    "                float2 e = float2(o) - f;\n"
+    "                float relative = abs(z - c.z) / c.z;\n"
+    "                float w = rescue * (1.0f - smoothstep(0.05f, 0.1f, relative))\n"
+    "                    * max(0.0f, 1.0f - dot(e, e) / 6.0f) / (0.02f + relative);\n"
+    "                uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
+    "                sr += w * points[at0]; sg += w * points[at0 + 1u]; sb += w * points[at0 + 2u]; sum += w;\n"
+    "            }\n"
+    "        }\n"
+    "#endif\n"
     "#if AMBIENT_SHADE\n"
     "        float invSum = 1.0f / sum;\n"
     "        float3 all = float3(sr.w, sg.w, sb.w) * invSum;\n"
@@ -13413,9 +13962,13 @@ static const char *AMBIENT_SOURCE =
     "                        constant AmbientSet &s [[buffer(2)]], texture3d<float, access::read_write> scattered [[texture(0)]],\n"
     "                        uint3 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= s.width || at.y >= s.height || at.z >= s.slices) return;\n"
+    "#if AMBIENT_POINTS\n"
+    "    float3 seen_there = light_near(points, (float2(at.xy) + 0.5f) / float2(s.width, s.height));\n"
+    "#else\n"
     "    uint2 q = min(uint2((float2(at.xy) + 0.5f) / float2(s.width, s.height) * float2(PX, PY)), uint2(PX - 1u, PY - 1u));\n"
     "    uint at0 = (q.y * PX + q.x) * 3u;\n"
     "    float3 seen_there = float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w);\n"
+    "#endif\n"
     "    float away = float(at.z) / float(s.slices);\n"
     "    float cap = s.air * max(mix(luma(cells[CELLS].xyz), luma(seen_there), away), luma(cells[FLOOR_AT].xyz));\n"
     "    float4 c = scattered.read(at);\n"
@@ -13426,9 +13979,13 @@ static const char *AMBIENT_SOURCE =
     "                         constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
     "                         uint2 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= s.width || at.y >= s.height) return;\n"
+    "#if AMBIENT_POINTS\n"
+    "    float3 seen_there = light_near(points, (float2(at) + 0.5f) / float2(s.width, s.height));\n"
+    "#else\n"
     "    uint2 q = min(uint2((float2(at) + 0.5f) / float2(s.width, s.height) * float2(PX, PY)), uint2(PX - 1u, PY - 1u));\n"
     "    uint at0 = (q.y * PX + q.x) * 3u;\n"
     "    float3 seen_there = float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w);\n"
+    "#endif\n"
     "    float cap = max(luma(mix(seen_there, cells[CELLS].xyz, s.mean_part)) * s.level, luma(cells[FLOOR_AT].xyz)) * s.held;\n"
     "    float3 there = unpack9995(light.read(at).x);\n"
     "    float has = luma(there);\n"
@@ -13449,10 +14006,48 @@ static const char *AMBIENT_SOURCE =
 // first five and area from the WinMac port (GPL-3.0). Area averages the whole radiance cell up to 24x24. Read once.
 enum { AO_RECIP = 1, AO_SHADE = 2, AO_UNROLL = 4, AO_LARGE = 8, AO_DEPTH = 16, AO_G84 = 32, AO_AREA = 64 };
 static int light_every(void);
+static int ambient_layers(void)
+{
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // (The value without the spaces around it, as victory-gpu's `set::layers` takes it.)
+        const char *v = getenv("VICTORY_AMBIENT_LAYERS") ?: "";
+        v += strspn(v, " \t\r\n");
+        size_t n = strlen(v);
+        while (n && strchr(" \t\r\n", v[n - 1])) n--;
+        on = n == 1 && v[0] == '1' ? 1 : n == 2 && memcmp(v, "48", 2) == 0 ? 48 : 0;
+        if (on) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_LAYERS: two layers a cell, %s cells\n", on == 48 ? "48x27" : "64x36");
+    });
+    return on;
+}
+
+// VICTORY_AMBIENT_POINTS=1 (off by default; the Metal passes alone: AMBIENT_POINTS in AMBIENT_SOURCE): the points the
+// light is worked out at (160 x 90, one to 8 x 8 texels of 1280 x 720) take the depth of what is near in their tile and of
+// what is far in it, by turns like the fields of a chessboard, wherever the two are more than a tenth apart and the tile is
+// not one plane (a road far off: its points stay in the middle). Without it a
+// point has the depth of its tile's middle: a beam thinner than a tile falls between the points, and its texels are lit as
+// what stands behind it, a bright wall or the sky; it flares up white as it moves. A texel with no point of its own depth
+// among the four around it then looks at the twelve around those; what is a texel thin is lit as facing the eye; and what goes by the nearest point without a depth (the
+// air's bound, the reflections' hold) takes the mean of the four around it, or it would show the chessboard. Needs the
+// points' depth kept (VICTORY_METAL_AMBIENT_OPT's depth, which it turns on): the shading must know which one was taken.
+static int ambient_edge_points(void)
+{
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("VICTORY_AMBIENT_POINTS") ?: "";
+        v += strspn(v, " \t\r\n");
+        on = v[0] == '1' && v[1 + strspn(v + 1, " \t\r\n")] == 0;
+    });
+    return on;
+}
+
 static unsigned ambient_opt(void)
 {
-    static int v = -1;
-    if (v < 0) {
+    static unsigned v;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         const char *e = getenv("VICTORY_METAL_AMBIENT_OPT");
         unsigned bits = 0;
         if (e && *e) {
@@ -13467,24 +14062,25 @@ static unsigned ambient_opt(void)
         }
         // (VICTORY_METAL_LIGHT_EVERY=2 weighs a frame's points by the depth they were gathered at: kept in every
         // frame, so that the halves of its A/B differ by the gathering alone.)
-        if (light_every()) bits |= AO_DEPTH;
-        v = (int)bits;
-    }
-    return (unsigned)v;
+        if (light_every() || ambient_edge_points()) bits |= AO_DEPTH;
+        v = bits;
+    });
+    return v;
 }
 // The area variant uses one SIMD group per cell. A refused variant must
 // retain the scalar grid supplied in the stream, even with AO_AREA set.
 static void ambient_keep_grid(MTLSize *groups, MTLSize *threads)
 {
     if (ambient_area_width) {
-        *groups = MTLSizeMake(64, 36, 1);
+        *groups = ambient_layers_active == 48 ? MTLSizeMake(48, 27, 1) : MTLSizeMake(64, 36, 1);
         *threads = MTLSizeMake(ambient_area_width, 1, 1);
     }
 }
 // Only immutable pipeline state is prepared off the submit thread. No
 // buffer or history becomes visible to the blink meter or the title here.
 struct ambient_programs {
-    __strong id<MTLComputePipelineState> made[7], gather, raise;
+    __strong id<MTLComputePipelineState> made[7], gather, raise, air, hold;
+    int layers;
     NSUInteger area_width;
     unsigned opt;
     int large_groups;
@@ -13502,17 +14098,18 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
         const char *contact = getenv("VICTORY_METAL_NIGHT_CONTACT");
         const int requested = contact && !strcmp(contact, "1");
         int useContact = requested;
+        int layers = ambient_layers();
         static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
         // At most two attempts per sampler. Keep the floor writer, reader
         // and cached reader on the same variant after a compile or link failure.
         for (;;) {
             e = nil;
             co = nil;
-            if (useContact || (opt & (AO_RECIP | AO_SHADE | AO_UNROLL | AO_AREA))) {
+            if (layers || useContact || (opt & (AO_RECIP | AO_SHADE | AO_UNROLL | AO_AREA))) {
                 co = [MTLCompileOptions new];
                 co.preprocessorMacros = @{@"AMBIENT_RECIP": @((opt & AO_RECIP) ? 1 : 0), @"AMBIENT_SHADE": @((opt & AO_SHADE) ? 1 : 0),
                                           @"AMBIENT_UNROLL": @((opt & AO_UNROLL) ? 1 : 0), @"AMBIENT_AREA": @((opt & AO_AREA) ? 1 : 0),
-                                          @"SEB_LAMP_CONTACT": @(useContact)};
+                                          @"SEB_LAMP_CONTACT": @(useContact), @"AMBIENT_LAYERS": @(layers)};
             }
             id<MTLLibrary> l = rgb9_library(AMBIENT_SOURCE, "VICTORY_AMBIENT_FAST_PACK", co, &e);
             if (!l) fprintf(stderr, "victory_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -13520,6 +14117,16 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
                 id<MTLFunction> f = [l newFunctionWithName:names[i]];
                 made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
                 if (l && !made[i]) fprintf(stderr, "victory_metal: ambient[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+            }
+            // Depth partitioning is optional. Rebuild all seven together if one of the
+            // layered passes fails. The area and night variants remain independent.
+            if (layers && (!made[0] || !made[1] || !made[2] || !made[3] || !made[4] || !made[5] || !made[6] ||
+                           ((opt & AO_AREA) && (!made[2].threadExecutionWidth ||
+                            made[2].threadExecutionWidth != made[0].threadExecutionWidth ||
+                            made[2].maxTotalThreadsPerThreadgroup < made[2].threadExecutionWidth)))) {
+                fprintf(stderr, "victory_metal: ambient layers unavailable, retrying with a single layer\n");
+                layers = 0;
+                continue;
             }
             if (useContact && (!made[1] || !made[4])) {
                 fprintf(stderr, "victory_metal: retrying ambient light without night contact\n");
@@ -13538,18 +14145,41 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
             }
             break;
         }
-        if ((opt & AO_LARGE) && made[4]) result->large_groups = made[4].maxTotalThreadsPerThreadgroup >= 1024;
+        result->layers = layers;
+        if ((opt & AO_LARGE) && made[4] && !useContact) result->large_groups = made[4].maxTotalThreadsPerThreadgroup >= 1024;
         if ((opt & AO_DEPTH) && made[3] && made[4]) {
-            MTLCompileOptions *cc = [MTLCompileOptions new];
-            NSMutableDictionary *macros = co ? [co.preprocessorMacros mutableCopy] : [NSMutableDictionary dictionary];
-            macros[@"AMBIENT_DEPTH_CACHE"] = @1;
-            cc.preprocessorMacros = macros;
-            id<MTLLibrary> cached = rgb9_library(AMBIENT_SOURCE, "VICTORY_AMBIENT_FAST_PACK", cc, &e);
-            id<MTLFunction> gather = [cached newFunctionWithName:names[3]];
-            id<MTLFunction> raise = [cached newFunctionWithName:names[4]];
-            if (gather && raise) {
-                result->gather = [device newComputePipelineStateWithFunction:gather error:&e];
-                result->raise = [device newComputePipelineStateWithFunction:raise error:&e];
+            // A shifted point must be sampled using its own depth, including
+            // its consumers in the air and reflection passes. Retry the whole
+            // cached family without the optional edge treatment on failure.
+            int use_edges = ambient_edge_points();
+            // The optional ray mesh reconstructs XY at the tile center.
+            // Do not pair that geometry with an off-center edge sample.
+            const char *rays = getenv("VICTORY_METAL_CONTACT_RAYS");
+            if (use_edges && rays && !strcmp(rays, "1")
+                && [device supportsFamily:MTLGPUFamilyApple9] && device.supportsRaytracing) {
+                use_edges = 0;
+                fprintf(stderr, "victory_metal: centered lighting probes for the contact ray mesh\n");
+            }
+            for (int edges = use_edges; edges >= 0; edges--) {
+                MTLCompileOptions *cc = [MTLCompileOptions new];
+                NSMutableDictionary *macros = co ? [co.preprocessorMacros mutableCopy] : [NSMutableDictionary dictionary];
+                macros[@"AMBIENT_DEPTH_CACHE"] = @1;
+                if (edges) macros[@"AMBIENT_POINTS"] = @1;
+                cc.preprocessorMacros = macros;
+                id<MTLLibrary> cached = rgb9_library(AMBIENT_SOURCE, "VICTORY_AMBIENT_FAST_PACK", cc, &e);
+                id<MTLComputePipelineState> family[4] = {nil};
+                const int count = edges ? 4 : 2;
+                int i = 0;
+                for (; i < count; ++i) {
+                    id<MTLFunction> f = [cached newFunctionWithName:names[i + 3]];
+                    if (!f || !(family[i] = [device newComputePipelineStateWithFunction:f error:&e])) break;
+                }
+                if (i == count && (!result->large_groups || family[1].maxTotalThreadsPerThreadgroup >= 1024)) {
+                    result->gather = family[0]; result->raise = family[1];
+                    result->air = family[2]; result->hold = family[3];
+                    break;
+                }
+                if (edges) fprintf(stderr, "victory_metal: ambient edge points unavailable, retrying regular points\n");
             }
         }
         result->opt = opt;
@@ -13575,7 +14205,11 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     static const struct ambient_programs *programs;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        // COUNT_AT, its 576 packed index vectors and one coverage byte per
+        // half-resolution sample (at most 24x24) follow the two cell grids.
+        const NSUInteger layered = (8 * 2304 + 5 + 576) * 16 + 2304 * 576;
+        const NSUInteger bytes = ambient_layers() ? layered : (2 * 2304 + 2) * 16;
+        ambient_cells = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
@@ -13590,6 +14224,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         }
         const unsigned opt = programs->opt;
         ambient_area_width = programs->area_width;
+        ambient_layers_active = programs->layers;
         ambient_large_groups = programs->large_groups;
         if ((opt & AO_DEPTH) && programs->made[3] && programs->made[4]) {
             ambient_cached_gather = programs->gather;
@@ -13598,6 +14233,11 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                 (!ambient_large_groups || ambient_cached_raise.maxTotalThreadsPerThreadgroup >= 1024))
                 ambient_depth = [device newBufferWithLength:160 * 90 * sizeof(float) options:MTLResourceStorageModePrivate];
             if (!ambient_depth) fprintf(stderr, "victory_metal: VICTORY_METAL_AMBIENT_OPT: no depth cache, the passes as before\n");
+            else if (programs->air && programs->hold) {
+                ambient_cached_air = programs->air;
+                ambient_cached_hold = programs->hold;
+                fprintf(stderr, "victory_metal: VICTORY_AMBIENT_POINTS: near and far edge samples active\n");
+            }
         }
         if (opt)
             fprintf(stderr, "victory_metal: VICTORY_METAL_AMBIENT_OPT:%s%s%s%s%s%s%s\n", (opt & AO_RECIP) ? " recip" : "",
@@ -13608,6 +14248,22 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     });
     __strong id<MTLComputePipelineState> const *made = programs->made;
     return pass < 7 ? made[pass] : nil;
+}
+
+// VICTORY_METAL_UPSCALE_WAIT=1 (off by default): while MetalFX's upscaler is being made, or where it was refused, the
+// picture is only enlarged, by a kernel in the open compute encoder; with the switch a barrier goes before it where
+// dispatches of that encoder have written since the last one: they may have written the picture it reads. (With an
+// upscaler the encoder ends first, and the fence orders it.) In a serial encoder dispatches run one after another anyway.
+static int upscale_wait(void)
+{
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("VICTORY_METAL_UPSCALE_WAIT");
+        on = v && !strcmp(v, "1");
+        if (on) fprintf(stderr, "victory_metal: VICTORY_METAL_UPSCALE_WAIT=1: a barrier before the plain enlargement of the title's picture\n");
+    });
+    return on;
 }
 
 // VICTORY_METAL_UPSCALER=metalfx (K_UPSCALE): MetalFX's temporal upscaler in place of the title's FidelityFX one, then
@@ -13631,11 +14287,11 @@ struct upscale_use { unsigned long mw, mh, ow, oh, u0, u1, u2, u3; uint32_t rw, 
 // UPSCALE_HISTORY_BEGIN
 // One temporal history for the title queue. State changes only under submit_lock.
 struct upscale_history {
-    u64 at_ns, present, context;
+    u64 at_ns, present, context, render, motion;
     const void *scaler;
 };
 static unsigned upscale_discontinuity(struct upscale_history *history, u64 now, u64 frame, u64 context,
-                                 const void *scaler, int cut)
+                                 const void *scaler, int cut, u64 render, u64 motion)
 {
     // A missing upscale can mean a skipped world frame or a different
     // render path. A second encode within one present is still contiguous.
@@ -13644,22 +14300,28 @@ static unsigned upscale_discontinuity(struct upscale_history *history, u64 now, 
     if (!history->at_ns) restart |= 2u;
     else {
         if (history->context != context) restart |= 4u;
+        if (history->render != render || history->motion != motion) restart |= 64u;
         if (history->scaler != scaler) restart |= 8u;
         if (frame - history->present > 1) restart |= 16u;
         if (now - history->at_ns >= 500000000ull) restart |= 32u;
     }
-    *history = (struct upscale_history){now, frame, context, scaler};
+    *history = (struct upscale_history){now, frame, context, render, motion, scaler};
     return restart;
 }
 // UPSCALE_HISTORY_END
 static struct upscale_history up_previous;
-// An upscale without a picture is not a valid input for the next pair.
-static void missing_picture_locked(void)
+// Bad motion alone still leaves a spatial picture. Preserve the
+// independently depth-tested coverage belonging to that picture.
+static void reset_temporal_locked(void)
 {
     memset(&fg_pin, 0, sizeof fg_pin);
-    wires_drawn = wires_depth = 0;
     fg_road_slot = fg_mfx_last = -1;
     up_previous = (struct upscale_history){0};
+}
+static void missing_picture_locked(void)
+{
+    reset_temporal_locked();
+    wires_drawn = wires_depth = 0;
 }
 static os_unfair_lock up_lock = OS_UNFAIR_LOCK_INIT;
 
@@ -14069,8 +14731,11 @@ static const char *UPSCALE_REACT_SOURCE =
     "    // The nearest of the pixels round this one says whose edge it is, as in the upscaler itself.\n"
     "    constexpr sampler near(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
     "    const float2 size = float2(depth.get_width(), depth.get_height());\n"
-    "    const float4 a = depth.gather(near, float2(p) / size), b = depth.gather(near, (float2(p) + 1.0f) / size);\n" // the four pixels up and left, the four down and right
-    "    const float2 c = float2(depth.sample(near, (float2(p) + float2(1.5f, -0.5f)) / size), depth.sample(near, (float2(p) + float2(-0.5f, 1.5f)) / size));\n"
+    "    float4 a = depth.gather(near, float2(p) / size), b = depth.gather(near, (float2(p) + 1.0f) / size);\n" // the four pixels up and left, the four down and right
+    "    float2 c = float2(depth.sample(near, (float2(p) + float2(1.5f, -0.5f)) / size), depth.sample(near, (float2(p) + float2(-0.5f, 1.5f)) / size));\n"
+    "    // Clamp gathered neighbors at the edge of active content, even when the backing is larger.\n"
+    "    if (p.x + 1u == k.w && k.w < depth.get_width()) { b.z = b.w; b.y = b.x; c.x = a.z; }\n"
+    "    if (p.y + 1u == k.h && k.h < depth.get_height()) { b.x = b.w; b.y = b.z; c.y = a.x; }\n"
     "    const float z[8] = { a.x, a.w, a.z, b.z, b.x, b.y, c.x, c.y }; const int2 o[8] = { int2(-1, 0), int2(-1, -1), int2(0, -1), int2(1, 0), int2(0, 1), int2(1, 1), int2(1, -1), int2(-1, 1) };\n"
     "    float best = b.w; int2 from = int2(0, 0); // Equal depth keeps this pixel's own motion.\n"
     "    for (int i = 0; i < 8; ++i) if (k.inverted != 0u ? z[i] > best : z[i] < best) { best = z[i]; from = o[i]; }\n"
@@ -14236,7 +14901,10 @@ static const char *UPSCALE_SOURCE =
     "static float4 enlarged(texture2d<float, access::sample> src, K k, uint2 tid)\n"
     "{\n"
     "    constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
-    "    return src.sample(lin, (float2(tid) + 0.5f) / float2(k.w, k.h) * float2(k.sx, k.sy), level(0.0f));\n"
+    "    const float2 scale = float2(k.sx, k.sy);\n"
+    "    const float2 uv = (float2(tid) + 0.5f) / float2(k.w, k.h) * scale;\n"
+    "    const float2 last = scale - 0.5f / float2(src.get_width(), src.get_height());\n"
+    "    return src.sample(lin, min(uv, last), level(0.0f));\n"
     "}\n"
     "kernel void upscale_plain(texture2d<float, access::sample> src [[texture(0)]],\n"
     "                          texture2d<float, access::write> dst [[texture(1)]],\n"
@@ -16033,6 +16701,9 @@ static void cp_frame(int half)
 // are blocks of presents (`ab_by_frames`).
 static void present_half(void)
 {
+    // All present paths hold submit_lock here. Never change the frame
+    // number during capture, upscale or resolve in the same submission.
+    atomic_fetch_add(&present_no, 1);
     if (ab_by_frames()) {
         static u64 presents;
         const int b = atomic_load(&ab_b);
@@ -18935,7 +19606,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                             memcmp(of, light_last.of, sizeof of) == 0;
                         memcpy(light_last.of, of, sizeof of);
                     } else atomic_fetch_add(&light_n[light_last.now], 1);
-                    if (light_last.now) { ambient_gathered = NULL; break; }
+                    if (light_last.now && !(o[0] == 2 && ambient_layers_active)) { ambient_gathered = NULL; break; }
                     if (o[0] == 3) light_last.in = atomic_load(&present_no);
                 }
                 MTLSize ag = MTLSizeMake(o[4], o[5], o[6]), at_ = tgs[o[0]];
@@ -18962,7 +19633,9 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 }
                 if (store_depth) ap = ambient_cached_gather;
                 if (use_depth) ap = ambient_cached_raise;
-                if (o[0] == 0) {
+                if (o[0] == 5 && light_last.depth && ambient_cached_air) ap = ambient_cached_air;
+                if (o[0] == 6 && light_last.depth && ambient_cached_hold) ap = ambient_cached_hold;
+                if (o[0] == 0 || (o[0] == 2 && ambient_layers_active)) {
                     ambient_keep_grid(&ag, &at_);
                 } else if (o[0] == 3 && (ambient_opt() & AO_G84)) {
                     // The stream counts 8x2 groups: the same threads in 8x4 ones (the kernel checks its bounds).
@@ -19048,14 +19721,33 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 int pending_cut = fg_pin.reset;
                 fg_pin.valid = 0;
                 fg_pin.reset = 1; // cleared by fg_capture_note after a successful copy
-                if (len != 8) { ok = 0; break; }
+                if (len != 8) { missing_picture_locked(); fg_pin.reset = 1; ok = 0; break; }
                 const uint32_t *uc = (const uint32_t *)(uintptr_t)o[5];
-                if (!uc || o[6] < 64 || !o[0] || !o[1] || !o[2] || !o[4]) break;
+                if (!uc || o[6] < 64 || !o[0] || !o[1] || !o[2] || !o[4]) {
+                    missing_picture_locked();
+                    fg_pin.reset = 1;
+                    break;
+                }
                 id<MTLTexture> ucolor = TOBJ(o[0]), udepth = TOBJ(o[1]), umotion = TOBJ(o[2]), uout = TOBJ(o[4]);
                 id<MTLTexture> uexposure = o[3] ? TOBJ(o[3]) : nil;
                 id<MTLTexture> uscratch = nil;
                 const u64 trace_up_start = fg_times() ? now_ns() : 0;
-                id<MTLFXTemporalScaler> us = upscale_scaler(ucolor, udepth, umotion, uout, uc, &uscratch);
+                if (!upscale_fits(uc, ucolor.width, ucolor.height, uout.width, uout.height)) {
+                    missing_picture_locked();
+                    fg_pin.reset = 1;
+                    static int warned;
+                    if (!warned) { warned = 1; fprintf(stderr, "victory_metal: invalid upscale extent, restarting history\n"); }
+                    break;
+                }
+                const BOOL temporal_ok = temporal_inputs_fit(uc, udepth.width, udepth.height, umotion.width, umotion.height)
+                    && temporal_formats(udepth.pixelFormat, umotion.pixelFormat) && udepth.sampleCount == 1 && umotion.sampleCount == 1;
+                if (!temporal_ok) {
+                    reset_temporal_locked();
+                    fg_pin.reset = 1;
+                    static int warned;
+                    if (!warned) { warned = 1; fprintf(stderr, "victory_metal: incompatible temporal inputs, using current color only\n"); }
+                }
+                id<MTLFXTemporalScaler> us = temporal_ok ? upscale_scaler(ucolor, udepth, umotion, uout, uc, &uscratch) : nil;
                 // Without an upscaler (being made, or refused): the plain enlargement of the title's picture.
                 id<MTLComputePipelineState> up = upscale_pipeline(uout.pixelFormat, us == nil);
                 // A refused sharpening pipeline must not discard the
@@ -19114,11 +19806,12 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                         ucolor = up_clean;
                     }
                 }
-                // Consecutive depth planes must have the same convention.
-                const u64 history_context = (u64)uc[11] | ((u64)(uc[8] & 2) << 32);
+                // Reset on a change of depth convention, grid or active extent.
+                const u64 history_context = (u64)uc[11] | ((u64)(uc[8] & (2u | 16u)) << 32);
                 const u64 trace_up_now = now_ns(), trace_up_present = atomic_load(&present_no);
                 const unsigned history_reason = upscale_discontinuity(&up_previous, trace_up_now, trace_up_present,
-                                                                    history_context, (__bridge void *)us, (uc[8] & 8) != 0);
+                                                                    history_context, (__bridge void *)us, (uc[8] & 8) != 0,
+                                                                    ((u64)uc[0] << 32) | uc[1], ((u64)umotion.width << 32) | umotion.height);
                 const int history_cut = history_reason != 0;
                 if (us && upscale_react_on() && upscale_react_pipeline()) {
                     const MTLTextureUsage uneed = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | us.reactiveTextureUsage;
@@ -19183,12 +19876,18 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                     last_enc = 2; after_gonly = 0;
                 }
                 struct { uint32_t w, h; float strength; uint32_t hdr; float sx, sy; } uk = {
-                    uc[2], uc[3], uf[10].f, uc[8] & 1,
+                    uc[2], uc[3], (uc[10] & 0x7f800000u) == 0x7f800000u ? 0.0f : uf[10].f, uc[8] & 1,
                     (float)uc[0] / (float)(ucolor.width ?: 1), (float)uc[1] / (float)(ucolor.height ?: 1) };
                 if (us) uk.sx = uk.sy = 1.0f;
                 want_conc = 0;
                 compute_cause = ENC_CLEAR_UAV;
                 OPEN_COMPUTE(us != nil)
+                // A refused or still-building scaler reads the source directly.
+                // Its producer may be in this same concurrent encoder.
+                if (!us && compute_dirty && upscale_wait()) {
+                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    compute_dirty = 0;
+                }
                 [compute setComputePipelineState:up];
                 RESET_COMPUTE_CACHE();
                 [compute setBytes:&uk length:sizeof uk atIndex:0];
@@ -19226,7 +19925,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                     RESET_COMPUTE_CACHE();
                     [commands addCompletedHandler:^(id<MTLCommandBuffer> done) { if (done.status == MTLCommandBufferStatusCompleted) dispatch_async(bm_queue, ^{ bm_done(bid, 3); }); }];
                 }
-                const char *ud_dir = up_dump_next();
+                const char *ud_dir = temporal_ok && udepth.pixelFormat != MTLPixelFormatDepth16Unorm ? up_dump_next() : NULL;
                 if (ud_dir) { // VICTORY_UPSCALE_DUMP
                     struct up_dump_head uh = { .magic = 0x31445055u, .version = 1, .number = (uint32_t)up_number, .constants = (uint32_t)(o[6] < 80 ? o[6] : 80) };
                     memcpy(uh.uc, uc, uh.constants);
@@ -19261,7 +19960,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 }
                 // VICTORY_FRAMEGEN=mvfg: the frame's depth and motion vectors, kept for the frame generated at its present
                 // (the depth through a buffer, into an R32Float texture: a blit does not change a format).
-                if (fg_mvfg()) {
+                if (temporal_ok && fg_mvfg()) {
                     MTLBlitOption fg_opt = MTLBlitOptionNone;
                     if (o[6] < 80) {
                         static atomic_int fg_said;
@@ -19583,8 +20282,7 @@ static NTSTATUS submit(void *p)
             if (!sent) {
                 // The discarded buffer may have recorded copies or a temporal
                 // upscale whose contents never reached the GPU.
-                memset(&fg_pin, 0, sizeof fg_pin);
-                up_previous = (struct upscale_history){0};
+                missing_picture_locked();
                 // A malformed suffix must not release the prefix's unretained
                 // resources early. Only this error path can wait for the GPU.
                 a->bad = start + part.bad;
@@ -19976,8 +20674,23 @@ static NTSTATUS make_buffer_view(void *p)
 // Shared buffer heap pool for PhysicalHeap sections <= 32 MiB (64 KiB aligned),
 // keeping the residency set small even when the title allocates many small
 // physical-page sections.
-static const NSUInteger BUF_HEAP_BYTES = 256ull << 20;
+// VICTORY_METAL_BUF_HEAP_MB=<32-256> (from WinMac's WINMAC_METAL_BUF_HEAP_MB, GPL-3.0): the heaps' size, 256
+// without it. Smaller ones empty sooner and so go back to the system sooner. Rounded down to a multiple of 32,
+// so that the largest section, a 32 MiB step of the streaming arena, always fits and leaves no rest behind.
 static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
+static NSUInteger buf_heap_bytes(void)
+{
+    static NSUInteger v;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("VICTORY_METAL_BUF_HEAP_MB");
+        char *end = NULL;
+        unsigned long n = e ? strtoul(e, &end, 10) : 0;
+        const NSUInteger mb = n && n <= 256 && end && !*end ? (n < 32 ? 32 : n / 32 * 32) : 256;
+        v = mb << 20;
+    });
+    return v;
+}
 
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed) for
 // backing a physical-page section, made resident (directly or via its heap).
@@ -19994,7 +20707,7 @@ static NTSTATUS make_buffer(void *p)
         // heaps; verify 16 KiB page alignment required by mach_vm_remap.
         if (a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
-            if (sa.size > 0 && sa.size <= BUF_HEAP_BYTES) {
+            if (sa.size > 0 && sa.size <= buf_heap_bytes()) {
                 os_unfair_lock_lock(&buf_heap_lock);
                 if (!buf_heaps) buf_heaps = [NSMutableArray new];
                 NSUInteger count = buf_heaps.count;
@@ -20016,7 +20729,7 @@ static NTSTATUS make_buffer(void *p)
                     hd.storageMode = MTLStorageModeShared;
                     hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
                     hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-                    hd.size = BUF_HEAP_BYTES;
+                    hd.size = buf_heap_bytes();
                     id<MTLHeap> h = [device newHeapWithDescriptor:hd];
                     if (h) {
                         make_resident_now(h);

@@ -105,6 +105,10 @@ static void fixture_inputs(int mismatch) {
 static void fixture_frame(int phase, FILE *file, int expected) {
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
         __fp16 *p = px + 4 * (y * W + x);
+        if (phase == 2) {
+            p[0]=p[1]=p[2]=(x>=c[0] || y>=c[1]) ? 32 : .25f; p[3] = 1;
+            continue;
+        }
         p[0] = .2f + .35f * ((x / 16 + y / 16 + phase) & 1); p[1] = .1f + x * .5f / W; p[2] = .4f + y * .22f / H; p[3] = 1;
     }
     [color replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px bytesPerRow:W * 8];
@@ -128,6 +132,12 @@ static void fixture_frame(int phase, FILE *file, int expected) {
     for (int i = 0; i < OW * OH; i++) {
         assert(packed_frame[i] != 0xdeadbeef);
         different |= packed_frame[i] != packed_frame[0];
+    }
+    if (phase == 2) {
+        assert(!different && !fg_pin.valid && fg_pin.reset);
+        int red = packed_frame[0] & 511;
+        assert(fabsf(ldexpf(red,(int)(packed_frame[0]>>27)-24) - .25f) < .002f);
+        return;
     }
     assert(different);
     if (file) assert(fwrite(packed_frame, sizeof packed_frame, 1, file) == 1);
@@ -286,6 +296,18 @@ int main(int argc, char **argv) {
         fixture_frame(0, f, 1);
         fixture_frame(1, f, 1);
         assert(!fclose(f));
+        if (stock) {
+            // Bad motion, same backing. Plain fallback must sample only
+            // the active area and the following valid frame must reset.
+            c[0]=W-1; c[1]=H-1; c[6]=0x7fc00000;
+            wires_drawn=11; wires_depth=13;
+            fixture_frame(2,NULL,-1);
+            assert(wires_drawn==11 && wires_depth==13);
+            wires_drawn=wires_depth=0;
+            c[0]=W; c[1]=H; c[6]=0x3f800000;
+            fixture_frame(0,NULL,1);
+            puts("upscale-early padded fallback and next-frame reset passed");
+        }
         fixture_want_state(ticket, 2, 0);
         printf("upscale-early %s passed both history resets and wrote every pixel\n", argv[1]);
         return 0;

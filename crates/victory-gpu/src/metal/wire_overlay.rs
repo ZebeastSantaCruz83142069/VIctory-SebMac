@@ -181,8 +181,32 @@ pub(crate) struct Capture {
 /// The most draws kept in one render pass; those past it stay in the scene.
 const MOST: usize = 8192;
 
-/// The last upscale's view, if the wires can go over its output, and the presents since.
-static LAST: Mutex<Option<View>> = Mutex::new(None);
+/// An upscale can be recorded before this frame's first wire. Creating
+/// targets at that draw cannot insert a resolve into an earlier recording.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WireView {
+    Prepare(View),
+    Ready(View),
+}
+
+impl WireView {
+    /// Only one matching draw needs to allocate the pair. Until a later
+    /// upscale records its resolve, every draw stays in the scene.
+    fn candidate(last: &mut Option<Self>, matches_view: impl FnOnce(&View) -> bool) -> Option<Self> {
+        let state = (*last)?;
+        let (Self::Prepare(view) | Self::Ready(view)) = state;
+        if !matches_view(&view) {
+            return None;
+        }
+        if matches!(state, Self::Prepare(_)) {
+            *last = None;
+        }
+        Some(state)
+    }
+}
+
+/// The last upscale's view and whether it has recorded a resolve.
+static LAST: Mutex<Option<WireView>> = Mutex::new(None);
 static AGE: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The presents so far.
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
@@ -207,8 +231,7 @@ pub(crate) fn presented() {
 /// The view a wire's draw at `viewports` in a render pass of `layers` layers goes over: an upscale of
 /// it stood in the last frames, and the targets are made. `None`: the draw stays as the title has it. Counted.
 pub(crate) fn takes(viewports: &[[f32; 6]], scissors: &[[u32; 4]], layers: u32, wires: &[Capture], indirect: bool) -> Option<View> {
-    let last = *lock(&LAST);
-    let view = last.filter(|v| {
+    let candidate = WireView::candidate(&mut lock(&LAST), |v| {
         AGE.load(Ordering::Relaxed) <= 1
             && wires.len() < MOST
             && layers == 1
@@ -216,8 +239,17 @@ pub(crate) fn takes(viewports: &[[f32; 6]], scissors: &[[u32; 4]], layers: u32, 
             && whole_scissor(scissors, v.input)
             // A size or projection change recorded on another thread cannot
             // make us drop a draw from both the scene and the overlay.
-            && wires.first().map_or_else(|| targets(v.output).is_some(), |first| first.view == *v)
+            && wires.first().is_none_or(|first| first.view == *v)
     });
+    // The LAST lock is released before touching TARGETS or creating textures.
+    let view = match candidate {
+        Some(WireView::Ready(v)) => Some(v),
+        Some(WireView::Prepare(v)) => {
+            let _ = targets(v.output);
+            None
+        }
+        None => None,
+    };
     match view {
         Some(_) => {
             KEPT.fetch_add(1, Ordering::Relaxed);
@@ -390,6 +422,8 @@ impl Upscales {
                         to.push((i, now));
                     }
                 }
+                // A rejected jitter closes this view without entering the predictor.
+                WireMark::Upscale { number: 0, .. } => self.frame = None,
                 &WireMark::Upscale { number, jitter } => {
                     self.submitted = self.submitted.max(number);
                     if let Some((with, _)) = self.frame.take().filter(|f| f.1 == presents) {
@@ -502,16 +536,21 @@ pub(crate) fn over(s: &mut Stream, dst: Handle, format: u64, readable: bool, u: 
     if !on() {
         return;
     }
-    if !u.jitter.iter().all(|v| v.is_finite()) || !u.view.near.is_finite() {
-        missing_upscale();
-        return;
+    let finite = u.jitter.iter().all(|v| v.is_finite()) && u.view.near.is_finite();
+    if finite {
+        let number = lock(&UPSCALES).record(u.jitter);
+        s.upscale_of_wires(number, u.jitter);
+    } else {
+        // Real upscale numbers start at one. Also end the jitter association
+        // on the CPU when the bridge discards this view's coverage.
+        s.upscale_of_wires(0, [0.0; 2]);
     }
-    let number = lock(&UPSCALES).record(u.jitter);
-    s.upscale_of_wires(number, u.jitter);
     // (The formats the bridge's kernels write; with another one, or without them, the wires must stay in the scene. They
     // are made at the first upscale, not at the first wire.)
     static KERNELS: OnceLock<bool> = OnceLock::new();
-    let fits = readable
+    let fits = finite
+        && readable
+        && dst != 0
         && u.depth_resource_id != 0
         && !u.view.input.contains(&0)
         && !u.view.output.contains(&0)
@@ -525,16 +564,44 @@ pub(crate) fn over(s: &mut Stream, dst: Handle, format: u64, readable: bool, u: 
             tracing::warn!(format, readable, depth = u.depth_resource_id != 0, kernels = ?KERNELS.get(), "VICTORY_WIRE_OVERLAY: the wires cannot go over the upscale's output: they stay in the scene");
         }
     }
-    *lock(&LAST) = fits.then_some(u.view);
-    AGE.store(0, Ordering::Relaxed);
-    if !fits {
-        return;
+    // Publish a suppressible view only after recording its resolve. The
+    // targets are retained for the run, so a ready pair stays available.
+    let from = if fits {
+        lock(&TARGETS).iter().find(|t| t.0 == u.view.output).map(|(_, cover, depth)| [cover.handle, depth.handle])
+    } else {
+        None
+    };
+    let state = finish_upscale(s, from, fits.then_some(dst), u, config());
+    *lock(&LAST) = state;
+    if state.is_some() {
+        AGE.store(0, Ordering::Relaxed);
     }
-    // (None before the first wire: nothing to put over the output.)
-    let made = lock(&TARGETS).iter().find(|t| t.0 == u.view.output).copied();
-    if let Some((_, cover, depth)) = made {
-        resolve(s, [cover.handle, depth.handle], dst, u, config());
+}
+
+/// Multiple upscales can precede one present. Each consumes the coverage
+/// before it, including a view with no suitable output or no targets yet.
+fn finish_upscale(s: &mut Stream, from: Option<[Handle; 2]>, dst: Option<Handle>, u: &Upscale, cfg: &Config) -> Option<WireView> {
+    if let (Some(from), Some(dst)) = (from, dst) {
+        resolve(s, from, dst, u, cfg);
+        return Some(WireView::Ready(u.view));
     }
+    // The bridge clears its two handles before testing for a destination.
+    // This marker has no pointers, barriers or work for a GPU encoder.
+    s.wire_resolve(&WireResolve {
+        coverage: 0,
+        wire_depth: 0,
+        dst: 0,
+        size: [0; 2],
+        gain: 0.0,
+        bias: 0.0,
+        color: [0.0; 3],
+        reversed: false,
+        look: [0.0; 2],
+        scale: [0.0; 2],
+        depth_resource_id: 0,
+        dark: 0.0,
+    });
+    dst.map(|_| WireView::Prepare(u.view))
 }
 
 /// The wires in `from` (the coverage and their depth) over `dst`.
@@ -623,6 +690,57 @@ mod tests {
                 assert!(at.windows(2).all(|w| (w[1] - w[0] - 0.25 / draws as f32).abs() < 1e-6), "{asked}: {at:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_wire_needs_a_recorded_resolve_before_leaving_the_scene() {
+        let view = View { input: [1120, 630], output: [1920, 1080], reversed: true, near: 0.1 };
+        let mut last = Some(WireView::Prepare(view));
+        assert_eq!(WireView::candidate(&mut last, |_| false), None, "a mirror leaves the request alone");
+        assert_eq!(WireView::candidate(&mut last, |_| true), Some(WireView::Prepare(view)));
+        assert_eq!(WireView::candidate(&mut last, |_| true), None, "no second allocation or replay without a resolve");
+        last = Some(WireView::Ready(view));
+        for _ in 0..2 {
+            assert_eq!(WireView::candidate(&mut last, |_| true), Some(WireView::Ready(view)));
+        }
+        let resized = View { output: [2560, 1440], ..view };
+        last = Some(WireView::Prepare(resized));
+        assert_eq!(WireView::candidate(&mut last, |_| true), Some(WireView::Prepare(resized)));
+    }
+
+    #[test]
+    fn a_skipped_view_consumes_coverage_before_the_next_upscale() {
+        use crate::metal::stream::Kind;
+        let cfg = set(&[("", "1")]);
+        let main = Upscale { view: VIEW, jitter: [0.25, -0.25], depth_resource_id: 11 };
+        let other = Upscale { view: View { input: [640, 360], ..VIEW }, ..main };
+        let header = Kind::WireResolve as u64 | (12 << 16);
+        for dst in [None, Some(5)] {
+            let mut s = Stream::default();
+            s.upscale([1, 2, 3, 0, 5], &[1; 80]);
+            let before = finish_upscale(&mut s, None, dst, &other, &cfg);
+            assert_eq!(before, dst.map(|_| WireView::Prepare(other.view)));
+            s.upscale([6, 7, 8, 0, 9], &[2; 80]);
+            assert_eq!(finish_upscale(&mut s, Some([20, 21]), Some(9), &main, &cfg), Some(WireView::Ready(VIEW)));
+            // Only the two upscales have argument bytes. Sealing patches their
+            // pointers, leaving the marker and the following resolve intact.
+            assert!(s.resolved(|_, _, _| panic!("unexpected address fixup")).is_none());
+            let words = s.sealed();
+            assert_eq!(words[8], header);
+            assert_eq!(&words[9..20], &[0; 11]);
+            assert_eq!(words[20], Kind::Upscale as u64 | (8 << 16));
+            assert_ne!(words[6], 0);
+            assert_eq!(words[26], words[6] + 80);
+            assert_eq!(&words[28..33], &[Stream::BARRIER_WORD, header, 20, 21, 9]);
+            assert_eq!(words[39], main.depth_resource_id);
+            assert_eq!(&words[41..], &[Stream::BARRIER_WORD]);
+        }
+        let mut shifts = Upscales::new();
+        let marks = [pass(None, &cfg), WireMark::Upscale { number: 0, jitter: [0.0; 2] }];
+        assert!(shifts.submit(&marks, 1, &cfg).is_empty());
+        assert!(shifts.frame.is_none());
+        assert_eq!(shifts.recorded, 0);
+        assert_eq!(shifts.counts.pictures, 0);
     }
 
     #[test]

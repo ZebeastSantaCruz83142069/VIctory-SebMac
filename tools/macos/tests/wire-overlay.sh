@@ -33,7 +33,8 @@ static id<MTLTexture> make(MTLPixelFormat format, int samples, BOOL writable) {
 static u64 pair(float a, float b) {
     float f[] = {a,b}; u64 result; memcpy(&result, f, 8); return result;
 }
-static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed, int reversed, int behind, float shift) {
+static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed, int reversed, int behind, float shift, int padded) {
+    const int left = padded ? W-6 : L, right = padded ? W : R;
     id<MTLTexture> coverage = make(MTLPixelFormatR16Float,4,NO), wires = make(MTLPixelFormatR32Float,4,NO);
     id<MTLTexture> scene = make(MTLPixelFormatDepth32Float,1,NO);
     id<MTLTexture> dst = make(packed ? MTLPixelFormatR32Uint : MTLPixelFormatRGBA16Float,1,YES);
@@ -54,6 +55,22 @@ static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed
     clear.depthAttachment.storeAction = MTLStoreActionStore;
     clear.depthAttachment.clearDepth = (behind == reversed) ? .9 : .1;
     [[b renderCommandEncoderWithDescriptor:clear] endEncoding];
+    const int activeW = padded ? W-9 : W, activeH = padded ? H-5 : H;
+    if (padded) {
+        // Put the opposite depth in unused rows and columns. A padded
+        // scene must give the same occlusion at its last valid texels.
+        const int stride = 128;
+        id<MTLBuffer> z = [device newBufferWithLength:stride*H*sizeof(float) options:MTLResourceStorageModeShared];
+        assert(z);
+        float *depths = z.contents;
+        for (int y=0; y<H; ++y) for (int x=0; x<W; ++x)
+            depths[y*stride+x] = ((behind ^ (x>=activeW || y>=activeH)) == reversed) ? .9f : .1f;
+        id<MTLBlitCommandEncoder> blit = [b blitCommandEncoder];
+        [blit copyFromBuffer:z sourceOffset:0 sourceBytesPerRow:stride*4 sourceBytesPerImage:stride*H*4
+                  sourceSize:MTLSizeMake(W,H,1) toTexture:scene destinationSlice:0 destinationLevel:0
+           destinationOrigin:MTLOriginMake(0,0,0)];
+        [blit endEncoding];
+    }
     MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor new];
     for (int i=0; i<2; i++) {
         p.colorAttachments[i].texture = i ? wires : coverage;
@@ -62,7 +79,7 @@ static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed
     }
     id<MTLRenderCommandEncoder> r = [b renderCommandEncoderWithDescriptor:p];
     [r setRenderPipelineState:ps];
-    [r setScissorRect:(MTLScissorRect){L,0,R-L,H}];
+    [r setScissorRect:(MTLScissorRect){left,0,right-left,H}];
     struct { float near, fade, weight, opacity; uint32_t reversed, pad[3]; } args = {.near=.1f, .weight=.75f, .opacity=1, .reversed=reversed};
     [r setFragmentBytes:&args length:sizeof args atIndex:2];
     [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -71,7 +88,7 @@ static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed
     [c useResource:scene usage:MTLResourceUsageRead];
     const u64 size = W | (u64)H<<32;
     u64 o[] = {0,0,0,size,pair(1,reversed ? 1 : 0),pair(.25f,.25f),pair(.25f,0)|((u64)reversed<<32),
-               pair(shift+.25f,0),pair(1,1),0,0};
+               pair(shift+.25f,0),pair((float)activeW/W,(float)activeH/H),0,0};
     wires_moved = pair(.25f,0);
     assert(!wire_resolve(c,coverage,wires,dst,o)); // no scene depth
     o[9] = scene.gpuResourceID._impl;
@@ -82,7 +99,8 @@ static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed
     [dst getBytes:data bytesPerRow:pitch fromRegion:all mipmapLevel:0];
     for (int i=0; i<W*H; i++) {
         const int x = i%W;
-        const float f = behind ? 0 : .75f*((1-shift)*(x>=L && x<R) + shift*(x+1>=L && x+1<R));
+        const int next = x+1<W ? x+1 : W-1;
+        const float f = behind ? 0 : .75f*((1-shift)*(x>=left && x<right) + shift*(next>=left && next<right));
         const float mapped = (1-f)*.5f + f*.2f, want = mapped/(1-mapped);
         if (packed && f==0) assert(words[i] == white);
         if (!packed) assert(colors[i][3] == .25f);
@@ -119,9 +137,9 @@ int main(void) {
         id<MTLRenderPipelineState> ps = wire_overlay_pipeline_of(vs,1,0,&p,p.err,sizeof p.err);
         if (!ps) fprintf(stderr,"%s\n",p.err);
         assert(ps && wire_overlay_fragment(0,p.err,sizeof p.err));
-        for (int i=0; i<16; i++) @autoreleasepool { one(q,ps,i&1,(i>>1)&1,(i>>2)&1,(i>>3)*.5f); }
-        assert(wires_steady==8 && wires_shifted==8);
-        printf("wire-overlay: %d pixels passed, both depth conventions, packed and float, visible and hidden, whole and half steps\n", 16*W*H);
+        for (int i=0; i<32; i++) @autoreleasepool { one(q,ps,i&1,(i>>1)&1,(i>>2)&1,((i>>3)&1)*.5f,i>>4); }
+        assert(wires_steady==16 && wires_shifted==16);
+        printf("wire-overlay: %d pixels passed, both depth conventions, packed and float, visible and hidden, whole and half steps, padded and exact depth\n", 32*W*H);
     }
 }
 OBJC

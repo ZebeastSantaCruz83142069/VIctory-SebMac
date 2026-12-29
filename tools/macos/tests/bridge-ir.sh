@@ -17,6 +17,9 @@ trap 'rm -rf "$tmp"' EXIT
 #include <stdatomic.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <stdint.h>
+#include <string.h>
+typedef unsigned long long u64;
 static NSMutableDictionary<NSString *, NSArray *> *ir_cache;
 static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic unsigned made, bad;
@@ -27,13 +30,25 @@ static int launch(pthread_t *thread, const pthread_attr_t *attr, void *(*run)(vo
 }
 #define pthread_create launch
 OBJC
-    sed -n '/^static NSArray \*cached_ir(/,/^}/p;
+    sed -n '/^\/\/ COMPUTE_GROUP_BEGIN/,/^\/\/ COMPUTE_GROUP_END/p;
+            /^static NSArray \*cached_ir(/,/^}/p;
             /^static void \*run_block(/,/^}/p;
             /^static int on_big_stack(void (\^body)(void))$/,/^}/p' "$src"
     cat <<'OBJC'
 #undef pthread_create
 #define REQUIRE(cond) do { if (!(cond)) {fprintf(stderr,"line %d: %s\n", __LINE__, #cond);return 1;} } while(0)
 int main(void) { @autoreleasepool {
+    u64 tg[3] = {7,7,7};
+    REQUIRE(!compute_group(nil, tg));
+    for (NSString *badJSON in @[@"{}", @"{\"tg_size\":[8,4,0]}", @"{\"tg_size\":[8,4,-1]}",
+                                @"{\"tg_size\":[8,4,1.0]}", @"{\"tg_size\":[8,4,1,2]}",
+                                @"{\"tg_size\":[8,4,1", @"{\"tg_size\":[8,4,1]",
+                                @"{\"tg_size\":[8,4,4294967297]}", @"{\"tg_size\":[8,4,1]x}"]) {
+        REQUIRE(!compute_group(badJSON,tg));
+        REQUIRE(tg[0]==7 && tg[1]==7 && tg[2]==7);
+    }
+    REQUIRE(compute_group(@"{\"tg_size\":[128,1,1]}",tg) && tg[0]==128 && tg[1]==1 && tg[2]==1);
+    REQUIRE(compute_group(@"{\"tg_size\" : [ 8, 4, 2 ] , \"stage\":5}",tg) && tg[0]==8 && tg[1]==4 && tg[2]==2);
     ir_cache = [NSMutableDictionary new];
     NSArray *one = @[@"library", @"main", @"reflection"];
     dispatch_apply(32, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t i) {

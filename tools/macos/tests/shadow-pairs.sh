@@ -121,6 +121,9 @@ int main(void) {
         MTLComputePipelineDescriptor *desc=[MTLComputePipelineDescriptor new];
         desc.computeFunction=[lib newFunctionWithName:@"standard"]; assert(desc.computeFunction);
         const u64 tg[3]={8,8,1}, bad[3]={8,0,1}, enormous[3]={1024,1024,32}, wrong[3]={2,8,1};
+        const u64 missing[3]={0}, overflow[3]={1,2,UINT64_MAX};
+        assert(!gs_fits(missing,1024) && !gs_fits(bad,1024) && !gs_fits(enormous,1024) && !gs_fits(overflow,UINT64_MAX));
+        assert(gs_fits(tg,64) && !gs_fits(tg,63));
         assert(!gs_tell(desc,bad,0)); assert(!gs_tell(desc,enormous,0));
         const int enabled=group_size_on();
         assert(gs_tell(desc,tg,0)==enabled);
@@ -129,7 +132,9 @@ int main(void) {
         assert(base);
         assert(!gs_tell(desc,wrong,handle(base)));
         assert(gs_tell(desc,tg,handle(base))==enabled);
-        if(enabled) assert(gs_of(handle(base)).width==8);
+        assert(gs_fits(tg,base.maxTotalThreadsPerThreadgroup));
+        assert(gs_matches(tg,handle(base)));
+        if(enabled) assert(gs_of(handle(base)).width==8 && !gs_matches(wrong,handle(base)));
         assert(sb_make());
         unsigned cases=0;
         for(int axis=0;axis<2;axis++) {
