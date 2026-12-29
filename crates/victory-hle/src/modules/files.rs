@@ -105,6 +105,11 @@ const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u1
 /// Host paths from this length on take the `\\?\` form, which lifts the
 /// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
 const LONG: usize = 248;
+/// A title's path is looked through up to here for its end. The host takes
+/// no longer one (32,767 characters), so a longer one, or one that has no
+/// end, goes to the host as it is, which refuses it. (From larp dde59866,
+/// there from skuza-oss/vodka 272d26f9 by Selene0623; GPL-3.0-or-later.)
+const PATH_MOST: usize = 32_768;
 
 /// `root` and the title's `tail` as a `\\?\` path. That form turns off the
 /// host's own clean-up, so `/` becomes `\` and `.` and `..` are resolved
@@ -196,9 +201,12 @@ fn wide(path: *const u16) -> Wide {
     if path.is_null() {
         return Wide(path, None);
     }
-    // SAFETY: the title passes a NUL-terminated path.
+    // SAFETY: the title passes a NUL-terminated path; nothing behind its end or `PATH_MOST` is read.
     let path_slice = unsafe {
-        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        let len = (0..PATH_MOST).take_while(|&i| *path.add(i) != 0).count();
+        if len == PATH_MOST {
+            return Wide(path, None);
+        }
         std::slice::from_raw_parts(path, len)
     };
     let host = translate(path_slice);
@@ -221,8 +229,14 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     if path.is_null() {
         return None;
     }
-    // SAFETY: the title passes a NUL-terminated path.
-    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    // SAFETY: the title passes a NUL-terminated path; nothing behind its end or `PATH_MOST` is read.
+    let bytes = unsafe {
+        let len = (0..PATH_MOST).take_while(|&i| *path.add(i) != 0).count();
+        if len == PATH_MOST {
+            return None;
+        }
+        std::slice::from_raw_parts(path.cast::<u8>(), len)
+    };
     // The drive part is ASCII in every code page; decode only candidates.
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
         [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
@@ -852,6 +866,20 @@ mod tests {
 
     fn text(v: &[u16]) -> String {
         String::from_utf16_lossy(&v[..v.len() - 1])
+    }
+
+    /// A path on a mounted drive goes to its host folder up to the longest the host takes; from there on, and with no end
+    /// at all, it is the title's own.
+    #[test]
+    fn a_path_without_an_end_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let letter = mount(dir.path()).unwrap();
+        for (len, ours) in [(12, true), (300, true), (PATH_MOST - 1, true), (PATH_MOST, false), (PATH_MOST + 9, false)] {
+            let path = format!("{letter}:\\{}", "d".repeat(len - 3));
+            let (wide_path, narrow_path) = (w(&path), std::ffi::CString::new(path).unwrap());
+            assert_eq!(wide(wide_path.as_ptr()).1.is_some(), ours, "{len}");
+            assert_eq!(narrow(narrow_path.as_ptr()).is_some(), ours, "{len}");
+        }
     }
 
     #[test]

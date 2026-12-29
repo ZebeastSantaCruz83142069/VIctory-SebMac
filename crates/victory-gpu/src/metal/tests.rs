@@ -228,6 +228,10 @@ fn copies_beside_dispatches_land_in_order() {
     m.release(pipeline.handle);
 }
 
+/// The light estimate's cells and points are the bridge's, one set a process:
+/// its tests run one at a time.
+static LIGHT_ESTIMATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// `VICTORY_METAL_LIGHT_EVERY=2`: the light estimate shows each frame's light
 /// without the switch; with it every second frame shows the light of the one
 /// before, never of an older one, and not where the near plane changed. The
@@ -239,6 +243,7 @@ fn the_light_estimate_is_gathered_every_frame_or_every_second() {
     use crate::ambient_estimate_set::{CX, CY, PX, PY, Pass, constants};
     let name = "the_light_estimate_is_gathered_every_frame_or_every_second";
     let Some(m) = bridge(name) else { return };
+    let _one = LIGHT_ESTIMATE.lock().unwrap_or_else(|e| e.into_inner());
     let every_second = std::env::var("VICTORY_METAL_LIGHT_EVERY").is_ok_and(|v| v == "2");
     let texture = |r| crate::metal::texture::texture(r).expect("a texture");
     let radiance = texture(crate::resource::test_target(64, 64, 26));
@@ -316,6 +321,152 @@ fn the_light_estimate_is_gathered_every_frame_or_every_second() {
         }
     }
     m.release(out.handle);
+}
+
+/// A thin beam before a sky, dark before the bright and bright before the
+/// dark, moved by a texel or three a frame, through the bridge's own kernels
+/// at the game's sizes: how far the light on it and beside it jumps from one
+/// frame to the next, and how bright the picture's light is on the whole. With
+/// `VICTORY_AMBIENT_LAYERS` the light holds still; without it, or with every
+/// keeping's depth another frame's (`OTHER_DEPTH=1`), it jumps: then the test
+/// only says so, and with `LAYERS_WANTED=1` it fails. Beams thinner than a
+/// point's tile are held to a bound of their own, with
+/// `VICTORY_AMBIENT_POINTS=1` too.
+#[test]
+fn a_thin_beams_light_holds_still_with_two_layers() {
+    use crate::ambient_estimate_set::{CX, CY, MIX, PX, PY, Pass, constants, layers, mark, reference};
+    use reference::Beam;
+    let name = "a_thin_beams_light_holds_still_with_two_layers";
+    let Some(m) = bridge(name) else { return };
+    let _one = LIGHT_ESTIMATE.lock().unwrap_or_else(|e| e.into_inner());
+    let var = |name: &str| std::env::var(name).ok();
+    let set = |name: &str| var(name).as_deref() == Some("1");
+    let layered = layers(var("VICTORY_AMBIENT_LAYERS").as_deref());
+    let (other, wanted) = (set("OTHER_DEPTH"), set("LAYERS_WANTED") || (layered.is_some() && !set("OTHER_DEPTH")));
+    const SIZE: [u32; 2] = Beam::SIZE;
+    const HALF: [u32; 2] = Beam::HALF;
+    const ROW: u64 = 6656;
+    let texture = |size: [u32; 2], format| crate::metal::texture::texture(crate::resource::test_texture_written(size[0].into(), size[1], format)).expect("a texture");
+    let (radiance, depth, light) = (texture(HALF, 2), texture(SIZE, 41), texture(SIZE, 42));
+    let colours = m.new_buffer((HALF[0] * HALF[1] * 16) as usize).expect("a buffer");
+    let (depths, out) = (m.new_buffer(ROW as usize * 936).expect("a buffer"), m.new_buffer(ROW as usize * 936).expect("a buffer"));
+    let mut serials = 0u64;
+    let mut frame = |beam: &Beam| -> (Vec<u32>, f64) {
+        let (depth_at, light_at) = (beam.depth(), beam.light());
+        for y in 0..SIZE[1] {
+            for x in 0..SIZE[0] {
+                // SAFETY: the GPU is idle; inside the buffer.
+                unsafe { (depths.cpu as *mut f32).add((y * SIZE[0] + x) as usize).write(depth_at(x, y)) };
+            }
+        }
+        for y in 0..HALF[1] {
+            for x in 0..HALF[0] {
+                let [r, g, b] = light_at(x, y);
+                // SAFETY: as above.
+                unsafe { (colours.cpu as *mut [f32; 4]).add((y * HALF[0] + x) as usize).write([r, g, b, 1.0]) };
+            }
+        }
+        serials += 1;
+        let given = Pass {
+            level: 1.0,
+            shade: [0.0, 0.6, 0.1, 0.45],
+            follow: 1.0,
+            most: 0.0,
+            size: SIZE,
+            flat: false,
+            air: 0.0,
+            slices: 0,
+            jump: 0.0,
+            fresh: 0.0,
+            dt: 0.03,
+            held: 0.5,
+            mix: MIX,
+            sky: [0.0, 0.0, 1.0],
+            floor: [0.0; 3],
+            sky_size: [0, 0],
+            reflect_least: 0.0,
+        };
+        let bytes = |size, slices| -> Vec<u8> { constants(&Pass { size, slices, ..given }).into_iter().flat_map(u32::to_le_bytes).collect() };
+        // The title's order: the raising with this frame's depth and the
+        // light kept in the frame before, then this frame's keeping.
+        let mut s = Stream::default();
+        s.upload(depths.handle, 0, ROW, ROW * 936, depth.handle, 0, 0, [0; 3], [SIZE[0], SIZE[1], 1]);
+        s.upload(colours.handle, 0, 16 * 832, 16 * 832 * 468, radiance.handle, 0, 0, [0; 3], [HALF[0], HALF[1], 1]);
+        s.barrier();
+        let own = mark(serials);
+        s.ambient(2, 0, depth.handle, 0, [CX / 8, CY / 4, 1], &bytes(SIZE, own));
+        s.ambient(3, 0, depth.handle, 0, [PX / 8, PY / 2, 1], &bytes(SIZE, 0));
+        s.ambient(4, light.handle, depth.handle, 0, [208, 117, 1], &bytes(SIZE, 0));
+        s.ambient(0, 0, radiance.handle, 0, [CX / 8, CY / 4, 1], &bytes(HALF, if other { mark(serials + 9) } else { own }));
+        s.ambient(1, 0, radiance.handle, 0, [1, 1, 1], &bytes(HALF, 0));
+        s.barrier();
+        s.download(light.handle, 0, 0, [0; 3], [SIZE[0], SIZE[1], 1], out.handle, 0, ROW, ROW * 936);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        // SAFETY: the GPU is done; 936 rows of 1664 texels.
+        let got = unsafe { std::slice::from_raw_parts(out.cpu as *const u32, (SIZE[0] * SIZE[1]) as usize) }.to_vec();
+        let all: f64 = got.iter().map(|&t| f64::from(reference::luma(reference::unpack(t)))).sum();
+        let mean = all / got.len() as f64;
+        (got, mean)
+    };
+    // (A point of the light's grid is 10.4 texels wide here. A beam thinner than that has a light of its own with
+    // `VICTORY_AMBIENT_POINTS` alone: without it these jump by several times, and are only told.)
+    let edges = set("VICTORY_AMBIENT_POINTS");
+    let mut worst = 0.0f32;
+    let mut thin = 0.0f32;
+    for (bright, high, step) in [(false, 16, 1), (false, 16, 3), (false, 32, 1), (false, 32, 3), (false, 48, 3), (true, 16, 3), (true, 32, 3), (false, 5, 1), (false, 5, 3), (false, 8, 1), (false, 8, 3),
+        (false, 6, 2), (false, 10, 2), (true, 5, 3), (true, 8, 1)] {
+        // (Two frames before the first that counts: its cells are of the beam's.)
+        let (mut last, mut most, mut means): (Option<Vec<f32>>, f32, Vec<f64>) = (None, 0.0, Vec::new());
+        let mut on_it = Vec::new();
+        let mut peak = (0, 0, 0.0, 0.0);
+        for i in 0..26u32 {
+            let top = 280 + i * step;
+            let (got, mean) = frame(&Beam { top, high, bright });
+            if i < 2 {
+                continue;
+            }
+            // Along the beam's middle, before the wall and before the sky;
+            // above it and below; and on the floor.
+            let on = top + high / 2;
+            let lit: Vec<f32> = [(200, on), (416, on), (600, on), (800, on), (914, on), (1200, on), (1500, on), (200, top - 14), (200, top + high + 40), (914, top - 14), (400, 800)]
+                .iter()
+                .map(|&(x, y): &(u32, u32)| reference::unpack(got[(y * SIZE[0] + x) as usize])[0])
+                .collect();
+            on_it.push(lit[..7].iter().sum::<f32>() / 7.0);
+            assert!(lit.iter().all(|v| v.is_finite() && *v > 0.0), "{lit:?}");
+            if let Some(last) = &last {
+                for (index, (&a, &b)) in lit.iter().zip(last).enumerate() {
+                    let change = (a / b - 1.0).abs();
+                    if change > most {
+                        most = change;
+                        peak = (i, index, b, a);
+                    }
+                }
+            }
+            last = Some(lit);
+            means.push(mean);
+        }
+        let mean = means.iter().sum::<f64>() / means.len() as f64;
+        let (lo, hi) = means.iter().fold((f64::MAX, 0.0f64), |(lo, hi), &b| (lo.min(b), hi.max(b)));
+        let on_it = on_it.iter().sum::<f32>() / on_it.len() as f32;
+        println!("{name}: layers {layered:?}, another frame's depth {other}: bright {bright}, a beam of {high}, {step} a frame: the light on it and beside it jumps by {:.1} % at most; peak {peak:?}; on it {on_it:.3}; the picture's light {mean:.4} ({lo:.4} to {hi:.4})", most * 100.0);
+        if high < 16 { thin = thin.max(most) } else { worst = worst.max(most) }
+    }
+    println!("{name}: points at edges {edges}: beams thinner than a point's tile jump by {:.1} % at most", thin * 100.0);
+    if wanted && edges {
+        // In the full 64 x 36 path, a same-depth corner with almost no
+        // weight once let a five-pixel beam jump by more than 120%.
+        let limit = if layered == Some([64, 36]) { 0.08 } else { 1.5 };
+        assert!(thin < limit, "the light on a thin beam or beside it jumps by {thin}");
+    }
+    if wanted {
+        assert!(worst < 0.27, "the light on the beam or beside it jumps by {worst}");
+    }
+    for b in [colours, depths, out] {
+        m.release(b.handle);
+    }
 }
 
 /// Title memory the write watch guards is read-only when it is wrapped;
@@ -511,6 +662,577 @@ const DRAW_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-ps.d
 #[cfg(victory_dxc_metal)]
 const DRAW_MS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-ms.dxil"));
 
+/// mac (`VICTORY_WIRE_OVERLAY`, `wire_overlay`): draw-test.hlsl's triangle, kept as a wire's draw is, is
+/// drawn again for a view of 32x32 into the wires' two targets of 64x64, with the library's coverage
+/// fragment program in place of a pixel program (the overlay pipeline is made, the pass and the resolve run
+/// with no error), and put over a white output, which is darkened where the triangle is not behind the
+/// scene depth (cleared to the far plane of a reversed depth). Then with the depth cleared to the near
+/// plane: the triangle is behind the scene everywhere and the output stays white, which a depth texture
+/// that read as zeros would not give (a wire seen through a wall). Then once more with no pass of wires
+/// before: nothing is put over it, as the wires were taken by the output before. All over an output of
+/// RGB9E5 packed in R32Uint too, as the title's output is in the game: the resolve's other kernel unpacks,
+/// darkens and packs it, to the same value within the format's step, and leaves the word as it was where
+/// no wire is.
+#[cfg(victory_dxc_metal)]
+#[test]
+fn a_wire_draw_is_drawn_again_over_the_upscaled_output_and_darkens_it() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_wire_draw_is_drawn_again_over_the_upscaled_output_and_darkens_it";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let first = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let overlay = match m.wire_overlay_pipeline(&first, false, 3) {
+        Ok(p) => p,
+        Err(e) if e.contains("VICTORY_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("overlay pipeline: {e}"),
+    };
+    let output = m
+        .texture(TextureArgs { kind: 2, format: format::mtl::RGBA16_FLOAT, width: 64, height: 64, usage: 1 | 2 | 4, storage: 0, ..Default::default() })
+        .expect("output");
+    let depth = m
+        .texture(TextureArgs { kind: 2, format: format::mtl::DEPTH32_FLOAT, width: 32, height: 32, usage: 1 | 4, storage: 2, ..Default::default() })
+        .expect("depth");
+    // The title's output as the upscaler's packing leaves it: RGB9E5 in R32Uint, read and written by a kernel.
+    let packed_output = m
+        .texture(TextureArgs { kind: 2, format: format::mtl::R32_UINT, width: 64, height: 64, usage: 1 | 2, storage: 0, ..Default::default() })
+        .expect("packed output");
+    // White as RGB9E5: three mantissas of 256 under the exponent 16 (256 * 2^(16 - 24) = 1).
+    const WHITE_RGB9E5: u32 = 256 | 256 << 9 | 256 << 18 | 16 << 27;
+    let unpacked = |v: u32| {
+        let scale = 2f32.powi((v >> 27) as i32 - 24);
+        [(v & 511) as f32 * scale, (v >> 9 & 511) as f32 * scale, (v >> 18 & 511) as f32 * scale]
+    };
+    assert_eq!(unpacked(WHITE_RGB9E5), [1.0; 3]);
+    let textures = [format::mtl::R16_FLOAT, format::mtl::R32_FLOAT].map(|f| m.texture(wire_overlay::target(f, [64, 64])).expect("the wires' targets").handle);
+    let mut float_middle = 0.0;
+    // DRAW_VS has clip depth zero. In reversed depth that is at infinity,
+    // so it must disappear with the distance fade. Put the same triangle
+    // at 20 m with the viewport for the visible and occluded cases.
+    let cases = [(true, 0.005, 0.0, true), (true, 0.005, 1.0, false), (false, 0.005, 0.0, false), (true, 0.0, 0.0, false)];
+    for (packed, (wires, wire_depth, scene_depth, darkened)) in [false, true].into_iter().flat_map(|p| cases.map(|c| (p, c))) {
+        let out = if packed { packed_output.handle } else { output.handle };
+        let mut s = Stream::default();
+        // The output white; the depth at the far plane (reversed: 0), then at the near one.
+        if packed {
+            let mut white = vec![WHITE_RGB9E5; 64 * 64];
+            m.texture_region(out, true, (64, 64), white.as_mut_ptr().cast(), 256);
+        } else {
+            s.pass(&[(stream::Attachment { texture: out, load: 1, ..Default::default() }, [1.0; 4])], None, None, (64, 64), 1, 1);
+            s.end_pass();
+        }
+        s.pass(&[], Some((stream::Attachment { texture: depth.handle, load: 1, ..Default::default() }, scene_depth)), None, (32, 32), 1, 1);
+        s.end_pass();
+        s.barrier();
+        let view = wire_overlay::View { input: [32, 32], output: [64, 64], reversed: true, near: 0.1 };
+        if wires {
+            let mut draw = Stream::default();
+            draw.draw(3, 0, 3, 1, 0);
+            let viewports = vec![[0.0, 0.0, 32.0, 32.0, wire_depth, 1.0]];
+            let kept = [wire_overlay::Capture { view, pipeline: overlay, raster: Default::default(), viewports, stream: draw }];
+            wire_overlay::record(&mut s, textures, &view, [0.0; 2], &kept, wire_overlay::config());
+        }
+        let upscale = wire_overlay::Upscale { view, jitter: [0.0; 2], depth_resource_id: depth.resource_id };
+        wire_overlay::resolve(&mut s, textures, out, &upscale, wire_overlay::config());
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let middle = if packed {
+            let mut words = vec![0u32; 64 * 64];
+            m.texture_region(out, false, (64, 64), words.as_mut_ptr().cast(), 256);
+            let word = words[32 * 64 + 32];
+            let [red, green, blue] = unpacked(word);
+            if darkened {
+                // The float output's value within RGB9E5's step there (2^-11), the three channels alike.
+                assert!((red - float_middle).abs() < 0.002, "packed: red {red}, the float output's {float_middle}");
+                assert!(green == red && blue == red, "packed: {red} {green} {blue} from a white output and a grey wire");
+            } else {
+                assert_eq!(word, WHITE_RGB9E5, "packed: a word no wire covers was written anew");
+            }
+            red
+        } else {
+            let mut pixels = vec![0u8; 64 * 64 * 8];
+            m.texture_region(out, false, (64, 64), pixels.as_mut_ptr(), 512);
+            // A half float's value (normal numbers and zero are enough here).
+            let half = |b: &[u8]| {
+                let h = u16::from_le_bytes([b[0], b[1]]);
+                let (e, f) = (i32::from(h >> 10 & 31), f32::from(h & 1023));
+                if e == 0 { f / 1024.0 * 2f32.powi(-14) } else { (1.0 + f / 1024.0) * 2f32.powi(e - 15) }
+            };
+            let red = half(&pixels[(32 * 64 + 32) * 8..]);
+            if darkened {
+                float_middle = red;
+            }
+            red
+        };
+        // (With the defaults: coverage 1 times 0.85 toward 0.05 in v / (1 + v) space gives about 0.13.)
+        if darkened {
+            assert!(middle > 0.0 && middle < 0.6, "the output's middle was not darkened by the wire: red {middle}");
+        } else {
+            assert!(middle > 0.95, "a wire behind the scene's depth, or none, darkened the output: red {middle}");
+        }
+        println!(
+            "{name}: {} output, scene depth {scene_depth}, wire depth {wire_depth}, a pass of wires {wires}: the output's middle red {middle:.3}",
+            if packed { "RGB9E5 in R32Uint" } else { "RGBA16Float" }
+        );
+    }
+    for h in [output.handle, packed_output.handle, depth.handle, overlay, textures[0], textures[1]] {
+        m.release(h);
+    }
+}
+
+#[cfg(victory_dxc_metal)]
+const BIAS_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-bias-ps.dxil"));
+
+/// An instrument, for the eyes (series 5; the question of 18 December
+/// about `VICTORY_SAMPLER_SECOND_BIAS`): what the converter's compatibility
+/// flags do to a sample through a heap sampler. A sampler's LOD bias is not
+/// in its Metal object: it is the metadata of its heap entry
+/// (`descriptor::metal::sampler_entry`), which a converted program reads
+/// only if it was converted with the LOD bias flag (8). The runs' base
+/// (`VICTORY_METAL_MSC_FLAGS=0x487`) is without it.
+///
+/// bias-test.hlsl samples a texture whose level k holds k in red, at four
+/// texels a pixel (level 2 by its derivatives), the four ways a pixel
+/// program can, through one sampler entered in the heap with a bias of 0,
+/// of -1.585 (three times finer, the console's second bias) and of +1; the
+/// red that comes back is the level sampled. And a texture of NaN in red,
+/// for the sample-NaN-to-zero flag (32).
+///
+/// Run by hand under each mask, one process each (the mask is read once):
+/// 0x487 (the base), 0x48f (with 8), 0x4a7 (with 32), 0x587 (with 0x100),
+/// 0x5af (all three, the default below Apple 10). It prints what it reads
+/// and checks only that the plain sample of the plain entry is level 2.
+#[cfg(victory_dxc_metal)]
+#[test]
+#[ignore = "an instrument: run by hand under each VICTORY_METAL_MSC_FLAGS"]
+fn a_heap_samplers_lod_bias_by_the_converters_flags() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_heap_samplers_lod_bias_by_the_converters_flags";
+    let Some(m) = bridge(name) else { return };
+    // Eight dwords of user data for the pixel stage; the heaps directly indexed.
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 8 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(BIAS_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA16_FLOAT: u64 = 115;
+    const RGBA32_FLOAT: u64 = 125;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA32_FLOAT;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("VICTORY_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    // 64x64 with seven levels, level k holding k in red (half floats: 0 to 6), 1 in alpha.
+    const HALF: [u16; 7] = [0, 0x3c00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600];
+    let chain = m
+        .texture(TextureArgs { kind: 2, format: RGBA16_FLOAT, width: 64, height: 64, levels: 7, usage: 1, storage: 0, ..Default::default() })
+        .expect("texture");
+    for (level, &red) in HALF.iter().enumerate() {
+        let side = 64usize >> level;
+        let mut texels: Vec<u16> = (0..side * side).flat_map(|_| [red, 0, 0, 0x3c00]).collect();
+        m.texture_level(chain.handle, level as u32, (side as u32, side as u32), texels.as_mut_ptr().cast(), side * 8);
+    }
+    // 4x4 of NaN in red, 1 in green and alpha.
+    let nan = m
+        .texture(TextureArgs { kind: 2, format: RGBA16_FLOAT, width: 4, height: 4, usage: 1, storage: 0, ..Default::default() })
+        .expect("texture");
+    let mut texels: Vec<u16> = (0..16).flat_map(|_| [0x7e00u16, 0x3c00, 0, 0x3c00]).collect();
+    m.texture_region(nan.handle, true, (4, 4), texels.as_mut_ptr().cast(), 32);
+    // Linear in every way, repeating; every level allowed.
+    let sampler = m
+        .sampler(SamplerArgs { min: 1, mag: 1, mip: 2, u: 2, v: 2, w: 2, lod_max: u64::from(f32::MAX.to_bits()), normalized: 1, ..Default::default() })
+        .expect("sampler");
+    let target = m
+        .texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: 16, height: 16, usage: 1 | 4, storage: 0, ..Default::default() })
+        .expect("target");
+    // The heaps: the two textures at 5 and 6; the sampler at 3, 4 and 5 with each bias as its metadata.
+    const BIASES: [f32; 3] = [0.0, -1.585, 1.0];
+    let (heap, samplers) = (Memory::new(1 << 16), Memory::new(1 << 16));
+    let (wh, ws) = (m.wrap(heap.at, heap.len).unwrap(), m.wrap(samplers.at, samplers.len).unwrap());
+    // SAFETY: both heaps hold well over 8 entries of 24 bytes.
+    unsafe {
+        let views = heap.at.cast::<Entry>();
+        views.add(5).write(Entry { gpu: 0, view: chain.resource_id, metadata: 0 });
+        views.add(6).write(Entry { gpu: 0, view: nan.resource_id, metadata: 0 });
+        for (i, bias) in BIASES.iter().enumerate() {
+            samplers.at.cast::<Entry>().add(3 + i).write(Entry { gpu: sampler.resource_id, view: 0, metadata: u64::from(bias.to_bits()) });
+        }
+    }
+    // The target's middle pixel after one draw: texture and sampler by heap index, the way, and the program's floats.
+    let shot = |texture: u32, sampler: u32, way: u32, floats: [f32; 3]| -> [f32; 4] {
+        let mut arguments = Vec::with_capacity(32);
+        for word in [texture, sampler, way, 0] {
+            arguments.extend_from_slice(&word.to_le_bytes());
+        }
+        for float in [floats[0], floats[1], floats[2], 0.0] {
+            arguments.extend_from_slice(&float.to_le_bytes());
+        }
+        let mut s = Stream::default();
+        let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+        s.pass(&[(attachment, [0.0; 4])], None, None, (16, 16), 1, 1);
+        s.render_pipeline(pipeline.handle, 0);
+        s.raster(0, 0, 0, [0.0; 3], 0);
+        s.viewports(&[[0.0, 0.0, 16.0, 16.0, 0.0, 1.0]]);
+        s.scissors(&[[0, 0, 16, 16]]);
+        s.args(stream::RenderStage::Fragment, (wh.handle, ws.handle), &arguments);
+        const TRIANGLE: u64 = 3;
+        s.draw(TRIANGLE, 0, 3, 1, 0);
+        s.end_pass();
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let mut pixels = vec![0f32; 16 * 16 * 4];
+        m.texture_region(target.handle, false, (16, 16), pixels.as_mut_ptr().cast(), 16 * 16);
+        let at = (8 * 16 + 8) * 4;
+        [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+    };
+    // Four texels a pixel: level 2 by the derivatives. SampleLevel asks for level 2, SampleBias for a bias of 0.
+    const SCALE: f32 = 4.0 / 64.0;
+    println!("{name}: VICTORY_METAL_MSC_FLAGS={:?}, VICTORY_METAL_MSC_APPLE10_FLAGS={:?}", std::env::var("VICTORY_METAL_MSC_FLAGS").ok(), std::env::var("VICTORY_METAL_MSC_APPLE10_FLAGS").ok());
+    let mut plain = [0f32; 3];
+    for (way, what) in ["Sample", "SampleLevel(2)", "SampleBias(0)", "SampleGrad"].iter().enumerate() {
+        let levels: Vec<f32> = (0..BIASES.len()).map(|i| shot(5, 3 + i as u32, way as u32, [SCALE, 2.0, 0.0])[0]).collect();
+        println!("  {what:<15} the level sampled with the entry's bias 0: {:.3}; -1.585: {:.3}; +1: {:.3}", levels[0], levels[1], levels[2]);
+        if way == 0 {
+            plain.copy_from_slice(&levels);
+        }
+    }
+    // A bias of the program's own (`crate::road_normals`) reaches the sample whatever the flags are.
+    for bias in [1.0f32, 1.585, 2.0] {
+        let level = shot(5, 3, 2, [SCALE, 2.0, bias])[0];
+        println!("  SampleBias({bias}) the level sampled with the entry's bias 0: {level:.3}");
+        // (With 0x100 every sample is of level 0.)
+        if plain[0] > 1.0 {
+            assert!((level - 2.0 - bias).abs() < 0.05, "SampleBias({bias}) is level {level}");
+        }
+    }
+    let reaches = (plain[1] - plain[0]).abs() > 0.5 && (plain[2] - plain[0]).abs() > 0.5;
+    println!("  the heap entry's LOD bias {} a plain Sample", if reaches { "REACHES" } else { "does NOT reach" });
+    // The whole texel of a plain sample: red the level, alpha 1 where a texel was read.
+    println!("  a plain Sample with the entry's bias 0, the whole texel: {:?}", shot(5, 3, 0, [SCALE, 2.0, 0.0]));
+    let of_nan = shot(6, 3, 1, [SCALE, 0.0, 0.0]);
+    println!("  a texel of NaN in red, 1 in green, sampled: {of_nan:?}");
+    assert!((plain[0] - 2.0).abs() < 0.05, "the plain sample of the plain entry is level {}, not 2", plain[0]);
+    for h in [wh.handle, ws.handle, chain.handle, nan.handle, target.handle, sampler.handle, pipeline.handle] {
+        m.release(h);
+    }
+}
+
+#[cfg(victory_dxc_metal)]
+const SMALL_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-small-vs.dxil"));
+#[cfg(victory_dxc_metal)]
+const SMALL_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-small-ps.dxil"));
+
+/// `VICTORY_METAL_SMALL_PASSES`: the kernel gives the picture of the pass it
+/// stands for (small-pass-test.hlsl, written as the title's two programs work),
+/// into the formats such targets have, along x and along y.
+///
+/// Through a nearest sampler, bit for bit: what is stored is rounded as a
+/// pass's colour is. Through a linear one a texel may be one step of the format
+/// off: the pass's coordinate is interpolated, the kernel's worked out; at the
+/// edges of lights far over 1, fewer than one texel of 1000 more. And the
+/// static sampler's bias is added to the level, no pair gives black with alpha
+/// 1, and a kernel or a pass behind the kernel in the same stream sees its texels.
+#[cfg(victory_dxc_metal)]
+#[test]
+fn a_small_pass_as_a_kernel_gives_the_passs_picture() {
+    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_small_pass_as_a_kernel_gives_the_passs_picture";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(SMALL_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(SMALL_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const R16_FLOAT: u64 = 25;
+    const RGBA8_UNORM: u64 = 70;
+    const RG11B10_FLOAT: u64 = 92;
+    const RGBA16_FLOAT: u64 = 115;
+    const RGBA32_FLOAT: u64 = 125;
+    // (An odd side: no texel's middle falls on the border of two texels of either level, where the nearest sampler
+    // takes the one or the other by the last bit of the coordinate.)
+    const FROM: usize = 127;
+    const SIZE: (u32, u32) = (240, 135);
+    const TEXELS: usize = (SIZE.0 * SIZE.1) as usize;
+    let arrays = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).is_none_or(|f| f & 0x200 != 0);
+    if arrays {
+        println!("SKIPPED {name}: the converter reads 2D textures as arrays (VICTORY_METAL_MSC_FLAGS=0x487 does not)");
+        return;
+    }
+    // Two levels of noise from a half to one, the second level another noise.
+    let mut seed = 0x2545_f491u32;
+    let mut noise = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        0.5 + (seed >> 9) as f32 / (1u32 << 24) as f32
+    };
+    // And as light that glows is: nearly black, one texel of 32 at 16 to 512, with nothing between the two.
+    let [source, bright] = [false, true].map(|bright| {
+        let source = m
+            .texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: FROM as u64, height: FROM as u64, levels: 2, usage: 1, storage: 0, ..Default::default() })
+            .expect("source");
+        for level in 0..2usize {
+            let side = FROM >> level;
+            let mut texels: Vec<f32> = (0..side * side * 4).map(|_| noise()).collect();
+            if bright {
+                for texel in texels.chunks_mut(4) {
+                    let light = if texel[3] > 1.0 - 0.5 / 32.0 { 16f32 * 32f32.powf(2.0 * texel[0] - 1.0) } else { 0.02 };
+                    texel.iter_mut().for_each(|v| *v *= light);
+                }
+            }
+            m.texture_level(source.handle, level as u32, (side as u32, side as u32), texels.as_mut_ptr().cast(), side * 16);
+        }
+        source
+    });
+    // The heap: the weights at slot 1, the texture at 2, the constants at 3; the static samplers' table behind it.
+    const WEIGHTS: usize = 0x1000;
+    const CONSTANTS: usize = 0x2000;
+    const TABLE: usize = 0x3000;
+    let (memory, samplers) = (Memory::new(1 << 16), Memory::new(1 << 16));
+    let (w, ws) = (m.wrap(memory.at, memory.len).unwrap(), m.wrap(samplers.at, samplers.len).unwrap());
+    const PAIRS: usize = 5;
+    let float = |at: usize, v: f32| memory.bytes()[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    for i in 0..PAIRS {
+        float(WEIGHTS + 8 * i, 1.37 * i as f32);
+        float(WEIGHTS + 8 * i + 4, 0.17 - 0.03 * i as f32);
+    }
+    float(CONSTANTS, 1.0 / FROM as f32);
+    float(CONSTANTS + 4, 1.0 / FROM as f32);
+    let put = |at: *mut u8, slot: usize, entry: Entry| {
+        // SAFETY: inside the test's own memory, 24 bytes a slot; the GPU is idle.
+        unsafe { at.cast::<Entry>().add(slot).write_unaligned(entry) }
+    };
+    put(memory.at, 1, Entry { gpu: w.gpu + WEIGHTS as u64, view: 0, metadata: 8 * PAIRS as u64 });
+    put(memory.at, 2, Entry { gpu: 0, view: source.resource_id, metadata: 0 });
+    put(memory.at, 3, Entry { gpu: w.gpu + CONSTANTS as u64, view: 0, metadata: 128 });
+    const USER: u32 = 32;
+    let filters = [0u64, 1].map(|linear| {
+        m.sampler(SamplerArgs { min: linear, mag: linear, mip: 1, u: 0, v: 0, w: 0, lod_max: u64::from(f32::MAX.to_bits()), normalized: 1, ..Default::default() })
+            .expect("sampler")
+    });
+    // The steps between two texels of a format, by its fields (alpha last).
+    let fields = |format: u64, bytes: &[u8]| -> Vec<[u32; 4]> {
+        match format {
+            RG11B10_FLOAT => bytes.chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).map(|v| [v & 0x7ff, v >> 11 & 0x7ff, v >> 22, 0]).collect(),
+            RGBA8_UNORM => bytes.chunks(4).map(|b| std::array::from_fn(|i| u32::from(b[i]))).collect(),
+            R16_FLOAT => bytes.chunks(2).map(|b| [u32::from(u16::from_le_bytes([b[0], b[1]])), 0, 0, 0]).collect(),
+            _ => bytes.chunks(8).map(|b| std::array::from_fn(|i| u32::from(u16::from_le_bytes([b[2 * i], b[2 * i + 1]])))).collect(),
+        }
+    };
+    let mut made = Vec::new();
+    // (R16F with the title's own mask, red, green and blue: its two programs' targets are of it.)
+    for (format, bytes, mask) in [(RG11B10_FLOAT, 4usize, 15), (RGBA16_FLOAT, 8, 15), (RGBA8_UNORM, 4, 15), (R16_FLOAT, 2, 14)] {
+        let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+        targets.colors[0] = format;
+        targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], mask);
+        let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+            Ok(p) => p,
+            Err(e) if e.contains("VICTORY_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return;
+            }
+            Err(e) => panic!("pipeline: {e}"),
+        };
+        let target = || {
+            let args = TextureArgs { kind: 2, format, width: SIZE.0.into(), height: SIZE.1.into(), usage: 1 | 2 | 4, storage: 0, ..Default::default() };
+            m.texture(args).expect("target")
+        };
+        let (drawn, written, behind) = (target(), target(), target());
+        let row = SIZE.0 as usize * bytes;
+        let texels = |handle| {
+            let mut out = vec![0u8; row * SIZE.1 as usize];
+            m.texture_region(handle, false, SIZE, out.as_mut_ptr(), row);
+            fields(format, &out)
+        };
+        let run = |s: &mut Stream| {
+            let serial = m.submit(s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        };
+        // (Its three views from slot `first` on; `left`: said to be a small pass left a pass.)
+        let pass_of = |s: &mut Stream, target: u64, way: u32, first: u32, left: bool| {
+            let arguments: Vec<u8> = [first, first + 1, first + 2, way].iter().flat_map(|v: &u32| v.to_le_bytes()).collect();
+            let attachment = stream::Attachment { texture: target, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, SIZE, 1, 1);
+            s.render_pipeline(pipeline.handle, 0);
+            s.raster(0, 0, 0, [0.0; 3], 0);
+            s.viewports(&[[0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32, 0.0, 1.0]]);
+            s.scissors(&[[0, 0, SIZE.0, SIZE.1]]);
+            s.args(stream::RenderStage::Fragment, (w.handle, ws.handle), &arguments);
+            s.draw(3, 0, 3, 1, 0);
+            if left {
+                s.small_pass_left();
+            }
+            s.end_pass();
+        };
+        let pass = |s: &mut Stream, target: u64, way: u32| pass_of(s, target, way, 1, false);
+        let sampler = |linear: usize, bias: f32| {
+            put(samplers.at, 0, Entry { gpu: filters[linear].resource_id, view: 0, metadata: 0 });
+            put(memory.at.wrapping_add(TABLE), 0, Entry { gpu: filters[linear].resource_id, view: 0, metadata: u64::from(bias.to_bits()) });
+        };
+        let kernel = |s: &mut Stream, target: u64, way: u32| s.small_pass(way.into(), w.handle, w.gpu + TABLE as u64, USER, target, SIZE);
+        // The largest step between two pictures, and the texels that differ.
+        let apart = |a: &[[u32; 4]], b: &[[u32; 4]]| {
+            let steps = a.iter().zip(b).map(|(a, b)| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0));
+            steps.fold((0, 0), |(most, n), d| (most.max(d), n + usize::from(d != 0)))
+        };
+        for linear in [0, 1] {
+            for way in [0, 1] {
+                for (level, bias) in [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0)] {
+                    memory.bytes()[CONSTANTS + 8..CONSTANTS + 12].copy_from_slice(&(PAIRS as i32).to_le_bytes());
+                    // (The pass's sampler is of the heap, whose bias the converter leaves out: it asks for the level itself.)
+                    float(CONSTANTS + 120, level + bias);
+                    sampler(linear, 0.0);
+                    let mut s = Stream::default();
+                    pass(&mut s, drawn.handle, way);
+                    run(&mut s);
+                    float(CONSTANTS + 120, level);
+                    sampler(linear, bias);
+                    let mut s = Stream::default();
+                    kernel(&mut s, written.handle, way);
+                    run(&mut s);
+                    let (want, got) = (texels(drawn.handle), texels(written.handle));
+                    assert!(want.iter().any(|t| *t != want[0]), "{name}: the pass drew one colour");
+                    let (most, n) = apart(&want, &got);
+                    println!("{name}: format {format}, linear {linear}, way {way}, level {level}, bias {bias}: {n} of {TEXELS} texels differ, by {most} at most");
+                    assert!(most <= linear as u32, "{name}: format {format}, linear {linear}, way {way}: {n} texels, by {most}");
+                }
+            }
+        }
+        // The bright source: a step of the coordinate the sampler sees is a larger part of a light's edge.
+        put(memory.at, 2, Entry { gpu: 0, view: bright.resource_id, metadata: 0 });
+        float(CONSTANTS + 120, 0.0);
+        for linear in [0, 1] {
+            for way in [0, 1] {
+                sampler(linear, 0.0);
+                let mut s = Stream::default();
+                pass(&mut s, drawn.handle, way);
+                kernel(&mut s, written.handle, way);
+                run(&mut s);
+                let (want, got) = (texels(drawn.handle), texels(written.handle));
+                let (most, n) = apart(&want, &got);
+                let steps: Vec<u32> = want.iter().zip(&got).map(|(a, b)| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)).collect();
+                let over = steps.iter().filter(|s| **s > 1).count();
+                let at = steps.iter().position(|s| *s == most).unwrap_or(0);
+                println!(
+                    "{name}: bright, format {format}, linear {linear}, way {way}: {n} of {TEXELS} texels differ, {over} by over 1, by {most} at most, at {},{}: {:?} {:?}",
+                    at % SIZE.0 as usize,
+                    at / SIZE.0 as usize,
+                    want[at],
+                    got[at]
+                );
+                // (The two coordinates differ by an ulp or two, and the sampler sees them in 256ths of a texel: now and
+                // then the next one, 1/256 of the light's edge. 32 steps of a half float are 1.6 to 3.1 %.)
+                let far = if matches!(format, RGBA16_FLOAT | R16_FLOAT) { 32 } else { 2 };
+                assert!(most <= linear as u32 * far && over * 1000 <= TEXELS, "{name}: bright, format {format}, linear {linear}, way {way}: {over} over 1, by {most}");
+            }
+        }
+        // As the title has it: the source too is an R16F texture of the target's size, here the bright one copied.
+        if format == R16_FLOAT {
+            let set = |pairs: i32, weight: f32, step: (f32, f32)| {
+                memory.bytes()[CONSTANTS + 8..CONSTANTS + 12].copy_from_slice(&pairs.to_le_bytes());
+                float(WEIGHTS + 4, weight);
+                float(CONSTANTS, step.0);
+                float(CONSTANTS + 4, step.1);
+            };
+            set(1, 0.5, (0.0, 0.0));
+            sampler(0, 0.0);
+            let mut s = Stream::default();
+            kernel(&mut s, behind.handle, 0);
+            run(&mut s);
+            put(memory.at, 2, Entry { gpu: 0, view: behind.resource_id, metadata: 0 });
+            set(PAIRS as i32, 0.17, (1.0 / SIZE.0 as f32, 1.0 / SIZE.1 as f32));
+            sampler(1, 0.0);
+            for way in [0, 1] {
+                let mut s = Stream::default();
+                pass(&mut s, drawn.handle, way);
+                kernel(&mut s, written.handle, way);
+                run(&mut s);
+                let (want, got) = (texels(drawn.handle), texels(written.handle));
+                assert!(want.iter().any(|t| *t != want[0]), "{name}: the pass drew one colour");
+                let (most, n) = apart(&want, &got);
+                let over = want.iter().zip(&got).filter(|(a, b)| a[0].abs_diff(b[0]) > 1).count();
+                println!("{name}: R16F from R16F of its size, bright, linear, way {way}: {n} of {TEXELS} texels differ, {over} by over 1, by {most} at most");
+                // The only size and view pair eligible for actual draw replacement.
+                assert_eq!((most, n), (0, 0), "{name}: same-size R16F, way {way}: {over} over 1");
+            }
+            set(PAIRS as i32, 0.17, (1.0 / FROM as f32, 1.0 / FROM as f32));
+        }
+        put(memory.at, 2, Entry { gpu: 0, view: source.resource_id, metadata: 0 });
+        // No pair: black, alpha 1, as the program leaves it.
+        memory.bytes()[CONSTANTS + 8..CONSTANTS + 12].fill(0);
+        let mut s = Stream::default();
+        pass(&mut s, drawn.handle, 0);
+        kernel(&mut s, written.handle, 0);
+        run(&mut s);
+        assert_eq!(apart(&texels(drawn.handle), &texels(written.handle)), (0, 0), "{name}: format {format}, no pair");
+        // Behind a kernel one that reads its texels, and then a pass that does, with no barrier recorded between.
+        memory.bytes()[CONSTANTS + 8..CONSTANTS + 12].copy_from_slice(&1i32.to_le_bytes());
+        float(WEIGHTS + 4, 0.5);
+        float(CONSTANTS + 120, 0.0);
+        sampler(0, 0.0);
+        let mut s = Stream::default();
+        kernel(&mut s, written.handle, 0);
+        run(&mut s);
+        let copied = texels(written.handle);
+        put(memory.at, 6, Entry { gpu: w.gpu + WEIGHTS as u64, view: 0, metadata: 8 * PAIRS as u64 });
+        put(memory.at, 7, Entry { gpu: 0, view: written.resource_id, metadata: 0 });
+        put(memory.at, 8, Entry { gpu: w.gpu + CONSTANTS as u64, view: 0, metadata: 128 });
+        let clear = stream::Attachment { texture: written.handle, load: 1, ..Default::default() };
+        let mut s = Stream::default();
+        s.pass(&[(clear, [0.0; 4])], None, None, SIZE, 1, 1);
+        s.end_pass();
+        kernel(&mut s, written.handle, 0);
+        s.small_pass(1, w.handle, w.gpu + TABLE as u64, 6 * 32, behind.handle, SIZE);
+        run(&mut s);
+        assert_eq!(apart(&copied, &texels(behind.handle)), (0, 0), "{name}: format {format}: a kernel behind a kernel");
+        let mut s = Stream::default();
+        s.pass(&[(clear, [0.0; 4])], None, None, SIZE, 1, 1);
+        s.end_pass();
+        kernel(&mut s, written.handle, 0);
+        pass_of(&mut s, behind.handle, 1, 6, false);
+        run(&mut s);
+        assert_eq!(apart(&copied, &texels(behind.handle)), (0, 0), "{name}: format {format}: a pass behind a kernel");
+        // With VICTORY_METAL_GPU_TIMES=1, 6 s of both between two other passes, for the "small pass stretches" line (read by eye).
+        let begun = std::time::Instant::now();
+        while format == RG11B10_FLOAT && std::env::var("VICTORY_METAL_GPU_TIMES").is_ok_and(|v| v == "1") && begun.elapsed() < Duration::from_secs(6) {
+            for kernels in [false, true] {
+                let mut s = Stream::default();
+                pass(&mut s, drawn.handle, 0);
+                for way in [0, 1] {
+                    if kernels { kernel(&mut s, written.handle, way) } else { pass_of(&mut s, written.handle, way, 1, true) }
+                }
+                pass(&mut s, drawn.handle, 1);
+                run(&mut s);
+            }
+        }
+        made.extend([pipeline.handle, drawn.handle, written.handle, behind.handle]);
+        float(WEIGHTS + 4, 0.17);
+    }
+    made.extend([source.handle, bright.handle, w.handle, ws.handle, filters[0].handle, filters[1].handle]);
+    for h in made {
+        m.release(h);
+    }
+}
+
 /// Draws draw-test.hlsl's triangle over a 64x64 RGBA8 target, from its
 /// vertex program or (with `mesh`) its mesh program, with each stage given
 /// its root signature as the backend gives it, and checks every pixel took
@@ -601,8 +1323,28 @@ const DRAW_DUAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-du
 #[cfg(victory_dxc_metal)]
 #[test]
 fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
+    dual_source_pixels(
+        "a_dual_source_blend_reads_the_pixel_programs_second_target",
+        blend_word(true, [15, 0, 0], [17, 0, 0], 15),
+        [0.25, 0.5, 0.75, 1.0], [0.0; 4], [32, 64, 96, 128],
+    );
+}
+
+/// The listed variant adds the first source to the destination times the
+/// second source. Use a nonzero destination and keep alpha below saturation.
+#[cfg(victory_dxc_metal)]
+#[test]
+fn listed_dual_source_weights_the_destination() {
+    dual_source_pixels(
+        "listed_dual_source_weights_the_destination",
+        blend_word(true, [1, 15, 0], [1, 17, 0], 15),
+        [0.125, 0.25, 0.375, 0.5], [0.5; 4], [96, 128, 160, 192],
+    );
+}
+
+#[cfg(victory_dxc_metal)]
+fn dual_source_pixels(name: &str, blend: u64, colour: [f32; 4], clear: [f32; 4], want: [u8; 4]) {
     use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
-    let name = "a_dual_source_blend_reads_the_pixel_programs_second_target";
     let Some(m) = bridge(name) else { return };
     let layout = RootLayout {
         params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
@@ -612,10 +1354,9 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
     let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
     let pixel = with_root_signature(DRAW_DUAL, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
     const RGBA8_UNORM: u64 = 70;
-    // MTLBlendFactorSource1Color and Source1Alpha, zero, add.
     let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
     targets.colors[0] = RGBA8_UNORM;
-    targets.blend[0] = blend_word(true, [15, 0, 0], [17, 0, 0], 15);
+    targets.blend[0] = blend;
     let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
         Ok(p) => p,
         Err(e) if e.contains("VICTORY_MSC_LIB") => {
@@ -627,11 +1368,10 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
     let target = m
         .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
         .expect("target");
-    let colour = [0.25f32, 0.5, 0.75, 1.0];
     let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
     let mut s = Stream::default();
     let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
-    s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+    s.pass(&[(attachment, clear)], None, None, (64, 64), 1, 1);
     s.render_pipeline(pipeline.handle, 0);
     s.raster(0, 0, 0, [0.0; 3], 0);
     s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
@@ -644,7 +1384,6 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
     assert_eq!(m.errors(), 0, "a command buffer ended in an error");
     let mut pixels = vec![0u8; 64 * 64 * 4];
     m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
-    let want = [32u8, 64, 96, 128];
     let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
     assert_eq!(wrong, 0, "{wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
     for h in [target.handle, pipeline.handle] {

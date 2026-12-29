@@ -28,6 +28,7 @@ pub(crate) mod rt_usage;
 pub(crate) mod send_report;
 pub(crate) mod small_looks;
 pub(crate) mod stream;
+pub(crate) mod wire_overlay;
 pub(crate) mod streaming;
 pub(crate) mod texture;
 pub(crate) mod upload_repeats;
@@ -404,6 +405,12 @@ impl Metal {
         let _ = self.pipeline_of_kind(0x600, &[], pipeline, [0, 3, 0]);
     }
 
+    /// `VICTORY_METAL_SHADOW_PAIRS`: `pipeline` blurs a shadow's density along
+    /// `axis` (1: y), and the bridge may do two texels at once.
+    pub(crate) fn pair_shadow_blur(&self, pipeline: Handle, axis: u64) -> Result<(), String> {
+        self.pipeline_of_kind(0x900, &[], pipeline, [axis, 0, 0]).map(drop)
+    }
+
     /// `VICTORY_METAL_AB=bounds`: compute encoders that begin with `pipeline`
     /// are timed as chain `chain` (0 or 1) by the bridge's "ab bounds" line.
     pub(crate) fn time_chain(&self, pipeline: Handle, chain: u64) {
@@ -445,6 +452,58 @@ impl Metal {
         }
         tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, "metal: compute pipeline");
         Ok(ComputePipeline { handle: a.handle, threads: a.threads })
+    }
+
+    pub(crate) fn small_pass_ready(&self) -> bool {
+        self.bridge.small_pass_ready()
+    }
+
+    pub(crate) fn wires_ready(&self) -> bool {
+        self.bridge.wires_ready()
+    }
+
+    /// mac (`VICTORY_WIRE_OVERLAY`, `wire_overlay`; from WinMac 0e60f97): a vertex (or, with `mesh`, a
+    /// mesh) program (a DXIL container carrying its root signature) with the library's wire coverage
+    /// fragment program (kind flag [`bridge::WIRE_OVERLAY`]): an `R16Float` target the draws add up in
+    /// and an `R32Float` one that keeps the most, of [`wire_overlay::SAMPLES`] samples; no depth.
+    pub(crate) fn wire_overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64) -> Result<Handle, String> {
+        let one = 1; // MTLBlendFactorOne
+        let mut colors = [0; 8];
+        colors[..2].copy_from_slice(&[format::mtl::R16_FLOAT, format::mtl::R32_FLOAT]);
+        let mut blend = [0; 8];
+        let most = 4; // MTLBlendOperationMax
+        blend[0] = blend_word(true, [one, one, 0], [one, one, 0], 15);
+        blend[1] = blend_word(true, [one, one, most], [one, one, most], 15);
+        let mut a = bridge::GraphicsArgs {
+            kind: (if mesh { 2 } else { 1 }) | bridge::WIRE_OVERLAY,
+            first: first.as_ptr() as u64,
+            first_len: first.len() as u64,
+            geometry: 0,
+            geometry_len: 0,
+            fragment: 0,
+            fragment_len: 0,
+            colors,
+            depth: 0,
+            stencil: 0,
+            samples: u64::from(wire_overlay::SAMPLES),
+            alpha_to_coverage: 0,
+            topology,
+            blend,
+            inputs: 0,
+            input: [VertexInput::default(); 16],
+            ok: 0,
+            handle: 0,
+            threads: [0; 3],
+            convert_us: 0,
+            build_us: 0,
+            err: [0; 256],
+        };
+        // SAFETY: the entry's struct; the container outlives the call.
+        unsafe { self.bridge.call(Call::Graphics, &mut a) };
+        if a.ok != 1 {
+            return Err(bridge::text(&a.err));
+        }
+        Ok(a.handle)
     }
 
     /// A render pipeline from a vertex (or, with `mesh`, a mesh) program and
@@ -639,6 +698,26 @@ impl Metal {
         // SAFETY: the entry's struct; `memory` holds the region's rows.
         unsafe { self.bridge.call(Call::Region, &mut a) };
     }
+
+    /// Uploads the whole of `level` (of `size`) of a shared 2D texture from
+    /// `memory`, rows `row_bytes` apart, on the CPU.
+    #[cfg(all(test, victory_dxc_metal))]
+    pub(crate) fn texture_level(&self, texture: Handle, level: u32, size: (u32, u32), memory: *mut u8, row_bytes: usize) {
+        let mut a = RegionArgs {
+            texture,
+            write: 1,
+            level: u64::from(level),
+            width: u64::from(size.0),
+            height: u64::from(size.1),
+            depth: 1,
+            memory: memory as u64,
+            row_bytes: row_bytes as u64,
+            image_bytes: (row_bytes * size.1 as usize) as u64,
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct; `memory` holds the level's rows.
+        unsafe { self.bridge.call(Call::Region, &mut a) };
+    }
 }
 
 /// The window's layer and what presenting cost.
@@ -769,6 +848,12 @@ impl Metal {
             if cpu_pictures::on() {
                 tracing::info!("metal pictures the CPU draws (VICTORY_METAL_CPU_PICTURES), per frame: {}", cpu_pictures::line(frames));
             }
+            if let Some(line) = crate::list::metal::small_passes::line(frames as f64) {
+                tracing::info!("{line}");
+            }
+            if let Some(line) = wire_overlay::line(frames as f64) {
+                tracing::info!("{line}");
+            }
             if small_looks::a_frame() > 0 {
                 tracing::info!("metal small pictures (VICTORY_METAL_SMALL_LOOKS): {}", small_looks::line(frames));
             }
@@ -847,6 +932,9 @@ impl Metal {
                     other,
                     "metal mesh pull variants (VICTORY_METAL_MESH_PULL); then pipelines without one, by reason"
                 );
+                if crate::pipeline::pull_lean_reads() {
+                    tracing::info!("VICTORY_METAL_PULL_LEAN=reads: {}", crate::pipeline::metal::lean_text());
+                }
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
             (p.worst_ns, p.under5, p.under8) = (0, 0, 0);

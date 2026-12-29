@@ -12,6 +12,7 @@ pub mod apu;
 pub mod audio;
 #[cfg(any(windows, test))]
 mod audio_pacing;
+pub(crate) mod sound_sse;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;

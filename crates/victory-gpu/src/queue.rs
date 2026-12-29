@@ -852,7 +852,7 @@ extern "system" fn present(
     #[cfg(windows)]
     crate::list::warm_uploads(frame);
     // mac: the auto-exposure's step (`VICTORY_EXPOSURE_REALTIME`).
-    crate::exposure_rate::presented();
+    crate::exposure_rate::presented(frame);
     // mac: `VICTORY_RENDER_SIZE_LOG=1` (`crate::render_size`): its 5 s line.
     crate::render_size::presented(frame);
     // mac: `VICTORY_AB` (`crate::ab`): the frame's lines name the side its
@@ -1110,14 +1110,63 @@ extern "system" fn copy_page_mappings(
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
-    let mut ok = true;
-    for b in batches.into_iter().flatten() {
+    let ranges = batches.into_iter().flatten().filter_map(|b| {
         if b.ranges.is_null() {
-            continue;
+            return None;
         }
-        // SAFETY: each batch holds `count` ranges.
+        // SAFETY: each batch holds a live array of b.count ranges for this call.
         let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
-        let mut at = b.destination;
+        Some((b.destination, ranges))
+    });
+    let ok = map_page_ranges(ranges, pool, pool_pages, map, crate::resource::page_mapper_many());
+    if !ok {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed")
+        });
+    }
+    S_OK
+}
+
+/// Build a single ordered list only when the optional mapper is present.
+fn map_page_ranges<'a>(
+    batches: impl Iterator<Item = (u64, &'a [PageRange])> + Clone,
+    pool: u64,
+    pool_pages: u32,
+    mut map: impl FnMut(u64, u64, u64) -> bool,
+    many: Option<crate::resource::PageMapperMany>,
+) -> bool {
+    let mapped = many.and_then(|many| {
+        let mut all = Vec::new();
+        for (mut at, ranges) in batches.clone() {
+            for r in ranges {
+                let len = u64::from(r.count) * PAGE;
+                let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+                let source = pool.checked_add(u64::from(r.start) * PAGE)?;
+                if all.len() >= 16_384 {
+                    return None;
+                }
+                let end = at.checked_add(len)?;
+                match r.kind {
+                    0 if inside(r.count) => all.push((at, source, len)),
+                    // Repeats must stop at the first failed page within
+                    // this range. Flattening loses that boundary. Fall
+                    // back before submitting any part of the call.
+                    1 if r.count == 1 && inside(1) => all.push((at, source, PAGE)),
+                    2 => all.push((at, 0, len)),
+                    3 => {}
+                    _ => return None,
+                }
+                at = end;
+            }
+        }
+        many(&all)
+    });
+    if let Some(done) = mapped {
+        return done;
+    }
+    let mut ok = true;
+    for (mut at, ranges) in batches {
         for r in ranges {
             let len = u64::from(r.count) * PAGE;
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
@@ -1132,13 +1181,7 @@ extern "system" fn copy_page_mappings(
             at += len;
         }
     }
-    if !ok {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed")
-        });
-    }
-    S_OK
+    ok
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
@@ -1201,6 +1244,50 @@ static NEWER_FUNCTIONS: Table<48> = Table(queue_table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn page_mapping_repeat_stops_at_failure_and_continues_with_the_next_range() {
+        let pool = 32 * PAGE;
+        let first = [PageRange { kind: 0, start: 2, count: 1 }];
+        let second = [PageRange { kind: 1, start: 3, count: 4 }, PageRange { kind: 2, start: 0, count: 1 }];
+        let batches = [(PAGE, &first[..]), (2 * PAGE, &second[..])];
+        for enabled in [false, true] {
+            let mut calls = Vec::new();
+            let map = |at, from, len| {
+                calls.push((at, from, len));
+                at != 3 * PAGE
+            };
+            let many: crate::resource::PageMapperMany = |_| panic!("submitted a prefix or flattened a repeat");
+            assert!(!map_page_ranges(batches.into_iter(), pool, 4, map, enabled.then_some(many)));
+            assert_eq!(calls, [
+                (PAGE, pool + 2 * PAGE, PAGE),
+                (2 * PAGE, pool + 3 * PAGE, PAGE),
+                (3 * PAGE, pool + 3 * PAGE, PAGE),
+                (6 * PAGE, 0, PAGE),
+            ]);
+        }
+    }
+
+    #[test]
+    fn page_mapping_mixed_ranges_can_still_use_the_batch_mapper() {
+        let ranges = [
+            PageRange { kind: 0, start: 1, count: 2 },
+            PageRange { kind: 3, start: 0, count: 3 },
+            PageRange { kind: 1, start: 0, count: 1 },
+            PageRange { kind: 2, start: 0, count: 2 },
+        ];
+        let many: crate::resource::PageMapperMany = |all| {
+            assert_eq!(all, &[(PAGE, 33 * PAGE, 2 * PAGE), (6 * PAGE, 32 * PAGE, PAGE), (7 * PAGE, 0, 2 * PAGE)]);
+            Some(true)
+        };
+        assert!(map_page_ranges(
+            std::iter::once((PAGE, &ranges[..])),
+            32 * PAGE,
+            3,
+            |_, _, _| panic!("scalar replay"),
+            Some(many),
+        ));
+    }
 
     /// Which plane gets shown: the one `VICTORY_PRESENT_PLANE` names when
     /// it names one, else the plane whose first resource has the most

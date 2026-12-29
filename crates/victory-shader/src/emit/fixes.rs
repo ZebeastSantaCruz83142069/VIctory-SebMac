@@ -259,6 +259,83 @@ pub fn fog_fix_for(hash: &str) -> bool {
     hash.starts_with(FOG_PROGRAM)
 }
 
+/// ZverDVD 0.6.5 (shadow_tile.rs, GPL-3.0-or-later). These two 16x16
+/// programs use four wave64 reductions to classify a sun-shadow tile.
+/// Skipping a reduction per wave prevents both 32-lane halves from
+/// exchanging their depth extrema at a group barrier. The later store
+/// still checks the count of marked pixels. Only the earlier skip goes.
+const TILE_WORDS: usize = 55;
+const TILE_SKIP: usize = 6;
+const TILE_SECTION: u64 = 0x380D_948A_5FD6_96B9;
+
+/// Identity and location of a verified reduction in one native program.
+/// No bytes of the program are retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowTile {
+    code: u64,
+    branch: usize,
+}
+
+fn tile_group(native: &NativeProgram) -> bool {
+    native.stage == crate::HwStage::Cs
+        && native.wave64
+        && matches!(&native.io, crate::native::StageIo::Cs(cs) if cs.threads == [16, 16, 1])
+}
+
+/// The first 16 hex digits of the original container, the exact program
+/// length and a digest of the reduction must agree. The GPU cache supplies
+/// BLAKE3, which it already uses for the container.
+pub fn shadow_tile_for(
+    container: &[u8],
+    hash: &str,
+    fingerprint: impl FnOnce(&[u8]) -> [u8; 8],
+) -> Option<ShadowTile> {
+    let (len, at) = match hash {
+        "0c028454b58543f0" => (2560, 0x6D0),
+        "eab96ed5d1684967" => (2624, 0x704),
+        _ => return None,
+    };
+    let native = super::native_of(container).ok()?;
+    tile_proof(&native, len, at, TILE_SECTION, fingerprint)
+}
+
+fn tile_proof(
+    native: &NativeProgram,
+    len: usize,
+    at: usize,
+    section: u64,
+    fingerprint: impl FnOnce(&[u8]) -> [u8; 8],
+) -> Option<ShadowTile> {
+    if !tile_group(native) || native.code.len() != len {
+        return None;
+    }
+    let words = native.code.get(at..)?.get(..4 * TILE_WORDS)?;
+    // s_cbranch_scc1 whose fall-through reaches the two reductions,
+    // with a taken target at the last word of the checked section.
+    let jump = 0xBF85_0000u32 | (TILE_WORDS - TILE_SKIP - 2) as u32;
+    if words[4 * TILE_SKIP..4 * (TILE_SKIP + 1)] != jump.to_le_bytes()
+        || fingerprint(words) != section.to_be_bytes()
+    {
+        return None;
+    }
+    Some(ShadowTile { code: fnv(&native.code), branch: at + 4 * TILE_SKIP })
+}
+
+impl ShadowTile {
+    /// Recheck the decoded program before changing the translator's copy.
+    /// A proof for a different program or an already changed copy is inert.
+    pub(super) fn apply(self, native: &mut NativeProgram) -> bool {
+        if !tile_group(native) || self.code != fnv(&native.code) {
+            return false;
+        }
+        let Some(word) = native.code.get_mut(self.branch..).and_then(|b| b.get_mut(..4)) else {
+            return false;
+        };
+        word.copy_from_slice(&S_NOP.to_le_bytes());
+        true
+    }
+}
+
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
 }
@@ -293,6 +370,73 @@ fn patch(code: &mut [u8], fixes: &[Code]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_tile_changes_only_the_reduction_skip_of_a_verified_wave64_group() {
+        use crate::native::{ComputeIo, StageIo};
+        let start = 4;
+        let jump = 0xBF85_0000u32 | (TILE_WORDS - TILE_SKIP - 2) as u32;
+        let mut words = vec![S_NOP; TILE_WORDS + 2];
+        words[1 + TILE_SKIP] = jump;
+        words[TILE_WORDS] = jump;
+        let native = NativeProgram {
+            stage: crate::HwStage::Cs,
+            wave64: true,
+            vgprs: 1,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [16, 16, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        // Synthetic words and a synthetic fingerprint, never a game input.
+        let len = native.code.len();
+        let section = fnv(&native.code[start..start + 4 * TILE_WORDS]);
+        let proof = |p: &NativeProgram| tile_proof(p, len, start, section, |words| fnv(words).to_be_bytes());
+        let tile = proof(&native).expect("matching layout");
+        for i in 0..TILE_WORDS {
+            let mut changed = native.clone();
+            changed.code[start + i * 4] ^= 1;
+            assert!(proof(&changed).is_none());
+            assert!(!tile.apply(&mut changed));
+        }
+        for bad in [
+            NativeProgram { wave64: false, ..native.clone() },
+            NativeProgram { stage: crate::HwStage::Ps, ..native.clone() },
+            NativeProgram { io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [32, 8, 1] }), ..native.clone() },
+            NativeProgram { code: vec![0; 8], ..native.clone() },
+        ] {
+            assert!(proof(&bad).is_none());
+        }
+        for wrong in [jump - 1, jump ^ (1 << 16)] {
+            let mut changed = native.clone();
+            changed.code[tile.branch..tile.branch + 4].copy_from_slice(&wrong.to_le_bytes());
+            assert!(tile_proof(&changed, len, start, section, |_| section.to_be_bytes()).is_none());
+        }
+        let mut changed = native.clone();
+        assert!(tile.apply(&mut changed));
+        assert!(!tile.apply(&mut changed));
+        words[1 + TILE_SKIP] = S_NOP;
+        assert_eq!(changed.code, words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        assert!(shadow_tile_for(b"synthetic", "unlisted", |_| unreachable!()).is_none());
+        assert!(shadow_tile_for(b"synthetic", "0c028454b58543f0", |_| unreachable!()).is_none());
+
+        let base = super::super::Options {
+            host_wave32: true,
+            halves_exchange: true,
+            shadow_tile: Some(tile),
+            ..Default::default()
+        };
+        assert_eq!(base.split_shadow_tile(), Some(tile));
+        for other in [
+            super::super::Options { host_wave32: false, ..base },
+            super::super::Options { halves_exchange: false, ..base },
+            super::super::Options { lane_pairs: true, ..base },
+            super::super::Options { mesh_pull: true, ..base },
+            super::super::Options { thread_counts: true, ..base },
+        ] {
+            assert_eq!(other.split_shadow_tile(), None);
+        }
+    }
 
     #[test]
     fn the_fog_fix_keeps_the_exit_and_the_table_after_the_code_in_place() {

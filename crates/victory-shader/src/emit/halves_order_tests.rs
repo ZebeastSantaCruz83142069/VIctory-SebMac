@@ -204,6 +204,88 @@ fn the_switch_places_the_barriers_on_32_lane_hosts_only() {
     assert_eq!(barriers(&unordered, 64, true, true), 0, "nowhere to put one");
 }
 
+/// The written barriers, atomics and loads of a program like those that pick
+/// the far trees' groups, on a host of 32-lane waves or of 64, with
+/// `Mac::fenced_counts` or without: every thread adds to a count, thread 0 takes
+/// from the batch's and says in group memory what it found, every thread reads
+/// that and then the count.
+fn counted(host_wave32: bool, fenced: bool) -> Vec<(usize, String, Option<i64>)> {
+    let body = cat(&[
+        &[0x7E02_0280], // v_mov_b32 v1, 0
+        &atomic_add(0, 0),
+        &[THREAD_0, SAVEEXEC, execz(4)],
+        &atomic_add(0, 4),
+        &[0xD834_0000, 0x0000_0001], // ds_write_b32 v1, v0
+        &[RESTORE],
+        &[0xD8D8_0000, 0x0400_0001], // ds_read_b32 v4, v1
+        &[0xBF8C_C07F],              // s_waitcnt lgkmcnt(0)
+        &load(5, 0),
+        &[S_WAITCNT_VM],
+        &store(4, 8),
+        &store(5, 12),
+    ]);
+    let words = program(&body);
+    let native = native(&words, 64, 512);
+    let p = ir::build(&native.code, true, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let mac = Mac { fenced_counts: fenced, ..Default::default() };
+    let parts = lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+        view_marks: false,
+        atomic_locks: false,
+        atomic_lock_rounds: false,
+        atomic_umax: false,
+        bias_as_gradients: false,
+        narrow_waves: host_wave32,
+        halves_local: Default::default(),
+        mac,
+        host_wave32,
+    };
+    lower::lower(&parts).expect("lower").order
+}
+
+/// The halves meet, with buffers fenced, between the adds of all and what
+/// thread 0 takes off, and again before the count is read. Without the switch
+/// neither holds: the fault larp-macos found.
+#[test]
+fn no_half_closes_a_batch_before_the_others_counts() {
+    // Whether a meeting that fences buffers lies between the two.
+    let fenced = |order: &[(usize, String, Option<i64>)], from: usize, to: usize| {
+        order[from..to].iter().any(|(_, name, mode)| name == "dx.op.barrier" && *mode == Some(1 | 2 | 8))
+    };
+    let places = |order: &[(usize, String, Option<i64>)]| {
+        let atomics: Vec<usize> = (0..order.len()).filter(|&n| order[n].1 == "dx.op.atomicBinOp.i32").collect();
+        assert_eq!(atomics.len(), 2, "{order:?}");
+        let load = order.iter().rposition(|o| o.1 == "dx.op.rawBufferLoad.f32").expect("the count's load");
+        assert!(atomics[1] < load);
+        // Only thread 0 comes to the second.
+        assert_ne!(order[atomics[0]].0, order[atomics[1]].0);
+        (atomics[0], atomics[1], load)
+    };
+    let old = counted(true, false);
+    let (all, one, load) = places(&old);
+    assert!(!fenced(&old, all, one) && !fenced(&old, one, load), "{old:?}");
+    let new = counted(true, true);
+    let (all, one, load) = places(&new);
+    assert!(fenced(&new, all, one) && fenced(&new, one, load), "{new:?}");
+    // Every thread comes to the first meeting: it stands where all add.
+    let meets = |order: &[(usize, String, Option<i64>)]| order.iter().filter(|o| o.1 == "dx.op.barrier").map(|o| o.0).collect::<Vec<_>>();
+    assert_eq!(meets(&new)[0], new[all].0);
+    assert_eq!(meets(&new).len(), meets(&old).len() + 1);
+    // One host wave holds the group: nothing to meet for.
+    assert_eq!(counted(false, true), counted(false, false));
+}
+
 /// The barrier is written: one more `dx.op.barrier` call than without.
 #[test]
 fn the_barrier_is_written() {
@@ -242,4 +324,8 @@ fn the_barrier_is_written() {
     };
     let (off, on) = (lower(false), lower(true));
     assert_eq!(on.barriers, off.barriers + 1);
+    // It fences the buffers the store and the load are of, not group memory
+    // alone (1 | 2 | 8: every UAV, group memory, the group's meeting).
+    let modes = |l: &lower::Lowered| l.order.iter().filter(|o| o.1 == "dx.op.barrier").map(|o| o.2).collect::<Vec<_>>();
+    assert_eq!((modes(&off), modes(&on)), (vec![], vec![Some(1 | 2 | 8)]));
 }

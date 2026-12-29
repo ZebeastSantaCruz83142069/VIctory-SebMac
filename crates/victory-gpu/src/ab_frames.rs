@@ -17,7 +17,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The names whose halves are the runtime's.
-const NAMES: [&str; 9] = ["typed", "idle", "title", "record", "yield", "frame_wait", "late", "args_plan", "slot_nulls"];
+const NAMES: [&str; 13] = ["typed", "idle", "title", "record", "yield", "frame_wait", "late", "args_plan", "slot_nulls", "small_passes", "mips_outside", "tex_early", "lean"];
 
 /// A frame longer than this is a slow one.
 const SLOW: Duration = Duration::from_millis(100);
@@ -121,6 +121,10 @@ mod tests {
         assert_eq!(named(Some("late")), Some("late"));
         assert_eq!(named(Some("args_plan")), Some("args_plan"));
         assert_eq!(named(Some("slot_nulls")), Some("slot_nulls"));
+        assert_eq!(named(Some("small_passes")), Some("small_passes"));
+        assert_eq!(named(Some("mips_outside")), Some("mips_outside"));
+        assert_eq!(named(Some("tex_early")), Some("tex_early"));
+        assert_eq!(named(Some("lean")), Some("lean"));
         for other in [None, Some(""), Some("pad"), Some("skip"), Some("idles")] {
             assert_eq!(named(other), None, "{other:?}");
         }

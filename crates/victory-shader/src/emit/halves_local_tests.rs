@@ -708,3 +708,17 @@ pub(super) mod gpu {
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }
+
+/// The programs here, by name, with their LDS in bytes, for the tests of lane
+/// pairs (`pairs_tests`).
+pub(super) fn programs() -> Vec<(&'static str, Vec<u32>, u32)> {
+    vec![
+        ("halves_local: mask_as_data", mask_as_data(), 0),
+        ("halves_local: lane_read", lane_read(), 0),
+        ("halves_local: first_lane", first_lane(), 0),
+        ("halves_local: wave_sum", wave_sum(), 0),
+        ("halves_local: wave_prefix_sum", wave_prefix_sum(), 0),
+        ("halves_local: shared_lds", shared_lds(), 512),
+        ("halves_local: within_halves", within_halves(), 0),
+    ]
+}

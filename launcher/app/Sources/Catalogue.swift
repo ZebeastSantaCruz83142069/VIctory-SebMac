@@ -708,8 +708,8 @@ enum Catalogue {
     private static let performance: [Setting] = [
         Setting(
             id: "performance.limit", page: .performance, group: "Frame rate", title: "Real FPS limit",
-            help: "Limit the frame rate before frame generation. Raising the limit helps only when the game can already reach it.",
-            kind: .choice([Option(value: "30", label: "30", note: "As on the console."), Option(value: "60", label: "60")]),
+            help: "30 uses the game’s own setting. 60 requests a higher limit before frame generation. The game may keep its own limit, and demanding scenes can still run slower.",
+            kind: .choice([Option(value: "30", label: "30", note: "Use the game’s setting."), Option(value: "60", label: "60")]),
             standard: "30", note: own,
             emit: { value, _ in [.xml("frameRateLimit", value), .xml("desiredFPS", value), .xml("vSync", "1")] }),
         Setting(

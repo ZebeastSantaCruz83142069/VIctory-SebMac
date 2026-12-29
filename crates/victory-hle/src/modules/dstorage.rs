@@ -36,6 +36,7 @@ use crate::{HleModule, hle_export};
 // mac: `VICTORY_DSTORAGE_INFLATE_CACHE=<MiB>`, inflated zlib requests kept.
 mod inflate_cache;
 mod query;
+mod reread;
 mod stats;
 
 /// The factory interface the title asks for.
@@ -1533,9 +1534,11 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
     }
     // mac (`VICTORY_DSTORAGE_INFLATE_CACHE`): a plain zlib request from a
     // file whose stream inflated before is written from what it gave.
+    let mut cache_tried = false;
     if options == ZLIB && inflate_cache::Key::fits(size) {
         let budget = inflate_cache::shard_budget();
-        if budget > 0 && let Some(bytes) = cached_inflate(request, input, budget) {
+        cache_tried = budget > 0;
+        if cache_tried && let Some(bytes) = cached_inflate(request, input, budget) {
             into_destination(request, size, |out| {
                 out[..bytes.len()].copy_from_slice(&bytes);
                 Ok(bytes.len())
@@ -1544,11 +1547,20 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
             return Ok(());
         }
     }
+    // A failed cache fill has already spent the first read. The ordinary
+    // path below is its second and last attempt.
+    let inflate_source = |source: &[u8], out: &mut [u8]| {
+        reread::inflate(request, source, out, cache_tried, reread::when_enabled)
+    };
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
     } else {
         None
     };
+    if cache_tried {
+        // A hit or a successful first fill already returned above.
+        stats::file_retry();
+    }
     let source = read_source(request, input).map_err(|hr| fail(hr, "reading the source"))?;
     let done = || {
         tracing::trace!(
@@ -1563,7 +1575,7 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
     if let (true, Some(tables)) = (direct, tables) {
         let unpack = |packed: &[u8]| {
             into_destination_with(request, size, Some(&SCATTERED), |out| {
-                bcpack::decode(bc, packed, out, tables)
+                unpack_bc(bc, packed, out, tables)
                     .map(|()| out.len())
                     .map_err(|e| fail(INVALID_DATA, &e.to_string()))
             })
@@ -1571,7 +1583,7 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
         if options & ZLIB != 0 {
             INFLATED.with(|scratch| {
                 scratch.with(request.intermediate_size as usize, |packed| {
-                    let n = inflate(&source, packed).map_err(|hr| fail(hr, "zlib"))?;
+                    let n = inflate_source(&source, packed).map_err(|hr| fail(hr, "zlib"))?;
                     unpack(&packed[..n])
                 })
             })?;
@@ -1584,19 +1596,107 @@ fn execute_as(request: &Request, input: &mut Vec<u8>, direct: bool) -> Result<()
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        let n = inflate_source(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)
     } else {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+        Some(tables) => unpack_bc(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate_source(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     done();
+    Ok(())
+}
+
+/// The wide lane decoder from HybridMac via ZverDVD v0.6.5, using the
+/// tables already loaded and validated by this build. Both DirectStorage
+/// paths come here after inflation and destination validation.
+#[derive(Clone, Copy, PartialEq)]
+enum BcMode {
+    Scalar,
+    Wide,
+    Check,
+}
+
+fn unpack_bc(bc: u8, src: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), bcpack::Error> {
+    static MODE: OnceLock<BcMode> = OnceLock::new();
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_BCPACK_FAST").as_deref() {
+        Ok("wide") => BcMode::Wide,
+        Ok("check") => BcMode::Check,
+        _ => BcMode::Scalar,
+    });
+    unpack_bc_as(bc, src, out, tables, mode, &FAILED)
+}
+
+fn unpack_bc_as(
+    bc: u8,
+    src: &[u8],
+    out: &mut [u8],
+    tables: &Tables,
+    mode: BcMode,
+    failed: &AtomicBool,
+) -> Result<(), bcpack::Error> {
+    unpack_bc_with(bc, src, out, tables, mode, failed, |dst| bcpack::decode_wide(bc, src, dst, tables))
+}
+
+/// ZverDVD 0.6.5 catches Rust panics in the optional wide decoder. Keep
+/// an unwind from stranding the worker and its ordered request. The guard
+/// uses the decoder's existing staging. Only comparison adds a trial image.
+/// The original decoder owns all final error decisions.
+fn unpack_bc_with(
+    bc: u8,
+    src: &[u8],
+    out: &mut [u8],
+    tables: &Tables,
+    mode: BcMode,
+    failed: &AtomicBool,
+    wide: impl FnOnce(&mut [u8]) -> Result<(), bcpack::Error>,
+) -> Result<(), bcpack::Error> {
+    if mode == BcMode::Scalar || failed.load(Ordering::Relaxed) {
+        return bcpack::decode(bc, src, out, tables);
+    }
+    let attempt = |dst: &mut [u8]| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wide(dst))) {
+            Ok(result) => result.is_ok(),
+            Err(_) => {
+                if !failed.swap(true, Ordering::Relaxed) {
+                    tracing::error!(bc, "BCPack wide decoder panicked, disabling it and using scalar decoding");
+                }
+                false
+            }
+        }
+    };
+    if mode == BcMode::Check {
+        // Check mode always publishes the established decoder's bytes.
+        bcpack::decode(bc, src, out, tables)?;
+        let mut trial = vec![0; out.len()];
+        if !attempt(&mut trial) || trial.as_slice() != out {
+            if !failed.swap(true, Ordering::Relaxed) {
+                tracing::error!(bc, "BCPack comparison failed, disabling wide decoder");
+            }
+        } else {
+            static CHECKED: AtomicU64 = AtomicU64::new(0);
+            let checked = CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
+            if checked.is_power_of_two() {
+                tracing::info!(checked, "BCPack wide results matched the scalar decoder");
+            }
+        }
+        return Ok(());
+    }
+    if attempt(out) {
+        return Ok(());
+    }
+    // Preserve request error handling on malformed data. A valid stream
+    // refused by the new path disables it for the rest of this process.
+    bcpack::decode(bc, src, out, tables)?;
+    if !failed.swap(true, Ordering::Relaxed) {
+        tracing::warn!(bc, "BCPack wide decoder refused a valid stream, using scalar decoding");
+    }
     Ok(())
 }
 
@@ -1723,9 +1823,15 @@ fn read_source<'a>(request: &Request, input: &'a mut Vec<u8>) -> Result<Cow<'a, 
         if size > input.capacity() {
             input.reserve_exact(size - input.len());
         }
-        input.resize(size, 0);
-        read_into(request, input)?;
-        return Ok(Cow::Borrowed(input));
+        // Keep the initialized prefix for the worker. Alternating small and
+        // large reads need no repeated zero fill. read_into either fills this
+        // entire slice or fails, and never exposes a previous request's tail.
+        if input.len() < size {
+            input.resize(size, 0);
+        }
+        let source = &mut input[..size];
+        read_into(request, source)?;
+        return Ok(Cow::Borrowed(source));
     }
     let mut bytes = vec![0; size];
     read_into(request, &mut bytes)?;
@@ -1744,6 +1850,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         });
         return Ok(());
     }
+    request.offset.checked_add(out.len() as u64).ok_or(E_INVALIDARG)?;
     // SAFETY: a file object we created; the title keeps it open.
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
@@ -2389,12 +2496,13 @@ mod tests {
         let (_dir, file) = file_with(&bytes);
         let mut out = [0u8; 1];
         let mut scratch = Vec::new();
-        for (offset, size) in [(32, 4096), (64, 512)] {
+        for (offset, size) in [(32, 4096), (64, 512), (1, 512 * 1024), (13, 0), (3, 3), (17, 8192)] {
             let req = request(ZLIB, out.as_mut_ptr().cast(), 1, file, offset, size);
             let source = read_source(&req, &mut scratch).expect("file read");
             assert!(matches!(&source, Cow::Borrowed(_)));
             assert_eq!(source.as_ref(), &bytes[offset as usize..offset as usize + size]);
         }
+        assert_eq!(scratch.len(), 512 * 1024);
         let reused = scratch.as_ptr();
         let oversized = request(ZLIB, out.as_mut_ptr().cast(), 1, file, 0, bytes.len());
         let source = read_source(&oversized, &mut scratch).expect("large file read");
@@ -2407,6 +2515,9 @@ mod tests {
         assert!(read_source(&short, &mut scratch).is_err());
         let valid = request(ZLIB, out.as_mut_ptr().cast(), 1, file, 1, 8);
         assert_eq!(read_source(&valid, &mut scratch).unwrap().as_ref(), &bytes[1..9]);
+        let full = request(ZLIB, out.as_mut_ptr().cast(), 1, file, 0, 512 * 1024);
+        assert_eq!(read_source(&full, &mut scratch).unwrap().as_ref(), &bytes[..512 * 1024]);
+        assert_eq!(scratch.as_ptr(), reused);
     }
 
     #[test]
@@ -3243,6 +3354,85 @@ mod tests {
         assert!(cached_inflate(&r, &mut Vec::new(), budget).is_none(), "a failure is not kept");
     }
 
+    // Separate from the process pool so each retry has a deterministic budget.
+    fn retry_scheduler(staged: u64, free: usize) -> Scheduler {
+        let mut state = lanes(staged + free as u64);
+        state.staged = staged;
+        Scheduler { lanes: Mutex::new(state), work: Condvar::new(), finished: Condvar::new() }
+    }
+
+    #[test]
+    fn reread_recovers_a_bad_first_file_stream_only_with_spare_staging() {
+        let plain = pattern(8192);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let mut contents = vec![0xff; 73];
+        contents.extend_from_slice(&packed);
+        let (_dir, file) = file_with(&contents);
+        let bad = vec![0xff; packed.len()];
+        for options in [ZLIB, ZLIB | PAGE_DESTINATION, ZLIB | (4 << 1)] {
+            let mut out = vec![0; plain.len()];
+            let mut r = request(options, out.as_mut_ptr().cast(), out.len(), file, 73, bad.len());
+            if options & BCPACK != 0 {
+                r.intermediate_size = plain.len() as u32;
+            }
+            let staged = staging_bytes(&r);
+            let pool = retry_scheduler(staged, bad.len() + out.len() - 1);
+            assert_eq!(reread::inflate(&r, &bad, &mut out, false, || Some(&pool)), Err(INVALID_DATA));
+            assert_eq!(pool.lock().staged, staged);
+            pool.lock().staging += 1;
+            assert_eq!(reread::inflate(&r, &bad, &mut out, false, || Some(&pool)), Ok(plain.len()));
+            assert_eq!(pool.lock().staged, staged);
+            assert_eq!(out, plain);
+        }
+        release(file.cast::<Instance<File>>());
+    }
+
+    #[test]
+    fn reread_does_not_replace_the_first_failure_with_partial_or_unchecked_bytes() {
+        let plain = pattern(4096);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let mut wrong = packed.clone();
+        *wrong.last_mut().unwrap() ^= 1;
+        let bad = vec![0xff; packed.len()];
+        for (bytes, size, offset) in [
+            (&wrong[..], plain.len(), 0),
+            (&packed[..], plain.len() + 1, 0),
+            (&packed[..packed.len() - 1], plain.len(), 0),
+            (&packed[..], plain.len(), u64::MAX),
+        ] {
+            let (_dir, file) = file_with(bytes);
+            let mut out = vec![0xa5; size];
+            let mut before = out.clone();
+            let first = inflate(&bad, &mut before).unwrap_err();
+            let r = request(ZLIB, out.as_mut_ptr().cast(), size, file, offset, bad.len());
+            let pool = retry_scheduler(123, bad.len() + size);
+            assert_eq!(reread::inflate(&r, &bad, &mut out, false, || Some(&pool)), Err(first));
+            assert_eq!(pool.lock().staged, 123);
+            assert_eq!(out, before);
+            release(file.cast::<Instance<File>>());
+        }
+    }
+
+    #[test]
+    fn reread_skips_memory_cache_fallback_success_and_disabled_runs() {
+        fn unexpected() -> Option<&'static Scheduler> {
+            panic!("this stream must not be read again")
+        }
+        let plain = pattern(4096);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let (_dir, file) = file_with(&packed);
+        let bad = vec![0xff; packed.len()];
+        let mut out = vec![0; plain.len() + 1];
+        let r = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, bad.len());
+        let memory = Request { options: ZLIB | MEMORY_SOURCE, source: bad.as_ptr().cast(), ..r };
+        assert_eq!(reread::inflate(&memory, &bad, &mut out, false, unexpected), Err(INVALID_DATA));
+        assert_eq!(reread::inflate(&r, &bad, &mut out, true, unexpected), Err(INVALID_DATA));
+        assert_eq!(reread::inflate(&r, &bad, &mut out, false, || None), Err(INVALID_DATA));
+        assert_eq!(reread::inflate(&r, &packed, &mut out, false, unexpected), Ok(plain.len()));
+        assert_eq!(&out[..plain.len()], plain.as_slice());
+        release(file.cast::<Instance<File>>());
+    }
+
     #[test]
     fn a_workers_buffer_is_kept_up_to_its_bound_and_given_back_past_it() {
         let scratch = Scratch::new();
@@ -3335,6 +3525,62 @@ mod tests {
         out[..8].copy_from_slice(&block(138, 125, 0));
         out[8..].copy_from_slice(&block(139, 126, 1));
         out
+    }
+
+    #[test]
+    fn bcpack_wide_and_check_match_the_scalar_worker() {
+        with_test_tables();
+        let tables = bcpack_tables().unwrap();
+        for mode in [BcMode::Scalar, BcMode::Check, BcMode::Wide] {
+            let failed = AtomicBool::new(false);
+            let mut out = [0xaa; 16];
+            unpack_bc_as(4, &BC4_STREAM, &mut out, tables, mode, &failed).unwrap();
+            assert_eq!(out, bc4_blocks());
+            assert!(unpack_bc_as(4, &BC4_STREAM[..10], &mut out, tables, mode, &failed).is_err());
+            assert_eq!(out, bc4_blocks());
+            assert!(!failed.load(Ordering::Relaxed));
+        }
+    }
+
+    #[test]
+    fn bcpack_decoder_unwind_latches_off_and_keeps_scalar_bytes() {
+        with_test_tables();
+        let tables = bcpack_tables().unwrap();
+        for mode in [BcMode::Wide, BcMode::Check] {
+            let failed = AtomicBool::new(false);
+            let mut out = [0xaa; 16];
+            unpack_bc_with(4, &BC4_STREAM, &mut out, tables, mode, &failed, |dst| {
+                dst[..8].fill(0xff);
+                panic!("synthetic wide decoder failure")
+            }).unwrap();
+            assert!(failed.load(Ordering::Relaxed));
+            assert_eq!(out, bc4_blocks());
+            let mut attempted = false;
+            out.fill(0);
+            unpack_bc_with(4, &BC4_STREAM, &mut out, tables, mode, &failed, |_| {
+                attempted = true;
+                Ok(())
+            }).unwrap();
+            assert!(!attempted);
+            assert_eq!(out, bc4_blocks());
+        }
+    }
+
+    #[test]
+    fn bcpack_decoder_unwind_does_not_mask_an_invalid_stream() {
+        with_test_tables();
+        let tables = bcpack_tables().unwrap();
+        let failed = AtomicBool::new(false);
+        let mut out = [0xaa; 16];
+        let short = &BC4_STREAM[..10];
+        let mut expected = out;
+        let error = bcpack::decode(4, short, &mut expected, tables).unwrap_err();
+        let result = unpack_bc_with(4, short, &mut out, tables, BcMode::Wide, &failed, |_| {
+            panic!("synthetic wide decoder failure")
+        });
+        assert!(failed.load(Ordering::Relaxed));
+        assert_eq!(result, Err(error));
+        assert_eq!(out, expected);
     }
 
     #[test]

@@ -13,7 +13,14 @@
 //! under GPL-3.0-or-later) restricted to what XMA needs: at most two
 //! channels, four subframe sizes (512 down to 128), no LFE channel.
 
+#[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
+mod neon;
+#[cfg(target_arch = "x86_64")]
+mod sse;
 mod tables;
+
+#[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
+use neon as sse;
 
 use std::sync::OnceLock;
 
@@ -105,6 +112,44 @@ impl Cursor<'_> {
         (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
     }
 
+    /// mac: [`Self::bits`] at once where all of them lie in the packet's payload.
+    fn bits_at_once(&mut self, n: u32) -> Option<u32> {
+        let in_packet = self.pos % PACKET_BITS;
+        if in_packet != 0 && n <= 24 && in_packet + n as usize <= PACKET_BITS {
+            if let Some(&[a, b, c, d]) = self.data.get(self.pos / 8..).and_then(|rest| rest.first_chunk::<4>()) {
+                let word = u32::from_be_bytes([a, b, c, d]) << (self.pos % 8);
+                self.pos += n as usize;
+                return Some(word.checked_shr(32 - n).unwrap_or(0));
+            }
+        }
+        self.bits(n)
+    }
+
+    /// mac: `count` of [`Self::byte`] put at the end of `out`, a packet's run of them at once.
+    fn bytes_at_once(&mut self, mut count: usize, out: &mut Vec<u8>) -> Option<()> {
+        while count > 0 {
+            let in_packet = self.pos % PACKET_BITS;
+            let run = if in_packet == 0 { 0 } else { count.min((PACKET_BITS - in_packet) / 8) };
+            let (at, shift) = (self.pos / 8, self.pos % 8);
+            match self.data.get(at..at + run + usize::from(shift != 0)) {
+                Some(from) if run > 0 => {
+                    if shift == 0 {
+                        out.extend_from_slice(from);
+                    } else {
+                        out.extend(from.iter().zip(&from[1..]).map(|(&a, &b)| (a << shift) | (b >> (8 - shift))));
+                    }
+                    self.pos += run * 8;
+                    count -= run;
+                }
+                _ => {
+                    out.push(self.byte()?);
+                    count -= 1;
+                }
+            }
+        }
+        Some(())
+    }
+
     /// A payload byte, MSB first. At a packet edge the individual bits
     /// may be separated by a header and other streams' packets.
     fn byte(&mut self) -> Option<u8> {
@@ -143,7 +188,7 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
         out.push((cursor.bits(tail)? << (8 - tail)) as u8);
     }
     let end = cursor.pos;
-    let next = next_frame(data, start, end);
+    let next = next_frame(data, start, end, Cursor::bits);
     Some(Frame {
         data: out,
         bits,
@@ -152,17 +197,48 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     })
 }
 
+/// mac (`VICTORY_XMA_LEAN`): [`read_frame`] with the frame's bytes gathered a packet's run at once, into `buffer`, which
+/// a caller hands on from frame to frame; the same frame, or none where that gives none.
+pub fn read_frame_at_once(data: &[u8], start: usize, mut buffer: Vec<u8>) -> Option<Frame> {
+    let bits = Cursor { data, pos: start }.bits_at_once(LENGTH_BITS)? as usize;
+    if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+        return None;
+    }
+    buffer.clear();
+    buffer.reserve(bits.div_ceil(8));
+    let mut cursor = Cursor { data, pos: start };
+    cursor.bytes_at_once(bits / 8, &mut buffer)?;
+    let tail = (bits % 8) as u32;
+    if tail != 0 {
+        buffer.push((cursor.bits(tail)? << (8 - tail)) as u8);
+    }
+    let next = next_frame(data, start, cursor.pos, Cursor::bits_at_once);
+    Some(Frame { data: buffer, bits, start, next })
+}
+
+/// Where [`read_frame`] gave none: whether a frame does begin at bit `start`
+/// of `data` and only its end is missing (its length field too, perhaps).
+pub fn frame_is_cut(data: &[u8], start: usize) -> bool {
+    if start / 8 >= data.len() {
+        return false;
+    }
+    match (Cursor { data, pos: start }).bits(LENGTH_BITS) {
+        None => true,
+        Some(bits) => bits > LENGTH_BITS && bits != 0x7fff,
+    }
+}
+
 /// Where the frame after the one at `start`..`end` begins: right after it,
 /// unless it was the last frame to begin in its packet and the rest of that
 /// packet is padding.
-fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
+fn next_frame<'a>(data: &'a [u8], start: usize, end: usize, read: impl Fn(&mut Cursor<'a>, u32) -> Option<u32>) -> Option<usize> {
     let index = start / PACKET_BITS;
     let header = packet(data, index)?;
     let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     let mut number = 0;
     while at < start {
         let mut cursor = Cursor { data, pos: at };
-        let bits = cursor.bits(LENGTH_BITS)? as usize;
+        let bits = read(&mut cursor, LENGTH_BITS)? as usize;
         // The same rule as `read_frame`: a length that does not cover its own
         // field is not a frame. A zero length would never move `at`, so a
         // damaged packet would loop here for good.
@@ -246,18 +322,42 @@ fn either<T: PartialEq>(old: impl FnOnce() -> T, new: impl FnOnce() -> T) -> T {
     }
 }
 
+// Adapted from ZverDVD 0.6.5, 098a8d38 (GPL-3.0-or-later).
+// mac: `VICTORY_SOUND_SSE` (off by default; the runtime sets it, [`set_sse`]):
+// a decoder made with it reads eight bytes of the stream at once, does the
+// inverse transform, the window and the 16-bit samples with SSE2 (`sse`) or NEON (`neon`) and
+// takes the codes and steps of `VICTORY_XMA_FAST` from their tables. The
+// operations and their order are the scalar ones', so the samples are the same.
+
+static SSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `VICTORY_SOUND_SSE` for the decoders made from now on; false where the processor's kind has neither SSE2 nor NEON.
+pub fn set_sse(on: bool) -> bool {
+    let on = on && cfg!(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm64ec"));
+    SSE.store(on, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
 // Bitstream reading inside a frame.
 
 struct Bits<'a> {
     data: &'a [u8],
     pos: usize,
     end: usize,
+    /// `VICTORY_SOUND_SSE`.
+    quick: bool,
 }
 
 impl Bits<'_> {
+    #[inline]
     fn peek32(&self) -> u32 {
-        let mut v = 0u64;
         let byte = self.pos / 8;
+        if self.quick
+            && let Some(word) = self.data.get(byte..).and_then(|d| d.first_chunk::<8>())
+        {
+            return (u64::from_be_bytes(*word) << (self.pos % 8) >> 32) as u32;
+        }
+        let mut v = 0u64;
         for i in 0..5 {
             v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
         }
@@ -339,7 +439,7 @@ impl Vlc {
 
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
-        let (len, symbol) = either(|| self.searched(v), || self.tabled(v));
+        let (len, symbol) = if bits.quick { self.tabled(v) } else { either(|| self.searched(v), || self.tabled(v)) };
         bits.pos += len as usize;
         symbol
     }
@@ -448,6 +548,24 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
         out[n - 1 - 2 * k] = (wr as f32) * scale;
         out[2 * k] = -(wi as f32) * scale;
     }
+}
+
+/// [`imdct_half`] for `VICTORY_SOUND_SSE`: the same bits.
+fn imdct_half_quick(input: &[f32], out: &mut [f32], scale: f32) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm64ec"))]
+    if let Some(rotations) = rotations().iter().find(|r| 2 * r.pre_re.len() == input.len()) {
+        return sse::imdct_half(input, out, scale, rotations);
+    }
+    imdct_half(input, out, scale);
+}
+
+/// [`window_overlap`] for `VICTORY_SOUND_SSE`: the same bits.
+fn window_overlap_quick(block: &mut [f32], window: &[f32]) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm64ec"))]
+    if block.len() % 8 == 0 && window.len() == block.len() {
+        return sse::window_overlap(block, window);
+    }
+    window_overlap(block, window);
 }
 
 /// Everything [`imdct_half`] needs for one size `n` that does not depend on
@@ -654,6 +772,8 @@ pub struct Decoder {
     transform: bool,
     transform_band: [bool; MAX_BANDS],
     parsed_all_subframes: bool,
+    /// `VICTORY_SOUND_SSE`.
+    sse: bool,
 }
 
 /// What the decoder needs from the stream format: the channel count and
@@ -718,6 +838,7 @@ impl Decoder {
             transform: false,
             transform_band: [false; MAX_BANDS],
             parsed_all_subframes: false,
+            sse: SSE.load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -740,6 +861,7 @@ impl Decoder {
             // would never let a stereo tile header overread, and its loop
             // takes no subframe on zero bits, so it would spin for good.
             end: bits.min(data.len().saturating_mul(8)),
+            quick: self.sse,
         };
         let len = b.read(LENGTH_BITS) as usize;
         let result = self.frame(&mut b, len);
@@ -749,11 +871,7 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        for i in 0..FRAME_SAMPLES {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
-            }
-        }
+        self.write_out(FRAME_SAMPLES, out);
         for c in 0..self.channels {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
@@ -763,12 +881,22 @@ impl Decoder {
     /// The overlap left after the last frame, then silence: half a frame of
     /// samples per channel.
     pub fn flush(&mut self, out: &mut Vec<i16>) {
-        for i in 0..FRAME_SAMPLES / 2 {
+        self.write_out(FRAME_SAMPLES / 2, out);
+        self.reset();
+    }
+
+    /// Each channel's first `n` samples, interleaved, appended to `out`.
+    fn write_out(&self, n: usize, out: &mut Vec<i16>) {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm64ec"))]
+        if self.sse {
+            let right = (self.channels > 1).then(|| &self.ch[1].out[..n]);
+            return sse::append(&self.ch[0].out[..n], right, out);
+        }
+        for i in 0..n {
             for c in 0..self.channels {
                 out.push(to_i16(self.ch[c].out[i]));
             }
         }
-        self.reset();
     }
 
     fn frame(&mut self, b: &mut Bits, len: usize) -> Result<(), Error> {
@@ -1177,8 +1305,11 @@ impl Decoder {
                     let end = sfb[band + 1].min(subframe_len);
                     let exp =
                         ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = either(|| quant_computed(exp).to_bits(), || quant_tabled(exp).to_bits());
-                    let quant = f32::from_bits(quant);
+                    let quant = if self.sse {
+                        quant_tabled(exp)
+                    } else {
+                        f32::from_bits(either(|| quant_computed(exp).to_bits(), || quant_tabled(exp).to_bits()))
+                    };
                     for (t, &c) in tmp[sfb[band]..end]
                         .iter_mut()
                         .zip(&ch.coeffs[sfb[band]..end])
@@ -1186,7 +1317,8 @@ impl Decoder {
                         *t = c * quant;
                     }
                 }
-                imdct_half(
+                let imdct = if self.sse { imdct_half_quick } else { imdct_half };
+                imdct(
                     &tmp[..subframe_len],
                     &mut ch.out[at..at + subframe_len],
                     scale,
@@ -1207,7 +1339,8 @@ impl Decoder {
                 start += (winlen - subframe_len) / 2;
                 winlen = subframe_len;
             }
-            window_overlap(
+            let overlap = if self.sse { window_overlap_quick } else { window_overlap };
+            overlap(
                 &mut ch.out[start..start + winlen],
                 &windows()[winlen.max(1).ilog2() as usize - 7],
             );
@@ -1428,6 +1561,194 @@ mod tests {
     }
     use super::*;
 
+    /// `VICTORY_SOUND_SSE`: a word of the stream is the same read at once, at every bit and past the end.
+    #[test]
+    fn a_word_is_the_same_read_at_once() {
+        let data = Noise(0x9e37_79b9_7f4a_7c15).bytes(40, 0);
+        for pos in 0..45 * 8 {
+            let of = |quick| Bits { data: &data, pos, end: 320, quick }.peek32();
+            assert_eq!(of(true), of(false), "bit {pos}");
+        }
+    }
+
+    /// `VICTORY_SOUND_SSE`: each step gives the scalar one's bits.
+    #[test]
+    fn the_quick_steps_give_the_same_bits() {
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for n in [128usize, 256, 512] {
+            for seed in 0..40 {
+                let mut input = noise(n, seed);
+                if seed % 4 == 3 {
+                    // Mostly nothing, as in a stream: the signs of zeros too.
+                    input.iter_mut().enumerate().filter(|(i, _)| i % 7 != 0).for_each(|(i, v)| *v = if i % 2 == 0 { 0.0 } else { -0.0 });
+                }
+                let (mut a, mut b) = (vec![0f32; n], vec![0f32; n]);
+                imdct_half(&input, &mut a, 2.0 / n as f32 / 32768.0);
+                imdct_half_quick(&input, &mut b, 2.0 / n as f32 / 32768.0);
+                assert_eq!(bits(&a), bits(&b), "transform of {n}, {seed}");
+                let window = &windows()[n.ilog2() as usize - 7];
+                let (mut a, mut b) = (input.clone(), input);
+                window_overlap(&mut a, window);
+                window_overlap_quick(&mut b, window);
+                assert_eq!(bits(&a), bits(&b), "window of {n}, {seed}");
+            }
+        }
+    }
+
+    /// `VICTORY_SOUND_SSE`: the 16-bit samples, around every step's half and at the ends, one channel and two.
+    #[test]
+    fn the_quick_samples_are_the_same() {
+        let mut values: Vec<f32> = (-131_200i32..=131_200).map(|k| k as f32 / 4.0 / 32768.0).collect();
+        values.extend([0.0, -0.0, 1.0, -1.0, 2.0, -2.0, f32::MAX, f32::MIN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -f32::NAN]);
+        values.extend((0..=u32::MAX).step_by(65_537).map(f32::from_bits));
+        for channels in [1, 2] {
+            for piece in values.chunks(FRAME_SAMPLES) {
+                let mut decoder = Decoder::new(channels, 48_000);
+                for (c, ch) in decoder.ch.iter_mut().enumerate() {
+                    for (i, v) in piece.iter().enumerate() {
+                        ch.out[(i + 3 * c) % FRAME_SAMPLES] = *v;
+                    }
+                }
+                let of = |sse| {
+                    let (mut out, mut decoder) = (vec![7i16], decoder.clone());
+                    decoder.sse = sse && cfg!(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm64ec"));
+                    decoder.write_out(FRAME_SAMPLES, &mut out);
+                    decoder.write_out(FRAME_SAMPLES / 2 - 3, &mut out);
+                    out
+                };
+                assert!(of(true) == of(false), "{channels} channels from {}", piece[0]);
+            }
+        }
+    }
+
+    /// Whole streams of noise, with `VICTORY_SOUND_SSE` and without: the samples, what is left for the next frame, the
+    /// results. Then the time of each (`--ignored --nocapture` prints it over more rounds).
+    fn noise_both_ways(rounds: usize) -> [std::time::Duration; 2] {
+        let mut took = [std::time::Duration::ZERO; 2];
+        let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
+        let mut heard = false;
+        for channels in [1, 2] {
+            for rate in [24_000, 32_000, 44_100, 48_000] {
+                let mut decoders = [false, true].map(|sse| {
+                    let mut d = Decoder::new(channels, rate);
+                    d.sse = sse && cfg!(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm64ec"));
+                    d
+                });
+                for round in 0..rounds {
+                    let data = noise.bytes(64 + round * 89 % 4096, [0, 0, 1, 2][round % 4]);
+                    let bits = if round % 2 == 0 { data.len() * 8 } else { noise.below(data.len() * 8 + 1) };
+                    let mut got = [Vec::new(), Vec::new()];
+                    let mut good = [false; 2];
+                    for way in [round % 2, 1 - round % 2] {
+                        let began = std::time::Instant::now();
+                        good[way] = decoders[way].decode(&data, bits, &mut got[way]).is_ok();
+                        took[way] += began.elapsed();
+                    }
+                    let [a, b] = &decoders;
+                    let left = |d: &Decoder| d.ch.iter().flat_map(|c| c.out.map(f32::to_bits)).collect::<Vec<_>>();
+                    assert!(got[0] == got[1] && good[0] == good[1] && left(a) == left(b), "{channels} channels, {rate} Hz, round {round}");
+                    heard |= got[0].iter().any(|&s| s != 0);
+                    if round % 16 == 15 {
+                        decoders.iter_mut().for_each(Decoder::reset);
+                    }
+                }
+            }
+        }
+        assert!(heard, "the streams decode to silence alone");
+        took
+    }
+
+    #[test]
+    fn noise_decodes_the_same_with_sse() {
+        noise_both_ways(192);
+    }
+
+    /// `cargo test --release -p victory-formats sound_sse_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn sound_sse_throughput() {
+        // As the game has it: `VICTORY_XMA_FAST=1` on the way without.
+        FAST.with(|f| f.set(Some(FAST_ON)));
+        noise_both_ways(100);
+        for _ in 0..5 {
+            let [old, new] = noise_both_ways(2_000).map(|t| t.as_secs_f64() * 1e3);
+            println!("XMA of noise: {old:.1} ms before, {new:.1} ms with VICTORY_SOUND_SSE ({:.2} times as fast)", old / new);
+        }
+        FAST.with(|f| f.set(None));
+    }
+
+    /// What a whole frame's arithmetic takes, part by part, a microsecond each: streams of noise mostly end early in their
+    /// frames, so the time above is of reading more than of this. A frame a second of one channel is one of each part.
+    #[test]
+    #[ignore = "benchmark"]
+    fn sound_sse_throughput_by_part() {
+        use std::hint::black_box;
+        const ROUNDS: usize = 20_000;
+        FAST.with(|f| f.set(Some(FAST_ON)));
+        let time = |work: &mut dyn FnMut()| {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let began = std::time::Instant::now();
+                (0..ROUNDS).for_each(|_| work());
+                best = best.min(began.elapsed().as_secs_f64() * 1e6 / ROUNDS as f64);
+            }
+            best
+        };
+        let say = |what: &str, old: f64, new: f64| println!("XMA {what}: {old:.2} us before, {new:.2} us with VICTORY_SOUND_SSE ({:.2} times as fast)", old / new);
+        for n in [512usize, 256, 128] {
+            let input = noise(n, 1);
+            let of = |imdct: fn(&[f32], &mut [f32], f32)| {
+                let mut out = vec![0f32; n];
+                time(&mut || {
+                    imdct(black_box(&input), &mut out, 2.0 / n as f32 / 32768.0);
+                    black_box(&mut out);
+                })
+            };
+            say(&format!("transform of {n}"), of(imdct_half), of(imdct_half_quick));
+        }
+        let of = |overlap: fn(&mut [f32], &[f32])| {
+            let mut block = noise(512, 2);
+            let window = &windows()[2];
+            // (Turned back now and then: the window alone would make the numbers ever smaller.)
+            let kept = block.clone();
+            time(&mut || {
+                block.copy_from_slice(&kept);
+                overlap(black_box(&mut block), window);
+                black_box(&mut block);
+            })
+        };
+        say("window of 512", of(window_overlap), of(window_overlap_quick));
+        for channels in [1, 2] {
+            let of = |sse: bool| {
+                let mut decoder = Decoder::new(channels, 48_000);
+                decoder.sse = sse;
+                for (c, ch) in decoder.ch.iter_mut().enumerate() {
+                    ch.out[..FRAME_SAMPLES].copy_from_slice(&noise(FRAME_SAMPLES, 3 + c as u64));
+                }
+                let mut out = Vec::new();
+                time(&mut || {
+                    out.clear();
+                    black_box(&decoder).write_out(FRAME_SAMPLES, &mut out);
+                    black_box(&mut out);
+                })
+            };
+            say(&format!("samples of a frame, {channels} channels"), of(false), of(true));
+        }
+        let data = Noise(0x9e37_79b9_7f4a_7c15).bytes(4_096, 0);
+        let of = |quick: bool| {
+            time(&mut || {
+                let mut bits = Bits { data: black_box(&data), pos: 0, end: data.len() * 8, quick };
+                let mut sum = 0i32;
+                for _ in 0..128 {
+                    sum = sum.wrapping_add(codes().vec4.read(&mut bits));
+                }
+                black_box(sum);
+            })
+        };
+        say("128 codes", of(false), of(true));
+        FAST.with(|f| f.set(None));
+    }
+
     /// A step's extension that ends with the packet, one that the packet
     /// cuts off, and none.
     #[test]
@@ -1444,7 +1765,7 @@ mod tests {
             for (i, &n) in numbers.iter().enumerate() {
                 put_bits(&mut data, 5 * i, 5, n);
             }
-            let mut b = Bits { data: &data, pos: 0, end };
+            let mut b = Bits { data: &data, pos: 0, end, quick: false };
             assert_eq!((step_extension(&mut b), b.pos), (sum, read), "{numbers:?} in {end} bits");
         }
     }
@@ -1456,6 +1777,12 @@ mod tests {
                 data[(pos + i) / 8] |= 1 << (7 - (pos + i) % 8);
             }
         }
+    }
+
+    /// [`put_bits`] over what is there already, such as noise, which it only adds to.
+    fn write_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {
+        (pos..pos + n as usize).for_each(|at| data[at / 8] &= !(1 << (7 - at % 8)));
+        put_bits(data, pos, n, value);
     }
 
     /// A damaged packet whose first frame says it is 0 bits long: finding
@@ -1738,6 +2065,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What `VICTORY_XMA_LEAN` gives a frame of 600 bytes: frame after frame through whole packets, each start's packet
+    /// walked from its first frame, as a stream is read.
+    #[test]
+    #[ignore = "benchmark"]
+    fn a_frame_read_at_once_throughput() {
+        use std::hint::black_box;
+        const BITS: usize = 4801;
+        let mut data = Noise(0x2545_f491_4f6c_dd1d).bytes(40 * PACKET_BYTES, 0);
+        let payload = PACKET_BITS - HEADER_BITS;
+        let at = |n: usize| n / payload * PACKET_BITS + HEADER_BITS + n % payload;
+        for p in 0..40 {
+            let first = (BITS - p * payload % BITS) % BITS;
+            let frames = (payload - first).div_ceil(BITS);
+            write_bits(&mut data, p * PACKET_BITS, 32, (frames as u32) << 26 | (first as u32) << 11);
+        }
+        let starts: Vec<usize> = (0..38 * payload / BITS).map(|f| {
+            (0..LENGTH_BITS as usize).for_each(|b| write_bits(&mut data, at(f * BITS + b), 1, (BITS as u32 >> (14 - b)) & 1));
+            at(f * BITS)
+        }).collect();
+        let time = |work: &mut dyn FnMut(usize)| {
+            (0..7).map(|_| {
+                let began = std::time::Instant::now();
+                (0..200).for_each(|_| starts.iter().for_each(|&start| work(start)));
+                began.elapsed().as_secs_f64() * 1e6 / (200 * starts.len()) as f64
+            }).fold(f64::MAX, f64::min)
+        };
+        let old = time(&mut |start| assert_eq!(black_box(read_frame(black_box(&data), start)).unwrap().bits, BITS));
+        let mut buffer = Vec::new();
+        let new = time(&mut |start| {
+            let frame = read_frame_at_once(black_box(&data), start, std::mem::take(&mut buffer)).unwrap();
+            assert_eq!(frame.bits, BITS);
+            buffer = black_box(frame).data;
+        });
+        println!("XMA a frame read: {old:.2} us before, {new:.2} us with VICTORY_XMA_LEAN ({:.2} times as fast)", old / new);
+    }
+
+    /// `VICTORY_XMA_LEAN`: noise with headers made likely (few frames, small skips, short and long frames), read at every
+    /// kind of start, in whole packets and in a buffer cut short: the same frame as [`read_frame`]'s, or none as well.
+    #[test]
+    fn a_frame_read_at_once_is_the_same_frame() {
+        let mut noise = Noise(0x51_7cc1_b727_220a);
+        let (mut frames, mut across, mut none, mut buffer) = (0, 0, 0, Vec::new());
+        for round in 0..2000usize {
+            let mut data = noise.bytes(4 * PACKET_BYTES, 0);
+            for p in 0..4 {
+                let first = (round * 37 + p * 911) % 3000;
+                let header = (((round + p) % 4) as u32) << 26 | (first as u32) << 11 | u32::from(round % 5 == 0);
+                write_bits(&mut data, p * PACKET_BITS, 32, header);
+            }
+            let whole = data.len();
+            data.truncate(whole - [0, 1, 5, 700][round % 4]);
+            for n in 0..64usize {
+                let start = match n % 4 {
+                    // Close to a packet's end, at it and behind it.
+                    0 => (1 + n / 4 % 4) * PACKET_BITS - n / 2,
+                    1 => n / 4 % 4 * PACKET_BITS + HEADER_BITS + n,
+                    _ => (round * 7919 + n * 4099) % (4 * PACKET_BITS),
+                };
+                if n % 3 != 0 && start % PACKET_BITS >= HEADER_BITS && (start % PACKET_BITS) + 15 <= PACKET_BITS && start / 8 + 3 < data.len() {
+                    write_bits(&mut data, start, LENGTH_BITS, [16, 23, 24, 700, 3001, 9000, 20000][(round + n) % 7]);
+                }
+                let old = read_frame(&data, start);
+                let new = read_frame_at_once(&data, start, std::mem::take(&mut buffer));
+                match (old, new) {
+                    (Some(old), Some(new)) => {
+                        assert_eq!((&old.data, old.bits, old.start, old.next), (&new.data, new.bits, new.start, new.next), "round {round}, start {start}");
+                        frames += 1;
+                        across += usize::from(start / PACKET_BITS != (start + old.bits - 1) / PACKET_BITS);
+                        buffer = new.data;
+                    }
+                    (None, None) => none += 1,
+                    (old, new) => panic!("round {round}, start {start}: {} and {}", old.is_some(), new.is_some()),
+                }
+            }
+        }
+        println!("{frames} frames the same, {across} of them across packets; none in both {none}");
+        assert!(frames > 1000 && across > 100 && none > 100);
     }
 
     #[test]

@@ -728,9 +728,9 @@ mod made {
     }
 
     const SLOTS: usize = 1 << 17;
+    static TABLE: OnceLock<Box<[Mutex<Option<Made>>]>> = OnceLock::new();
 
     fn table() -> &'static [Mutex<Option<Made>>] {
-        static TABLE: OnceLock<Box<[Mutex<Option<Made>>]>> = OnceLock::new();
         TABLE.get_or_init(|| (0..SLOTS).map(|_| Mutex::new(None)).collect())
     }
 
@@ -776,7 +776,7 @@ mod made {
         // mac (`VICTORY_HEAP_SYNC_CACHE=thread2`): the thread's own, by the wraps released.
         if by_thread2() {
             let found = RING_THREAD.with_borrow_mut(|t| {
-                t.sync_now();
+                t.sync_now(Some((key, stale)));
                 t.get(key)
             });
             // mac (`VICTORY_HEAP_SYNC_TYPED=1`): a typed view's, but in half A of its halves.
@@ -998,7 +998,7 @@ mod made {
     /// Every thread lets all it keeps go before it next takes or keeps a
     /// record (`super::typed_sweep`, its step 2; with `=thread2`).
     pub(super) fn forget_all() {
-        FORGOTTEN.fetch_add(1, Ordering::AcqRel);
+        retire(0);
     }
 
     /// Tests: [`put_since`] keeps whatever it is given, to show what it is for.
@@ -1012,14 +1012,15 @@ mod made {
     pub(super) fn put_since(made: Made, since: u64) -> bool {
         #[cfg(test)]
         let since = if TEST_KEEP_STALE.load(Ordering::Relaxed) { 0 } else { since };
-        if since == 0 || !by_thread2() {
+        if !by_thread2() {
             put(made);
             return true;
         }
-        let kept = RING_THREAD.with_borrow_mut(|t| {
-            t.sync_now();
-            (t.forgotten == since).then(|| t.put(made))
-        });
+        keep_in_ring(made, since)
+    }
+
+    fn keep_in_ring(made: Made, since: u64) -> bool {
+        let kept = RING_THREAD.with_borrow_mut(|t| t.put_current(made, since));
         if kept == Some(true) {
             THREAD2_SAID[4].fetch_add(1, Ordering::Relaxed);
         }
@@ -1030,13 +1031,7 @@ mod made {
     pub(super) fn put(made: Made) {
         // mac (`VICTORY_HEAP_SYNC_CACHE=thread2`): in the thread's own.
         if by_thread2() {
-            let replaced = RING_THREAD.with_borrow_mut(|t| {
-                t.sync_now();
-                t.put(made)
-            });
-            if replaced {
-                THREAD2_SAID[4].fetch_add(1, Ordering::Relaxed);
-            }
+            keep_in_ring(made, 0);
             return;
         }
         // mac (`VICTORY_HEAP_SYNC_CACHE=thread`): in the thread's own.
@@ -1115,8 +1110,9 @@ mod made {
     /// which the ring tells of by the wrap, and when a new wrap lands beside
     /// a used one, which changes what a range across the two is made of and
     /// nothing of a record made wholly inside one wrap, the only kind kept.
-    /// A view record spent ([`FORGOTTEN`]) still lets everything go: it is
-    /// rare (under one a frame).
+    /// With `VICTORY_HEAP_SYNC_RECORDS=1`, a released resource retires
+    /// its exact records. Without it, or on a sweep or missed history,
+    /// the entire table goes.
     pub(super) fn by_thread2() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         #[cfg(test)]
@@ -1191,13 +1187,79 @@ mod made {
             self.of_wrap.clear();
         }
 
+        /// A slot taken by another key, including a different generation
+        /// of the same record, survives. Keep the counts in sync with put().
+        fn retire_keys(&mut self, recent: &[u64; RELEASED], now: u64) {
+            let Some(count) = now.checked_sub(self.forgotten) else { return };
+            if self.forgotten == 0 || count > RELEASED as u64 {
+                return;
+            }
+            let keys = (self.forgotten..now).map(|seq| recent[seq as usize % RELEASED]);
+            // Zero means every cached typed view could have been swept.
+            // Keep the old generation, so sync() takes its full-clear path.
+            if keys.clone().any(|key| key == 0) {
+                return;
+            }
+            for key in keys {
+                let at = Self::place(key);
+                if self.wraps.get(at).is_some_and(|&id| id != 0) && self.records[at].key == key {
+                    let id = std::mem::take(&mut self.wraps[at]);
+                    self.untrack(id);
+                }
+            }
+            self.forgotten = now;
+        }
+
+        /// A release between lookup and insertion has already been
+        /// consumed by sync_now. Never reinsert a record it invalidated.
+        /// Normal slot writes hold BUILDING shared, so a matching sequence
+        /// needs neither a second atomic load nor a scan.
+        fn put_current(&mut self, mut made: Made, since: u64) -> Option<bool> {
+            self.sync_now(None);
+            if since != 0 && self.forgotten != since {
+                return None;
+            }
+            if made.seq != self.seen {
+                let (live, now) = wrap_there(made.wrap_id, made.seq);
+                if !live || now != self.seen {
+                    return None;
+                }
+                made.seq = now;
+            }
+            Some(self.put(made))
+        }
+
         /// Brings the table up to the releases and spent records of now.
-        fn sync_now(&mut self) {
+        fn sync_now(&mut self, lookup: Option<(u64, &mut u64)>) {
             let forgotten = FORGOTTEN.load(Ordering::Acquire);
             if released() == self.seen && forgotten == self.forgotten {
                 return;
             }
             let (gone, now) = gone_since(self.seen);
+            // Eager eviction would otherwise lose the stale-hit count.
+            // Count only the record this lookup was about to take.
+            if now != self.seen
+                && let Some((key, stale)) = lookup
+                && let Some(previous) = self.get(key)
+            {
+                let lost = match &gone {
+                    Gone::TooMany => true,
+                    Gone::Wraps(ids) => ids.contains(&previous.wrap_id),
+                };
+                *stale += u64::from(lost);
+            }
+            // Never wait for a writer under a slot stripe. If the sequence
+            // advanced again, the next writer could have reused the oldest
+            // entry. Leave the generation unchanged for a full clear.
+            if self.forgotten != forgotten
+                && record_retirement()
+                && matches!(&gone, Gone::Wraps(_))
+                && let Ok(recent) = RETIRED.try_read()
+                && recent.next == forgotten
+                && FORGOTTEN.load(Ordering::Acquire) == forgotten
+            {
+                self.retire_keys(&recent.keys, forgotten);
+            }
             let [all, removed] = self.sync(forgotten, gone, now);
             THREAD2_SAID[1].fetch_add(all, Ordering::Relaxed);
             THREAD2_SAID[2].fetch_add(removed, Ordering::Relaxed);
@@ -1252,6 +1314,16 @@ mod made {
             (*self.wraps.get(at)? != 0).then(|| self.records[at]).filter(|m| m.key == key)
         }
 
+        /// Stop counting one place, either reassigned or retired.
+        fn untrack(&mut self, id: u64) {
+            if let Some(n) = self.of_wrap.get_mut(&id) {
+                *n -= 1;
+                if *n == 0 {
+                    self.of_wrap.remove(&id);
+                }
+            }
+        }
+
         /// Keeps `made`; whether another record's place was taken.
         pub(super) fn put(&mut self, made: Made) -> bool {
             if self.wraps.is_empty() {
@@ -1262,12 +1334,7 @@ mod made {
             let was = std::mem::replace(&mut self.wraps[at], made.wrap_id);
             let replaced = was != 0 && self.records[at].key != made.key;
             if was != 0 && was != made.wrap_id {
-                if let Some(n) = self.of_wrap.get_mut(&was) {
-                    *n -= 1;
-                    if *n == 0 {
-                        self.of_wrap.remove(&was);
-                    }
-                }
+                self.untrack(was);
             }
             if was != made.wrap_id {
                 *self.of_wrap.entry(made.wrap_id).or_insert(0) += 1;
@@ -1324,8 +1391,47 @@ mod made {
         )
     }
 
-    /// View records spent so far ([`forget`]).
+    /// One past the most recent retirement. A view key is the entire
+    /// generation and index. Zero is reserved for typed-buffer sweeps.
     static FORGOTTEN: AtomicU64 = AtomicU64::new(1);
+
+    struct Retirements {
+        next: u64,
+        keys: [u64; RELEASED],
+    }
+
+    static RETIRED: std::sync::RwLock<Retirements> = std::sync::RwLock::new(Retirements { next: 1, keys: [0; RELEASED] });
+
+    fn record_retirement() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_HEAP_SYNC_RECORDS"))
+    }
+
+    fn retire(key: u64) {
+        if !record_retirement() {
+            FORGOTTEN.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        // Invalidate before touching the optional history. A release
+        // under VIEWS must not wait for a worker or another publisher.
+        // Zero is reserved for a lookup without a sweep guard.
+        let advance = |seq: u64| seq.wrapping_add(1).max(1);
+        let seq = FORGOTTEN
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| Some(advance(s)))
+            .expect("every retirement advances the sequence");
+        let next = advance(seq);
+        if let Ok(mut recent) = RETIRED.try_write()
+            && FORGOTTEN.load(Ordering::Acquire) == next
+        {
+            // A skipped publication leaves a gap. Retain the newest key,
+            // but mark every earlier position as a full invalidation.
+            if recent.next != seq {
+                recent.keys.fill(0);
+            }
+            recent.keys[seq as usize % RELEASED] = key;
+            recent.next = next;
+        }
+    }
 
     /// What a thread's kept records count under: `MOVE_EPOCH`, `UNMAP_EPOCH`, [`FORGOTTEN`].
     fn stamp() -> [u64; 3] {
@@ -1404,8 +1510,14 @@ mod made {
 
     /// The view record `key` is spent (its resource released): not kept.
     pub(super) fn forget(key: u64) {
-        // mac (`VICTORY_HEAP_SYNC_CACHE=thread`): the threads' tables see the step.
-        FORGOTTEN.fetch_add(1, Ordering::AcqRel);
+        // All thread tables observe the step. Only thread2 can retire
+        // a single record without invalidating unrelated entries.
+        retire(key);
+        // A release under VIEWS need not allocate the shared table. R7
+        // keeps records locally and never inserts into this table.
+        if TABLE.get().is_none() && (by_thread2() || by_thread()) {
+            return;
+        }
         let mut kept = place(key).lock().unwrap_or_else(|e| e.into_inner());
         if kept.as_ref().is_some_and(|m| m.key == key) {
             *kept = None;
@@ -1655,6 +1767,179 @@ mod made {
         }
 
         #[test]
+        fn a_delayed_insert_cannot_restore_a_released_wrap_or_erase_its_successor() {
+            let _alone = RING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut t = ThreadRing::new();
+            let mut stale = 0;
+            let key = 0xffec_0000_0000_0101;
+            let old = made(key, 0xffec_0000_0000_0201);
+            let other = made(key + 1, old.wrap_id + 1);
+            let since = let_go();
+            wrap_gone(old.wrap_id);
+            assert_eq!(t.put_current(old, 0), None);
+            assert_eq!(t.put_current(Made { typed: true, ..old }, since), None);
+            assert!(t.get(key).is_none() && t.of_wrap.is_empty());
+
+            // An intervening release of a different wrap is harmless.
+            assert_eq!(t.put_current(other, 0), Some(false));
+            assert_eq!(t.get(other.key).unwrap().seq, t.seen);
+            let successor = made(key, old.wrap_id);
+            assert_eq!(t.put_current(successor, 0), Some(false));
+            assert_eq!(t.put_current(old, 0), None);
+            assert_eq!(t.get(key).unwrap().wrap_id, successor.wrap_id);
+            assert_eq!(t.of_wrap[&successor.wrap_id], 1);
+
+            wrap_gone(other.wrap_id);
+            t.sync_now(Some((key, &mut stale)));
+            assert_eq!(stale, 0);
+            assert!(t.get(other.key).is_none());
+            wrap_gone(successor.wrap_id);
+            t.sync_now(Some((key, &mut stale)));
+            assert_eq!(stale, 1);
+            assert!(t.get(key).is_none());
+            t.sync_now(Some((key, &mut stale)));
+            assert_eq!(stale, 1);
+            assert!(t.of_wrap.is_empty());
+
+            let aged = made(key, other.wrap_id + 2);
+            for id in 0..=RELEASED as u64 {
+                wrap_gone(0xffec_0000_0100_0000 + id);
+            }
+            assert_eq!(t.put_current(aged, 0), None);
+            assert!(t.get(key).is_none());
+        }
+
+        #[test]
+        fn record_retirements_match_full_keys_and_preserve_wrap_counts() {
+            let mut t = ThreadRing::new();
+            let mut recent = [0u64; RELEASED];
+            let first = RELEASED as u64 - 2;
+            t.sync(first, Gone::Wraps(Vec::new()), 0);
+            // Same title index, different generations. Two owners of the
+            // same span. A previous occupant of a colliding index.
+            let a = (7u64 << 32) | 17;
+            let new_a = (8u64 << 32) | 17;
+            let b = (3u64 << 32) | 19;
+            let c = (9u64 << 32) | 21;
+            let mut used = [a, new_a, b, c].map(ThreadRing::place);
+            used.sort_unstable();
+            assert!(used.windows(2).all(|p| p[0] != p[1]));
+            let other = (c + 1..).find(|&k| ThreadRing::place(k) == ThreadRing::place(c)).unwrap();
+            t.put(made(a, 11));
+            t.put(made(new_a, 12));
+            t.put(made(b, 11));
+            t.put(made(c, 11));
+            assert!(t.put(made(other, 12)));
+            for (i, key) in [a, c, a, b + 1].into_iter().enumerate() {
+                recent[(first as usize + i) % RELEASED] = key;
+            }
+            let now = first + 4;
+            t.retire_keys(&recent, now);
+            assert_eq!(t.sync(now, Gone::Wraps(Vec::new()), 0), [0, 0]);
+            assert_eq!(t.get(a), None);
+            assert_eq!(t.get(c), None);
+            assert_eq!(t.get(other).unwrap().wrap_id, 12);
+            assert_eq!(t.get(new_a).unwrap().wrap_id, 12);
+            assert_eq!(t.get(b).unwrap().wrap_id, 11);
+            assert_eq!(t.of_wrap[&11], 1);
+            assert_eq!(t.of_wrap[&12], 2);
+            // Removing b by its wrap must leave new_a and other alone.
+            assert_eq!(t.sync(now, Gone::Wraps(vec![11]), 1), [0, 1]);
+            assert_eq!(t.get(b), None);
+            assert_eq!(t.sync(now, Gone::Wraps(vec![12]), 2), [0, 2]);
+            assert!(t.of_wrap.is_empty());
+        }
+
+        #[test]
+        fn record_retirements_sweeps_and_missing_history_clear_everything() {
+            let mut t = ThreadRing::new();
+            let mut recent = [17u64; RELEASED];
+            let mut from = 9;
+            t.sync(from, Gone::Wraps(Vec::new()), 1);
+            t.put(made(17, 2));
+            t.put(made(19, 5));
+            // Exactly the last RELEASED entries are still available.
+            let now = from + RELEASED as u64;
+            t.retire_keys(&recent, now);
+            assert_eq!(t.sync(now, Gone::Wraps(Vec::new()), 1), [0, 0]);
+            assert_eq!(t.get(17), None);
+            assert!(t.get(19).is_some());
+            assert_eq!(t.of_wrap.len(), 1);
+            assert!(!t.of_wrap.contains_key(&2));
+            from = now;
+            for n in [RELEASED + 1, 3] {
+                t.put(made(17, 2));
+                t.put(made(19, 5));
+                if n == 3 {
+                    recent[(from as usize + 1) % RELEASED] = 0;
+                }
+                let until = from + n as u64;
+                t.retire_keys(&recent, until);
+                assert_eq!(t.forgotten, from);
+                assert_eq!(t.sync(until, Gone::Wraps(Vec::new()), 1), [1, 0]);
+                assert_eq!((t.get(17), t.get(19)), (None, None));
+                assert!(t.of_wrap.is_empty());
+                from = until;
+            }
+        }
+
+        #[test]
+        fn record_retirements_match_a_reference_table_under_collisions() {
+            let mut t = ThreadRing::new();
+            let mut keep = vec![None; RING_SLOTS];
+            let mut recent = [0u64; RELEASED];
+            let mut seq = 1;
+            let mut state = 0xABCD_3589_u64;
+            let mut rand = || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                state ^ (state >> 32)
+            };
+            t.sync(seq, Gone::Wraps(Vec::new()), 0);
+            for turn in 0..64 {
+                let mut seen = Vec::new();
+                for _ in 0..768 {
+                    let key = rand().max(1);
+                    let wrap = 1 + (rand() % 173);
+                    let at = ThreadRing::place(key);
+                    assert_eq!(t.put(made(key, wrap)), keep[at].is_some_and(|(old, _)| old != key));
+                    keep[at] = Some((key, wrap));
+                    seen.push(key);
+                }
+                for _ in 0..(1 + rand() as usize % RELEASED) {
+                    let key = seen[rand() as usize % seen.len()];
+                    recent[seq as usize % RELEASED] = key;
+                    seq += 1;
+                    let prev = &mut keep[ThreadRing::place(key)];
+                    if prev.is_some_and(|(old, _)| old == key) {
+                        *prev = None;
+                    }
+                }
+                t.retire_keys(&recent, seq);
+                let gone = 1 + (rand() % 173);
+                let mut removed = 0;
+                let mut counts = std::collections::HashMap::with_hasher(crate::fast_keys::Keys);
+                for slot in &mut keep {
+                    if let Some((_, wrap)) = *slot {
+                        if wrap == gone {
+                            *slot = None;
+                            removed += 1;
+                        } else {
+                            *counts.entry(wrap).or_insert(0) += 1;
+                        }
+                    }
+                }
+                assert_eq!(t.sync(seq, Gone::Wraps(vec![gone]), turn + 1), [0, removed]);
+                assert_eq!(t.of_wrap, counts);
+                for (i, slot) in keep.iter().enumerate() {
+                    assert_eq!(t.wraps[i], slot.map_or(0, |(_, wrap)| wrap));
+                    if let Some((key, wrap)) = slot {
+                        assert_eq!(t.get(*key).map(|r| r.wrap_id), Some(*wrap));
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn a_burst_of_wrap_releases_matches_the_linear_scan() {
             let mut t = ThreadRing::new();
             t.sync(1, Gone::Wraps(Vec::new()), 0);
@@ -1848,6 +2133,30 @@ unsafe impl Send for MetalHeap {}
 // SAFETY: as above.
 unsafe impl Sync for MetalHeap {}
 
+/// mac (`VICTORY_HEAP_TABLES_LAZY=1`, off by default): a twin's numbers by
+/// slot come from memory the system hands out zeroed ([`slot_table`]).
+fn tables_lazy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HEAP_TABLES_LAZY"))
+}
+
+/// `len` numbers by slot, all zero. `lazy`: from memory the system hands out
+/// zeroed, where a page takes memory once something touches it; else every
+/// one is written here, and all of them take memory, those of the slots the
+/// title never uses too. From WinMac #571 (b5d43606, by dartersfloss,
+/// crates/winmac-gpu/src/descriptor/metal.rs `zeroed_slots`,
+/// GPL-3.0-or-later), where it is so without a switch.
+fn slot_table(len: usize, lazy: bool) -> Box<[AtomicU64]> {
+    if !lazy {
+        return (0..len).map(|_| AtomicU64::new(0)).collect();
+    }
+    const { assert!(align_of::<AtomicU64>() == align_of::<u64>() && size_of::<AtomicU64>() == size_of::<u64>()) };
+    let words = Box::into_raw(vec![0u64; len].into_boxed_slice());
+    // SAFETY: ours alone; an `AtomicU64` has the bit validity of a `u64`, and
+    // (checked above) its size and alignment, so the box is freed as it was made.
+    unsafe { Box::from_raw(words as *mut [AtomicU64]) }
+}
+
 impl MetalHeap {
     /// A twin of `count` slots, all null. Returned in `Arc` so its address is
     /// fixed in memory before any slot registers itself in [`USES`].
@@ -1876,9 +2185,11 @@ impl MetalHeap {
             unsafe { VirtualFree(entries.cast(), 0, MEM_RELEASE) };
             return None;
         };
-        let keys = (0..count).map(|_| AtomicU64::new(0)).collect();
-        let slot_wraps = (0..count).map(|_| AtomicU64::new(0)).collect();
-        let slot_nulls = (0..count).map(|_| AtomicU64::new(0)).collect();
+        let lazy = tables_lazy();
+        let by_slot = || slot_table(count as usize, lazy);
+        let keys = by_slot();
+        let slot_wraps = by_slot();
+        let slot_nulls = by_slot();
         let chunks = (count as usize).div_ceil(1 << WRAP_CHUNK_SHIFT);
         let chunk_seen = (0..chunks).map(|_| [const { AtomicU64::new(0) }; 8]).collect();
         // Every entry a null one to begin with: the title's unwritten slots
@@ -1912,13 +2223,19 @@ impl MetalHeap {
             depth_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             texback_slots: RwLock::new(HashMap::new()),
             texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            slot_tex_root: (!sampler && crate::metal::barrier_stats::wave_dry()).then(|| (0..count).map(|_| AtomicU64::new(0)).collect()),
+            slot_tex_root: (!sampler && crate::metal::barrier_stats::wave_dry()).then(by_slot),
             put_off: Mutex::new(Vec::new()),
             draining: Mutex::new(()),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             late_missed: AtomicU64::new(0),
-            slot_mip_idents: if sampler || !crate::mips::on() { Box::default() } else { (0..count).map(|_| AtomicU64::new(0)).collect() },
+            slot_mip_idents: if sampler || !crate::mips::on() { Box::default() } else { by_slot() },
         };
+        if lazy && count > 0 {
+            // (The keys are read for every slot at the first scan.)
+            let tables = 2 + u64::from(heap.slot_tex_root.is_some()) + u64::from(!heap.slot_mip_idents.is_empty());
+            let most_kib = u64::from(count) * 8 * tables >> 10;
+            tracing::info!(slots = count, sampler, most_kib, "VICTORY_HEAP_TABLES_LAZY=1: a heap's numbers by slot take memory where a slot is used");
+        }
         if !sampler {
             // The null views shaders read where a slot holds no buffer view:
             // null raw views with a stand-in for typed accesses (a texture
@@ -2163,7 +2480,8 @@ impl MetalHeap {
         self.settled_view(index, key)
     }
 
-    fn settled_view(&self, index: u32, key: u64) -> Option<u64> {
+    /// Return a current, settled mirror for the expected title descriptor generation.
+    pub(crate) fn settled_view(&self, index: u32, key: u64) -> Option<u64> {
         if self.sampler || index >= self.count || matches!(key, 0 | FORGOTTEN_KEY) {
             return None;
         }
@@ -3861,13 +4179,13 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         }
         View::Sampler(words) if sampler => {
             meta.kind = kind::SAMPLER;
-            sampler_entry(*words)
+            heap_sampler_entry(*words)
         }
         View::ConsoleSampler(words) if sampler => {
             meta.kind = kind::SAMPLER;
-            let d = crate::sampler::console(words, true);
+            let d = crate::sampler::console_with(words, true, crate::sampler::second_bias_now());
             let b = d.BorderColor;
-            sampler_entry([
+            heap_sampler_entry([
                 d.Filter.0 as u32,
                 d.AddressU.0 as u32,
                 d.AddressV.0 as u32,
@@ -4030,10 +4348,56 @@ fn note_placed_miss(resource: &[u32; 14], desc: &[u32; 16]) {
     }
 }
 
+// B8G8R8X8 SRVs adapted 2026-12-29 from WinMac 9aca9480 by Alyx-ML
+// (GPL-3.0-or-later) via Animacustoms/ZverDVD 0.6.5, 098a8d38.
+fn bgrx_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NO_ALPHA_IS_ONE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Requested swizzle and the original swizzle to retry if Metal refuses it.
+/// Only consult the resource for inherited formats. BGRA and BGRX aliases
+/// can share a Metal texture, while an explicit view selects its own format.
+fn view_swizzles(
+    format: u64,
+    mapping: u32,
+    unordered: bool,
+    dxgi: u32,
+    enabled: impl FnOnce() -> bool,
+    inherited: impl FnOnce() -> u32,
+) -> (u64, u64) {
+    use crate::metal::format::mtl;
+    if unordered {
+        return (0, 0);
+    }
+    let ordinary = srv_swizzle(format, mapping, false);
+    if matches!(format, mtl::BGRA8_UNORM | mtl::BGRA8_UNORM_SRGB) && enabled() {
+        let viewed = if dxgi == 0 { inherited() } else { dxgi };
+        if matches!(crate::resource::pc_format(viewed), 88 | 92 | 93) {
+            return (srv_swizzle(format, mapping, true), ordinary);
+        }
+    }
+    (ordinary, ordinary)
+}
+
+fn mapped_view<T>(swizzle: u64, ordinary: u64, mut make: impl FnMut(u64) -> Option<T>) -> Option<T> {
+    if swizzle == ordinary {
+        return make(ordinary);
+    }
+    if let Some(view) = make(swizzle) {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("VICTORY_NO_ALPHA_IS_ONE: B8G8R8X8 shader view reads one for alpha"));
+        return Some(view);
+    }
+    static REFUSED: std::sync::Once = std::sync::Once::new();
+    REFUSED.call_once(|| tracing::warn!("VICTORY_NO_ALPHA_IS_ONE: Metal refused a B8G8R8X8 view, retrying its original mapping"));
+    make(ordinary)
+}
+
 /// D3D12 `Shader4ComponentMapping` plus format channel-order differences as
 /// Metal's packed `ViewArgs.swizzle` (0 for identity; bit 32 marks a non-identity
 /// swizzle so an all-zero channel map is not mistaken for identity).
-fn srv_swizzle(format: u64, mapping: u32) -> u64 {
+fn srv_swizzle(format: u64, mapping: u32, opaque: bool) -> u64 {
     use crate::metal::format::mtl;
     // MTLTextureSwizzle: Zero=0, One=1, Red=2, Green=3, Blue=4, Alpha=5.
     let base: [u8; 4] = match format {
@@ -4042,6 +4406,8 @@ fn srv_swizzle(format: u64, mapping: u32) -> u64 {
         mtl::X32_STENCIL8 => [0, 2, 0, 1],
         // D3D12 B4G4R4A4_UNORM [B,G,R,A] vs Metal ABGR4Unorm [A,B,G,R].
         mtl::ABGR4_UNORM => [3, 4, 5, 2],
+        // Substitute one before the title remaps or replicates channels.
+        mtl::BGRA8_UNORM | mtl::BGRA8_UNORM_SRGB if opaque => [2, 3, 4, 1],
         _ => [2, 3, 4, 5],
     };
     let m = if mapping == 0 { 0x1688 } else { mapping };
@@ -4179,13 +4545,18 @@ fn texture_entry_of(
             && !res.is_null()
             && crate::resource::texture_memory(res).is_some_and(|(_, rd)| crate::resource::pc_format(rd.format) == 67)
     };
+    let channels = |format, mapping, dxgi| {
+        view_swizzles(format, mapping, unordered, dxgi, bgrx_enabled, || {
+            crate::resource::texture_memory(resource).map_or(t.console_format, |(_, rd)| rd.format)
+        })
+    };
     let Some(d) = desc else {
         crate::metal::texture::note_viewed_mip(&t, 0);
         let format = if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format };
-        let swizzle = if unordered { 0 } else { srv_swizzle(format, 0x1688) };
+        let (swizzle, ordinary) = channels(format, 0x1688, 0);
         if format != t.format || swizzle != 0 {
             let slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
-            let view = t.view((format, t.kind, 0, t.mips, 0, slices, swizzle))?;
+            let view = mapped_view(swizzle, ordinary, |s| t.view((format, t.kind, 0, t.mips, 0, slices, s)))?;
             return Some(Entry { gpu: 0, view: observe(view.resource_id), metadata: 0 });
         }
         return Some(Entry { gpu: 0, view: observe(t.resource_id), metadata: 0 });
@@ -4260,8 +4631,8 @@ fn texture_entry_of(
     } else {
         requested
     };
-    let swizzle = if unordered { 0 } else { srv_swizzle(format, d[2]) };
-    let Some(view) = t.view((format, kind, level, levels, slice, slices, swizzle)) else {
+    let (swizzle, ordinary) = channels(format, d[2], dxgi);
+    let Some(view) = mapped_view(swizzle, ordinary, |s| t.view((format, kind, level, levels, slice, slices, s))) else {
         static VIEW_FAILS: AtomicU64 = AtomicU64::new(0);
         if VIEW_FAILS.fetch_add(1, Ordering::Relaxed) < 12 {
             tracing::warn!(
@@ -4891,6 +5262,56 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
 /// Metal sampler states by D3D12 description, made once each.
 static SAMPLERS: Mutex<Option<HashMap<[u32; 13], (Handle, u64)>>> = Mutex::new(None);
 
+// Optional anisotropy floor adapted 2026-12-29 from WinMac 7d2b6d9f (#719)
+// by Petre (GPL-3.0-or-later) via Animacustoms/ZverDVD 0.6.5, 098a8d38.
+fn anisotropy_floor(value: Option<&str>) -> u32 {
+    value.map(str::trim)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u32>().ok())
+        .map_or(1, |n| n.clamp(1, 16))
+}
+
+fn heap_sampler_entry(words: [u32; 13]) -> Entry {
+    static LEAST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let least = || *LEAST.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_ANISOTROPY").ok();
+        let n = anisotropy_floor(asked.as_deref());
+        if n > 1 {
+            tracing::info!("VICTORY_METAL_ANISOTROPY: minimum {n}x on eligible anisotropic heap samplers");
+        } else if asked.is_some_and(|v| !matches!(v.trim(), "" | "0" | "1")) {
+            tracing::warn!("VICTORY_METAL_ANISOTROPY: invalid value, keeping the title's samplers");
+        }
+        n
+    });
+    heap_sampler_with(words, least, sampler_entry)
+}
+
+/// Only ordinary anisotropic heap samplers (point or linear mip filtering).
+/// A single sample can stand for a point sampler. Comparison, min/max, and
+/// unknown filters keep the title's count. Static tables bypass this path.
+fn heap_sampler_with(
+    words: [u32; 13],
+    least: impl FnOnce() -> u32,
+    mut make: impl FnMut([u32; 13]) -> Entry,
+) -> Entry {
+    if matches!(words[0], 0x54 | 0x55) && (2..16).contains(&words[5]) {
+        let n = least().min(16);
+        if n > words[5] {
+            // Key the cache by the effective description. Retry the original
+            // on refusal so a quality option cannot replace a valid sampler with null.
+            let mut raised = words;
+            raised[5] = n;
+            let entry = make(raised);
+            if entry.gpu != 0 {
+                return entry;
+            }
+            static REFUSED: std::sync::Once = std::sync::Once::new();
+            REFUSED.call_once(|| tracing::warn!("VICTORY_METAL_ANISOTROPY: retrying the title's original sampler"));
+        }
+    }
+    make(words)
+}
+
 /// A sampler entry for a D3D12 sampler description (as 13 words: filter,
 /// address U V W, LOD bias, anisotropy, compare, border RGBA, LOD min and
 /// max): the Metal sampler's id, and its LOD bias in the metadata.
@@ -5040,6 +5461,84 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bgrx_only_overrides_shader_views_of_the_selected_format() {
+        use crate::metal::format::mtl;
+        let opaque = (0x1_0104_0302, 0);
+        for (dxgi, format) in [(88, mtl::BGRA8_UNORM), (92, mtl::BGRA8_UNORM), (93, mtl::BGRA8_UNORM_SRGB)] {
+            assert_eq!(view_swizzles(format, 0, false, 0, || true, || dxgi), opaque);
+            assert_eq!(view_swizzles(format, 0x1688, false, dxgi, || true, || panic!()), opaque);
+            assert_eq!(view_swizzles(format, 0, false, 0, || false, || panic!()), (0, 0));
+            assert_eq!(view_swizzles(format, 0x16db, true, dxgi, || panic!(), || panic!()), (0, 0));
+        }
+        for dxgi in [87, 90, 91, 999] {
+            let format = if dxgi == 91 { mtl::BGRA8_UNORM_SRGB } else { mtl::BGRA8_UNORM };
+            assert_eq!(view_swizzles(format, 0, false, dxgi, || true, || 88), (0, 0));
+        }
+        let stencil = 0x1_0100_0200;
+        assert_eq!(view_swizzles(mtl::X32_STENCIL8, 0, false, 88, || panic!(), || panic!()), (stencil, stencil));
+    }
+
+    #[test]
+    fn bgrx_substitutes_alpha_before_component_mapping() {
+        use crate::metal::format::mtl::BGRA8_UNORM;
+        let channels = |mapping, enabled| view_swizzles(BGRA8_UNORM, mapping, false, 88, || enabled, || panic!());
+        let alpha = 3 | (3 << 3) | (3 << 6) | (3 << 9) | (1 << 12);
+        assert_eq!(channels(alpha, true), (0x1_0101_0101, 0x1_0505_0505));
+        assert_eq!(channels(alpha, false), (0x1_0505_0505, 0x1_0505_0505));
+        // [alpha, force-zero, force-one, red] keeps red in the output alpha channel.
+        let mixed = 3 | (4 << 3) | (5 << 6) | (1 << 12);
+        assert_eq!(channels(mixed, true), (0x1_0201_0001, 0x1_0201_0005));
+        let zero = 4 | (4 << 3) | (4 << 6) | (4 << 9) | (1 << 12);
+        assert_eq!(channels(zero, true), (1 << 32, 1 << 32));
+    }
+
+    #[test]
+    fn bgrx_retries_only_a_refused_override() {
+        let mut attempts = Vec::new();
+        let opaque = 0x1_0104_0302;
+        let result = mapped_view(opaque, 0, |s| {
+            attempts.push(s);
+            (s == 0).then_some(17)
+        });
+        assert_eq!(result, Some(17));
+        assert_eq!(attempts, [opaque, 0]);
+        attempts.clear();
+        let result = mapped_view(opaque, 0, |s| {
+            attempts.push(s);
+            Some(s)
+        });
+        assert_eq!(result, Some(opaque));
+        assert_eq!(attempts, [opaque]);
+        attempts.clear();
+        let result = mapped_view(0, 0, |s| {
+            attempts.push(s);
+            None::<u64>
+        });
+        assert_eq!(result, None);
+        assert_eq!(attempts, [0]);
+    }
+
+    /// The two allocation paths have the same zero state and independent slots.
+    #[test]
+    fn lazy_slot_tables_preserve_atomic_slot_values() {
+        for lazy in [false, true] {
+            assert!(slot_table(0, lazy).is_empty());
+            for len in [1, 513, 8193] {
+                let slots = slot_table(len, lazy);
+                assert_eq!(slots.len(), len);
+                let mut wanted = vec![0u64; len];
+                for (i, value) in [(0, 1), (len / 2, u64::MAX), (len - 1, 42)] {
+                    assert_eq!(slots[i].swap(value, Ordering::Relaxed), wanted[i]);
+                    wanted[i] = value;
+                }
+                for (slot, expected) in slots.iter().zip(wanted) {
+                    assert_eq!(slot.load(Ordering::Relaxed), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn slot_keys_preserve_view_and_clear_comparisons() {
@@ -5941,10 +6440,10 @@ mod tests {
         // SAFETY: both hold 64 x 64 texels of 16 bytes three times; the GPU is idle when they are looked at.
         let (given, got) = unsafe { (std::slice::from_raw_parts_mut(from.cpu as *mut f32, N * N * 4), std::slice::from_raw_parts(out.cpu as *const f32, 3 * N * N * 4)) };
         let textures = [(); 3].map(|_| crate::metal::texture::texture(crate::resource::test_texture_written(N as u64, N as u32, 2)).expect("a texture"));
-        // (The bridge's own converter flags have every 2D texture read as an
-        // array, 0x200; those the title runs with, 0x487, do not.)
-        let flags = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
-        let kind = if flags.is_none_or(|f| f & 0x200 != 0) { crate::metal::texture::kind::TWO_ARRAY } else { crate::metal::texture::kind::TWO };
+        // reads_its_own_texture declares Texture2D UAVs. As in
+        // texture_entry_of, match the view to the program even when
+        // the converter mask includes 0x200.
+        let kind = crate::metal::texture::kind::TWO;
         for (k, t) in textures.iter().enumerate() {
             let view = t.view((t.format, kind, 0, 1, 0, 1, 0)).expect("a view");
             let entry = Entry { gpu: 0, view: view.resource_id, metadata: 0 };
@@ -5988,6 +6487,83 @@ mod tests {
         }
     }
 
+    /// A separate Texture2DArray program addresses layer one of a two-layer
+    /// view that starts at slice one. Only physical slice two may change.
+    #[test]
+    fn an_array_texture_read_before_it_is_written_uses_the_view_base() {
+        use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+        use victory_shader::emit::test_programs;
+        let Some(m) = crate::metal::metal().filter(|_| std::env::var_os("VICTORY_MSC_LIB").is_some()) else {
+            println!("SKIPPED an_array_texture_read_before_it_is_written_uses_the_view_base: no Metal bridge or converter");
+            return;
+        };
+        let layout = RootLayout {
+            params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All }],
+            samplers: Vec::new(),
+            flags: RootLayout::flags_for(true),
+        };
+        const N: usize = 16;
+        const TEXELS: usize = N * N;
+        const IMAGES: usize = 3 * 4;
+        let (row, image, size) = (16 * N as u64, 16 * TEXELS as u64, [N as u32, N as u32, 1]);
+        let heap = m.new_buffer(1 << 16).expect("heap");
+        let from = m.new_buffer(1 << 16).expect("upload");
+        let out = m.new_buffer(1 << 16).expect("readback");
+        let textures = [(); 3].map(|_| {
+            let resource = crate::resource::test_texture_shaped(N as u64, N as u32, 2, 1, 4, 4, 1);
+            crate::metal::texture::texture(resource).expect("RGBA32F array")
+        });
+        for (i, t) in textures.iter().enumerate() {
+            let view = t.view((t.format, crate::metal::texture::kind::TWO_ARRAY, 0, 1, 1, 2, 0)).expect("middle slices");
+            // SAFETY: slots 1–3 of a new 64 KiB heap.
+            unsafe { (heap.cpu as *mut Entry).add(i + 1).write(Entry { gpu: 0, view: view.resource_id, metadata: 0 }) };
+        }
+        let given: Vec<[f32; 4]> = (0..IMAGES * TEXELS).map(|i| std::array::from_fn(|c| (4 * i + c + 1) as f32)).collect();
+        // SAFETY: twelve RGBA32F images total 48 KiB. The GPU has not used this buffer yet.
+        unsafe { std::ptr::copy_nonoverlapping(given.as_ptr(), from.cpu as *mut [f32; 4], given.len()) };
+        let programs = [false, true].map(|own| test_programs::reads_its_own_texture_array(own, 1));
+        assert!(programs[0] != programs[1], "the array read was not rewritten");
+        for (j, program) in programs.iter().enumerate() {
+            let container = with_root_signature(program, &layout.serialize()).expect("root signature");
+            let pipe = m.compute_pipeline(&container).expect("array pipeline");
+            let mut s = crate::metal::Stream::default();
+            for i in 0..IMAGES {
+                s.upload(from.handle, i as u64 * image, row, image, textures[i / 4].handle, 0, (i % 4) as u32, [0; 3], size);
+            }
+            s.dispatch(pipe.handle, pipe.threads, (heap.handle, 0), &[0; 16], [N as u32 / 8, N as u32 / 8, 1]);
+            s.barrier();
+            for i in 0..IMAGES {
+                s.download(textures[i / 4].handle, 0, (i % 4) as u32, [0; 3], size, out.handle, i as u64 * image, row, image);
+            }
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "GPU errors");
+            // SAFETY: the GPU has finished. This borrow of the 48 KiB ends before the next submission.
+            let got = unsafe { std::slice::from_raw_parts(out.cpu as *const [f32; 4], given.len()) };
+            for i in 0..TEXELS {
+                let (x, y) = ((i % N) as f32, (i / N) as f32);
+                let place = [x, y, x, y];
+                let old = given[6 * TEXELS + i];
+                let new = std::array::from_fn(|c| old[c] * 0.5 + place[c]);
+                let sum = std::array::from_fn(|c| old[c] + new[c]);
+                for image in 0..IMAGES {
+                    let k = image * TEXELS + i;
+                    let want = match image {
+                        2 => place,
+                        6 => new,
+                        10 => sum,
+                        _ => given[k],
+                    };
+                    assert_eq!(got[k], want, "array program {j}, image {image}, texel {i}");
+                }
+            }
+            m.release(pipe.handle);
+        }
+        for h in [from.handle, out.handle, heap.handle] {
+            m.release(h);
+        }
+    }
+
     /// What a compute program writes to an R8G8B8A8_UNORM texture is D3D12's:
     /// a NaN 0, past 1 the most, below 0 nothing. With
     /// `VICTORY_MSC_STAGE_FLAGS=1` only `VICTORY_MSC_COMPUTE_UNORM=1` asks the
@@ -6017,8 +6593,7 @@ mod tests {
         // The third texture, normalized, takes 1.5 of what the second held and
         // the place (its `old` plus half of it plus (x, y, x, y)).
         let textures = [2, 2, 28].map(|format| crate::metal::texture::texture(crate::resource::test_texture_written(N.into(), N, format)).expect("a texture"));
-        let flags = std::env::var("VICTORY_METAL_MSC_FLAGS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
-        let kind = if flags.is_none_or(|f| f & 0x200 != 0) { crate::metal::texture::kind::TWO_ARRAY } else { crate::metal::texture::kind::TWO };
+        let kind = crate::metal::texture::kind::TWO;
         for (k, t) in textures.iter().enumerate() {
             let view = t.view((t.format, kind, 0, 1, 0, 1, 0)).expect("a view");
             // SAFETY: entries 1 to 3 of the heap.
@@ -6086,7 +6661,7 @@ mod tests {
         const N: usize = 64;
         let (from, out) = (m.new_buffer(1 << 20).expect("buffer"), m.new_buffer(8 << 20).expect("buffer"));
         let textures = [(); 4].map(|_| crate::metal::texture::texture(crate::resource::test_texture_written_mips(N as u64, N as u32, 2, 2)).expect("a texture"));
-        let kind = if flags.is_none_or(|f| f & 0x200 != 0) { crate::metal::texture::kind::TWO_ARRAY } else { crate::metal::texture::kind::TWO };
+        let kind = crate::metal::texture::kind::TWO;
         for (k, t) in textures[..3].iter().enumerate() {
             let view = t.view((t.format, kind, 1, 1, 0, 1, 0)).expect("a view of the second level");
             // SAFETY: entries 1 to 3 of the heap.
@@ -8522,6 +9097,72 @@ mod tests {
         // A typed SRV of RGBA32F: 16 bytes an element; clipped to the buffer.
         let typed = [2, 1, 0x1688, 0, 4, 0, 1000, 0, 0, 0];
         assert_eq!(buffer_range(&typed, false, 1024), (64, 960));
+    }
+
+    #[test]
+    fn heap_anisotropy_clamps_the_floor_and_ignores_invalid_values() {
+        assert_eq!(anisotropy_floor(None), 1);
+        for s in ["", "0", "1", "-4", "+8", "2.5", "16x", "0x10", "4294967296", "on"] {
+            assert_eq!(anisotropy_floor(Some(s)), 1, "{s:?}");
+        }
+        for (s, n) in [("2", 2), (" 8 ", 8), ("16", 16), ("17", 16), ("4294967295", 16)] {
+            assert_eq!(anisotropy_floor(Some(s)), n, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn heap_anisotropy_only_raises_ordinary_multisample_filters() {
+        let original = [0x55, 3, 2, 1, (-1.5f32).to_bits(), 8, 1, 0, 0, 0, 0, 0, 13.0f32.to_bits()];
+        let made = Entry { gpu: 17, view: 0, metadata: u64::from(original[4]) };
+        for filter in [0x54, 0x55] {
+            let mut words = original;
+            words[0] = filter;
+            for (least, count) in [(1, 8), (2, 8), (8, 8), (12, 12), (16, 16), (u32::MAX, 16)] {
+                let mut expected = words;
+                expected[5] = count;
+                let entry = heap_sampler_with(words, || least, |got| {
+                    assert_eq!(got, expected);
+                    let args = sampler_args(&got);
+                    assert_eq!((args.anisotropy, args.mip), (u64::from(count), 1 + u64::from(filter & 1)));
+                    made
+                });
+                assert_eq!(entry, made);
+            }
+        }
+        for filter in [0x00, 0x14, 0x15, 0x40, 0x54, 0x55, 0xd4, 0xd5, 0x155, 0x1d5, 0x255, u32::MAX] {
+            for count in [0, 1, 4, 16, 17, u32::MAX] {
+                if matches!(filter, 0x54 | 0x55) && count == 4 {
+                    continue;
+                }
+                let mut words = original;
+                words[0] = filter;
+                words[5] = count;
+                let entry = heap_sampler_with(words, || panic!(), |got| {
+                    assert_eq!(got, words);
+                    made
+                });
+                assert_eq!(entry, made);
+            }
+        }
+    }
+
+    #[test]
+    fn heap_anisotropy_retries_only_a_refused_override() {
+        let original = [0x55, 1, 1, 1, 0, 4, 1, 0, 0, 0, 0, 0, 0];
+        let mut calls = Vec::new();
+        let entry = heap_sampler_with(original, || 16, |got| {
+            calls.push(got[5]);
+            Entry { gpu: if got == original { 9 } else { 0 }, ..Entry::default() }
+        });
+        assert_eq!(entry.gpu, 9);
+        assert_eq!(calls, [16, 4]);
+        calls.clear();
+        let entry = heap_sampler_with(original, || 1, |got| {
+            calls.push(got[5]);
+            Entry::default()
+        });
+        assert_eq!(entry.gpu, 0);
+        assert_eq!(calls, [4]);
     }
 
     #[test]

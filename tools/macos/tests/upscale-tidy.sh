@@ -93,6 +93,73 @@ static void fetch(id<MTLTexture> t, void *to, NSUInteger row) {
     [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toBuffer:o destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * H];
     [e endEncoding]; [b commit]; [b waitUntilCompleted]; memcpy(to, o.contents, row * H);
 }
+
+// Padding is legal storage in this fixture. A stray access from a partial
+// tile changes a sentinel deterministically, even when Metal would otherwise
+// discard an out-of-bounds write. Exercise both sides of the wire barrier.
+static int tidy_edges(void) {
+    enum { X=13, Y=9, P=16, N=P*P };
+    id<MTLTexture> rgb = tex(MTLPixelFormatRGBA16Float, X, Y, MTLTextureUsageShaderRead);
+    id<MTLTexture> z0 = tex(MTLPixelFormatDepth32Float, X, Y, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+    id<MTLTexture> v0 = tex(MTLPixelFormatRG16Float, P, P, MTLTextureUsageShaderRead);
+    id<MTLTexture> rgba = tex(MTLPixelFormatRGBA16Float, P, P, MTLTextureUsageShaderWrite);
+    id<MTLTexture> z1 = tex(MTLPixelFormatR32Float, P, P, MTLTextureUsageShaderWrite);
+    id<MTLTexture> v1 = tex(MTLPixelFormatRG16Float, P, P, MTLTextureUsageShaderWrite);
+    __fp16 in[X*Y*4], vec[N][2], c1[N][4], vel[N][2];
+    float z[N];
+    for (int i=0; i<X*Y*4; ++i) in[i] = .5f;
+    for (int i=0; i<N; ++i) { vec[i][0] = 3; vec[i][1] = -2; }
+    MTLRegion all = MTLRegionMake2D(0,0,P,P);
+    [rgb replaceRegion:MTLRegionMake2D(0,0,X,Y) mipmapLevel:0 withBytes:in bytesPerRow:X*8];
+    [v0 replaceRegion:all mipmapLevel:0 withBytes:vec bytesPerRow:P*4];
+    id<MTLCommandQueue> queue0 = [device newCommandQueue];
+    id<MTLBuffer> counts = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> tiles = [device newBufferWithLength:UP_TIDY_SEATS*4 options:MTLResourceStorageModeShared];
+    assert(queue0 && counts && tiles && up_tidy_pipe[0]);
+    int bad=0;
+    for (unsigned wires=0; wires<=1; ++wires) {
+        for (int i=0; i<N; ++i) {
+            z[i] = -3;
+            vel[i][0] = vel[i][1] = -4;
+            for (int j=0; j<4; ++j) c1[i][j] = -5;
+        }
+        [rgba replaceRegion:all mipmapLevel:0 withBytes:c1 bytesPerRow:P*8];
+        [z1 replaceRegion:all mipmapLevel:0 withBytes:z bytesPerRow:P*4];
+        [v1 replaceRegion:all mipmapLevel:0 withBytes:vel bytesPerRow:P*4];
+        id<MTLCommandBuffer> b = [queue0 commandBuffer];
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.depthAttachment.texture=z0;
+        pass.depthAttachment.loadAction=MTLLoadActionClear;
+        pass.depthAttachment.storeAction=MTLStoreActionStore;
+        pass.depthAttachment.clearDepth=.25;
+        [[b renderCommandEncoderWithDescriptor:pass] endEncoding];
+        id<MTLComputeCommandEncoder> e = [b computeCommandEncoder];
+        uint32_t k[8] = { X,Y,1,0,wires,0,UP_TIDY_SEATS,0 };
+        [e setComputePipelineState:up_tidy_pipe[0]];
+        [e setBytes:k length:sizeof k atIndex:0];
+        [e setBuffer:counts offset:0 atIndex:1];
+        [e setBuffer:tiles offset:0 atIndex:2];
+        [e setTexture:rgb atIndex:0]; [e setTexture:z0 atIndex:1]; [e setTexture:v0 atIndex:2];
+        [e setTexture:rgba atIndex:3]; [e setTexture:z1 atIndex:4]; [e setTexture:v1 atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake(P/8,P/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+        [e endEncoding]; [b commit]; [b waitUntilCompleted];
+        assert(b.status==MTLCommandBufferStatusCompleted);
+        [rgba getBytes:c1 bytesPerRow:P*8 fromRegion:all mipmapLevel:0];
+        [z1 getBytes:z bytesPerRow:P*4 fromRegion:all mipmapLevel:0];
+        [v1 getBytes:vel bytesPerRow:P*4 fromRegion:all mipmapLevel:0];
+        int active=0, padding=0;
+        for (int i=0; i<N; ++i) {
+            const int on = i%P<X && i/P<Y;
+            int ok = z[i]==(on?.25f:-3.f) && vel[i][0]==(on?3:-4) && vel[i][1]==(on?-2:-4);
+            for (int j=0; j<4; ++j) ok &= c1[i][j]==(on?.5f:-5.f);
+            if (!ok) { if (on) ++active; else ++padding; }
+        }
+        printf("partial tile wires %u: %d/%d active and %d/%d padding mismatches\n",
+               wires, active, X*Y, padding, N-X*Y);
+        bad += active+padding;
+    }
+    return !!bad;
+}
 int main(int argc, char **argv) {
     @autoreleasepool {
         const int wires = getenv("VICTORY_METALFX_WIRES") != NULL, dither = getenv("VICTORY_METALFX_DITHER") != NULL, gen = getenv("VICTORY_FRAMEGEN") != NULL;
@@ -128,6 +195,7 @@ int main(int argc, char **argv) {
             if (scaler == 2 && !tidy) frame(0, 1);
             usleep(20000);
         }
+        if (getenv("TIDY_EDGE_ONLY")) return tidy_edges();
         frame(0, 1); // Exercise the requested paths together before scoring.
         // Reversed convention disabled. A requested standalone clamp still applies.
         frame(0, 0);
@@ -179,6 +247,7 @@ C
 sdk=$(sed -n '/| \/usr\/bin\/clang -arch x86_64 -mmacosx-version-min=15.0/,$p' "$src" | grep -oE '\-framework [A-Za-z]+|\-weak_framework [A-Za-z]+|-l[a-z0-9]+' | sort -u | tr '\n' ' ')
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wno-everything "$tmp/t.m" $sdk -o "$tmp/t"
 run() { name=$1; shift; env VICTORY_METALFX_CLEAN_INPUT=0 VICTORY_METAL_CACHE="$tmp" VICTORY_METAL_UPSCALER=metalfx "$@" "$tmp/t" 2>"$tmp/$name.err" || { tail -5 "$tmp/$name.err"; exit 1; }; }
+run edges VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1 VICTORY_FRAMEGEN=mvfg TIDY_EDGE_ONLY=1
 run off
 run both VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1
 run wires VICTORY_METALFX_WIRES=1

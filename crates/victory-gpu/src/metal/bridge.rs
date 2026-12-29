@@ -19,7 +19,10 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 54;
+pub(crate) const ABI: u64 = 65;
+
+/// The bridge supplies its own wire coverage fragment program.
+pub(crate) const WIRE_OVERLAY: u64 = 1 << 34;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +62,9 @@ pub(crate) enum Call {
     ThreadLevel = 26,
     /// mac (`VICTORY_DSTORAGE_CHECK`; ABI 50): [`MemoryWritable`].
     MemoryWritable = 27,
+    /// SebMac ABI 65. Check the two wire resolve kernels before replacing a scene draw.
+    RainReady = 28,
+    SmallPassReady = 29,
 }
 
 /// `memory_writable` (`VICTORY_DSTORAGE_CHECK`): whether `len` bytes from
@@ -564,6 +570,20 @@ impl Bridge {
     pub(crate) unsafe fn call<T>(&self, call: Call, args: &mut T) -> i32 {
         // SAFETY: the caller passes the entry's struct.
         unsafe { (self.unix_call)(self.handle, call as u32, (args as *mut T).cast()) }
+    }
+
+    pub(crate) fn small_pass_ready(&self) -> bool {
+        let mut there = 0u64;
+        // SAFETY: one initialized word, written before return.
+        let status = unsafe { self.call(Call::SmallPassReady, &mut there) };
+        status == 0 && there == 1
+    }
+
+    pub(crate) fn wires_ready(&self) -> bool {
+        let mut there = 1u64;
+        // SAFETY: one initialized word, read and written before return.
+        let status = unsafe { self.call(Call::RainReady, &mut there) };
+        status == 0 && there == 1
     }
 
     /// mac: the library's ABI, asked without making the device ([`Call::Init`]

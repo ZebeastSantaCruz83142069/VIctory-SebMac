@@ -4,7 +4,7 @@
 
 ## Open it
 
-1. With the game closed, open **Builds → Refresh** in VIctory Launcher 1.1.11 (build 15). Select the [v0.1.8 R7 runtime](sebmac-setup.md#3-stage-the-release-runtime), choose **Verify files** and check the **Selected** badge. The launcher lists builds already on your Mac. To roll back, quit the game and select your previous build. The v0.1.7 release has the earlier single-list menu.
+1. With the game closed, open **Builds → Refresh** in VIctory Launcher 1.1.12 (build 16). Select the [v0.1.9 R7 runtime](sebmac-setup.md#3-stage-the-release-runtime), choose **Verify files** and check the **Selected** badge. The launcher lists builds already on your Mac. To roll back, quit the game and select your previous build. The v0.1.7 release has the earlier single-list menu.
 2. Under **Controls → In-game overlay**, leave **Victory-SebMac Mod Menu** on. The switch is on by default. If you added a custom `VICTORY_MOD_MENU` line in **All switches**, that line takes precedence. Remove it to use the toggle.
 3. Press **Play**. Once the game is in front and has drawn a picture, tap **F7**. **⌘ Shift M** is an alternative when Wine forwards the Command key. Opening the panel takes the keyboard. Once it is open, a controller works it too.
 
@@ -56,7 +56,7 @@ Other combinations show **Custom**. Selecting a preset replaces all seven Drive 
 2. Press **F6** again for the normal camera.
 3. To enable it from the panel, press **F7 → 3**, highlight **First person** on the View page and, if it is off, press **Return → Esc**. Delete (⌫) on that row turns it off. **R** resets all controls, effects and timing too. To disable the menu and its shortcuts for the next session, quit the game and switch off **Controls → In-game overlay → Victory-SebMac Mod Menu**.
 
-The camera starts off at every launch. The v0.1.8 runtime asks the game’s own camera selector for the view from the character’s eyes. The same switch applies on foot. Steering, acceleration and right-stick look keep their current mappings. No phone, zoom or special driving input is needed. The title controls transitions and can choose a different view for scripted scenes. Changing cameras can briefly darken the picture. Turn the setting off before a mission or cutscene if the view behaves unexpectedly.
+The camera starts off at every launch. From v0.1.8, the runtime asks the game’s own camera selector for the view from the character’s eyes. The same switch applies on foot. Steering, acceleration and right-stick look keep their current mappings. No phone, zoom or special driving input is needed. The title controls transitions and can choose a different view for scripted scenes. Changing cameras can briefly darken the picture. Turn the setting off before a mission or cutscene if the view behaves unexpectedly.
 
 **Pending** appears in the panel during the first second of a camera request. **Waiting** means the choice was made more than a second ago and the game’s camera code has not picked it up yet, as in a load or a scripted scene. **On** means the game has accepted the request. A phone view already active when you press F6 does not count. The game can still show another view of its own after that.
 

@@ -21,6 +21,13 @@ extern "system" fn create_device(
     victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     #[cfg(windows)]
     victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
+    // mac (`VICTORY_XMEM_BATCH`): every range of a copy at once. Given to
+    // the GPU side only with the switch, so that without it a copy of page
+    // mappings does not even gather its ranges (a review's note).
+    #[cfg(windows)]
+    if super::xmem::batch_asked() {
+        victory_gpu::resource::use_page_mapper_many(super::xmem::map_alias_many);
+    }
     #[cfg(windows)]
     victory_gpu::on_failure(host_gpu_failed);
     device::create(adapter, parameters, iid, out)
@@ -45,7 +52,10 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]
     {
         victory_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
-        victory_gpu::shader_cache::use_shader_cache(dir);
+        if let Some(kept) = victory_gpu::shader_cache::use_shader_cache(dir) {
+            // mac (`VICTORY_EXPOSURE_REALTIME=first`): whether this run is the first of these translations.
+            victory_gpu::exposure_rate::kept_in(&kept);
+        }
     }
     #[cfg(not(windows))]
     let _ = dir;

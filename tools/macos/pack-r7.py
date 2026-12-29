@@ -11,13 +11,15 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 # The launcher (Builds.releases) and its start.sh tell a runtime by this name.
-RELEASE = "v0.1.8"
+RELEASE = "v0.1.9"
 DEFAULT_DEST = Path.home() / "Library/Application Support/VIctory-SebMac/runtime-dev"
 BINARY = "target/x86_64-pc-windows-gnullvm/release/victory.exe"
 BINARIES = (BINARY, "target/metal-forja/x86_64-windows/victory_metal.dll",
             "target/metal-forja/x86_64-unix/victory_metal.so")
 # Keep in sync with the stamp inputs in build-stamped.sh.
 EXE_SOURCES = ("crates", "apps", "Cargo.toml", "Cargo.lock", "launcher/app/Resources/first-pipelines.txt", ":(exclude,glob)crates/*/examples/**")
+# Under crates, so both the executable stamp and bridge-only reuse cover it.
+OPUS_LICENSE = "crates/victory-hle/src/opus/LICENSE"
 BRIDGE_SOURCES = ("tools/macos/metal-bridge.sh", "tools/macos/metal-bridge-mach.sh", "tools/macos/metal-contact-rays.sh", "tools/macos/gnullvm-cc.sh")
 WINE = "target/wine-cx"
 FRAMEWORK = f"{WINE}/lib/external/D3DMetal.framework/Versions/A"
@@ -200,6 +202,21 @@ def build_identity(source):
     return commit, expected
 
 
+def opus_notice(source, commit):
+    # Use the exact bytes from the same clean revision checked by build_identity.
+    # A staged notice is prose, never another release or feature declaration.
+    path = source / OPUS_LICENSE
+    if not path.is_file() or path.resolve() != source.resolve() / OPUS_LICENSE:
+        raise ValueError("Missing or redirected Opus license")
+    notice = subprocess.check_output(["git", "cat-file", "blob", f"{commit}:{OPUS_LICENSE}"], cwd=source)
+    if not notice.strip() or notice != path.read_bytes():
+        raise ValueError("Opus license differs from the stamped source")
+    text = notice.decode("utf-8")
+    if any(line.startswith(("Runtime release ", "Runtime feature ")) for line in text.splitlines()):
+        raise ValueError("Unexpected runtime declaration in Opus license")
+    return text
+
+
 def copy_runtime(source, dest, commit, expected):
     frozen = frozen_wrappers(source / "tools/macos")
     for item in FILES:
@@ -211,7 +228,7 @@ def copy_runtime(source, dest, commit, expected):
         if digest(dest / name) != expected[name]:
             raise ValueError(f"Wrapper changed before freezing: {name}")
     freeze(dest / "tools/macos")
-    with (dest / "PROVENANCE.txt").open("x") as f:
+    with (dest / "PROVENANCE.txt").open("x", encoding="utf-8", newline="") as f:
         print("VIctory-SebMac R7", RELEASE, datetime.datetime.now(datetime.timezone.utc).isoformat(), file=f)
         print("Checkout at staging", commit, "clean", file=f)
         print("Runtime release", RELEASE, file=f)
@@ -220,6 +237,8 @@ def copy_runtime(source, dest, commit, expected):
         print("Wine patch set", (dest / WINE_STAMP).read_text().strip(), file=f)
         for name in ["Cargo.lock", *BRIDGE_SOURCES, "tools/macos/zver-r7.sh"]:
             print(digest(source / name), name, file=f)
+        f.write("\nThis runtime includes code from opus-pure 0.2.4.\n\n")
+        f.write(opus_notice(source, commit))
     # Compare exactly the bytes used for RELEASE.sha256 with the *original*
     # build manifest, even if another build finished while Wine was copied.
     hashes = {str(path.relative_to(dest)): digest(path) for path in sorted(dest.rglob("*"))

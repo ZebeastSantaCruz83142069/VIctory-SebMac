@@ -1,8 +1,24 @@
 # VIctory-SebMac release history
 
+## v0.1.9 · R7 Visual and VIctory Launcher 1.1.12
+
+**[Download v0.1.9](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.9)** · [Launcher 1.1.12 (build 16) and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.9/VIctory-SebMac-v0.1.9-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.9/VIctory-SebMac-v0.1.9-macOS-arm64.zip.sha256) · [Setup](docs/sebmac-setup.md)
+
+[Changes and test scope](docs/changes-v0.1.9.md) · [Benchmarks](docs/benchmarks-v0.1.9.md) · [Previous stable release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.8)
+
+- **Moving edges.** In chase view, the renderer checks road motion and nearby depth before filling a gap under the rear bumper. Against the sky, it checks wire coverage in both real frames and limits corrections near foreground objects.
+- **Lighting and textures.** Layered lights retain their drawing order when the GPU batches distant light lookups. The renderer detects changes to texture transparency and refreshes the phone camera image on repeated captures.
+- **Recovery.** The renderer clears incomplete motion and lighting histories. After a severe stall, frame generation skips one interpolation and starts again from a fresh frame. The runtime limits retries when a storage read fails.
+- **Launcher.** When you set a frame rate limit, the launcher checks all three game settings together. An incomplete request leaves them unchanged.
+- **Benchmarks.** In synthetic tests the renderer removed all 192 wrong road samples at the rear tires and cut the ghost rate just under the bumper from 58.1% to 44.3%. Generating a frame still takes about 4 ms. There is no FPS gain. Unmatched play sessions averaged 32.4 displayed FPS, against 33.3 for v0.1.8.
+
+This version adapts selected [ZverDVD v0.6.5 changes](https://github.com/Animacustoms/ZverDVD/releases/tag/zverdvd-v0.6.5) for Wine and Metal. [Credits and source notices](NOTICE.md#additional-adaptations-for-victory-sebmac-v019)
+
+**Known issues.** Moving silhouettes and reflections can still leave trails. Frame times can vary and brake lights can flicker. Night driving and long sessions need more testing. Standard leaves measured edge bounds off (`VICTORY_METALFX_EDGE_BOUNDS=0`) because some generated frames showed worse edges in controlled tests. Keep your verified v0.1.8 runtime for rollback. Back up your saves before switching builds.
+
 ## v0.1.8 · R7 Visual and VIctory Launcher 1.1.11
 
-**[Download the stable release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.8)** · [Launcher and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip.sha256) · [Setup](docs/sebmac-setup.md)
+**[Download v0.1.8](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.8)** · [Launcher and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip.sha256) · [Setup](docs/sebmac-setup.md)
 
 Press **F6** to switch first person on or off while parked. Open **F7** to navigate the new Race, Drive, View, Tools and Image pages. The renderer checks motion at vehicle edges, separates windshield streaks from moving scenery and corrects shadow-mask reads. Optional 1440p upscaling handles both Frame Blend inputs consistently.
 

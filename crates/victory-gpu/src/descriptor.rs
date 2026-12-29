@@ -94,6 +94,29 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     unsafe { &*this.cast::<Heap>() }
 }
 
+/// A view-table lookup performed by the auxiliary lighting passes. Both
+/// the root and its target must be whole slots in the bound view heap.
+/// When the Metal twin isn't available, use the same title heap's bounds
+/// without making a twin or consulting a different heap at the offset.
+#[cfg(windows)]
+pub(crate) fn lighting_handle(cached: Option<(u64, u64, u64)>, bound: usize, table: u64, bytes: u64) -> Option<u64> {
+    let stride = u64::from(increment(VIEWS_KIND)?);
+    let (start, end, step) = match cached {
+        Some(span) => span,
+        None if bound != 0 => {
+            let h = heap(bound as This);
+            if h.desc.kind != VIEWS_KIND || h.desc.flags & SHADER_VISIBLE == 0 {
+                return None;
+            }
+            (h.start, h.start.checked_add(u64::from(h.desc.count) * stride)?, stride)
+        }
+        None => return None,
+    };
+    let at = table.checked_add(bytes)?;
+    (table != 0 && step == stride && table >= start && (table - start).is_multiple_of(stride)
+        && bytes.is_multiple_of(stride) && at.checked_add(stride)? <= end).then_some(at)
+}
+
 impl Heap {
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
@@ -1257,6 +1280,11 @@ impl RtvRecord {
         RtvRecord { tag: RTV_TAG, described: 0, resource, desc: [0; 6] }
     }
 
+    /// Tests: a render target view of one level of a 2D texture.
+    pub(crate) fn level(resource: This, format: u32, level: u32) -> Self {
+        RtvRecord { tag: RTV_TAG, described: 1, resource, desc: [format, 4, level, 0, 0, 0] }
+    }
+
     /// Tests: a render target view of `count` slices from `first` of one
     /// level of a 2D array.
     pub(crate) fn slices(resource: This, format: u32, level: u32, first: u32, count: u32) -> Self {
@@ -2351,6 +2379,44 @@ pub(crate) mod tests {
         let mut this = std::ptr::null();
         assert_eq!(create(desc, placement, &mut this), S_OK);
         HeapOwner(this)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lighting_views_stay_in_the_bound_shader_heap() {
+        let make = |kind, flags| owner(HeapDesc { kind, count: 16, flags, nodes: 0 }, Placement { address: 0, size: 0 });
+        let views = make(VIEWS_KIND, SHADER_VISIBLE);
+        let other = make(VIEWS_KIND, SHADER_VISIBLE);
+        let samplers = make(SAMPLERS, SHADER_VISIBLE);
+        let hidden = make(VIEWS_KIND, 0);
+        let start = heap(views.0).start;
+        let end = start + 16 * 32;
+        let span = (start, end, 32);
+        let alpha = u64::from(crate::alpha_light_set::VOLUME.1) * 4;
+        let probe = 416;
+        let null = std::ptr::null();
+        create_uav(null, null, null, &[26, 8, 0, 0, 64, 0, 0, 0, 0, 0], start + alpha);
+        // Adding an offset alone can name a real UAV even with the wrong root.
+        let wrong = start - 32;
+        assert!(matches!(view(wrong + alpha + 32).as_deref(), Some(View::Unordered(..))));
+        for cached in [Some(span), None] {
+            let at = |root, bytes| lighting_handle(cached, views.0 as usize, root, bytes);
+            assert_eq!(at(start, alpha), Some(start + 96));
+            assert!(matches!(at(start, alpha).and_then(view).as_deref(), Some(View::Unordered(..))));
+            assert_eq!(at(start + 64, probe), Some(end - 32));
+            assert_eq!(at(end - 32, 0), Some(end - 32));
+            for (root, bytes) in [(0, alpha), (wrong, alpha + 32), (start + 1, 31),
+                (start, 1), (start + 96, probe), (end, 0), (start, u64::MAX)] {
+                assert_eq!(at(root, bytes), None);
+            }
+        }
+        for h in [samplers.0, hidden.0] {
+            assert_eq!(lighting_handle(None, h as usize, heap(h).start, 0), None);
+        }
+        assert_eq!(lighting_handle(None, 0, start, 0), None);
+        assert_eq!(lighting_handle(Some(span), other.0 as usize, heap(other.0).start, 0), None);
+        assert_eq!(lighting_handle(Some((start, end, 16)), 0, start, 0), None);
+        assert_eq!(lighting_handle(Some((start, end - 1, 32)), 0, end - 32, 0), None);
     }
 
     #[test]

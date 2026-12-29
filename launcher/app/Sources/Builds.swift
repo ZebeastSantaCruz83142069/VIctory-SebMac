@@ -33,7 +33,7 @@ enum Builds {
 
     /// The releases whose runtime prepares Metal pipelines, the newest first, by the name the packer writes into
     /// PROVENANCE.txt. pack-r7.py and start.sh know the same ones.
-    static let releases = ["v0.1.8", "v0.1.7", "v0.1.6", "V1.05", "v0.1.4"]
+    static let releases = ["v0.1.9", "v0.1.8", "v0.1.7", "v0.1.6", "V1.05", "v0.1.4"]
     static let wineBus = "target/wine-cx/lib/wine/x86_64-unix/winebus.so"
 
     /// The controller driver and feature markers arrived together. Updating the
@@ -139,8 +139,18 @@ enum Builds {
             build.supportsModMenu = build.requiresWineBus && identity.menu
             build.supportsMaxVisuals = build.requiresWineBus && identity.maxVisuals
             // The packer produces unique manifests for local builds. A renamed folder alone cannot establish a version.
-            build.title = suffix.isEmpty || suffix == release || suffix.hasPrefix("before-") ? "\(release) · \(identifier)" : suffix
-            build.about = "Built from \(release) source. Prepares Metal pipelines before play."
+            if build.requiresSelection, suffix.hasSuffix(".noindex"), !suffix.hasPrefix("before-") {
+                // The folder identifies a local copy. Only its provenance
+                // names the runtime and source. Keep the full path for selection.
+                let name = suffix.dropLast(".noindex".count)
+                let label = name.wholeMatch(of: #/[A-Za-z0-9][A-Za-z0-9_.-]{0,79}/#) == nil ? identifier : String(name)
+                let revision = build.commit.isEmpty ? "ID \(build.manifest)" : "source \(build.commit)"
+                build.title = "Local · \(label)"
+                build.about = "Local build · \(release) runtime · \(revision). Prepares Metal pipelines before play."
+            } else {
+                build.title = suffix.isEmpty || suffix == release || suffix.hasPrefix("before-") ? "\(release) · \(identifier)" : suffix
+                build.about = "Built from \(release) source. Prepares Metal pipelines before play."
+            }
         } else {
             build.title = suffix.isEmpty || suffix.hasPrefix("before-")
                 ? "Build \(day) · \(identifier)" : suffix

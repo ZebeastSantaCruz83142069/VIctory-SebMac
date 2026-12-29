@@ -127,6 +127,33 @@ pub(crate) fn split_wave_barriers_in(
     }
 }
 
+/// Mac (`emit::Options::fenced_counts`): the ends of the blocks from which some
+/// lanes alone go to a write of group memory. The lanes meet there, so that
+/// what the others stored or added before is done when those lanes go on. Not a
+/// rule for any program: what some lanes alone add between the meeting and the
+/// write is not waited for, so each program added to the list has to be read
+/// for it (its six have none).
+pub(crate) fn before_lone_writes(p: &Program, st: &Structured) -> Set<(usize, usize)> {
+    let step = in_step(p, st);
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut index = vec![usize::MAX; p.blocks.len()];
+    order.iter().enumerate().for_each(|(n, &b)| index[b] = n);
+    let above = crate::ir::idoms(&p.blocks, &order, &index);
+    let lone = |b: &&usize| !step[**b] && p.blocks[**b].insts.iter().any(|i| i.name().starts_with("ds_write") || i.name().starts_with("ds_append"));
+    let met = |&b: &usize| {
+        let mut at = b;
+        while !step[at] {
+            // (The entry, which every lane runs, ends this.)
+            if above[at] == at {
+                return None;
+            }
+            at = above[at];
+        }
+        Some((at, p.blocks[at].insts.len()))
+    };
+    order.iter().filter(lone).filter_map(met).collect()
+}
+
 /// Per block, whether every lane of the group runs it together, the same
 /// number of times, however the host splits the group into waves, so that a
 /// group barrier can go there: outside the region of every branch whose

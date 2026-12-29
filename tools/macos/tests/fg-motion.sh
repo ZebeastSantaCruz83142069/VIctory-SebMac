@@ -97,6 +97,92 @@ static BOOL camera_step(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibr
     }
     return YES;
 }
+// At 1.5x, the half rotation has cos=12/13 and sin=+/-5/13.
+// A point 26 output pixels below the moving center at the midpoint
+// is (+/-10,24) at the real taps. The straight chord misses by two
+// pixels. Only the two correct taps together make gray 246.
+static BOOL rolling_detail(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePipelineState> sdr,
+                           id<MTLComputePipelineState> plain, BOOL full) {
+    enum { rw=128, rh=240, ow=3*rw/2, oh=3*rh/2, n=rw*rh, px=90, py=245 };
+    enum { turn, generic, slide, unrelated, reset, disagree,
+           shorter, longer, reverseTurn, stopped, changedAxis, wrongCenter, badNeighbor,
+           occluded, slip, stale, modes };
+    static uint32_t image[2][ow*oh];
+    static float motion[2][n][2];
+    const uint32_t from=py, zero=0;
+    const int count=4*n+4+64+32*18*8+ow*(oh/2)/4;
+    id<MTLBuffer> keys=[dev newBufferWithLength:4*count options:MTLResourceStorageModeShared];
+    id<MTLTexture> z=field(dev,rw,rh,.02f,0,0);
+    if (!keys) return NO;
+    for (int sign=-1; sign<=1; sign+=2) for (int mode=0; mode<modes; ++mode) @autoreleasepool {
+        const int bx=84+sign*10, ax=96-sign*10, src=(2*240+1)/3*rw+(2*bx+1)/3;
+        const int priorLeft=(2*246+1)/3*rw+(2*ax+1)/3-1;
+        id<MTLTexture> za=z;
+        if (mode==occluded) {
+            za=field(dev,rw,rh,.02f,0,0);
+            float closer[4]={.04f,0,0,1};
+            [za replaceRegion:MTLRegionMake2D(priorLeft%rw,priorLeft/rw,1,1) mipmapLevel:0
+                    withBytes:closer bytesPerRow:sizeof closer];
+        }
+        for (int h=0; h<2; h++) {
+            for (int i=0; i<ow*oh; ++i) image[h][i]=0xff000000u;
+            for (int i=0; i<n; ++i) {
+                const float x=i%rw+.5f-(h?84.5f:96.5f)/1.5f, y=i/rw+.5f-(h?216.5f:222.5f)/1.5f;
+                // The carrier above the wheel is translating. For the negative
+                // control only its previous step disagrees with the wheel.
+                float u=h?8:-4, v=h?4:2;
+                // Keep B and both colors fixed. Change only the interval
+                // measured by A, or break one independent witness in A.
+                if (!h && y>=0 && mode>=shorter) {
+                    const float angle=mode==stopped?0:mode==reverseTurn?-.51f:mode==longer?1.2f:.41f;
+                    const float cs=cosf(angle)-1, sn=sign*sinf(angle);
+                    const float aspect=mode==changedAxis?1.3f:1, px0=x-(mode==wrongCenter?4:0);
+                    u+=cs*px0-aspect*sn*y;
+                    v+=sn*px0/aspect+cs*y;
+                    if (i==priorLeft && mode==badNeighbor) u=10000.f;
+                } else if (y>=0 && mode!=slide) {
+                    u+=(-50*x-sign*120*y)/169;
+                    v+=(sign*120*x-50*y)/169;
+                } else if (!h && mode==unrelated) u+=3;
+                // Anchor shifted by (8,4), sampled 2 pixels to the right.
+                if (!h && mode==slip && i==src-(rh/12-4)*rw+8+2) u+=1.5f;
+                motion[h][i][0]=u; motion[h][i][1]=v;
+            }
+        }
+        image[0][246*ow+ax]=mode==disagree?0xff808080u:0xfff0f0f0u;
+        image[1][240*ow+bx]=0xfffcfcfcu;
+        uint32_t *words=keys.contents;
+        memset(words,0,4*count);
+        for (int i=0; i<n; i++) { words[i]=1; words[n+i]=0xf0000000u|src; }
+        struct fg_k k={.rsz={rw,rh},.rsz_a={rw,rh},.osz={ow,oh},.vscale={1,1},.vscale_a={1,1},
+                       .t=.5f,.flags=(mode==reset || mode==stale)?1537u:513u,.nearp=.1f,.farp=100};
+        id<MTLTexture> level=field(dev,rw,rh,motion[1][src][0],motion[1][src][1],.02f);
+        id<MTLTexture> tex[]={texture(dev,ow,oh,MTLPixelFormatRGBA8Unorm,image[0],4),
+                             texture(dev,ow,oh,MTLPixelFormatRGBA8Unorm,image[1],4),
+                             z,texture(dev,rw,rh,MTLPixelFormatRG32Float,motion[1],8),
+                             za,texture(dev,rw,rh,MTLPixelFormatRG32Float,motion[0],8),
+                             level,level,texture(dev,ow,oh,MTLPixelFormatRGBA8Unorm,NULL,4)};
+        id<MTLCommandBuffer> cb=[queue commandBuffer];
+        id<MTLComputeCommandEncoder> c=[cb computeCommandEncoder];
+        [c setComputePipelineState:mode==generic || mode==reset || mode==longer || mode==stale ? plain : sdr];
+        [c setBytes:&k length:sizeof k atIndex:0]; [c setBuffer:keys offset:0 atIndex:1];
+        [c setBytes:&zero length:4 atIndex:2]; [c setBytes:&from length:4 atIndex:4];
+        for (int i=0; i<9; i++) [c setTexture:tex[i] atIndex:i];
+        [c setTexture:tex[0] atIndex:9];
+        [c dispatchThreadgroups:MTLSizeMake(ow/8,1,1) threadsPerThreadgroup:MTLSizeMake(8,1,1)];
+        [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status!=MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); return NO; }
+        uint8_t p[4];
+        [tex[8] getBytes:p bytesPerRow:4 fromRegion:MTLRegionMake2D(px,py,1,1) mipmapLevel:0];
+        int want=full && (mode==turn || mode==generic || mode==shorter || mode==longer) ? 246 : 0;
+        if (abs(p[0]-want)>1 || p[1]!=p[0] || p[2]!=p[0] || p[3]!=255) {
+            NSLog(@"rolling detail full=%d sign=%d mode=%d expected %d, got %d,%d,%d,%d",
+                  full,sign,mode,want,p[0],p[1],p[2],p[3]);
+            return NO;
+        }
+    }
+    return YES;
+}
 // The dilated vector points to foreground, but both of its color taps land on a wall.
 // Probe the wall's true midpoint. A and B are identical green at the center in case 1,
 // so an endpoint or a screen-space crossfade cannot return the required 85 there.
@@ -233,7 +319,7 @@ static BOOL pan_edge(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLCompute
 // overlapping footprints, descending and ascending keys, holes and edges.
 static BOOL same_keys(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                       MTLCompileOptions *opts, id<MTLLibrary> combined) {
-    enum { W = 37, H = 29, COUNT = 6*W*H + 512 };
+    enum { W = 37, H = 61, COUNT = 6*W*H + 512 };
     MTLCompileOptions *plain = [MTLCompileOptions new];
     NSMutableDictionary *macros = [opts.preprocessorMacros mutableCopy];
     macros[@"COALESCE_FG"] = @0;
@@ -255,6 +341,16 @@ static BOOL same_keys(id<MTLDevice> dev, id<MTLCommandQueue> queue,
             v[1] = y < 16 ? 0 : 2;
             v[2] = 0.002f * (1 + (y & 1 ? x : W-1-x));
             v[3] = y < 16 || (x + y) % 7 != 0;
+            if (y >= 32) {
+                // A full group has four rows. Put the highest key at the top left
+                // so carrying it past the next row or column changes the result.
+                // Then try folded columns, staggered overlaps and reversed rows.
+                const int col = x & 7, row = y & 3;
+                v[0] = y < 40 ? 0 : y < 48 ? -2*(col & 1) : y < 56 ? 2*((x+y)%3 == 0) : 2*(7-2*col);
+                v[1] = y < 48 ? 0 : y < 56 ? 2*(col & 1) : 2*(3-2*row);
+                v[2] = 0.001f * (32 - 8*row - col);
+                v[3] = 1;
+            }
         }
         id<MTLTexture> dil = texture(dev,W,H,MTLPixelFormatRGBA32Float,vectors,16);
         keys[side] = [dev newBufferWithLength:COUNT*4 options:MTLResourceStorageModeShared];
@@ -487,11 +583,111 @@ static BOOL moving_edge(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibr
     }
     return YES;
 }
+// Three real pictures of a stripe moving over a sloped wall. Its next
+// position is also the start of the next pair. The nearest depth comes
+// from a diagonal with missing motion. A spurious zero wins the scatter
+// there and leaves a second stripe at the real rather than half position.
+static BOOL sloping_motion(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    enum { clean, missing, both, stopped, seam, disagree, cases };
+    enum { tiles = (R+7)/8, count = 4*R*R+4+64+8*32*18+W*W/4+8*tiles*tiles };
+    NSString *names[] = { @"mvfg_prep", @"mvfg_cut", @"mvfg_keys", @"mvfg_scatter", @"mvfg_tiled", @"mvfg_resolve_sdr" };
+    id<MTLComputePipelineState> pipe[6];
+    for (int i = 0; i < 6; ++i) {
+        NSError *err = nil;
+        pipe[i] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:names[i]] error:&err];
+        if (!pipe[i]) { NSLog(@"%@ %@",names[i],err); return NO; }
+    }
+    id<MTLBuffer> keys = [dev newBufferWithLength:count*4 options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                   width:R height:R mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> dil = [dev newTextureWithDescriptor:desc], level = [dev newTextureWithDescriptor:desc];
+    if (!keys || !dil || !level) return NO;
+    int wrong = 0, missed = 0, sampled = 0, frames = 0;
+    for (int scale = 3; scale <= 4; ++scale) for (int vert = 0; vert < 2; ++vert)
+    for (int speed = -16; speed <= 16; speed += 32) for (int phase = 0; phase < 2; ++phase)
+    for (int kind = 0; kind < cases; ++kind) @autoreleasepool {
+        const int side = scale*R/2, at = 34-phase*speed, cross = 22;
+        const int x = vert ? cross : at, y = vert ? at : cross;
+        const int dx = vert ? 0 : speed, dy = vert ? speed : 0;
+        const int mid = at*scale/2 + speed*scale/4, shift = speed*scale/2;
+        struct fg_k k = { .rsz={R,R}, .rsz_a={R,R}, .osz={side,side}, .vscale={1,1}, .vscale_a={1,1},
+            .t=0.5f, .flags=513u, .nearp=0.15f, .farp=10000 };
+        float depth[R*R];
+        __fp16 move[R*R][2];
+        uint32_t a[W*W], b[W*W];
+        for (int j = 0; j < R*R; ++j) {
+            depth[j] = .005f + .00001f * (vert ? j%R : j/R);
+            move[j][0] = dx;
+            move[j][1] = dy;
+        }
+        const int here = x+y*R, near = here+(vert ? 1-R : R-1);
+        if (kind != clean) move[near][vert] = -10000;
+        if (kind == both || kind == disagree) move[here][!vert] = 5000;
+        if (kind == stopped) move[here][vert] = 0;
+        if (kind == seam) depth[here] *= .995f;
+        if (kind == disagree) move[here+2][vert] = -speed;
+        const uint32_t ink = speed < 0 ? 0xff000000u : 0xffffffffu, base = ink ^ 0x00ffffffu;
+        for (int j = 0; j < side*side; ++j) {
+            const int pos = (vert ? j/side : j%side) - at*scale/2;
+            a[j] = abs(pos-shift) <= 1 ? ink : base;
+            b[j] = abs(pos) <= 1 ? ink : base;
+        }
+        id<MTLTexture> z = texture(dev,R,R,MTLPixelFormatR32Float,depth,4);
+        id<MTLTexture> img[] = {
+            texture(dev,side,side,MTLPixelFormatRGBA8Unorm,a,4), texture(dev,side,side,MTLPixelFormatRGBA8Unorm,b,4),
+            z, texture(dev,R,R,MTLPixelFormatRG16Float,move,4), z, field(dev,R,R,dx,dy,0), dil, level,
+            texture(dev,side,side,MTLPixelFormatRGBA8Unorm,NULL,4)
+        };
+        memset(keys.contents,0,count*4);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+        const uint32_t zero = 0;
+        [c setBytes:&k length:sizeof k atIndex:0];
+        [c setBuffer:keys offset:0 atIndex:1];
+        [c setBytes:&zero length:4 atIndex:2];
+        [c setBytes:&zero length:4 atIndex:4];
+        for (int j = 0; j < 9; ++j) [c setTexture:img[j] atIndex:j];
+        [c setTexture:img[0] atIndex:9];
+        for (int i = 0; i < (kind < stopped ? 6 : 1); ++i) {
+            const int groups = i == 1 || i == 4 ? (R+63)/64 : i == 5 ? side/8 : tiles, group = i == 4 ? 16 : 8;
+            [c setComputePipelineState:pipe[i]];
+            [c dispatchThreadgroups:MTLSizeMake(groups,groups,1) threadsPerThreadgroup:MTLSizeMake(group,group,1)];
+        }
+        [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); return NO; }
+        __fp16 v[4];
+        [dil getBytes:v bytesPerRow:sizeof v fromRegion:MTLRegionMake2D(x,y,1,1) mipmapLevel:0];
+        if (v[vert] != (kind < stopped ? speed : 0) || v[!vert] != 0) {
+            if (!wrong) NSLog(@"slope case %d at %d,%d speed %d got %g,%g",kind,x,y,speed,(double)v[0],(double)v[1]);
+            ++wrong;
+        }
+        if (kind >= stopped) continue;
+        ++frames;
+        [img[8] getBytes:a bytesPerRow:4*side fromRegion:MTLRegionMake2D(0,0,side,side) mipmapLevel:0];
+        for (int h = -2; h <= 2; ++h) for (int d = -abs(shift)/2-2; d <= abs(shift)/2+2; ++d) {
+            const int across = cross*scale/2+h;
+            const int p = vert ? (mid+d)*side + across : across*side + mid+d;
+            const uint32_t want = abs(d) <= 1 ? ink : base;
+            ++sampled;
+            if (a[p] != want) {
+                if (!missed) NSLog(@"stripe case %d at %d,%d speed %d offset %d,%d expected %08x got %08x",
+                                   kind,x,y,speed,d,h,want,a[p]);
+                ++missed;
+            }
+        }
+    }
+    printf("sloping motion: %d frames, %d incorrect vectors, %d wrong of %d stripe and background pixels\n",frames,wrong,missed,sampled);
+    return !wrong && !missed;
+}
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         assert(queue);
+        enum { usual, crossingMotion, fasterMotion, modestTurn };
+        int conflicts = 0, missed = 0;
         // Exercise base, camera, camera with moving edges, and the R7 resolve with road lighting.
         for (int variant = 0; variant < 4; ++variant) {
         const int camera = variant != 0, halo = variant >= 2, full = variant == 3;
@@ -507,6 +703,7 @@ int main(void) {
         if (!camera && !moving_edge(dev, queue, lib)) return 1;
         if (halo && !crossing(dev, queue, lib)) return 1;
         if (full && !same_keys(dev, queue, opts, lib)) return 1;
+        if (full && !sloping_motion(dev, queue, lib)) return 1;
         if (camera && !full && !tile_notes(dev, queue, lib)) return 1;
         id<MTLComputePipelineState> pipe = [dev newComputePipelineStateWithFunction:
             [lib newFunctionWithName:@"mvfg_resolve_sdr"] error:&err];
@@ -515,6 +712,7 @@ int main(void) {
             [lib newFunctionWithName:@"mvfg_resolve"] error:&err] : nil;
         if (halo && !plain) { NSLog(@"%@", err); return 1; }
         if (halo && !moving_wall(dev, queue, pipe, plain)) return 1;
+        if (halo && !rolling_detail(dev, queue, pipe, plain, full)) return 1;
         if (halo && !pan_edge(dev, queue, plain)) return 1;
         for (int standard = 0; standard <= 1; ++standard)
         for (int edge = 0; edge <= 22*halo; ++edge)
@@ -529,7 +727,11 @@ int main(void) {
         // With one aligned neighbor the edge must still survive the other votes.
         for (int flanks = 1; flanks <= (full && (edge == 17 || edge == 21 || edge == 22) ? 4 : 1); ++flanks)
         for (int mixed = 0; mixed <= (edge == 17 && flanks > 1); ++mixed)
-        for (int doubled = 0; doubled <= 1; ++doubled) {
+        // All three project forward. Only a modest turn belongs to this edge.
+        for (int motion = usual; motion <= (edge == 17 ? modestTurn : edge >= 21 ? fasterMotion : usual); ++motion)
+        // At four render pixels the motion tolerance alone includes a full extra step.
+        for (int slow = 0; slow <= (edge == 17 && motion != usual && !mixed); ++slow)
+        for (int doubled = 0; doubled <= 1; ++doubled) @autoreleasepool {
             // Eight render pixels travel 12 output pixels at Standard and 16 at 2x.
             const int side = standard ? 3*R/2 : W;
             int aw = doubled && !vertical ? W : R, ah = doubled && vertical ? W : R;
@@ -537,7 +739,7 @@ int main(void) {
             int x = vertical ? side/4 : side/2, y = vertical ? side/2 : side/4;
             if (road) { y = 3*side/4; if (vertical) x = side/8; }
             // At four render pixels the confidence tolerance accepts a zero vector.
-            const int speed = edge >= 3 && edge <= 5 ? 4 : road ? 12 : glyph ? -16 : lone ? 16 : 8;
+            const int speed = slow || (edge >= 3 && edge <= 5) ? 4 : road ? 12 : glyph ? -16 : lone ? 16 : 8;
             const BOOL backdrop = glyph || edge == 6 || edge == 7 || (edge >= 10 && !lone); // Same stationary color in A and B.
             const BOOL wall = edge >= 10 && !lone, letter = edge == 7 || edge == 11 || edge == 14;
             int dx = vertical ? 0 : speed, dy = vertical ? speed : 0;
@@ -582,6 +784,14 @@ int main(void) {
                         float m[4] = {dx*amount[edge-15],dy*amount[edge-15],0,1};
                         if (edge == 19) m[0] = -10000;
                         if (edge == 20) { m[0] = -dy/2; m[1] = dx/2; }
+                        // For (16,0), try (8,24), (48,0) and (12,8). Rotate with the fixture.
+                        if (motion == crossingMotion) { m[0] = (dx-3*dy)/2; m[1] = (dy+3*dx)/2; }
+                        if (motion == fasterMotion) { m[0] = 3*dx; m[1] = 3*dy; }
+                        if (motion == modestTurn) { m[0] = 3*dx/4-dy/2; m[1] = 3*dy/4+dx/2; }
+                        // For (4,0), both (2,4) and (8,0) are within 4.5 pixels.
+                        // Neither agrees more closely than a stop. Keep (3,2).
+                        if (slow && motion == crossingMotion) { m[0] = dx/2-dy; m[1] = dy/2+dx; }
+                        if (slow && motion == fasterMotion) { m[0] = 2*dx; m[1] = 2*dy; }
                         for (int step = 1; step <= 2; ++step)
                             [inputs[2] replaceRegion:MTLRegionMake2D(bx+ux*step,by+uy*step,1,1) mipmapLevel:0 withBytes:near_ bytesPerRow:16];
                         [inputs[3] replaceRegion:MTLRegionMake2D(bx+ux,by+uy,1,1) mipmapLevel:0 withBytes:m bytesPerRow:16];
@@ -652,21 +862,26 @@ int main(void) {
                 // at matching depth (13), and preserve a distinct static marking (14).
                 int expected = glyph ? (edge == 21 ? 255 : 0) : letter ? 85 : cut || edge == 2 || edge == 8 || edge == 13 ? 0 : hole || edge == 1 || backdrop || edge == 15 || edge == 16 ? 255
                     : edge == 5 ? 119 : 128;
-                if (mixed && !cut) expected = 255;
+                if ((mixed || motion == modestTurn) && !cut) expected = 255;
+                const BOOL conflict = !cut && !mixed && (motion == crossingMotion || motion == fasterMotion);
+                if (conflict) ++conflicts;
                 if (history == 3 && !letter) expected = 0;
                 int tolerance = cut ? 0 : 1;
                 if (abs(p[0]-expected) > tolerance || p[1] != (glyph ? expected : 255) ||
                     abs(p[2]-expected) > tolerance || p[3] != 255) {
-                    if (flanks > 1) NSLog(@"near neighbors %d mixed %d", flanks, mixed);
+                    if (conflict && ++missed > 1) continue;
+                    if (motion || flanks > 1) NSLog(@"near neighbors %d mixed %d motion %d speed %d expected %d", flanks, mixed, motion, speed, expected);
                     NSLog(@"A %dx%d output %d vertical %d hole %d cut %d variant %d edge %d light %d history %d got %d %d %d %d",
                         aw,ah,side,vertical,hole,cut,variant,edge,shine,history,p[0],p[1],p[2],p[3]);
-                    return 1;
+                    if (!conflict) return 1;
                 }
             }
         }
         if (camera && !full && (!camera_step(dev, queue, lib, NO, 0) || !camera_step(dev, queue, lib, YES, 0) ||
                                 !camera_step(dev, queue, lib, NO, 2.0f) || !camera_step(dev, queue, lib, YES, 0.6f))) return 1;
         }
+        NSLog(@"Crossing or fast foreground neighbors: %d of %d midpoint and fixed glyph checks passed", conflicts-missed, conflicts);
+        if (!conflicts || missed) return 1;
     }
     return 0;
 }

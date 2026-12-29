@@ -805,6 +805,41 @@ pub(crate) fn metal_physical_released(base: usize) {
     metal_physical_readers_gone();
 }
 
+/// Takes `[from, to)` out of a list of reservations (start to end, apart):
+/// the entries it touched, as they were. What of one lies outside stays.
+pub fn forget_reserved(list: &mut std::collections::BTreeMap<usize, usize>, from: usize, to: usize) -> Vec<(usize, usize)> {
+    if from >= to {
+        return Vec::new();
+    }
+    let touched: Vec<(usize, usize)> =
+        list.range(..to).rev().take_while(|&(_, &end)| end > from).map(|(&start, &end)| (start, end)).collect();
+    for &(start, end) in &touched {
+        list.remove(&start);
+        if start < from {
+            list.insert(start, from);
+        }
+        if end > to {
+            list.insert(to, end);
+        }
+    }
+    touched
+}
+
+/// mac (`VICTORY_XMEM_RESERVATIONS=1`): the system just gave `[from, to)` as
+/// a new reservation: what the list still says of it is of ones that are
+/// gone, and is taken out in one hold of its lock, so that no part of an old
+/// entry is put back over another thread's new one.
+pub(crate) fn metal_physical_gone(from: usize, to: usize) {
+    let met = metal_physical_overlaps(&METAL_PHYSICAL_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner()), from, to);
+    if met && !forget_reserved(&mut METAL_PHYSICAL_RESERVATIONS.write().unwrap_or_else(|e| e.into_inner()), from, to).is_empty() {
+        metal_physical_readers_gone();
+    }
+}
+
+fn metal_physical_overlaps(list: &std::collections::BTreeMap<usize, usize>, from: usize, to: usize) -> bool {
+    from < to && list.range(..to).next_back().is_some_and(|(_, &end)| end > from)
+}
+
 fn metal_physical_reservation_end(at: usize) -> Option<usize> {
     let map = METAL_PHYSICAL_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
     map.range(..=at).next_back().and_then(|(_, &end)| (at < end).then_some(end))
@@ -895,7 +930,7 @@ pub(crate) fn metal_physical_freeing(at: usize, len: usize) {
     let end = at.saturating_add(len.max(1));
     let inside = {
         let map = METAL_PHYSICAL_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
-        map.range(..end).next_back().is_some_and(|(_, &res_end)| at < res_end)
+        metal_physical_overlaps(&map, at, end)
     };
     if inside {
         metal_physical_readers_gone();
@@ -2906,6 +2941,31 @@ pub(crate) mod tests {
         // No reader: neither waits.
         metal_physical_freeing(base, len);
         metal_physical_released(base);
+    }
+
+    /// `VICTORY_XMEM_RESERVATIONS=1`: a new reservation's range goes out of the list, and no more than it.
+    #[test]
+    fn a_reservation_that_is_gone_leaves_the_list_where_a_new_one_stands() {
+        let base = 0x7c00_0000_0000usize; // nothing is mapped there
+        metal_physical_reserved(base, 8 * PAGE);
+        metal_physical_gone(base + 8 * PAGE, base + 9 * PAGE);
+        with_metal_physical_read(|map| assert!(map.holds(base, 8 * PAGE), "a neighbour's"));
+        metal_physical_gone(base + 2 * PAGE, base + 4 * PAGE);
+        with_metal_physical_read(|map| {
+            assert!(map.holds(base, 2 * PAGE) && map.holds(base + 4 * PAGE, 4 * PAGE));
+            assert!(!map.holds(base + 2 * PAGE, 1) && !map.holds(base + 4 * PAGE - 1, 1));
+        });
+        metal_physical_gone(base, base + 8 * PAGE);
+        with_metal_physical_read(|map| assert!(!map.holds(base, 1) && !map.holds(base + 4 * PAGE, 1)));
+    }
+
+    #[test]
+    fn forgetting_an_empty_range_preserves_the_original_reservation() {
+        let mut map = std::collections::BTreeMap::from([(10, 20), (30, 40)]);
+        assert!(forget_reserved(&mut map, 16, 16).is_empty());
+        assert!(forget_reserved(&mut map, 16, 14).is_empty());
+        assert_eq!(forget_reserved(&mut map, 14, 35), [(30, 40), (10, 20)]);
+        assert_eq!(map, std::collections::BTreeMap::from([(10, 14), (35, 40)]));
     }
 
     #[test]

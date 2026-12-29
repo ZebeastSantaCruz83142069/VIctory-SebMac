@@ -27,7 +27,10 @@
 //! the console counted the bucket blocks the range lay in: added to the
 //! residency update's counter when it is handed out, taken from it (or
 //! released) when it is given back. The size each small handle was counted
-//! at is kept until its release.
+//! at is kept until its release. A job sets pages aside by the console's
+//! blocks, so its small ranges can come to more than that: with
+//! `VICTORY_MIP_POOL_OWED=1` the count is then owed the difference, and the
+//! next releases pay it ([`settle`]); without, the title stops itself.
 //!
 //! Loaded textures (a resource's, whole in title memory) are not handled
 //! here: their functions stand, and their memory is the title's.
@@ -170,8 +173,39 @@ impl At {
     }
 
     fn pool_release(&self, bytes: u64) {
-        // SAFETY: `xmem_stream_pool_release(bytes)`.
-        unsafe { self.call1(self.m.calls.pool_release, bytes) };
+        // mac (`VICTORY_MIP_POOL_OWED=1`): less what the count is owed.
+        let bytes = if owes() { settle(&POOL_OWED, i64::try_from(bytes).unwrap_or(i64::MAX)) } else { bytes };
+        if bytes != 0 || !owes() {
+            // SAFETY: `xmem_stream_pool_release(bytes)`.
+            unsafe { self.call1(self.m.calls.pool_release, bytes) };
+        }
+    }
+    /// What a job gives back as its reads are issued ([`job_gives`]).
+    fn pool_after_job(&self, pages_in: i32, small: i32) {
+        let gives = job_gives(pages_in, small);
+        if gives < 0 {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    "mips: a streaming job's small textures came to {} bytes more than it had set aside, {n} times so far: {}",
+                    gives.unsigned_abs(),
+                    if owes() {
+                        "the next textures given back pay for them (VICTORY_MIP_POOL_OWED=1)"
+                    } else {
+                        "the title may stop itself at title+0x221c150 (VICTORY_MIP_POOL_OWED=1 has the next ones pay)"
+                    }
+                );
+            }
+        }
+        if !owes() {
+            // As it was: 32 bits of pages, and a difference below 0 as a huge count.
+            self.pool_release(i64::from(pages_in.wrapping_shl(16)).wrapping_sub(i64::from(small)) as u64);
+        } else if gives < 0 {
+            settle(&POOL_OWED, gives);
+        } else {
+            self.pool_release(gives as u64);
+        }
     }
     fn round_size(&self, bytes: u32) -> u32 {
         // SAFETY: `xmem_mip_round_alloc_size(bytes) -> bytes`.
@@ -215,7 +249,15 @@ impl At {
         // SAFETY: `tex_release_ref(texture)`.
         unsafe { self.call1(self.m.calls.release_ref, texture) };
     }
+    /// The texture's view from level `first` on. A texture without a view has none to set, and the title's function reads
+    /// the view without a look: with [`spares_views`] it is not called for one (a view made later does not get the level
+    /// from here).
     fn set_min_mip(&self, texture: u64, first: u32) {
+        // SAFETY: the title's texture object, its view's address in the word at +0x28.
+        if spares_views() && (texture == 0 || unsafe { get::<u64>(texture as usize + 0x28) } == 0) {
+            no_view(&format!("texture {texture:#x}, to be shown from level {first} on"));
+            return;
+        }
         // SAFETY: `desc_texture_srv_set_min_mip(texture, 2, first)`.
         unsafe { self.call3(self.m.calls.set_min_mip, texture, 2, u64::from(first)) };
     }
@@ -421,6 +463,64 @@ fn set_memory(texture: u64, value: u64) {
     unsafe { put(texture as usize + 0x18, value) }
 }
 
+/// mac (`VICTORY_MIP_POOL_OWED=1`, off unless set): whether bytes a job would take from the stream pool's count are owed.
+/// From larp (da3ec4ed, GPL-3.0-or-later, `apps/larp/src/mips.rs`), whose title stopped there; ours has not been seen to.
+fn owes() -> bool {
+    #[cfg(test)]
+    if let Some(asked) = tests::OWES.with(|o| o.get()) {
+        return asked;
+    }
+    static OWES: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_MIP_POOL_OWED").is_ok_and(|v| v.trim() == "1"));
+    *OWES
+}
+
+/// mac (`VICTORY_MIP_NO_VIEW=1`, off unless set): whether a texture that has no view is left alone where its view is to show
+/// other levels, in place of a read through a null address. From larp (eb3e34e5, GPL-3.0-or-later, `apps/larp/src/mips.rs`),
+/// as a guard: neither there nor here was a run seen to get there.
+fn spares_views() -> bool {
+    #[cfg(test)]
+    if let Some(asked) = tests::SPARES_VIEWS.with(|o| o.get()) {
+        return asked;
+    }
+    static SPARES: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_MIP_NO_VIEW").is_ok_and(|v| v.trim() == "1"));
+    *SPARES
+}
+
+/// Changes of a view that was not there, left out.
+static NO_VIEW: AtomicU64 = AtomicU64::new(0);
+
+#[cold]
+fn no_view(what: &str) {
+    let times = NO_VIEW.fetch_add(1, Ordering::Relaxed) + 1;
+    if times.is_power_of_two() {
+        tracing::warn!(times, "mips: VICTORY_MIP_NO_VIEW: {what}, has no view, which ends the title otherwise: left alone (times: since the start)");
+    }
+}
+
+/// Bytes the stream pool's count is short of what is handed out.
+static POOL_OWED: AtomicU64 = AtomicU64::new(0);
+
+/// What of `gives` bytes is released to the title's count once `owed` is paid
+/// from it. The title's release takes an unsigned count and stops the title
+/// (0x80000003 at +0x221C150) at one larger than what the pool has in use, so
+/// bytes to take from the pool (`gives` below 0) are owed instead, and the
+/// next ones given pay for them.
+fn settle(owed: &AtomicU64, gives: i64) -> u64 {
+    let left = |owed: u64| i128::from(gives) - i128::from(owed);
+    // Relaxed: the number is all there is to it.
+    let before = owed
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |owed| Some((-left(owed)).clamp(0, i128::from(u64::MAX)) as u64))
+        .unwrap_or_else(|owed| owed);
+    u64::try_from(left(before)).unwrap_or(0)
+}
+
+/// What a job gives back to the stream pool's count as its reads are issued:
+/// the 64 KiB pages it had set aside for whole ranges, less the small ranges
+/// handed out for it. Below 0 where those came to more.
+fn job_gives(pages_in: i32, small: i32) -> i64 {
+    (i64::from(pages_in) << 16) - i64::from(small)
+}
+
 /// What a premise of these replacements that turns out wrong looks like;
 /// each said once (a release build prints them).
 #[derive(Clone, Copy)]
@@ -562,12 +662,24 @@ fn release_in_place(handle: u64) {
 }
 
 /// The in-place handle `handle` holds the levels from entry `first` on.
-fn set_levels(handle: u64, first: u32) {
+/// `Some(end)` (`VICTORY_MIP_GAP_REPAIR=1`): the reads of this change are to
+/// bring the entries from `first` up to `end` (`layer::set_levels`).
+fn set_levels(handle: u64, first: u32) -> Option<u32> {
     if layer::is_handle(handle) {
-        layer::set_levels(handle, first);
+        layer::set_levels(handle, first)
     } else {
         warn(Warn::NotHandle, || format!("an in-place texture's memory is no handle ({handle:#x})"));
+        None
     }
+}
+
+/// mac (from larp 09574128): the count of levels a growth's reads start
+/// above: the title's `cur`, or fewer where the layer's texture holds whole
+/// only the entries from `held_from` on (`layer::set_levels`; a class has
+/// `entries` of them). The reads are then the title's own of a growth from
+/// that count, which bring the levels between again.
+fn growth_from(held_from: Option<u32>, entries: u32, cur: u32) -> u32 {
+    held_from.map_or(cur, |end| entries.saturating_sub(end).min(cur))
 }
 
 /// In place of `tex_mip_residency_update_q(job) -> issued seq`
@@ -609,7 +721,8 @@ extern "system" fn residency_update(job: u64) -> u64 {
         }
         let out = get::<i32>(job + 0x7C);
         if out < 0 {
-            t.pool_release(out.wrapping_mul(-65536) as i64 as u64);
+            // (With `VICTORY_MIP_POOL_OWED=1` right past 2 GB of pages too.)
+            t.pool_release(if owes() { u64::from(out.unsigned_abs()) << 16 } else { out.wrapping_mul(-65536) as i64 as u64 });
         }
         let mut i = get::<u32>(job + 0x68);
         let write_at = get::<u32>(job + 0x6C);
@@ -682,7 +795,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
             }
         }
         let pages_in = get::<i32>(job + 0x78);
-        t.pool_release((i64::from(pages_in.wrapping_shl(16))).wrapping_sub(i64::from(counter)) as u64);
+        t.pool_after_job(pages_in, counter);
         put::<u64>(job + 0x58, u64::MAX);
         let pending = t.g(t.m.globals.jobs_pending);
         put::<usize>(pending, get::<usize>(get::<usize>(pending)));
@@ -770,8 +883,8 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
     } else if n < cur {
         // In place -> in place, the slot texture's handle grows.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
-        (handle, cur)
+        let held_from = set_levels(handle, class.first(w));
+        (handle, growth_from(held_from, class.entries(), cur))
     } else {
         // Whole -> in place, every level into the new handle.
         (entry.memory(), 0)
@@ -856,7 +969,8 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
     } else {
         // In place, to fewer.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
+        // (A drop reads nothing, whatever the layer's texture lacks.)
+        let _ = set_levels(handle, class.first(w));
         layer::issued(handle);
         if u32::from(slot.resident()) > w {
             slot.set_resident(w);
@@ -1321,6 +1435,11 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
 /// other kind, where the title shifted the description to start at the
 /// level (a range laid out coarsest first, cut at its address).
 extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
+    if view == 0 && spares_views() {
+        no_view(&format!("a texture's view, to be written from level {first} on"));
+        // The title's word for no view made.
+        return 0;
+    }
     let t = at();
     let view = view as usize;
     // SAFETY: the title's view and its texture.
@@ -1629,9 +1748,21 @@ pub unsafe fn install(base: usize, m: &'static victory_game::mips::Mips) -> Resu
 /// title runs.
 pub fn said(done: Result<usize, String>) -> Vec<String> {
     match done {
-        Ok(n) => vec![format!(
-            "mips on card   on: {n} functions of the title's mip streaming replaced, streamed levels live on the GPU only"
-        )],
+        Ok(n) => {
+            let mut lines = vec![format!(
+                "mips on card   on: {n} functions of the title's mip streaming replaced, streamed levels live on the GPU only"
+            )];
+            if owes() {
+                lines.push("mips on card   VICTORY_MIP_POOL_OWED=1: the stream pool's count is not asked below zero".into());
+            }
+            if spares_views() {
+                lines.push("mips on card   VICTORY_MIP_NO_VIEW=1: a texture without a view is left alone where its view is to change".into());
+            }
+            if layer::gap::on() {
+                lines.push("mips on card   VICTORY_MIP_GAP_REPAIR=1: levels a texture's reads did not bring are read again by its next growth".into());
+            }
+            lines
+        }
         Err(why) => {
             let mut lines = vec![format!("mips on card   not applied: {why}")];
             let (asked, now) = layer::not_applied();

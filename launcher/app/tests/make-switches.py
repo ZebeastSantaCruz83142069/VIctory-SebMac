@@ -30,6 +30,8 @@ KEPT = {
 WORDS = {}
 for line in """
 OUTPUT | 1280x720;1664x936;1920x1080;2560x1440;3840x2160 | The size of the picture the game puts out. It has to be one of its own modes. | VICTORY_UI_SIZE has to be changed with it.
+OUTPUT_4K | 1;0 | Apply the 4K layout and render budget when output is set to 3840×2160. | Automatically enabled at 4K. This setting alone does not select the output resolution.
+FFX_SCALE | 0.5 to 1;WIDTHxHEIGHT | Choose the internal FidelityFX render size for 3840×2160 output. | Higher sizes can exhaust graphics memory. Use 2560x1440 for the usual 4K render budget.
 UI_SIZE | 1280x720;1664x936;1920x1080;2560x1440;3840x2160 | The size the game draws its menus and its HUD for. | It goes with VICTORY_OUTPUT.
 RENDER_SIZE | WIDTHxHEIGHT | The size the 3D picture is drawn at before it is enlarged: the shape of the output, half to twice its size, at most 3840x2160. | VICTORY_METAL_CONSERVATIVE_GRID has to follow: one cell for 32x32 pixels, rounded up.
 RENDER_SCALE | 0.5 to 2 | The size the game draws at, as a share of the output. VICTORY_RENDER_SIZE says it in pixels. | Some shares give odd widths, with dotted lines in window glass. VICTORY_RENDER_SIZE avoids that.
@@ -43,7 +45,8 @@ METAL_UPSCALER_JITTER | x,y | What the small shift of each frame is multiplied b
 METALFX_FAST_PACK | 1;0 | A shorter way to hand the picture to MetalFX and take it back. |
 METALFX_WIRES | 1;0 | Wires and thin masts are drawn as lines before MetalFX takes the picture, not as strings of beads. |
 METALFX_DITHER | 1;0 | The dots at the edges of shadows are evened out before MetalFX takes the picture. |
-METALFX_REACTIVE | 1;0 | Road that a car or its shadow has just left keeps no trail of them, and what moves fast keeps more of its detail. |
+METALFX_EDGE_BOUNDS | 4;2;0 | Reduce color trails under hard moving edges with up to four depth samples. | Uses MetalFX sharpening with wire or shadow preparation at 1.5× to 2× scaling. Use 0 for the previous behavior.
+METALFX_REACTIVE | 1;0 | Reduce trails left by passing cars and shadows on newly uncovered road. |
 METALFX_CLEAN_INPUT | 1;0 | Broken pixels (negative or endless brightness) are cleaned before MetalFX takes the picture, so that they do not spread. | Shares the wire or dither pass when available. Otherwise it adds one pass per frame.
 METAL_SHARPEN_LIMIT | 1;0 | Keeps the sharpening from drawing bright or dark rims at hard edges. |
 METAL_SHARPEN_TILE | 1;0 | The sharpening reads each pixel once for a whole tile. The same picture, faster. |
@@ -63,6 +66,18 @@ PRESENT_COMPOSITE | 1;0 | Lays the game's HUD picture over the 3D picture. Witho
 PRESENT_MAX | WIDTHxHEIGHT | The finished picture is fitted into this size. |
 FRAMEGEN | mvfg;metalfx;0 | Shows one generated frame between two real ones: with the layer's own generator (mvfg), Apple's (metalfx) or not at all (0). |
 FRAMEGEN_MAX | 24 to 480 | Caps the refresh rate used to decide when to interpolate. MVFG normally uses the display rate. |
+WIRE_OVERLAY | 1;0 | Draw supported overhead wires at output resolution with scene depth. | The original wires stay in the scene if the overlay cannot be made.
+WIRE_OVERLAY_ONCE | 1;0 | Draw supported wires only in the overlay. | 0 also keeps the game's original wires in the scene.
+WIRE_OVERLAY_STEADY | 1;0 | Remove the camera's subpixel offset before drawing wires. | 0 moves the coverage after drawing.
+WIRE_OVERLAY_SAMPLES | 4;8;16 | Set the number of coverage samples for a wire pixel. | 4 is standard. More samples need extra draws.
+WIRE_OVERLAY_OPACITY | number | Multiply the wire opacity from the game. | 4 is standard. 0 ignores that opacity.
+WIRE_OVERLAY_DARK | 0 to 1 | Limit how bright wires can be relative to the background. | 0.2 is standard. 0 uses the chosen color alone.
+WIRE_OVERLAY_COLOR | grey or red,green,blue | Choose the linear color that wires darken toward. | The default is 0.05 for each channel.
+WIRE_OVERLAY_GAIN | number | Scale wire coverage. | The default is 0.85.
+WIRE_OVERLAY_BIAS | 0 to 1 | Adjust relative depth tolerance where a wire meets the scene. | The default is 0.01.
+WIRE_OVERLAY_FADE | metres | Fade wires out at this distance on reversed depth cameras. | 250 metres when drawn once and 140 when also left in the scene. 0 disables fading.
+WIRE_OVERLAY_JITTER | 1;0;-1 | Remove the upscaler's offset (1), leave it alone (0), or add it (-1). |
+FRAMEGEN_HITCH | 1;0 | Show the real frame immediately after a long gap. | MVFG skips interpolation above both 95 ms and 2.2 times the median of the last five frame times.
 FRAMEGEN_PACE | seen;even;0.1 to 1 | The rhythm the frames are shown in: seen and even keep it regular, a number like 0.80 shows real frames sooner but less evenly. |
 FRAMEGEN_PAIR | 1;0 | Real and generated frame are handed to the display as a pair, in the right order. |
 FRAMEGEN_QUEUE | 1;0 | Frames go to the display by a queue of their own, so that none is left out. | It cannot be compared by GPU time, only by real frames a second.
@@ -73,7 +88,9 @@ FRAMEGEN_HAND | 1;0 | Limit the wait for a generated frame when the display take
 FRAME_LATE | 1;log;2 to 40 | The game begins its next frame a little later where it would only wait for the GPU, so that the picture follows the controls sooner. A number is how many milliseconds of work the GPU keeps in hand (10). |
 FRAMEGEN_ORDER | 0;1 | With 1, two real frames may wait their turn while the game is ahead of the GPU. They reach the screen a little later. | Needs _PAIR=1, _QUEUE=1 and _PACE=seen.
 FRAMEGEN_LIGHT | 1;0 | Keeps your car's own shadow whole in generated frames. | It needs _CAMERA and _PLANE. Faint outlines remain.
+FRAMEGEN_WIRES | 1;0 | Reduce doubled overhead wires against open sky in generated frames. | Requires 2× frame generation, camera tracking, a separate HUD and the wire overlay. Supports SDR output up to 1920×1080.
 FRAMEGEN_UNCOVER | 1;0 | Reduce streaks behind fast-moving poles when both frames show the same background. | Needs _ROAD. Set to 0 for the earlier behavior.
+FRAMEGEN_TRAIL | 1;0 | Reduce bumper trails on moving road markings just behind your car. | On with stable road generation. Set to 0 for the earlier behavior.
 FRAMEGEN_TRACK | 1;0 | Preserve moving detail such as lines on a rear window when both frames agree on its position. | Needs _ROAD. Set to 0 for the earlier behavior.
 FRAMEGEN_COALESCE | 1;0 | Combine matching pixel updates when moving objects project onto the same area. | Needs _ROAD. Use 0 for separate updates.
 FRAMEGEN_DETAIL | 1;0 | Generated frames keep the fine detail of the real ones. | It needs _ROAD.
@@ -98,6 +115,12 @@ KEPT_MIPS_MB | megabytes | How much texture detail is kept for when you come bac
 MIPS_ON_CARD | 1;0 | Texture detail is loaded straight into the GPU's own textures. |
 MIP_PREVIEW | 1;0 | Shows a coarser texture until the fine one is there, not an empty one. |
 MIP_FINE_PREVIEW | 1;0 | While a texture loads, its finest step that is already there is shown. |
+MIP_GAP_REPAIR | 1;0 | Keep a complete lower-resolution texture visible and retry missing detail levels on the next update. |
+MIP_NO_VIEW | 1;0 | Skip a texture detail update if the texture has no view to change. |
+MIP_POOL_OWED | 1;0 | Carry a shortfall in the texture streaming budget forward until more memory is returned. |
+MIPS_OUTSIDE_LOCK | 1;0 | Prepare texture memory and layouts outside the lock shared with drawing threads. | Requires VICTORY_MIPS_ON_CARD=1.
+MIPS_TEXTURE_EARLY | 1;0 | Create the Metal texture earlier while its detail levels load. | Can do extra work for textures released before use.
+ROW_BOUNDS | 1;0 | Track updated texture rows by checking the ends of each row. |
 MAPDATA_BUDGET | 2 to 200 | How much time of a frame the game may use to put new pieces of the map in place, as a multiple of its own limit. |
 MAPDATA_EVICT | 1;0 | Removes pieces of the map that are no longer needed, in place of the game. |
 HAIR_TABLES | 1;0 | Hair keeps its own colour while people come and go. |
@@ -111,6 +134,8 @@ POSTFX_HEAT_HAZE | 0 | 0 leaves out the shimmer of hot air. | The next start tra
 POSTFX_AIM_VIGNETTE | 0 | 0 leaves out the darkening while aiming or moving fast. |
 AMBIENT | estimate;1;0 | Replaces the game’s indirect lighting with a scene estimate (estimate), constant light (1) or no light (0). |
 AMBIENT_FLOOR | 0 to 1 | The least soft light a dark place gets. Higher makes shadows and rooms brighter. |
+AMBIENT_LAYERS | 1;48;0 | Keep separate lighting estimates for nearby and distant surfaces. | Use 1 for a 64×36 grid or 48 for a 48×27 grid.
+AMBIENT_POINTS | 1;0 | Sample both near and far surfaces along thin edges so they pick up less light from the background. | Uses the depth cache for estimated lighting.
 AMBIENT_SKY | gain,least,power;off | How strongly the soft light follows the sky: its gain, the least of it at night, and its curve. |
 AMBIENT_LEVEL | number | The strength of the soft light while it does not follow the sky (0.6). |
 AMBIENT_TINT | red,green,blue | The colour of the constant soft light (1,0.98,0.94). |
@@ -154,6 +179,10 @@ AUDIO_PACING | 1;0 | Uses timed waits for short pauses after audio mixer polls. 
 AUDIO_STEADY | 1;count;0 | A sound buffer that is full for a moment is tried again, so the sound does not stop. count only counts how often that happens. |
 SPATIAL_QUEUE | 1;0 | Buffers 48 kHz static spatial audio to smooth out uneven mixer updates. Adds a short delay. Unsupported streams use the host renderer. |
 XMA_FAST | 1;0 | Prepares lookup tables for the audio decoder to reduce repeated work. |
+APU_THREADS | 0;1;2;3;4 | Choose how many workers decode Opus audio packets. | With 0, the thread submitting the packets decodes them itself.
+SOUND_SSE | 1;0 | Use vector arithmetic for supported XMA, Opus and audio effect calculations. |
+XMA_LEAN | 1;0 | Reuse audio buffers and gather runs of XMA packets for each voice. |
+NULL_QUEUE_PORT | 1;0 | Reject requests for a queue port when the caller supplied no queue. |
 XMA_FIRST | 1;0 | Sounds are decoded ahead of other work, so that voices do not fall silent when the game is busy. |
 AUDIO_REPORT | 1;0 | Notes in the log how close the sound came to running dry. |
 DSP_RAMP | 1;0 | Smooths commanded volume changes within blocks of mono convolution effects. |
@@ -187,8 +216,9 @@ DSTORAGE_OPTIONS | 1;0 | File queues are sent only when the game says so, as on 
 METAL_NOBOUNDS | list of programs | The heavy programs in this list run without checking each memory access. It saves about 1.4 ms a frame. | A wrong list can read wrong memory. Watch gpu_errors in the log.
 METAL_NOBOUNDS_ALL | 1;0 | All the programs that calculate run without checking each memory access. What they write still stays inside its own buffer. |
 METAL_BOUNDS_KEEP | list of programs | These programs keep their memory checks. | It goes with VICTORY_METAL_NOBOUNDS_ALL=1.
-METAL_SKIP_DISPATCH | list of programs | The programs in this list are not run, because the layer replaces their light with its own. | Requires VICTORY_AMBIENT=estimate, VICTORY_ALPHA_LIGHT=0, no original light mixed in and no ambient probe. Counter clears always run.
+METAL_SKIP_DISPATCH | list of programs | Skip the selected lighting calculations when the layer supplies their replacement. | Requires VICTORY_AMBIENT=estimate, VICTORY_ALPHA_LIGHT=0, no original light mixed in and no ambient probe. Counter clears always run.
 METAL_RECT_VERTEX | 1;0 | Rectangles of light and weather are drawn as plain triangles. The same picture, faster. |
+METAL_COPY_OVERLAP | 1;0;count | Order overlapping compute copies across buffers that share an address range. | Requires METAL_COPIES_IN_COMPUTE. The count option only records dependencies.
 METAL_COPIES_IN_COMPUTE | 1;0 | Small copies are made between calculations, so that the GPU does not stop for them. |
 METAL_PULL_IN_TITLE | 1;0 | Reuse the current compute encoder for mesh work when barriers and fences allow it. |
 METAL_PULL_ONCE | 1;0 | Write the geometry for each primitive once during mesh processing. |
@@ -198,9 +228,13 @@ SLOT_NULLS | 1;0;check | Reuse the recorded values for empty resource slots. |
 FAULT_PRIORITY | 1;0;log | Prioritize the thread that handles memory faults under Rosetta. |
 ARGS_PLAN | 1;0;check | Prepare each pipeline’s argument layout once and reuse it when encoding draws. |
 METAL_PULL_ONE_ENC | 1;0 | The preparations for a drawing step are handed to the GPU in one piece. |
+METAL_PULL_SHARE | 1;0 | Reuse the compute pipeline for matching mesh translations. | Static sampler tables and sorted or merged draws keep separate pipelines.
+METAL_PULL_LEAN | reads;reads,f16 | Store only the vertex channels used to draw the surface. | The f16 option also packs values that are already 16 bits. Requires mesh pulling.
 METAL_LIGHT_EVERY | 2 | The estimate of indirect light is made for every second frame. The light is then a frame late half the time. |
+METAL_ANISOTROPY | 2;4;8;16;1 | Raise the sample count for existing anisotropic textures in the world. | Applies only to ordinary dynamic samplers that already request more than one sample. Higher values can cost GPU time. 1 keeps the original count.
+NO_ALPHA_IS_ONE | 1;0 | Read the unused channel of B8G8R8X8 as opaque. | For shader reads only. Keep real alpha on BGRA textures.
 METAL_UNORM_CLEARS | 1;0 | Clears some textures to the exact values the console would. |
-NOFENCE | 1;all;list of programs | The programs of the light in fog wait less for their own reads. |
+NOFENCE | 1;0;all;list of programs | Avoid an extra wait when a compute shader reads a texture before writing to it. | Use 1 for selected fog shaders.
 METAL_CONSERVATIVE_GRID | COLUMNSxROWS;1 | The grid lamps and fog are sorted into: one cell for 32x32 pixels of the 3D picture. | It has to fit VICTORY_RENDER_SIZE, or lamps flicker.
 METAL_CONSERVATIVE | 1;0 | Draws some shapes over every pixel they touch, as the console does. |
 METAL_BUDGET_GB | gigabytes | Above this much GPU memory, unused memory is given back at once. For Macs with little memory. |
@@ -210,14 +244,22 @@ RAM_FREE | 0 to 0.5 | How much memory is freed when it gets tight. It goes with 
 SKIP_PIPELINES | list of programs | Leaves out everything these programs draw. |
 NO_DEPTH_WRITE | edc1cad8ffb79bc9 | Suppress depth writes for the letterbox shader. | May reduce edge blur but cause indoor glare.
 SHADER_CLEAN | 1;0 | Run extra shader optimization passes before translation. | Experimental. Changing this requires new translations.
-SHADER_CLEAN_PASSES | 31;223 | Use the five original passes (31) or include guarded values and thread-group barriers (223). | Requires VICTORY_SHADER_CLEAN=1.
+JUDGE_SEEDS | number | Choose how many additional inputs the shader test interpreter checks. | Test builds only.
+SHADER_CLEAN_PASSES | 31;223;449 | Choose the original optimizations (31), the extended local set (223), or passes focused on reducing group waits (449). | Requires VICTORY_SHADER_CLEAN=1. These passes can lengthen cold starts.
 ROAD_NORMAL_BIAS | 0;1;2;3;4 | Soften grooves in concrete bridge decks to reduce rings in headlights. | Experimental. Zero preserves full detail.
+SAMPLER_SECOND_BIAS | 1;0 | Apply the second texture detail offset requested by the game. | Requires converter mask 0x48f. Try 0 if distant textures shimmer.
 VM_REGION_SHORT | 1;0 | Check memory permissions without counting resident pages during storage reads and Metal buffer creation. |
 DSTORAGE_CHECK | 1;0 | Check storage read destinations before copying. | Enabled by default to protect the streaming worker.
+BCPACK_FAST | wide;check;0 | Decode packed textures in larger blocks. | Use wide for the block decoder, check to compare its results, or 0 for the original decoder.
+DSTORAGE_REREAD | 1;0 | Retry a compressed file read once if the first attempt fails to decompress. |
 DSTORAGE_LIMIT | 1;0 | Reduce the time spent checking memory during streaming. | Checks every section of the destination. Older Wine builds use the regular query.
 UAV_SIZE_LEVEL0 | list of programs | Mends the size of a texture that these programs ask for. |
 SPILL_SHADERS | 1;0 | Keeps programs that are not needed yet on the disk. For Macs with little memory. |
-SHADER_HASH_PIN | 16 digits | Uses the translated programs of an earlier build when they are the same. |
+SHADER_HASH_PIN | 16 digits | Pin shader identity while compiling a diagnostic build. | Build time only. Changing this at launch has no effect.
+FRAME_HZ | number | Override the timing interval when measuring frame delivery in a diagnostic build. | Tests only. Does not change the game setting.
+METAL_INDIRECT_ZEROS | 1;0 | Clear the count for an indirect draw when its backing memory has been released. | Live records keep their current values.
+MIPS_BURST_AHEAD | 1;0 | Let a temporary worker prepare texture allocations once 128 uploads are pending. | Upload order stays the same. Stops under memory pressure.
+METAL_HASH_MIX | 1;0 | Detect paired changes to alpha and color channels during texture updates. | Keeps the same sampling schedule.
 FAULT_TRACKING | 1;0 | How changed memory is found: by write protection (1) or by comparing (0). |
 METAL_VERIFY_UNTRACKED | WIDTHxHEIGHT@frames | Large pictures of this size are compared as a whole, so that text never stays old. |
 METAL_VERIFY_FIRST_SCENE | 1;0 | Checks once more for the first text and signs when a scene starts. |
@@ -258,7 +300,16 @@ METAL_CONCURRENT_PIPES | list of programs | The programs in this list may run si
 METAL_CONCURRENT_RUN | number | From this many calculations in a row on they run side by side. |
 METAL_TILE16 | 1;0 | Small pictures are drawn in smaller tiles, so that all GPU cores take part. |
 METAL_RT_LAZY_USAGE | 1;0 | Pictures that are only drawn into stay compressed in memory. |
-METAL_MSC_FLAGS | number | Settings of Apple's shader converter. |
+METAL_MSC_FLAGS | number | Set compatibility options for Apple's Metal Shader Converter. | Use 0x48f with VICTORY_SAMPLER_SECOND_BIAS=1. A new mask requires a new Metal cache.
+METAL_GROUP_SIZE | 1;0 | Tell Metal the required thread group size when building supported compute pipelines. |
+METAL_NO_APP_NAP | 1;0 | Ask macOS to keep the game responsive when its window loses focus. | Applies only to this process and still allows the Mac to sleep.
+METAL_PRESENT_ONE_PASS | 1;0 | Combine the game picture and interface in one display pass where supported. |
+METAL_SHADOW_PAIRS | 1;0 | Share texture samples between two neighbouring pixels when softening shadows. |
+METAL_SMALL_PASSES | 1;log;0 | Run selected small render passes as compute work. | Use log to count eligible passes without changing how they draw.
+METAL_TILE_KINDS | 1;0;1,WIDTHxHEIGHT:colours:depth | Use 16×16 tiles for selected render passes. | Append a comma-separated list of sizes, colour target counts and a depth flag of 0 or 1 to extend the selection.
+METAL_UPSCALE_WAIT | 1;0 | Wait for the picture to finish rendering before plain enlargement when MetalFX is unavailable or still starting. |
+METAL_BUF_HEAP_MB | 32 to 256 | Set the size of each Metal buffer heap in megabytes. | Rounded down in steps of 32 MB.
+D16S8_BIAS | 1;0 | Adjust the depth offset when Metal represents the game's 16-bit depth and stencil surfaces at higher precision. | Can affect overlapping surfaces and shadow edges.
 METAL_MSC_APPLE10_FLAGS | 1;0 | The converter's settings for the newest Macs. VICTORY_METAL_MSC_FLAGS goes before it. |
 MSC_STAGE_FLAGS | 1;0 | The converter's settings fit each kind of program. |
 METAL_STREAM_FAST | 1;0 | Five faster ways to bring new textures to the GPU while the world loads. |
@@ -297,9 +348,40 @@ HALVES_LDS_ROUNDS | 1;0 | The two halves wait for each other in loops. |
 HALVES_GROUP_SKIP | 1;0 | Skips parts of a program that no thread needs. |
 HALVES_FAST_FIRST | 1;0 | Tries the short translation of a program first. |
 HALVES_EXACT_FIRST | 1;0 | Tries the exact translation of a program before a rough one. |
-HALVES_SITE_SLOTS | 1;all;list of programs | One wait fewer in the programs of the sun's shadows. |
+HALVES_SITE_SLOTS | 1;0;all;list of programs | Give selected shader branches their own temporary storage to avoid an extra wait. | Use 1 for two shadow shaders or a list to select individual programs.
+HALVES_ORDER | 1;0 | Keep reads and writes in order when a 64-lane group runs in two halves. | The extra waits can cost GPU time.
+HALVES_LDS_ORDER | 1;0;list of programs | Synchronize reads and writes to shared memory in a split group. | A list limits extra waits to the selected programs.
+HALVES_WALK_COPIES | 1;0;all;list of programs | Let both halves participate when a shader briefly moves and restores its working values. | Requires VICTORY_HALVES_WALK=1. Leaving this unset allows every verified case.
+LANE_PAIRS | 1;0;all;list of programs | Try processing two console lanes in each GPU thread. | Experimental. Unsupported shaders retain their usual translation.
+SHADOW_TILE_WAVES | 1;0 | Use both halves of a group when finding the depth range of a sun shadow. | Applies to two matching shaders on 32-lane hardware.
 GATHER_CLAMP | 1;0 | Programs that read four neighbouring pixels do not read past a texture's edge. |
-MED3_NAN | 1;0 | Broken numbers in a middle of three come out as on the console. | It goes with VICTORY_FAST_MINMAX=1.
+MED3_NAN | 1;0 | Match the console's handling of invalid numbers and signed zero when finding the middle of three values. | Requires VICTORY_FAST_MINMAX=1.
+BARRIER_PAIRS | 1;0 | Combine two waits when no shared data is touched between them. |
+CLASS_BITS | 1;0 | Identify special floating-point values with a shorter integer comparison. |
+CUBE_ARRAYS | 1;0 | Read the light shapes of distant lamps from the correct cube textures. | Check distant lamps at night when comparing this setting.
+DECIDED_SELECTS | 1;0;all;list of programs | Reuse the path a branch took when it already determines the answer. |
+DXIL_FAST_MATH | 1;full;0 | Let the shader compiler simplify more floating-point calculations. | Experimental. Can change the picture.
+F16_NEAREST | 1;0 | Round half-precision values to nearest, with ties to even, when the shader asks for it. | Requires VICTORY_F16_HOST=1.
+FAR_TREES_FENCE | 1;0 | Wait for both halves of the group to count distant trees before finishing the batch. |
+FIRST_ACTIVE_LANE | 1;0 | Read the first lane still enabled by the game's mask in 32-lane compute shaders. |
+FIRST_CASCADE | 1;0 | Stop searching sun-shadow regions after finding the first match. |
+FLOAT_CONTRACT | 1;0;all;list of programs | Let selected compute shaders combine a multiply and an addition into one operation. | Rounding can change. Use 1 for a small selection.
+FLOAT_LOOSE | 1;0;all;list of programs | Allow selected compute shaders to combine operations and change the sign of zero. | Experimental. May change lighting.
+GUARD_CHAINS | 1;0 | Reuse a decision that an earlier shader branch has already made. |
+LAST_STEP | 1;0 | Reuse a loop result at the start of the next iteration. |
+LDS_BOUNDS | 1;0 | Skip a shared-memory bounds check only when every thread is known to stay in range. |
+LEGACY_ZERO | 1;0 | Preserve zero in legacy lighting calculations that involve infinite values. | Works with VICTORY_LEGACY_MUL=plain.
+LOOP_CONSTANTS | 1;0;list of programs | Share repeated constant reads across a compute group. | Excludes shaders built without bounds checks.
+LOW_OR | 1;0 | Simplify addresses of nearby buffer values when their alignment is known. |
+NORM_PRODUCTS | 1;0 | Convert normalized buffer values with two multiplications. |
+NUMBER_CHAINS | 1;0 | Replace long runs of comparisons against fixed numbers with a table lookup. |
+OWN_LAMPS | 1;0 | Let each shader lane process only its own lights, in their original order. |
+QUAD_SLOPES | 1;0 | Use the GPU's texture gradients in selected pixel shaders. | Can change fine detail on roads, buildings and vehicles.
+ROOT_POWERS | 1;0 | Use a shorter calculation for a specific power in lighting shaders. | May change rounding.
+SHADER_F16_CONST | 1;0 | Use the game's intended half-precision constants in lighting and other shaders. | Can change the brightness of some surfaces.
+SRV_GVN | 1;0 | Reuse a buffer read when only unrelated group memory changed. |
+TYPED_FUSE | 1;0 | Share checks and stride lookups between related buffer reads. |
+TYPED_INTEGER | 1;0 | Read typed buffers through integer operations on Metal. | Experimental.
 MSC_COMPUTE_UNORM | 1;0 | Broken numbers written into textures become 0, as on the console. | It goes with VICTORY_MSC_STAGE_FLAGS=1.
 DESCRIPTOR_AS_DATA | 1;0 | Lets programs treat a reference as plain numbers, as some of the game's do. |
 VIEW_SHAPE_PADDING | number | Compares references without their unused parts. |
@@ -310,6 +392,7 @@ HEAP_SYNC_FAST | 1;0 | A faster way to keep the game's references up to date. |
 HEAP_SYNC_THREADS | number | How many threads do that. |
 HEAP_SYNC_CALLER | 1;0 | The thread that sends work to the graphics chip does its own share of the preparation, and does not wait for helpers that have not begun. |
 HEAP_SYNC_CACHE | thread2;thread;1;0 | Remembers what the game's references were made into, so that they are not made again. thread2 remembers it for each thread and is the fastest. |
+HEAP_SYNC_RECORDS | 1;0 | Keeps unrelated graphics descriptors cached when a resource is released. | Experimental. Requires VICTORY_HEAP_SYNC_CACHE=thread2. If a worker misses an update it discards its entire cache.
 HEAP_SYNC_TYPED | 1;0 | Remembers one more kind of reference. | It goes with VICTORY_HEAP_SYNC_CACHE=thread2.
 SLOT_COUNT_LOCAL | 1;0 | Each thread keeps its own counters, so that threads do not wait for each other. |
 CENSUS_FAST | 1;0 | A faster count of what is in use. |
@@ -369,6 +452,12 @@ METAL_UPLOAD_BUDGET_MB | megabytes | How much texture memory is looked at in one
 METAL_KEEP_HEAPS | tex,rt,buf | How many empty blocks of memory are kept in reserve. |
 CONFIG | path | A file with the layer's settings. The launcher does not use one. |
 ALLOC | system | Uses the system's memory manager, not the layer's faster one. |
+HEAP_TABLES_LAZY | 1;0 | Allocate memory for graphics descriptor tables as their entries are used. |
+XMEM_BATCH | 1;check;0 | Group eligible Metal memory mappings into small batches. | Use check to verify the resulting memory mappings.
+XMEM_RESERVATIONS | 1;0 | Remove stale memory reservation records while keeping those the system could not release. |
+MARKS_CHECKED | 1;0 | Check that the destination still exists before writing a GPU completion marker. |
+ONE_TIME_DRAWS | 1;0 | Give one-time draws more time to wait for their graphics pipelines. | Helps keep them visible during a first run but can add a pause.
+SHORT_FIRST | 1;count;0 | Give small graphics pipelines an earlier turn while draws are waiting. | Use count to measure wait times without changing the order.
 """.strip().splitlines():
     cells = [c.strip() for c in (line + " ").split(" | ")] + [""]
     if len(cells) < 4:
@@ -528,10 +617,10 @@ def stands_alone(text):
 
 
 # Read by the tests, the bench, the replay and the profiler alone, or of use only with them.
-LAB = re.compile(r"_CHILD$|^VICTORY_(PROFILE|RECORD|STACKS|XMA_|WIDE_|REF_|PAIRS|PC_DXC|P10|P20|INFLATE_|MESH_PROBE|METAL_SEQUENCE|METAL_SPLIT_FNV|METAL_LABELS|"
+LAB = re.compile(r"_CHILD$|^VICTORY_(PROFILE|RECORD|STACKS|XMA_(?!LEAN$)|WIDE_|REF_|PAIRS|PC_DXC|P10|P20|INFLATE_|MESH_PROBE|METAL_SEQUENCE|METAL_SPLIT_FNV|METAL_LABELS|"
                  r"METAL_PAD$|METAL_SPY|SAVE_|RELAUNCHED_FROM|METAL_ARCHIVE_FAIL|METAL_DIRTY_WHY|METAL_ERROR_DETAIL|METAL_GPU_BY_PASS|METAL_UPLOAD_REPEATS|METAL_CPU_WRITES|"
-                 r"METAL_BOX|MEMORY_KINDS|HOT_PAGES|PHYSICAL_RUNS|MIRROR_COVER|WHOLE_CHANGED|PEEK|PRESENT_TARGET|BCPACK_CASES|COPY_MODE|CONSOLE_DXC|DXIL|REQUIRE_MSC|FRAMEGEN_OFF|"
-                 r"SHADER_SOURCE_HASH|SHADER_CLEAN_TESTS|AUDIO_CAPTURE|PILOT|RENDER_SIZE_LOG|MERGE_MESH_ROWS|OPENED_FAULTS|LAMP_COVERAGE|LAMP_PHASE|LAMP_MATH|FAST_KEYS)")
+                 r"METAL_BOX|MEMORY_KINDS|HOT_PAGES|PHYSICAL_RUNS|MIRROR_COVER|WHOLE_CHANGED|PEEK|PRESENT_TARGET|BCPACK_CASES|COPY_MODE|CONSOLE_DXC|DXIL(?!_FAST_MATH$)|REQUIRE_MSC|FRAMEGEN_OFF|"
+                 r"SHADER_SOURCE_HASH|SHADER_HASH_PIN|FRAME_HZ$|SHADER_CLEAN_TESTS|JUDGE_SEEDS|AUDIO_CAPTURE|PILOT|RENDER_SIZE_LOG|MERGE_MESH_ROWS|OPENED_FAULTS|LAMP_COVERAGE|LAMP_PHASE|LAMP_MATH|FAST_KEYS)")
 
 TESTS = re.compile(
     r"(_LOG|_REPORT|_STATS|_TRACE|_DUMP|_PROBE|_SHOT|_SHOTS|_COUNT|_WATCH|_CAPTURE|_TIMES|_CHECK|_CHECKS|_VERIFY|_DEBUG|_AB|_BENCH|_AUDIT|_DRY_RUN|_TIMELINE|_MEMLOG|_SAVE|_FIND|_EVERY|_SPLIT|_ONLY|_CENSUS|_REPLAY|_BREAKPOINTS|_DELAY_US|_WARP|_GBV|_DRED)$"
@@ -543,9 +632,26 @@ def main():
     texts, places, quoted = {}, {}, {}
     for rel, text in files():
         lines = texts[rel] = text.splitlines()
+        # The wire renderer reads a single formatted environment key.
+        # Take the actual suffix arguments from config_of, including the
+        # empty suffix that turns the overlay on. Ignore comments and tests.
+        if rel == "crates/victory-gpu/src/metal/wire_overlay.rs" and 'format!("VICTORY_WIRE_OVERLAY{name}")' in text:
+            start = next(i for i, line in enumerate(lines) if line.startswith("fn config_of("))
+            for number in range(start + 1, len(lines)):
+                line = lines[number]
+                if line == "}":
+                    break
+                for suffix in re.findall(r'\b(?:of|number|unless_0)\("(_[A-Z0-9_]+|)"\)', line.split("//", 1)[0]):
+                    name = "VICTORY_WIRE_OVERLAY" + suffix
+                    places.setdefault(name, []).append((rel, number))
+                    quoted.setdefault(name, []).append((rel, number))
         for number, line in enumerate(lines):
             for name in NAME.findall(line):
                 places.setdefault(name, []).append((rel, number))
+                # The translator reports pass names here, including four with
+                # no runtime switch. Only the actual readers belong in the list.
+                if rel == "crates/victory-shader/src/emit/switched.rs":
+                    continue
                 # Read: a string of exactly the name in code, or a shell expansion.
                 if not COMMENT.match(line) or rel.endswith(".sh") and not line.lstrip().startswith("#"):
                     if re.search(r'"' + name + r'"', line) or rel.endswith((".sh", ".py")) and re.search(r"\$\{?" + name + r"\b", line):
@@ -586,6 +692,10 @@ def main():
             if words[1] is not None:
                 accepted = words[1]
             note = words[2]
+        # The historical catalogue has just the older Metal mask. Show
+        # both valid presets, including the one for the second sampler bias.
+        if name == "VICTORY_METAL_MSC_FLAGS":
+            choices = list(dict.fromkeys(choices + ["0x487", "0x48f"]))
         if not choices and accepted in (["1"], ["0"], ["1", "0"], ["0", "1"]):
             choices = ["1", "0"]
         elif not choices and accepted and all(re.fullmatch(r"[a-z0-9.]+", a) for a in accepted) and len(accepted) > 1:

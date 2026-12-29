@@ -142,6 +142,36 @@ fn air_bound() -> f32 {
     *SET.get_or_init(|| set::air(var("VICTORY_AMBIENT_AIR").as_deref()))
 }
 
+/// The grid of the cells kept as two layers (`VICTORY_AMBIENT_LAYERS`,
+/// `set::layers`; `None`, one layer, unless asked for). Read once. (The Metal
+/// bridge reads the switch itself: `ambient_layers`.)
+fn layers() -> Option<[u32; 2]> {
+    static SET: OnceLock<Option<[u32; 2]>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let asked = var("VICTORY_AMBIENT_LAYERS");
+        let grid = set::layers(asked.as_deref());
+        match grid {
+            Some([across, down]) => tracing::info!(
+                across,
+                down,
+                "VICTORY_AMBIENT_LAYERS: the light estimate's cells keep what is near and what is far apart, the \
+                 light and the depth of one frame"
+            ),
+            None if asked.as_deref().is_some_and(|v| !matches!(v.trim(), "" | "0")) => tracing::warn!(
+                "VICTORY_AMBIENT_LAYERS expects 1 (64x36 cells) or 48 (48x27)"
+            ),
+            None => {}
+        }
+        grid
+    })
+}
+
+/// This frame's number for the placing and the keeping with [`layers`]
+/// (`set::mark`); 0, as before, without.
+fn mark() -> u32 {
+    if layers().is_some() { set::mark(crate::queue::presented()) } else { 0 }
+}
+
 /// How the slow mean of the light around settles
 /// (`VICTORY_AMBIENT_SETTLE`, `set::settle`; by the clock unless it says
 /// 0: then `None`, 0.04 of the way a frame).
@@ -290,7 +320,11 @@ fn stage(pass: &str, name: PCSTR) -> windows::core::Result<Stage> {
         Param::Uav { register: 3 },
         Param::Uav { register: 4 },
     ];
-    let (root, pso) = crate::compute::pipeline(&set::part(pass), name, 0, &params)?;
+    let whole = match layers() {
+        Some([across, _]) => format!("#define LAYERS {}\n", if across == 48 { 48 } else { 1 }),
+        None => String::new(),
+    };
+    let (root, pso) = crate::compute::pipeline(&format!("{whole}{}", set::part(pass)), name, 0, &params)?;
     Ok(Stage { root, pso })
 }
 
@@ -311,7 +345,7 @@ fn make(host: &Host) -> windows::core::Result<Pass> {
         crate::host::name(&buffer, || what.into());
         windows::core::Result::Ok((buffer, data as usize))
     };
-    let (cells, cells_at) = buffer(set::CELL_BYTES, "ambient estimate: cells")?;
+    let (cells, cells_at) = buffer(set::cell_bytes(layers().is_some()), "ambient estimate: cells")?;
     let (points, points_at) = buffer(set::POINT_BYTES, "ambient estimate: points")?;
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // Under Wine on D3DMetal, lists other threads submit while a view heap
@@ -536,7 +570,8 @@ impl Pass {
             let table = self.table(host, l, Some(light), depth, None);
             // (The probe may leave the gather out: the points stay.)
             if depth.is_some() && left_out() & set::NO_GATHER == 0 {
-                self.run(list, "place", &self.place, &constants, table, [set::CX / 8, set::CY / 4, 1]);
+                let placed = set::constants(&set::Pass { size, flat: false, slices: mark(), ..*given });
+                self.run(list, "place", &self.place, &placed, table, [set::CX / 8, set::CY / 4, 1]);
                 self.run(list, "gather", &self.gather, &constants, table, [set::PX / 8, set::PY / 2, 1]);
             }
             self.run(list, "raise", &self.raise, &constants, table, [size[0].div_ceil(8), size[1].div_ceil(8), 1]);
@@ -744,6 +779,7 @@ pub(crate) fn keep(list: &HostList, radiance: This) -> bool {
         sky,
         floor,
         sky_size,
+        slices: mark(),
         ..settings(share)
     };
     pass.keep(host, list, radiance, [d.Width as u32, d.Height], dome, &given);
@@ -941,8 +977,14 @@ pub(crate) fn metal_sky_drawn(resource: This) {
     }
 }
 
-fn constants_bytes(given: &set::Pass) -> Vec<u8> {
-    set::constants(given).into_iter().flat_map(u32::to_le_bytes).collect()
+// Stream::ambient copies immediately. Avoid a separate heap allocation for
+// every pass, including the extra frame marker on the placement pass.
+fn constants_bytes(given: &set::Pass) -> [u8; set::CONSTANTS * 4] {
+    let mut bytes = [0; set::CONSTANTS * 4];
+    for (slot, word) in bytes.chunks_exact_mut(4).zip(set::constants(given)) {
+        slot.copy_from_slice(&word.to_le_bytes());
+    }
+    bytes
 }
 
 /// Metal equivalent of [`keep`]: averages `radiance` into the 64x36 cells and
@@ -996,6 +1038,7 @@ pub(crate) fn metal_keep(
         sky,
         floor,
         sky_size,
+        slices: mark(),
         ..settings(share)
     };
     let bytes = constants_bytes(&given);
@@ -1046,7 +1089,8 @@ pub(crate) fn metal_raise(
     let bytes = constants_bytes(&given);
     let dh = depth_view.map_or(0, |v| v.handle);
     if dh != 0 && left_out() & set::NO_GATHER == 0 {
-        stream.ambient(2, 0, dh, 0, [set::CX / 8, set::CY / 4, 1], &bytes);
+        let placed = constants_bytes(&set::Pass { slices: mark(), ..given });
+        stream.ambient(2, 0, dh, 0, [set::CX / 8, set::CY / 4, 1], &placed);
         stream.ambient(3, 0, dh, 0, [set::PX / 8, set::PY / 2, 1], &bytes);
     }
     stream.ambient(4, light_view.handle, dh, 0, [lt.width.div_ceil(8), lt.height.div_ceil(8), 1], &bytes);

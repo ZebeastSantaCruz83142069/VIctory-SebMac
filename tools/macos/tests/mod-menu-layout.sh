@@ -23,8 +23,19 @@ assert offsets == numbers(bridge,'mod_shift[]','{','}')
 assert counts[2] == 4
 counts[2] += 1   # Custom can be displayed, not selected as a preset.
 assert counts == numbers(bridge,'mod_count[]','{','}')
-assert re.search(r'const ABI: u64 = 54;', gpu)
-assert re.search(r'^#define ABI 54$', bridge, re.M)
+assert re.search(r'const ABI: u64 = 65;', gpu)
+assert re.search(r'^#define ABI 65$', bridge, re.M)
+# The Rust indices must match the append-only Wine call table. A working
+# F7 layout does not, by itself, verify the new renderer entries.
+calls = bridge.split('const void *__wine_unix_call_funcs[] = {',1)[1].split('};',1)[0]
+calls = [s.strip() for s in calls.split(',') if s.strip()]
+assert len(calls) == 30 and calls[27:] == ['memory_writable', 'layer_ready', 'small_pass_ready']
+for name,number in [('RainReady',28),('SmallPassReady',29)]:
+    assert re.search(r'\b' + name + r'\s*=\s*' + str(number) + r'\b',gpu)
+stream = Path('crates/victory-gpu/src/metal/stream.rs').read_text()
+for rust, metal, number in [('WireResolve','K_WIRE_RESOLVE',30),('SmallPass','K_SMALL_PASS',31)]:
+    assert re.search(r'\b' + rust + r'\s*=\s*' + str(number) + r'\b',stream)
+    assert re.search(r'\b' + metal + r'\s*=\s*' + str(number) + r'\b',bridge)
 assert '(u64)row << 56' in Path("tools/macos/tests/mod-menu.sh").read_text()
 print(f"F7 schema agrees across Rust and Metal, {len(pages)} pages, {len(counts)} rows")
 PY
@@ -45,6 +56,7 @@ static _Atomic u64 data[7], *mod_menu_word = data;
 static CGRect bounds[64];
 static NSString *said[64];
 static unsigned n, w, h, panels;
+static unsigned prompts[3]; // Return, A, Cross, including the footer
 static double margin;
 static void checkType(NSString *s, CTLineRef line, double x, double baseline) {
     CGFloat a = 0, d = 0;
@@ -68,6 +80,16 @@ OBJC
 sed -n '/^enum { MOD_W = /,/^\/\/ END_MOD_CANVAS/p; /^static BOOL mod_race_sample(/,/^}$/p' "$src" |
     sed '/^        x -= align < 0 /a\
     checkType(s,line,x,baseline);
+/^static void mod_return(/ {
+n
+a\
+    ++prompts[0];
+}
+/^static void mod_key(/ {
+n
+a\
+    if (key == MOD_KEY_A) ++prompts[playstation ? 2 : 1];
+}
 '
 cat <<'OBJC'
 static const CGRect *find(NSString *s) {
@@ -92,6 +114,7 @@ static void paint(u64 state, u64 extra, struct mod_race race, BOOL effects, BOOL
         w = wide ? MOD_WIDE_W : MOD_W;
         h = wide ? MOD_WIDE_H : MOD_H;
         n = 0;
+        prompts[0] = prompts[1] = prompts[2] = 0;
         margin = wide ? 16 : 18;
         CGContextRef c = mod_canvas(w,h);
         assert(c);
@@ -255,6 +278,15 @@ int main(int argc, char **argv) {
             for (unsigned row=0;row<MOD_ROWS;row++) if (mod_count[row]) full |= (u64)(mod_count[row]-1)<<mod_shift[row];
             for (u64 page=0;page<5;page++) paint(full|((u64)mod_start[page]<<56),signs<<3,longest,YES,wide);
             paint(~0ull,signs<<3,longest,YES,wide);
+            // Each live action adds one prompt. A pad also has one in the footer.
+            const struct { u64 row, changes; struct mod_race race; } actions[] = {
+                {3,0,usual}, {4,1ull<<35,none}, {27,1ull<<22,none},
+            };
+            for (unsigned i=0;i<3;i++) for (unsigned live=0;live<2;live++) {
+                u64 state = OPEN|(actions[i].row<<56)|(live ? actions[i].changes : 0);
+                paint(state,signs<<3,live ? actions[i].race : none,YES,wide);
+                for (unsigned k=0;k<3;k++) assert(prompts[k] == (k == signs ? live+(signs != 0) : 0));
+            }
             // Room between the keys, whichever signs are on them.
             CGContextRef c = mod_canvas(w,h);
             n = 0;

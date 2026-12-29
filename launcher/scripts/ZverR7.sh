@@ -32,7 +32,7 @@ if [ -e PROVENANCE.txt ]; then
         /^Runtime feature max-visuals-v1$/ && ++visuals > 1 { exit 1 }
     ' PROVENANCE.txt || stop 'R7 release verification failed. Ambiguous build metadata.'
     required="$required PROVENANCE.txt"
-    if LC_ALL=C grep -Fqx -e 'Runtime release v0.1.7' -e 'Runtime release v0.1.8' PROVENANCE.txt; then
+    if LC_ALL=C grep -Fqx -e 'Runtime release v0.1.7' -e 'Runtime release v0.1.8' -e 'Runtime release v0.1.9' PROVENANCE.txt; then
         required="$required target/wine-cx/lib/wine/x86_64-unix/winebus.so"
     fi
 fi

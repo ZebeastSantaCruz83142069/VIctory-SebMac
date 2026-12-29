@@ -564,7 +564,10 @@ fn new_list(
         #[cfg(windows)]
         ab: false.into(),
         #[cfg(windows)]
-        metal: std::sync::Mutex::new(None),
+        // A list can draw immediately, without a Reset or SetPipelineState.
+        // Keep the lazy recording for the usual null initial pipeline.
+        metal: std::sync::Mutex::new((!pipeline.is_null() && metal_lists())
+            .then(|| metal::Recording::with_pipeline(pipeline))),
     });
     #[cfg(windows)]
     take_side(&list);
@@ -2704,6 +2707,10 @@ mod tests {
 
                 assert_eq!(create(pipeline, &mut list), S_OK);
                 assert_eq!(binds.load(Ordering::Relaxed), before + 1);
+                #[cfg(windows)]
+                if metal_lists() {
+                    assert_eq!(metal::recorded_pipeline(list), pipeline as usize);
+                }
                 assert_eq!(release(list), 0);
                 assert_eq!(release(pipeline), 0);
             }

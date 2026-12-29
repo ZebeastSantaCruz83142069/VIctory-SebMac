@@ -32,8 +32,14 @@
 //!   The conditions left are made once each, without the terms already
 //!   known where they are read ([`need`]).
 //! - [`MEET`]: the group does not meet at a barrier to hand over what
-//!   nothing reads, or to go round code together that each thread can go
-//!   round by itself ([`meet`]).
+//!   nothing reads, or a second time where another barrier follows
+//!   ([`meet`]).
+//! - [`SKIPS`], with [`MEET`]: nor to go round code together that each
+//!   thread can go round by itself.
+//! - [`FIRST`]: a read of the wave's first lane of a value every lane holds
+//!   alike is the lane's own value ([`first`]).
+//! - [`TABLES`]: a place of the host's own tables is read once, not again in
+//!   every block ([`tables`]).
 //!
 //! Which passes run is `emit::Options::shader_clean`
 //! (`VICTORY_SHADER_CLEAN=1`, `VICTORY_SHADER_CLEAN_PASSES`), part of the
@@ -48,19 +54,68 @@
 //! already leaves them out, so function and global numbers stay as the
 //! lowering made them). Added: no facts for the entry block (a branch back to
 //! it would otherwise be taken for its only way in).
+//!
+//! [`NEED`] and [`MEET`] are from the WinMac port (GPL-3.0-or-later): its
+//! #609 (5cd282c) and #610 (c227f1c) by itar3, with sahib453's correction
+//! 16d6c02 (what other lanes read stays); with them `logic`, `need`, `same`,
+//! `meet`, `group` and their tests. Here they are in no set but the one that
+//! names them ([`ALL`] is as it was), and the part that changes who takes a
+//! branch has a bit of its own ([`SKIPS`]). [`TABLES`] is after WinMac's bit
+//! of that name (67a7236, sahib453), a pass of its own here. [`FIRST`] is not
+//! the bit left out above but a pass over the module, by the rule of `same`.
 
 use std::collections::HashMap;
 
 #[cfg(test)]
 pub(crate) mod check;
+/// Guards a branch settled together (`emit::Options::guard_chains`; no pass
+/// of [`Module::optimise`]).
+mod guard_chains;
+/// Loops over lamps, each lane through its own (`emit::Options::own_lamps`; no
+/// pass of [`Module::optimise`]).
+mod own_lamps;
+/// Passes of Florida's, each with a switch of its own (none of them a pass of
+/// [`Module::optimise`]; two run it over what they left).
+mod bounds;
+mod lds_bounds;
+mod low_or;
+mod srv_gvn;
+mod typed_fuse;
+/// Passes after ideas of larp's, for the fog's programs above all, each with
+/// a switch of its own as well.
+mod first_cascade;
+mod last_step;
+mod root_powers;
+/// And one after HybridMac's `BAR_FUSE`.
+mod barrier_pairs;
+/// And one from the WinMac port.
+mod guarded_work;
+mod joint_arms;
+/// And one after vodka-macos's form of the title's main shading, for the
+/// programs it lists.
+mod quad_slopes;
+pub use quad_slopes::takes_quad_slopes;
+/// And another rule of HybridMac's.
+mod decided;
+mod first;
+#[cfg(test)]
+mod first_tests;
+mod flat;
+/// What follows from the values they find.
+mod carry;
 #[cfg(test)]
 mod group;
+#[cfg(test)]
+pub(crate) mod judge;
 mod logic;
 mod meet;
 #[cfg(test)]
 mod meet_tests;
 mod need;
 mod same;
+mod tables;
+#[cfg(test)]
+mod tables_tests;
 
 use super::{
     Attr, Bin, Cast, Const, Func, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -78,15 +133,26 @@ pub const FACTS: u32 = 8;
 /// One read for one place within a block, while nothing is stored.
 pub const LOADS: u32 = 16;
 /// Old values nothing reads: a guarded write keeps the register's old value where its guard fails, and a
-/// join brings it along; where every reader runs under the guard, it goes ([`need`]). (WinMac's bit; its
-/// 32 is a pass that is not here.)
+/// join brings it along; where every reader runs under the guard, it goes ([`need`]). What it leaves unread
+/// goes with [`DEAD`].
 pub const NEED: u32 = 64;
 /// Meetings of the thread group at a barrier that nothing needs ([`meet`]).
 pub const MEET: u32 = 128;
+/// With [`MEET`]: also the group's branches that each thread may as well take by itself, and what the
+/// lowering then leaves out of the group's decisions (`emit::lockstep`).
+pub const SKIPS: u32 = 256;
+/// Two ways that join only to part again on the same condition stay apart ([`flat`]).
+pub const JOIN: u32 = 512;
+/// A branch round a few instructions that may as well run goes, and what joined is chosen ([`flat`]). (WinMac's 256.)
+pub const FLAT: u32 = 1024;
+/// A place of the host's own tables is read once wherever an earlier read of it reaches ([`tables`]). (WinMac's number.)
+pub const TABLES: u32 = 32;
+/// First-lane reads of what every lane holds alike ([`first`]).
+pub const FIRST: u32 = 2048;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | NEED | MEET;
-/// Every pass.
-pub const ALL: u32 = MODULE;
+pub const MODULE: u32 = ALL | NEED | MEET | SKIPS | JOIN | FLAT | TABLES | FIRST;
+/// The passes a program gets when none are named: those of notmytempo.
+pub const ALL: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -226,14 +292,35 @@ pub(super) fn effect(f: &Func) -> Effect {
 }
 
 impl Module {
-    /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    /// Runs the clean-up passes named in `passes` ([`MODULE`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         // First: what the lowering noted of its hand-overs names values as it made them.
         if passes & MEET != 0 {
-            self.meet();
+            self.meet(passes & SKIPS != 0);
         }
+        if passes & FIRST != 0 {
+            self.own_first_lanes();
+        }
+        // (After it: two places told apart by a wave operation may be one.)
+        if passes & TABLES != 0 {
+            self.share_host_tables();
+        }
+        self.clean(passes);
+        // Fewer branches: what that leaves on one way is cleaned with the rest.
+        for _ in 0..3 {
+            let mut changed = passes & JOIN != 0 && self.split_joins();
+            changed |= passes & FLAT != 0 && self.flatten();
+            if !changed {
+                break;
+            }
+            self.clean(passes);
+        }
+    }
+
+    /// The passes that leave the branches as they are.
+    fn clean(&mut self, passes: u32) {
         // Without the old values, more of what is left is the same, and
-        // conditions merged settle more of the guards.
+        // conditions merged settle more of the guards. (Without `NEED`, once.)
         for _ in 0..3 {
             if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
                 // Values merged in one round can make two joins the same in
@@ -838,6 +925,12 @@ impl Module {
                     && let Some(key) = self.key(i)
                 {
                     if let Some(&first) = known.get(&key) {
+                        // (One that may not be fused stands for both.)
+                        if !self.contracts.remove(&i)
+                            && let V::Inst(f) = first
+                        {
+                            self.contracts.remove(&f);
+                        }
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
@@ -1027,6 +1120,35 @@ mod tests {
 
     fn body(m: &Module, b: usize) -> usize {
         m.blocks[b].body.len()
+    }
+
+    /// Of two equal sums the one kept may be fused only if both might, and
+    /// only f32 arithmetic is marked at all.
+    #[test]
+    fn a_sum_that_may_not_be_fused_stands_for_one_that_may() {
+        for (first, second, left) in [(true, true, 1), (true, false, 0), (false, true, 0), (false, false, 0)] {
+            let Kit { mut m, b, reads, writes, .. } = kit();
+            let (float, i32t, zero) = (m.float(), m.int(32), m.i32(0));
+            let x = m.call(b, reads, vec![zero, zero]);
+            let same = m.bin(b, Bin::Add, x, x);
+            m.contract(same);
+            assert_eq!(m.contracted(), 0, "an integer sum");
+            let x = m.cast(b, Cast::Bitcast, same, float);
+            for (at, fuse) in [first, second].into_iter().enumerate() {
+                let sum = m.bin(b, Bin::Add, x, x);
+                if fuse {
+                    m.contract(sum);
+                }
+                let bits = m.cast(b, Cast::Bitcast, sum, i32t);
+                let at = m.i32(at as u32);
+                m.call(b, writes, vec![at, bits]);
+            }
+            m.terminate(b, Term::Ret);
+            let before = body(&m, b);
+            m.optimise(REUSE);
+            assert!(body(&m, b) < before);
+            assert_eq!(m.contracted(), left, "{first} {second}");
+        }
     }
 
     #[test]
@@ -1494,6 +1616,8 @@ mod tests {
         m.write();
     }
 
+    // ---- from WinMac #609 and 16d6c02 ----
+
     #[test]
     fn a_guarded_write_loses_the_old_value_nobody_reads() {
         for read_after in [false, true] {
@@ -1692,6 +1816,16 @@ mod tests {
         m.write();
     }
 
+    /// Without the three passes above, [`ALL`] is what it was before them.
+    #[test]
+    fn the_passes_none_names_are_notmytempos() {
+        assert_eq!((ALL, NEED, MEET, SKIPS), (31, 64, 128, 256));
+        assert_eq!((JOIN, FLAT, TABLES, FIRST), (512, 1024, 32, 2048));
+        assert_eq!(MODULE, 0xFFF);
+        // (The mask of the owner's profile names neither of the last two.)
+        assert_eq!(449 & (TABLES | FIRST), 0);
+    }
+
     // ---- the passes against an interpreter, on random programs ----
 
     /// Runs `m` on `inputs`: the stores it makes, in order (and how it
@@ -1877,6 +2011,8 @@ mod tests {
         /// The operands of the block's last read (to read the place again,
         /// and to store to it).
         last: Option<(V, V)>,
+        /// Reads that several choices take, each on a condition of its own.
+        filters: bool,
     }
 
     impl Gen {
@@ -2020,9 +2156,34 @@ mod tests {
                 match self.next(8) {
                     0 | 1 if depth > 0 => self.branch(depth - 1),
                     2 if depth > 0 => self.repeat(depth - 1),
+                    3 | 4 if self.filters => self.filter(),
                     _ => self.statement(),
                 }
             }
+        }
+
+        /// A sum of parts of what one or two reads give, each part counted
+        /// under a condition of its own, made before the reads or behind.
+        fn filter(&mut self) {
+            let (parts, early) = (2 + self.next(3), self.next(2) == 0);
+            let conds: Vec<V> = (0..if early { parts } else { 0 }).map(|_| self.cond()).collect();
+            let got: Vec<V> = (0..1 + self.next(2))
+                .map(|_| {
+                    let (x, y) = (self.value(), self.value());
+                    self.k.m.call(self.cur, self.k.reads, vec![x, y])
+                })
+                .collect();
+            let mut sum = self.reg();
+            for n in 0..parts {
+                let c = conds.get(n as usize).copied().unwrap_or_else(|| self.cond());
+                let by = self.k.m.i32(n as u32 * 5);
+                let part = self.k.m.bin(self.cur, Bin::LShr, got[n as usize % got.len()], by);
+                let other = self.value();
+                let part = if self.next(4) == 0 { self.k.m.select(self.cur, c, other, part) } else { self.k.m.select(self.cur, c, part, other) };
+                sum = self.k.m.bin(self.cur, Bin::Add, sum, part);
+            }
+            let d = self.next(self.regs.len() as u64) as usize;
+            self.regs[d] = sum;
         }
 
         /// if / else, every register joined.
@@ -2102,7 +2263,11 @@ mod tests {
         }
     }
 
-    fn random_program(seed: u64) -> Module {
+    pub(super) fn random_program(seed: u64) -> Module {
+        random_program_of(seed, false)
+    }
+
+    fn random_program_of(seed: u64, filters: bool) -> Module {
         let mut k = kit();
         let i32t = k.m.int(32);
         let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
@@ -2131,6 +2296,7 @@ mod tests {
             table,
             wave,
             last: None,
+            filters,
         };
         for r in 0..5 {
             let (x, y) = (g.k.m.i32(r), g.k.m.i32(r * 3));
@@ -2150,7 +2316,7 @@ mod tests {
 
     #[test]
     fn every_pass_leaves_what_random_programs_store() {
-        let mut removed = 0;
+        let (mut removed, mut arms, mut decided, mut joint) = (0, 0, 0, 0);
         for seed in 1..=400u64 {
             let plain = random_program(seed);
             let inputs: Vec<Vec<u32>> = (0..6u32)
@@ -2184,10 +2350,16 @@ mod tests {
                 LOADS,
                 NEED,
                 NEED | DEAD,
+                JOIN,
+                FLAT,
+                DEAD | NEED | JOIN,
+                ALL | NEED | JOIN,
                 FOLD | FACTS | NEED,
                 FOLD | FACTS,
                 FOLD | REUSE | DEAD,
                 ALL,
+                // (The first lane is another one here: `FIRST` is `first_tests`'.)
+                MODULE & !FIRST,
             ] {
                 let mut m = random_program(seed);
                 m.optimise(passes);
@@ -2200,7 +2372,27 @@ mod tests {
                 }
                 m.write();
             }
+            // And the two that are no pass of `optimise`: every arm there is,
+            // whatever it costs.
+            let filters = random_program_of(seed, true);
+            let expected: Vec<_> = inputs.iter().map(|i| run(&filters, i)).collect();
+            for clean in [0, ALL, MODULE & !FIRST] {
+                let mut m = random_program_of(seed, true);
+                m.optimise(clean);
+                for again in [false, true] {
+                    decided += m.decided_selects();
+                    joint += m.joint_arms_of(1);
+                    arms += m.guard_arms_told(1, &mut Vec::new());
+                    check::ssa(&m).expect("SSA");
+                    for (i, want) in inputs.iter().zip(&expected) {
+                        assert_eq!(&run(&m, i), want, "seed {seed}, arms after {clean}, {again}");
+                    }
+                }
+                m.write();
+            }
         }
+        assert!(arms > 400 && decided > 20, "{arms} arms, {decided} choices");
+        assert!(joint > 200, "{joint} arms of several conditions");
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
     }

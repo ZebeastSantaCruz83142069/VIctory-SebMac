@@ -272,6 +272,8 @@ mod bvh_tests;
 mod container;
 #[cfg(test)]
 mod code_table_tests;
+#[cfg(test)]
+mod cube_array_tests;
 /// A translated pipeline's root signature as data, and its `RTS0` form.
 pub mod root;
 #[cfg(all(test, windows))]
@@ -295,6 +297,8 @@ mod quad_swap_tests;
 #[cfg(test)]
 mod halves_local_tests;
 #[cfg(test)]
+mod constants_tests;
+#[cfg(test)]
 mod halves_order_tests;
 #[cfg(test)]
 mod thread_counts_tests;
@@ -312,6 +316,14 @@ mod lds_rounds_tests;
 mod group_skip_tests;
 mod lockstep;
 mod lower;
+mod pairs;
+#[cfg(test)]
+mod pairs_tests;
+#[cfg(test)]
+mod first_active_tests;
+pub use pairs::lane_pairs_made;
+#[cfg(test)]
+mod class_bits_tests;
 #[cfg(test)]
 mod clean_tests;
 #[cfg(test)]
@@ -331,6 +343,15 @@ mod touched;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use coverage::coverage_ps;
+pub use bitcode::opt::takes_quad_slopes;
+
+/// How many slopes the last program translated with [`Options::quad_slopes`]
+/// in this process takes as derivatives (10 in the title's one such program).
+/// For the host's log.
+pub fn quad_slopes_made() -> usize {
+    shader::slopes_made()
+}
+pub use lower::reads_cube_array;
 pub use rect::{Culled, SMALLEST_GRID, conservative_gs, only_flat_inputs, rectangle_gs, right_angle};
 pub use touched::{reads_barycentrics, touched_root, touched_vertex};
 #[cfg(any(test, feature = "test-programs"))]
@@ -344,15 +365,17 @@ mod mesh_probe_tests;
 mod mesh_size;
 // macOS port: screen effects left out before translation (`VICTORY_POSTFX_*`).
 mod postfx;
-pub use postfx::Strips;
+pub use postfx::{Strips, strips_in};
 mod fixes;
-pub use fixes::{fog_fix_for, sets_bits_in_pictures, water_fix_for};
+pub use fixes::{ShadowTile, fog_fix_for, sets_bits_in_pictures, shadow_tile_for, water_fix_for};
 #[cfg(all(test, target_os = "macos"))]
 mod msc_tests;
 mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
 mod shader;
+// macOS port: which switches changed a translation.
+pub mod switched;
 #[cfg(all(test, windows))]
 mod stride_tests;
 #[cfg(all(test, windows))]
@@ -756,6 +779,33 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// What the host may do with a program's own sums and products
+/// ([`Options::fast_floats`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FastFloats {
+    /// Nothing of this.
+    #[default]
+    Off,
+    /// `VICTORY_DXIL_FAST_MATH=1`: do them fused, by a near function, with a
+    /// zero of the other sign; in the program's own order. NaNs and
+    /// infinities stay.
+    Near,
+    /// `=full`: the WinMac port's flags (its `DXIL_FAST_MATH`, sahib453,
+    /// GPL-3.0). Apple's converter reads them as "in any order", "no NaNs" and
+    /// "no infinities" as well, and may leave out the program's own tests for
+    /// them and what it rounds by adding a large number and taking it away.
+    Every,
+}
+
+/// Whether a pixel program has a say in which pixels are there: it gives a
+/// depth, a stencil or a coverage (its alpha's too), or kills (`DB_SHADER_CONTROL`).
+fn settles_depth(native: &NativeProgram) -> bool {
+    // Z_EXPORT, STENCIL_TEST_VAL and _OP_VAL, KILL, COVERAGE_TO_MASK (of the
+    // first colour's alpha) and MASK_EXPORT.
+    const Z_STENCIL_KILL_MASK: u32 = 0b111 | 1 << 6 | 1 << 7 | 1 << 8;
+    matches!(native.io, crate::native::StageIo::Ps { db_shader_control, .. } if db_shader_control & Z_STENCIL_KILL_MASK != 0)
+}
+
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
@@ -849,6 +899,15 @@ pub struct Options {
     /// every typed load and store, and takes it off a typed size query.
     /// The translation differs, so the shader cache keys on it.
     pub typed_gap: bool,
+    /// `VICTORY_TYPED_INTEGER=1` (mac, native Metal alone): every 32-bit typed
+    /// buffer load is `bufferLoad.i32`, whatever the view's format, and not
+    /// one of two behind a branch on what the view-stride table says of it.
+    /// D3D12 leaves such a load of a float view undefined; Metal's compiler
+    /// makes one instruction of both, which gives the format's own bits (the
+    /// `integer` probe of `tools/metal/msc-probes`). Stores and `_d16` loads
+    /// are as they were. After HybridMac's `raute` (bobaknabe, 59b50e3,
+    /// GPL-3.0-or-later). The shader cache keys on it.
+    pub typed_integer: bool,
     /// A size query on a writable image asks for level 0, where DXC (and
     /// the default here) leaves the level undefined (`lower::Mac`). A
     /// writable view has one level, so it is the same query. The shader
@@ -866,6 +925,19 @@ pub struct Options {
     pub hiz_margin: u8,
     /// Apply the per-draw 2x2 coverage mask before writing color or depth.
     pub lod_mask: bool,
+    /// `VICTORY_CUBE_ARRAYS=1` (mac): a pixel program's `image_sample_lz` of
+    /// the console's 2D array dimension reads an array of cubes, whose third
+    /// coordinate is the face plus 8 times the cube, not a plain 2D array
+    /// (`lower::cube_array`, from the WinMac port's 57c102c6 by Petre
+    /// (kali113), GPL-3.0). Set per program by the caller
+    /// ([`reads_cube_array`]): the instruction does not say which it is. The
+    /// shader cache keys on it.
+    pub cube_arrays: bool,
+    /// `VICTORY_QUAD_SLOPES=1` (mac): in a pixel program, a value of the
+    /// quad's top right or bottom left lane less that of its top left one is
+    /// the coarse derivative (`bitcode::opt::quad_slopes`). Set per program by
+    /// the caller ([`takes_quad_slopes`]). The shader cache keys on it.
+    pub quad_slopes: bool,
     /// With [`Options::halves_exchange`]: a program whose hand-overs sit
     /// in code only some lanes run (behind an early-out, inside `if`
     /// bodies) is translated with those skips left out, every lane walking
@@ -910,6 +982,22 @@ pub struct Options {
     /// `v_fma_f16` through a round-to-odd sum. The same bits. The shader cache
     /// keys on it. Mac.
     pub f16_lean: bool,
+    /// A built-in fractional constant (operand codes 240 to 248: 0.5, 1.0,
+    /// 2.0, 4.0, their negatives, 1/2pi) of a 16-bit source is the 16-bit
+    /// number (1.0 is 0x3C00), as the hardware reads it: in `v_pack_b32_f16`
+    /// and in the half sources of `v_fma_mix_f32` and its two 16-bit forms.
+    /// Without it they get the 32-bit constant, whose low half is 0 (a
+    /// defect of the lowering: 45 places in 23 programs of the title, by a
+    /// review's count). Off until a run of the game has shown the picture
+    /// with it. The shader cache keys on it. Mac (`VICTORY_SHADER_F16_CONST=1`).
+    pub f16_const: bool,
+    /// In compute programs of 32-lane console waves on a host of 32-lane
+    /// waves, `v_readfirstlane_b32` under an EXEC the program narrowed
+    /// without a branch reads the first lane still on, as the console does
+    /// (`lower::first_active`); without it, the first lane running the
+    /// block, which may be one the program turned off. The shader cache keys
+    /// on it. Mac (`VICTORY_FIRST_ACTIVE_LANE=1`); after WinMac 7303f0d9.
+    pub first_active: bool,
     /// Quad permutations of pixel and mesh programs (DPP `quad_perm`,
     /// `ds_swizzle_b32` within the quad) as one `QuadOp` where the pattern
     /// swaps lanes across X, Y or the diagonal, one `QuadReadLaneAt` where
@@ -1047,6 +1135,24 @@ pub struct Options {
     /// of trustno1-coder/VIctory-NVIDIA #2421 (steven-seagull27, 8be4a73f).
     /// The shader cache keys on it. Mac.
     pub halves_order: bool,
+    /// `VICTORY_FAR_TREES_FENCE=1` (mac), for the programs that pick the far
+    /// trees' groups (`victory-gpu` lists them): every thread adds what it kept
+    /// to counts in buffers, then thread 0 takes 1 off the batch's count, and the
+    /// group that took the last one reads the counts and writes the draws. As
+    /// two 32-lane host waves the halves of a group met only after that, and
+    /// fenced group memory alone: the last group could read counts without the
+    /// other half's. With this they meet before thread 0 goes on, too, and
+    /// every meeting fences buffers. The larp-macos port found the fault
+    /// (50e7f89c, GPL-3.0) and fences the meetings; the one before is ours. The
+    /// shader cache keys on it.
+    pub fenced_counts: bool,
+    /// `VICTORY_MEMORY_MARKS_ONCE=1` (mac), for the compute programs that read
+    /// title memory (`metal/title_memory_marks.txt`): the marks of a block's
+    /// reads of pages no copy holds are made at its end, behind one branch
+    /// for all of them instead of one each, and a page the same lane marked
+    /// just before is not marked again (`lower::Lower::place_read_marks`).
+    /// The host finds the same bits.
+    pub memory_marks_once: bool,
     /// The clean-up passes run over each translated module before it is
     /// written ([`clean`]: a set of its bits; 0, the default: none, the
     /// module as lowering made it). Every pass is exact: the program
@@ -1135,6 +1241,14 @@ pub struct Options {
     /// of it any more (`lower::pull_once`). What the ring holds after the
     /// program is the same. The shader cache keys on it.
     pub mesh_pull_once: bool,
+    /// Mac (`VICTORY_METAL_PULL_OWN_CHECKS=1`), with `mesh_pull`: the compute
+    /// form checks its reads of the heap's buffers itself
+    /// (`bitcode::own_checks`, from BareMetalVI), so that the converter may
+    /// build it without bounds checks; [`own_checks`] says whether it does.
+    /// It gives what it gave with the converter's checks. Every view must
+    /// have memory at its start, an empty one too. The shader cache keys on
+    /// it.
+    pub mesh_pull_own_checks: bool,
     /// Mac (`VICTORY_METAL_PULL_MERGE=1`), with `mesh_pull`: the compute form
     /// runs once for a run of 2 to 128 draws whose root arguments differ in
     /// their user data alone; each draw's place in the ring, and so what is
@@ -1151,6 +1265,16 @@ pub struct Options {
     /// counts its thread group from that draw's first. The shader cache
     /// keys on it.
     pub mesh_pull_merged: bool,
+    /// Mac (`VICTORY_METAL_PULL_LEAN=reads`), with `mesh_pull` and not with
+    /// `mesh_pull_merged`: the compute form writes to the ring only the
+    /// channels of a vertex named here ([`PullKeep`], made by [`pull_keep`]
+    /// from what the pair's pixel program reads), and a vertex is those
+    /// alone, one after another. The vertex program declares every output as
+    /// before and gives 0 for a channel that is not in the ring: nothing
+    /// reads it. The position and clip distances are always whole. None:
+    /// every channel, as before, and then every translation is the one
+    /// without it. The shader cache keys on it.
+    pub pull_keep: Option<PullKeep>,
     /// Mac (`VICTORY_METAL_NOBOUNDS`, for the programs it lists, which the
     /// converter builds without bounds checks): a store to a buffer view of
     /// the heap is made only where it lies inside the view (its length from
@@ -1171,6 +1295,29 @@ pub struct Options {
     /// infinite or NaN (NaN instead of 0), and in the sign of a zero. The
     /// shader cache keys on it. Mac.
     pub plain_legacy_mul: bool,
+    /// `VICTORY_LEGACY_ZERO=1` (mac), with [`Options::plain_legacy_mul`]: zero
+    /// times infinity is 0 again, as on the console, where the program itself
+    /// made the infinity: of a reciprocal, a reciprocal root or a logarithm
+    /// (`lower::legacy_zero`, after WinMac's #653, GPL-3.0). The shader cache
+    /// keys on it.
+    pub legacy_zero: bool,
+    /// `VICTORY_NORM_PRODUCTS=1` (mac): a code of a normalized buffer format
+    /// (`tbuffer_load_format_*`) becomes its number by two products and a sum
+    /// and not by some twenty integer operations. The same bits. The shader
+    /// cache keys on it.
+    pub norm_products: bool,
+    /// `VICTORY_METAL_CONSTANTS` (mac), for the compute programs it names:
+    /// constant data the console reads from a table or the resource heap with
+    /// scalar loads at a fixed offset is read as a constant buffer, not as a
+    /// raw one (module notes, "Constant buffers in the heap": a rule of D3D12
+    /// made them raw, constant views at multiples of 256 bytes where the
+    /// title's are at multiples of 16; Metal has no such rule, the host's heap
+    /// entry is the buffer's address either way). The converter then has a
+    /// pointer to Metal's `constant` memory, which nothing writes while the
+    /// program runs. The same dwords; nothing checks their bounds. Not in a
+    /// program that empties its scalar cache (`s_dcache_inv`): it means to read
+    /// again what was written. The shader cache keys on it.
+    pub native_constants: bool,
     /// `VICTORY_LEGACY_MUL=min`: a legacy multiply's zero tests as one
     /// float compare of the smaller magnitude, `min(|a|, |b|) < 2^-126`,
     /// instead of two integer tests of the exponent bits. Exact: the same
@@ -1264,6 +1411,121 @@ pub struct Options {
     /// one surface by two programs, whose positions must be the same to the
     /// last bit. The shader cache keys on it.
     pub rcp_fast: bool,
+    /// `VICTORY_CLASS_BITS=1` (mac): `v_cmp_class` of the constant masks for
+    /// an infinity, a NaN, either, neither or a zero is an AND and one integer
+    /// compare of the operand's bits, not the class worked out and its bit
+    /// taken of the mask (`lower::class_bits`). The same answer for every
+    /// operand. The shader cache keys on it.
+    pub class_bits: bool,
+    /// `VICTORY_NUMBER_CHAINS=1` (mac): in compute and pixel programs, eight or more
+    /// comparisons of one number with constants, a branch after each and every
+    /// hit giving constants to one and the same place, are one test and a read
+    /// of a constant table (`bitcode::number_chains`). The same values for
+    /// every number. The shader cache keys on it.
+    pub number_chains: bool,
+    /// `VICTORY_OWN_LAMPS=1` (mac): in compute and pixel programs, a loop in
+    /// which the wave goes through the lamps of all its lanes together lets
+    /// each lane take the next of its own (`bitcode::opt::own_lamps`, after
+    /// HybridMac by bobaknabe, GPL-3.0). The same lamps in the same order in
+    /// every lane. The shader cache keys on it.
+    pub own_lamps: bool,
+    /// `VICTORY_GUARD_CHAINS=1` (mac): in compute and pixel programs, a value
+    /// chosen by several conditions one after another, behind a branch that
+    /// says one of them holds, is not chosen but taken
+    /// (`bitcode::opt::guard_chains`, after HybridMac by bobaknabe,
+    /// GPL-3.0). Exact. The shader cache keys on it.
+    pub guard_chains: bool,
+    /// `VICTORY_LOW_OR=1` (mac): in compute and pixel programs, the address of
+    /// a dword of a buffer next to one that is read already is that one's with
+    /// bits set, where they are known to be 0, not a sum
+    /// (`bitcode::opt::low_or`, from Florida, GPL-3.0). The same addresses. The
+    /// shader cache keys on it.
+    pub low_or: bool,
+    /// `VICTORY_TYPED_FUSE=1` (mac): in compute and pixel programs, what the
+    /// view-stride table says of typed buffers is read before the program's
+    /// first branch, where the index cannot leave the table; and reads that
+    /// ask the same of it one after another branch once
+    /// (`bitcode::opt::typed_fuse`, from Florida, GPL-3.0). The same values.
+    /// The shader cache keys on it.
+    pub typed_fuse: bool,
+    /// `VICTORY_LDS_BOUNDS=1` (mac): in compute programs, a check of group
+    /// memory's bounds that no thread can fail is not made
+    /// (`bitcode::opt::lds_bounds`, after Florida, GPL-3.0). The same stores
+    /// and reads. The shader cache keys on it.
+    pub lds_bounds: bool,
+    /// `VICTORY_SRV_GVN=1` (mac): in compute and pixel programs, a buffer or
+    /// texture read made before in the same block gives that one's value past
+    /// a store to group memory, too (`bitcode::opt::srv_gvn`, after Florida,
+    /// GPL-3.0). The shader cache keys on it.
+    pub srv_gvn: bool,
+    /// `VICTORY_FIRST_CASCADE=1` (mac): in compute and pixel programs, the
+    /// search for the first cascade of the sun's shadow that holds a point ends
+    /// when it is found (`bitcode::opt::first_cascade`, the idea from
+    /// larp-macos, GPL-3.0). The same values. The shader cache keys on it.
+    pub first_cascade: bool,
+    /// `VICTORY_LAST_STEP=1` (mac): in compute and pixel programs, a logarithm
+    /// or the like of where a loop's round starts is the last round's of where
+    /// it ended (`bitcode::opt::last_step`, the idea from larp-macos, GPL-3.0).
+    /// The same values. The shader cache keys on it.
+    pub last_step: bool,
+    /// `VICTORY_ROOT_POWERS=1` (mac): in compute and pixel programs, a power of
+    /// -1.5 is the cube of a reciprocal root (`bitcode::opt::root_powers`, the
+    /// idea from larp-macos, GPL-3.0). The last bits differ. The shader cache
+    /// keys on it.
+    pub root_powers: bool,
+    /// `VICTORY_BARRIER_PAIRS=1` (mac): in compute programs, two barriers of a
+    /// block with no memory touched between them are one with the modes of
+    /// both (`bitcode::opt::barrier_pairs`, after HybridMac by bobaknabe,
+    /// GPL-3.0). The shader cache keys on it.
+    pub barrier_pairs: bool,
+    /// `VICTORY_GUARDED_WORK` (mac), for the programs it names: reads and
+    /// arithmetic only one side of a select wants run behind a branch, in the
+    /// lanes that take that side, as under the console's EXEC mask
+    /// (`bitcode::opt::guarded_work`, from the WinMac port's 63e3a494 by
+    /// froziik, GPL-3.0). The same values. The shader cache keys on it.
+    pub guarded_work: bool,
+    /// `VICTORY_DECIDED_SELECTS=1` (mac): where the two ways of a branch meet, a
+    /// choice on the same condition is a join (`bitcode::opt::decided`, a rule
+    /// of HybridMac's by bobaknabe, GPL-3.0). The same values. Compute and
+    /// pixel programs. The shader cache keys on it.
+    pub decided_selects: bool,
+    /// `VICTORY_JOINT_GUARDS` (mac), for the programs it names: texture reads
+    /// that several selects take, each on a condition of its own, wait behind
+    /// a branch on whether any of those holds (`bitcode::opt::joint_arms`; the
+    /// idea is vodka-macos's, of its form of 34fb51b8a0312e82).
+    pub joint_arms: bool,
+    /// `VICTORY_F16_NEAREST=1` (mac), with [`Options::f16_host`]: a 16-bit
+    /// float result the program rounds to nearest even is DXIL's `fptrunc` to
+    /// a native half, not `legacyF32ToF16`, which Apple's converter rounds
+    /// toward zero (`lower::host16`). Results the program rounds toward zero
+    /// stay as they are. After HybridMac by bobaknabe (GPL-3.0). The shader
+    /// cache keys on it.
+    pub f16_nearest: bool,
+    /// With [`Options::f16_nearest`], in a program whose results are known
+    /// not to be kept from frame to frame, or never that large: a finite
+    /// number too large for a 16-bit float becomes an infinity, as on the
+    /// console, and not 65,504. `victory-gpu` lists those programs.
+    pub f16_unbounded: bool,
+    /// `VICTORY_FLOAT_CONTRACT` (mac): a compute program's own f32 products
+    /// (`v_mul`, `v_mad`, `v_mac`) and the sums that take them may be one
+    /// operation of the host, rounded once and not twice: the last bits
+    /// differ. The operations the translation adds (its 64-bit sums, turns,
+    /// conversions) stay as written. Not in vertex, mesh and pixel programs:
+    /// two passes' programs must give the same positions. The shader cache
+    /// keys on it.
+    pub contract: bool,
+    /// `VICTORY_FLOAT_LOOSE` (mac): [`Options::contract`], and the same sums
+    /// and products may give a zero of the other sign (LLVM's `nsz`; `arcp`,
+    /// set with it, is about divisions, which do not have it from this). NaNs and infinities stay what
+    /// they are, unlike with the DXIL fast maths of the WinMac port, whose
+    /// flag Apple's converter reads as every one. Compute programs alone. The
+    /// shader cache keys on it.
+    pub loose: bool,
+    /// `VICTORY_DXIL_FAST_MATH` (mac): what more the host may do with the same
+    /// sums and products. In compute programs, and in pixel programs that
+    /// neither give a depth nor throw pixels away (two passes must agree on
+    /// which are there). The shader cache keys on it.
+    pub fast_floats: FastFloats,
     /// `VICTORY_LOOP_CONSTANTS` (mac): a compute program that reads 20
     /// constants or more inside its loops, and has something that keeps the
     /// host's compiler from taking them out by itself, reads them once a
@@ -1293,6 +1555,9 @@ pub struct Options {
     /// ([`fixes`]; `VICTORY_FOG_FIX=1`). Set for that program alone
     /// ([`fog_fix_for`]); the shader cache keys on it.
     pub fog_fix: bool,
+    /// The verified sun-shadow tile reduction to run in both halves of
+    /// each wave64 (VICTORY_SHADOW_TILE_WAVES). Only with group exchange.
+    pub shadow_tile: Option<ShadowTile>,
     /// macOS port: seven of the water's programs read nothing the host did
     /// not write ([`fixes`]; `VICTORY_WATER_FIX=1`). Set for those programs
     /// alone ([`water_fix_for`]); the shader cache keys on it.
@@ -1315,6 +1580,22 @@ pub struct Options {
     /// slots and both barriers. The same values. Off by default, and then
     /// every translation is the one without it. The shader cache keys on it.
     pub halves_site_slots: bool,
+    /// With [`Options::halves_walk`] (mac; from WinMac a8574df, GPL-3.0): a
+    /// scalar that a skipped region moves through other registers and puts
+    /// back, or parks in a VGPR lane and reads back, counts as not changed by
+    /// it, so the skip can be left out (`ir::walk::skip`). Four programs of
+    /// the sun's shadows were refused for that and read across the halves by
+    /// each half alone: dark stripes on lit surfaces. Off by default, and then
+    /// every translation is the one without it. The shader cache keys on it.
+    pub halves_walk_copies: bool,
+    /// With [`Options::host_wave32`] (mac; from vodka-macos 1fb9306,
+    /// GPL-3.0): a console wave64 compute program runs with two console lanes
+    /// to a thread and half the threads, so that a host wave of 32 is a whole
+    /// console wave and nothing crosses between two halves ([`pairs`]). Where
+    /// that cannot be made the program keeps the form it had
+    /// ([`lane_pairs_made`] says why). Off by default, and then every
+    /// translation is the one without it. The shader cache keys on it.
+    pub lane_pairs: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1333,12 +1614,31 @@ pub mod clean {
     /// Within a block, a read of a place read before gives that read's
     /// value while nothing is stored between.
     pub const LOADS: u32 = super::bitcode::opt::LOADS;
-    /// Old register values nothing reads are not kept.
+    /// A register's old value goes where everything that reads the new one
+    /// runs under the write's guard; conditions are made once, without what
+    /// is known where they are read (WinMac #609, itar3).
     pub const NEED: u32 = super::bitcode::opt::NEED;
-    /// Meetings of a thread group at a barrier that nothing needs are left out.
+    /// The two halves of a console wave do not meet at a barrier for what
+    /// nothing reads, nor twice where once is enough (WinMac #610, itar3).
     pub const MEET: u32 = super::bitcode::opt::MEET;
-    /// Every pass.
-    pub const ALL: u32 = super::bitcode::opt::ALL;
+    /// With [`MEET`], nor for a branch each thread can take by itself.
+    pub const SKIPS: u32 = super::bitcode::opt::SKIPS;
+    /// Two ways that join only to part again on the same condition stay
+    /// apart (WinMac #611, itar3).
+    pub const JOIN: u32 = super::bitcode::opt::JOIN;
+    /// A branch round a few instructions that may as well run goes (WinMac
+    /// #611, itar3; 256 there).
+    pub const FLAT: u32 = super::bitcode::opt::FLAT;
+    /// A place of the host's own tables is read once, not again in every
+    /// block (after WinMac 67a7236, sahib453).
+    pub const TABLES: u32 = super::bitcode::opt::TABLES;
+    /// A read of the wave's first lane of a value every lane holds alike is
+    /// the lane's own.
+    pub const FIRST: u32 = super::bitcode::opt::FIRST;
+    /// The original SebMac selection, including need and meet.
+    pub const ALL: u32 = super::bitcode::opt::ALL | NEED | MEET;
+    /// Every bit that names a pass.
+    pub const EVERY: u32 = super::bitcode::opt::MODULE;
 }
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
@@ -1436,6 +1736,136 @@ pub fn mesh_outputs(dxil: &[u8]) -> Option<MeshOutputs> {
     Some(MeshOutputs::of(&elements(FourCC::OSG1)?, &elements(FourCC::PSG1)?, half(12), half(14)))
 }
 
+/// Mac ([`Options::pull_keep`]): the channels of a vertex a compute form
+/// writes to the scratch ring. `masks[k]` is for the `k`-th of the mesh
+/// program's output elements that have a register, which is the vertex
+/// program's `k`-th output; bit `c` is the element's channel `c`. The first
+/// `count` are meant. An element's kept channels are one run, from the first
+/// read to the last (one store, one load), so two sets of read channels
+/// with the same runs are the same value here, and the same form.
+///
+/// `half` (series 5, the game side's MM2; `VICTORY_METAL_PULL_LEAN=f16`): an
+/// element the console holds as 16-bit floats is in the ring as those 16
+/// bits, two channels a dword, and the vertex program widens them, by the
+/// operation the compute form widened them by. The values are the same; a
+/// vertex is shorter by half of such an element's dwords (rounded up).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PullKeep {
+    pub count: u8,
+    pub masks: [u8; 32],
+    pub half: bool,
+}
+
+impl PullKeep {
+    /// The masks meant.
+    pub fn masks(&self) -> &[u8] {
+        &self.masks[..usize::from(self.count).min(32)]
+    }
+}
+
+/// What [`pull_keep`] finds for a pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullKept {
+    /// Every channel is read: the plain form is the one.
+    Whole,
+    /// These alone.
+    Lean(PullKeep),
+    /// No lean form for this pair, and why: the plain one runs.
+    Refused(&'static str),
+}
+
+impl PullKept {
+    /// The channels kept, where there is a lean form.
+    pub fn lean(self) -> Option<PullKeep> {
+        match self {
+            PullKept::Lean(keep) => Some(keep),
+            _ => None,
+        }
+    }
+}
+
+/// Mac ([`Options::pull_keep`]): what the compute form whose vertex program
+/// is `vertex` (the plain form's, [`pull_parts`]) need write for pixel
+/// program `pixel` (translated; none: a pipeline without one, which needs
+/// the position and clip distances alone). An element without a system
+/// value keeps the channels the pixel program reads of the input with its
+/// semantic, from the first to the last; every other element is whole.
+///
+/// Refused, so that the plain form runs: where a container is not read or
+/// the program has more than 32 outputs; where the pixel program reads the
+/// values of a primitive's other vertices ([`VERTEX_DELTAS`]: what makes
+/// them reads the elements whole); and where an input the pixel program
+/// reads has no output of its semantic in its register with those channels
+/// (the two are matched by semantic here, as a linked pair's pruning does:
+/// should a host match them by register, an output elsewhere would be
+/// zeroed under a read).
+pub fn pull_keep(vertex: &[u8], pixel: Option<&[u8]>) -> PullKept {
+    let Some(outputs) = Container::parse(vertex).ok().and_then(|c| signature(c.part(FourCC::OSG1)?.data).ok()) else {
+        return PullKept::Refused("the vertex program's outputs are not read");
+    };
+    let Some(count) = u8::try_from(outputs.len()).ok().filter(|&n| n <= 32) else {
+        return PullKept::Refused("more than 32 outputs");
+    };
+    let reads = match pixel {
+        Some(pixel) => {
+            let inputs = match Container::parse(pixel).map(|c| c.part(FourCC::ISG1).map(|p| signature(p.data))) {
+                Ok(Some(Ok(inputs))) => inputs,
+                Ok(None) => Vec::new(),
+                _ => return PullKept::Refused("the pixel program's inputs are not read"),
+            };
+            let Ok(reads) = pixel_input_reads(pixel) else {
+                return PullKept::Refused("the pixel program's inputs are not read");
+            };
+            if inputs.iter().any(|i| VERTEX_DELTAS.contains(&i.name.as_str())) {
+                return PullKept::Refused("the pixel program reads a primitive's other vertices");
+            }
+            for input in inputs.iter().filter(|i| i.kind == 0) {
+                let key = (input.name.to_ascii_uppercase(), input.index);
+                let read = reads.get(&key).copied().unwrap_or(0);
+                let provided = |o: &&container::SigElement| {
+                    o.kind == 0
+                        && (o.name.to_ascii_uppercase(), o.index) == key
+                        && o.row == input.row
+                        && read & !(lower::mesh::all_channels(o) << o.col) == 0
+                };
+                if read != 0 && outputs.iter().find(provided).is_none() {
+                    return PullKept::Refused("a pixel input read has no output of its register and channels");
+                }
+            }
+            reads
+        }
+        None => lower::KeptOutputs::new(),
+    };
+    let mut keep = PullKeep { count, masks: [0; 32], half: false };
+    let mut less = false;
+    for (k, e) in outputs.iter().enumerate() {
+        let all = lower::mesh::all_channels(e);
+        keep.masks[k] = if e.kind != 0 {
+            all
+        } else {
+            let read = reads.get(&(e.name.to_ascii_uppercase(), e.index)).copied().unwrap_or(0);
+            lower::mesh::kept_run((read >> e.col) & all)
+        };
+        less |= keep.masks[k] != all;
+    }
+    if less { PullKept::Lean(keep) } else { PullKept::Whole }
+}
+
+/// Mac ([`PullKeep::half`], `VICTORY_METAL_PULL_LEAN=f16`): whether the
+/// lean form of the mesh program in console `container` with `keep` has an
+/// element to hold as its 16 bits: one the console declares a 16-bit float,
+/// with a channel kept. A form without one is the same program with `half`
+/// or without, so it is asked for without (under the shader cache key of
+/// `reads` alone: the review of 18 December). Read from the container's
+/// output signature, in its order, as the translation reads it.
+pub fn pull_packs(container: &[u8], keep: &PullKeep) -> bool {
+    let Some(outputs) = Container::parse(container).ok().and_then(|c| signature(c.part(FourCC::OSG1)?.data).ok()) else {
+        return false;
+    };
+    let half = PullKeep { half: true, ..*keep };
+    lower::mesh::pull_places(&outputs, Some(&half)).0.iter().any(|p| p.is_some_and(|p| p.packed))
+}
+
 /// Mac ([`Options::mesh_pull`]): what a compute form's container holds: the
 /// bytes of a vertex in the scratch ring, the vertex program's container
 /// (without a root signature; it binds the ring alone, root SRV
@@ -1445,6 +1875,16 @@ pub fn pull_parts(dxil: &[u8]) -> Option<(u32, Vec<u8>, Vec<u8>)> {
     let (data, rest) = lower::mesh::take_part(dxil, &PULL_PART)?;
     let stride = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
     Some((stride, data[4..].to_vec(), rest))
+}
+
+/// Mac ([`Options::mesh_pull_own_checks`]): whether the compute program in
+/// `dxil` (of [`pull_parts`]) checks its buffer reads itself, or why it needs
+/// the converter's bounds checks, and its container without the part that
+/// says so. `None` for a program not asked to.
+pub fn own_checks(dxil: &[u8]) -> Option<(Result<(), String>, Vec<u8>)> {
+    let (why, rest) = lower::mesh::take_part(dxil, &shader::OWN_CHECKS_PART)?;
+    let own = if why.is_empty() { Ok(()) } else { Err(String::from_utf8_lossy(&why).into_owned()) };
+    Some((own, rest))
 }
 
 /// Mac ([`Options::mesh_pull`]): whether translated mesh program `dxil` has
@@ -1468,6 +1908,16 @@ pub fn mesh_pullable_with(dxil: &[u8], clip: bool) -> bool {
         && matches!((elements(FourCC::OSG1), elements(FourCC::PSG1)), (Some(o), Some(p)) if lower::mesh::pull_refused(&o, &p, clip).is_none())
 }
 
+impl Options {
+    /// A full host wave, a lane-paired program, a mesh pull or a dispatch
+    /// counted in threads does not take the shadow classification fix.
+    pub fn split_shadow_tile(&self) -> Option<ShadowTile> {
+        self.shadow_tile.filter(|_| {
+            self.host_wave32 && self.halves_exchange && !self.lane_pairs && !self.mesh_pull && !self.thread_counts
+        })
+    }
+}
+
 struct Prepared<'a> {
     c: Container<'a>,
     native: NativeProgram,
@@ -1488,28 +1938,17 @@ fn prepare_for(
     postfx: Strips,
     fog_fix: bool,
     water_fix: bool,
+    shadow_tile: Option<ShadowTile>,
 ) -> Result<Prepared<'_>, ShaderError> {
     let c = Container::parse(container)?;
-    let dxil = c
-        .part(FourCC::DXIL)
-        .or(c.part(FourCC::ACCC))
-        .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let mut native = crate::native_programs(dxil.data)?
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
-        })
-        .ok_or(ShaderError::Unsupported {
-            offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
-        })?;
+    let mut native = native_in(&c)?;
     // macOS port: the screen effects asked to be left out, in the console
     // code before anything reads it (as vodka-macos's `translate_for_host`).
     postfx::apply(&mut native, postfx);
     fixes::apply(&mut native, fog_fix, water_fix);
+    if let Some(tile) = shadow_tile {
+        tile.apply(&mut native);
+    }
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
@@ -1528,6 +1967,37 @@ fn prepare_for(
         io,
         res,
     })
+}
+
+/// Whether the program of `container` that is translated is a compute one:
+/// what the title makes a compute pipeline of.
+pub fn is_compute(container: &[u8]) -> bool {
+    native_of(container).is_ok_and(|p| p.stage == HwStage::Cs)
+}
+
+/// The program of `container` that is translated ([`native_in`]).
+fn native_of(container: &[u8]) -> Result<NativeProgram, ShaderError> {
+    native_in(&Container::parse(container)?)
+}
+
+/// The first vertex, pixel, compute or mesh program of a container.
+fn native_in(c: &Container<'_>) -> Result<NativeProgram, ShaderError> {
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| {
+            matches!(
+                p.stage,
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+            )
+        })
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a vertex, pixel, compute or mesh program",
+        })
 }
 
 /// Arbitrary (`kind == 0`) input channels read by an emitted pixel shader,
@@ -1565,35 +2035,29 @@ fn pixel_input_reads(dxil: &[u8]) -> Result<lower::KeptOutputs, ShaderError> {
     Ok(reads)
 }
 
+/// Mac: whether the translation this thread made last is what it is because of
+/// [`Options::halves_walk_copies`]: a skip was opened (or kept as a group
+/// branch) that is refused without it.
+pub fn walk_copies_used() -> bool {
+    walk::COPIES_USED.get()
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container, without write marks.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_with(container, Options::default())
 }
 
-/// Whether the program [`translate_with`] would translate from `container`
-/// (its first vertex, pixel, compute or mesh program) is a compute program,
-/// read from the container's parts without translating it; `false` for one
-/// it cannot read. For options that apply to compute programs only, such as
-/// build 404's native f16 (`VICTORY_F16_NATIVE=compute`, mac).
-pub fn is_compute(container: &[u8]) -> bool {
-    let Ok(c) = Container::parse(container) else {
-        return false;
-    };
-    let Some(dxil) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
-        return false;
-    };
-    crate::native_programs(dxil.data).is_ok_and(|programs| {
-        programs
-            .iter()
-            .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))
-            .is_some_and(|p| p.stage == HwStage::Cs)
-    })
-}
-
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
-    let prep = prepare_for(container, options.thread_counts, options.postfx, options.fog_fix, options.water_fix)?;
+    let prep = prepare_for(
+        container,
+        options.thread_counts,
+        options.postfx,
+        options.fog_fix,
+        options.water_fix,
+        options.split_shadow_tile(),
+    )?;
     emit_pruned(
         &EmitInput {
             c: &prep.c,
@@ -1631,7 +2095,7 @@ pub fn translate_linked(
     options: Options,
     merge: u8,
 ) -> Result<(HostShader, Option<HostShader>), ShaderError> {
-    let mp = prepare_for(mesh, false, options.postfx, false, false)?;
+    let mp = prepare_for(mesh, false, options.postfx, false, false, None)?;
     let ms_in = EmitInput {
         c: &mp.c,
         native: &mp.native,
@@ -1658,7 +2122,7 @@ pub fn translate_linked(
     let Some(ps_bytes) = pixel else {
         return Ok((emit_mesh(&lower::KeptOutputs::new())?, None));
     };
-    let pp = prepare_for(ps_bytes, false, options.postfx, false, false)?;
+    let pp = prepare_for(ps_bytes, false, options.postfx, false, false, None)?;
     if pp.native.stage != HwStage::Ps {
         return Err(ShaderError::Malformed(
             "mesh output consumer is not a pixel shader",
@@ -1817,14 +2281,45 @@ fn emit_pruned(
     }
     // And its first reads of the textures it writes made read-only.
     let _reads = shader::OwnReadsScope::new(options.own_reads && !options.mesh_pull);
+    // And a pixel program's slopes as derivatives.
+    let _slopes = shader::QuadSlopesScope::new(options.quad_slopes);
     let _rects = shader::RectVerticesScope::new(options.rect_vertices && !options.mesh_pull);
+    // And its chains of comparisons looked up in tables.
+    let _chains = shader::NumberChainsScope::new(options.number_chains && !options.mesh_pull);
+    // And loops over lamps, each lane through its own.
+    let _lamps = shader::OwnLampsScope::new(options.own_lamps && !options.mesh_pull);
+    // And guards a branch above them settled together.
+    let _guards = shader::GuardChainsScope::new(options.guard_chains && !options.mesh_pull);
+    // And what Florida's passes find, and those after larp's fog programs.
+    let late = [
+        (options.low_or, switched::LOW_OR),
+        (options.typed_fuse, switched::TYPED_FUSE),
+        (options.lds_bounds, switched::LDS_BOUNDS),
+        (options.srv_gvn, switched::SRV_GVN),
+        (options.first_cascade, switched::FIRST_CASCADE),
+        (options.last_step, switched::LAST_STEP),
+        (options.root_powers, switched::ROOT_POWERS),
+        (options.barrier_pairs, switched::BARRIER_PAIRS),
+        (options.guarded_work, switched::GUARDED_WORK),
+        (options.decided_selects, switched::DECIDED_SELECTS),
+        (options.joint_arms, switched::JOINT_GUARDS),
+    ];
+    let _late = shader::LateScope::new(if options.mesh_pull { 0 } else { late.iter().filter(|l| l.0).map(|l| l.1).sum() });
+    // And a mesh program's compute form checks its buffer reads itself.
+    let _checks = shader::OwnChecksScope::new(options.mesh_pull && options.mesh_pull_own_checks);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
+    walk::COPIES_USED.set(false);
+    pairs::begin();
     if keep.is_none() {
-        if let Some(exact) = walk::exact(input, options) {
-            return Ok(exact);
+        // Mac (`Options::lane_pairs`): a host wave for a whole console wave.
+        if let Some(paired) = pairs::paired(input, options) {
+            return Ok(paired);
         }
-        if let Some(exact) = lockstep::exact(input, options) {
+        let copies = std::cell::Cell::new(false);
+        let exact = walk::exact(input, options, &copies).or_else(|| lockstep::exact(input, options, &copies));
+        if let Some(exact) = exact {
+            walk::COPIES_USED.set(copies.get());
             return Ok(exact);
         }
     }
@@ -1846,6 +2341,12 @@ fn emit_form(
     emit_form_with(input, options, keep, None)
 }
 
+/// Whether the program empties a cache its scalar loads read through: what it
+/// reads after may be other than what it read before.
+fn reads_again(p: &crate::ir::Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.name(), "s_dcache_inv" | "s_gl1_inv"))
+}
+
 fn emit_form_with(
     input: &EmitInput<'_>,
     options: Options,
@@ -1860,6 +2361,7 @@ fn emit_form_with(
         io,
         res,
     } = *input;
+    switched::begin();
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -1948,6 +2450,8 @@ fn emit_form_with(
             exchange: options.halves_exchange,
             uav_level0: options.uav_size_level0,
             min_gather: options.min_gather_samples,
+            cube_arrays: options.cube_arrays,
+            typed_integer: options.typed_integer,
             hiz_guard: options.hiz_guard,
             hiz_margin: options.hiz_margin,
             lod_mask: options.lod_mask,
@@ -1960,6 +2464,8 @@ fn emit_form_with(
             f16_host: options.f16_host,
             native_f16: options.native_f16,
             f16_lean: options.f16_lean,
+            f16_const: options.f16_const,
+            first_active: options.first_active,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             descriptor_as_data: options.descriptor_as_data,
@@ -1974,6 +2480,8 @@ fn emit_form_with(
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
             uniform_strict: options.halves_uniform_strict,
             halves_order: options.halves_order,
+            fenced_counts: options.fenced_counts,
+            memory_marks_once: options.memory_marks_once,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
             fast_flush: options.fast_flush,
@@ -1982,8 +2490,12 @@ fn emit_form_with(
             mesh_pull_clip: options.mesh_pull && options.mesh_pull_clip,
             mesh_pull_merged: options.mesh_pull && options.mesh_pull_merged,
             mesh_pull_once: options.mesh_pull && options.mesh_pull_once,
+            pull_keep: options.pull_keep.filter(|_| options.mesh_pull && !options.mesh_pull_merged),
             store_guard: options.store_guard,
             plain_legacy_mul: options.plain_legacy_mul,
+            legacy_zero: options.plain_legacy_mul && options.legacy_zero,
+            native_constants: options.native_constants && native.stage == crate::native::HwStage::Cs && !reads_again(p),
+            norm_products: options.norm_products,
             min_legacy_mul: options.min_legacy_mul,
             plain_float: options.plain_float,
             no_read_marks: options.no_read_marks,
@@ -1997,6 +2509,16 @@ fn emit_form_with(
             // (Not where positions are made: two passes' programs must give the
             // same ones, which only the exact division promises.)
             rcp_fast: options.rcp_fast && matches!(native.stage, HwStage::Cs | HwStage::Ps),
+            class_bits: options.class_bits,
+            f16_nearest: options.f16_nearest,
+            f16_unbounded: options.f16_unbounded,
+            contract: options.contract && native.stage == HwStage::Cs,
+            loose: options.loose && native.stage == HwStage::Cs,
+            fast_floats: match native.stage {
+                HwStage::Cs => options.fast_floats,
+                HwStage::Ps if st.discards.is_empty() && !settles_depth(native) => options.fast_floats,
+                _ => FastFloats::Off,
+            },
             site_slots: options.halves_site_slots,
         },
     };
@@ -2011,6 +2533,7 @@ fn emit_form_with(
         }
         l => l?,
     };
+    switched::made(&l.dxil);
     Ok(HostShader {
         stage: native.stage,
         dxil: l.dxil,
@@ -2136,6 +2659,7 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
@@ -2151,6 +2675,7 @@ mod tests {
         }
     }
     use super::container::SigElement;
+    #[cfg(windows)]
     use super::shader::Shader;
     use super::*;
 
@@ -2963,9 +3488,291 @@ mod tests {
         assert_eq!(shape(&declared), shape(&clipped));
     }
 
+    /// Exercise both wave orders and every control-flow shape of the
+    /// primitive export. A lean vertex keeps the position and the two
+    /// middle attribute channels, with no change to any triangle index.
+    #[test]
+    fn lean_pulled_vertices_keep_the_same_values_and_indices() {
+        use super::{Options, PullKeep, bitcode::simt, pull_parts, test_programs};
+        use std::collections::BTreeMap;
+
+        const VERTICES: u64 = 0x1_0000;
+        const INDICES: u64 = 0x8_0000;
+        const GROUP: u64 = 2;
+        let run = |threads, keep| {
+            let options = Options {
+                mesh_pull: true,
+                mesh_pull_once: true,
+                pull_keep: keep,
+                ..Default::default()
+            };
+            simt::arm(true);
+            simt::set_words(&[(0, VERTICES), (4, INDICES), (8, 0x100), (12, 0)]);
+            simt::set_row([0.25f32, -0.875, -0.5, 3.0].map(f32::to_bits));
+            let outputs: Vec<_> = test_programs::meshes_of_all_ways(0.5, threads, options)
+                .into_iter()
+                .map(|(name, host)| {
+                    let (stride, _, compute) = pull_parts(&host.expect("translates").dxil).expect("a compute form");
+                    let ran = simt::take(&compute).expect("ran");
+                    (name, stride, ran)
+                })
+                .collect();
+            simt::arm(false);
+            outputs.into_iter().map(move |(name, stride, ran)| {
+                let events = ran.forward.expect("first wave first");
+                assert_eq!(events, ran.backward.expect("last wave first"), "{name} {threads}");
+                let mut ring = BTreeMap::new();
+                for (op, w) in &events {
+                    assert!(op.starts_with("rawBufferStore"), "{name}: {op}");
+                    for k in (0..4).filter(|k| w[8] >> k & 1 != 0) {
+                        let twice = ring.insert(w[2] + 4 * k as u64, w[4 + k]);
+                        assert!(twice.is_none(), "{name}: duplicate vertex or index write");
+                    }
+                }
+                (name, stride, ring)
+            })
+        };
+
+        let mut keep = PullKeep { count: 2, masks: [0; 32], half: false };
+        keep.masks[..2].copy_from_slice(&[15, 6]);
+        for threads in [32, 64, 128] {
+            let n = u64::from(threads);
+            for ((name, stride, full), (other, reduced, lean)) in run(threads, None).zip(run(threads, Some(keep))) {
+                assert_eq!(name, other);
+                assert_eq!((stride, reduced), (32, 24), "{name}");
+                assert_eq!((full.len() as u64, lean.len() as u64), (n * 11, n * 9), "{name} {threads}");
+                for t in GROUP * n..(GROUP + 1) * n {
+                    for (k, channel) in [0, 1, 2, 3, 5, 6].into_iter().enumerate() {
+                        let from = VERTICES + t * 32 + channel * 4;
+                        let to = VERTICES + t * 24 + k as u64 * 4;
+                        assert_eq!(full[&from], lean[&to], "{name} vertex {t} channel {channel}");
+                    }
+                    for k in 0..3 {
+                        let at = INDICES + t * 12 + k * 4;
+                        assert_eq!(full[&at], lean[&at], "{name} index {t} corner {k}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `Options::pull_keep`: an element keeps the run of channels from the
+    /// first read to the last, an element nothing reads none; the position
+    /// and clip distances are whole whatever is asked; the vertex is what is
+    /// kept, one after another. The vertex program declares what it did
+    /// before. Without it, or with masks for another number of elements, the
+    /// layout is the plain one.
+    #[test]
+    fn a_lean_pulled_vertex_is_the_runs_of_channels_kept() {
+        use lower::mesh::{PullPlace, kept_run, pull_layout, pull_places, pull_vertex, pull_vertex_with};
+        for (read, kept) in [(0u8, 0u8), (0b0001, 0b0001), (0b0100, 0b0100), (0b1010, 0b1110), (0b1001, 0b1111), (0b0110, 0b0110)] {
+            assert_eq!(kept_run(read), kept, "{read:#06b}");
+        }
+        let el = |kind: u8, row: Option<u32>, cols: u8| SigElement {
+            name: "E".into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row,
+            col: 0,
+            cols,
+            usage: 0,
+            half: false,
+        };
+        // The position, a clip distance, an element without a register, then
+        // four elements read in part.
+        let outs = [
+            el(3, Some(0), 4),
+            el(6, Some(1), 2),
+            el(0, None, 4),
+            el(0, Some(2), 4),
+            el(0, Some(3), 3),
+            el(0, Some(4), 4),
+            el(0, Some(5), 2),
+        ];
+        let at = |at: u32, first: u8, cols: u8| Some(PullPlace { at, first, cols, packed: false });
+        let plain = (vec![at(0, 0, 4), at(16, 0, 2), None, at(24, 0, 4), at(40, 0, 3), at(52, 0, 4), at(68, 0, 2)], 76);
+        assert_eq!(pull_places(&outs, None), plain);
+        assert_eq!(pull_layout(&outs).1, 76);
+        // (The masks for the position and the distances ask for nothing:
+        // they are whole all the same. Bits past an element's channels are
+        // not its.)
+        let mut keep = PullKeep { count: 6, masks: [0; 32], half: false };
+        keep.masks[..6].copy_from_slice(&[0, 0, 0b1010, 0, 0b1100, 0b1111]);
+        assert_eq!(
+            pull_places(&outs, Some(&keep)),
+            (vec![at(0, 0, 4), at(16, 0, 2), None, at(24, 1, 3), at(36, 0, 0), at(36, 2, 2), at(44, 0, 2)], 52)
+        );
+        // Masks for another number of elements are left aside.
+        assert_eq!(pull_places(&outs, Some(&PullKeep { count: 5, ..keep })), plain);
+        // The masks go by register, as the vertex program's signature lists
+        // its outputs; the places by the elements' own order.
+        let turned = [el(0, Some(2), 2), el(3, Some(0), 4), el(0, Some(1), 4)];
+        let mut by_register = PullKeep { count: 3, masks: [0; 32], half: false };
+        by_register.masks[..3].copy_from_slice(&[0, 0b0001, 0b0010]);
+        assert_eq!(pull_places(&turned, Some(&by_register)), (vec![at(0, 1, 1), at(4, 0, 4), at(20, 0, 1)], 24));
+        // The vertex program: the same declaration either way, and without
+        // masks the same program as before.
+        let shape = |vertex: &[u8]| {
+            let declared = signature(Container::parse(vertex).unwrap().part(FourCC::OSG1).unwrap().data).unwrap();
+            declared.iter().map(|e| (e.kind, e.row, e.cols)).collect::<Vec<_>>()
+        };
+        let lean = pull_vertex_with(&outs, Some(&keep));
+        assert_eq!(shape(&lean), shape(&pull_vertex(&outs)));
+        assert_ne!(lean, pull_vertex(&outs));
+        assert_eq!(pull_vertex_with(&outs, None), pull_vertex(&outs));
+    }
+
+    /// [`pull_packs`]: a lean form asks for `half` only where a kept
+    /// element is one the console declares a 16-bit float.
+    #[test]
+    fn a_form_packs_only_where_a_kept_element_is_a_16_bit_float() {
+        let el = |kind: u8, row: u32, cols: u8| SigElement {
+            name: "E".into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col: 0,
+            cols,
+            usage: 0,
+            half: false,
+        };
+        let outs = [el(3, 0, 4), el(0, 1, 4), el(0, 2, 2)];
+        // The console's signature: element 1 a 16-bit float (component type 6), the rest 32-bit.
+        let mut part = container::signature(&outs, false);
+        part[8 + 32 + 16..8 + 32 + 20].copy_from_slice(&6u32.to_le_bytes());
+        let console = crate::dxbc::build(&[(FourCC::OSG1, &part)]);
+        let read = signature(&part).unwrap();
+        assert_eq!(read.iter().map(|e| e.half).collect::<Vec<_>>(), [false, true, false]);
+        let mut keep = PullKeep { count: 3, masks: [0; 32], half: false };
+        keep.masks[..3].copy_from_slice(&[0b1111, 0b0011, 0b0011]);
+        assert!(pull_packs(&console, &keep));
+        // The 16-bit element kept in no channel: nothing to pack.
+        keep.masks[1] = 0;
+        assert!(!pull_packs(&console, &keep));
+        // No 16-bit element at all.
+        let plain = crate::dxbc::build(&[(FourCC::OSG1, &container::signature(&outs, false))]);
+        assert!(!pull_packs(&plain, &PullKeep { count: 3, masks: [0b1111; 32], half: false }));
+        assert!(!pull_packs(b"not a container", &keep));
+    }
+
+    /// `PullKeep::half`: an element the console holds as 16-bit floats takes
+    /// a dword for every two of its kept channels; integers, system values
+    /// and 32-bit elements are as before, and so is everything without it.
+    /// The vertex program declares what it did, and is another program.
+    #[test]
+    fn a_ring_with_16_bit_elements_as_they_are_has_two_channels_a_dword() {
+        use lower::mesh::{PullPlace, pull_places, pull_vertex_with};
+        let el = |kind: u8, comp: u8, half: bool, row: u32, cols: u8| SigElement {
+            name: "E".into(),
+            index: 0,
+            kind,
+            comp,
+            interp: 0,
+            row: Some(row),
+            col: 0,
+            cols,
+            usage: 0,
+            half,
+        };
+        // The position (16-bit or not, it is whole and wide), a 16-bit
+        // element of four channels, one of three, a 32-bit one, a 16-bit
+        // integer one.
+        let outs = [el(3, 9, true, 0, 4), el(0, 9, true, 1, 4), el(0, 9, true, 2, 3), el(0, 9, false, 3, 2), el(0, 5, true, 4, 2)];
+        let at = |at: u32, first: u8, cols: u8, packed: bool| Some(PullPlace { at, first, cols, packed });
+        let mut keep = PullKeep { count: 5, masks: [0; 32], half: false };
+        keep.masks[..5].copy_from_slice(&[0b1111, 0b1111, 0b0111, 0b0011, 0b0011]);
+        let wide = (vec![at(0, 0, 4, false), at(16, 0, 4, false), at(32, 0, 3, false), at(44, 0, 2, false), at(52, 0, 2, false)], 60);
+        assert_eq!(pull_places(&outs, Some(&keep)), wide);
+        assert_eq!(pull_places(&outs, None), wide);
+        let half = PullKeep { half: true, ..keep };
+        // 16 + 8 (four halves) + 8 (three halves: two dwords) + 8 + 8.
+        assert_eq!(
+            pull_places(&outs, Some(&half)),
+            (vec![at(0, 0, 4, false), at(16, 0, 4, true), at(24, 0, 3, true), at(32, 0, 2, false), at(40, 0, 2, false)], 48)
+        );
+        // With channels left out: the kept run's halves, from its first channel.
+        let mut some = half;
+        some.masks[..5].copy_from_slice(&[0b1111, 0b0110, 0b0100, 0, 0]);
+        assert_eq!(
+            pull_places(&outs, Some(&some)),
+            (vec![at(0, 0, 4, false), at(16, 1, 2, true), at(20, 2, 1, true), at(24, 0, 0, false), at(24, 0, 0, false)], 24)
+        );
+        let shape = |vertex: &[u8]| {
+            let declared = signature(Container::parse(vertex).unwrap().part(FourCC::OSG1).unwrap().data).unwrap();
+            declared.iter().map(|e| (e.kind, e.row, e.cols)).collect::<Vec<_>>()
+        };
+        let (packed, plain) = (pull_vertex_with(&outs, Some(&half)), pull_vertex_with(&outs, Some(&keep)));
+        assert_eq!(shape(&packed), shape(&plain));
+        assert_ne!(packed, plain);
+    }
+
+    /// [`pull_keep`]: from the plain form's vertex program and the pixel
+    /// program's reads, by semantic; nothing where every channel is read.
+    #[test]
+    fn what_a_lean_form_keeps_is_what_the_pixel_program_reads() {
+        let el = |name: &str, index: u32, kind: u8, row: u32, col: u8, cols: u8| SigElement {
+            name: name.into(),
+            index,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col,
+            cols,
+            usage: (1 << cols) - 1,
+            half: false,
+        };
+        let outs = [
+            el("SV_Position", 0, 3, 0, 0, 4),
+            el("TEXCOORD", 0, 0, 1, 0, 4),
+            el("TEXCOORD", 1, 0, 2, 0, 2),
+            el("COLOR", 0, 0, 2, 2, 2),
+        ];
+        let vertex = lower::mesh::pull_vertex(&outs);
+        // A pixel program that reads TEXCOORD0.yz and COLOR0's second
+        // channel (the register's fourth; a signature's read mask is by the
+        // register's channels, an element's `usage` by its own), and no
+        // TEXCOORD1.
+        let read = |name: &str, index: u32, row: u32, col: u8, cols: u8, read: u8| SigElement {
+            usage: read,
+            ..el(name, index, 0, row, col, cols)
+        };
+        let pixel = |inputs: Vec<SigElement>| {
+            let mut s = shader::Shader::new(true);
+            s.inputs = inputs;
+            s.m.terminate(s.entry, bitcode::Term::Ret);
+            s.finish()
+        };
+        let some = pixel(vec![read("TEXCOORD", 0, 1, 0, 4, 0b0110), read("TEXCOORD", 1, 2, 0, 2, 0), read("COLOR", 0, 2, 2, 2, 0b10)]);
+        let keep = pull_keep(&vertex, Some(&some)).lean().expect("less than every channel");
+        assert_eq!(keep.masks(), [0b1111, 0b0110, 0, 0b10]);
+        // No pixel program: the position alone.
+        assert_eq!(pull_keep(&vertex, None).lean().expect("the position alone").masks(), [0b1111, 0, 0, 0]);
+        // Every channel read: the plain form is the one.
+        let all = pixel(vec![read("texcoord", 0, 1, 0, 4, 0b1111), read("TEXCOORD", 1, 2, 0, 2, 0b0011), read("COLOR", 0, 2, 2, 2, 0b0011)]);
+        assert_eq!(pull_keep(&vertex, Some(&all)), PullKept::Whole);
+        // Refused: an input read that is in another register than the
+        // output of its semantic, or reads a channel the output has not; an
+        // input read that no output has; a pixel program that reads a
+        // primitive's other vertices; containers that are not ones.
+        let refused = |inputs: Vec<SigElement>| matches!(pull_keep(&vertex, Some(&pixel(inputs))), PullKept::Refused(_));
+        assert!(refused(vec![read("TEXCOORD", 0, 3, 0, 4, 0b0110)]), "another register");
+        assert!(refused(vec![read("TEXCOORD", 1, 2, 0, 3, 0b0100)]), "a channel past the output's");
+        assert!(refused(vec![read("NORMAL", 0, 4, 0, 4, 0b0001)]), "no such output");
+        assert!(!refused(vec![read("NORMAL", 0, 4, 0, 4, 0)]), "an input that is not read asks for nothing");
+        assert!(refused(vec![read("TEXCOORD", 0, 1, 0, 4, 0b0110), read(VERTEX_DELTAS[0], 0, 5, 0, 4, 0b0001)]), "other vertices");
+        assert!(matches!(pull_keep(b"not a container", None), PullKept::Refused(_)));
+        assert!(matches!(pull_keep(&vertex, Some(b"not one either")), PullKept::Refused(_)));
+    }
+
     /// [`triangle_mesh`] exporting one 16-bit `TEXCOORD` of four channels,
     /// one per dword's low half: the corner's x and y bits (0 or 1, 0 or 2)
     /// converted to f16 there, then f16 0.5 and 4.0.
+    #[cfg(windows)]
     fn half_output_mesh() -> Result<HostShader, ShaderError> {
         half_output_mesh_with(Options::default())
     }
@@ -3174,6 +3981,7 @@ mod tests {
             TRIANGLE | EDGE_FLAGS | CULL,
         ] {
             let ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+            assert!(mesh_outputs(&ms.dxil).is_some());
             #[cfg(windows)]
             if let Some(v) = validator.as_mut() {
                 v.validate(&mut ms.dxil.clone())
@@ -4731,6 +5539,7 @@ mod tests {
             els.iter().filter(|e| e.kind != 3 && e.row.is_some()).map(|e| (e.name.clone(), e.kind, e.row, e.cols)).collect()
         };
         let (hard_ms, hard_ps) = linked(false);
+        pixel_input_reads(&hard_ps.dxil).expect("linked pixel input signature");
         let (soft_ms, soft_ps) = linked(true);
         // Levels 7 and 8: the three distances the program writes as the
         // constant 1.0 never clip, and only the first is declared.
@@ -4829,3 +5638,20 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod fast_floats_tests {
+    use super::settles_depth;
+    use crate::native::{NativeProgram, StageIo};
+
+    /// Two passes over the same pixels must agree which are there: a pixel
+    /// program that has a say in it keeps its exact sums.
+    #[test]
+    fn a_program_that_gives_depth_or_kills_is_told() {
+        for (control, settles) in [(0, false), (1, true), (1 << 1, true), (1 << 2, true), (1 << 6, true), (1 << 7, true), (1 << 8, true), (1 << 4 | 1 << 9, false)] {
+            let io = StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: control, patches: Default::default() };
+            let native = NativeProgram { stage: crate::native::HwStage::Ps, wave64: false, vgprs: 0, layout: vec![], used: vec![], io, code: vec![] };
+            assert_eq!(settles_depth(&native), settles, "{control:#x}");
+        }
+    }
+}

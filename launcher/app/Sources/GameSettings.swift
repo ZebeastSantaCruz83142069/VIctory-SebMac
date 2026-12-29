@@ -27,6 +27,36 @@ enum GameSettings {
         return found.compactMapValues { $0.count == 1 ? $0[0].text : nil }
     }
 
+    // performance.limit requests all three together. Changing only vSync or
+    // desiredFPS when the game cannot accept the limit can affect pacing.
+    private static let rateKeys = ["frameRateLimit", "desiredFPS", "vSync"]
+
+    private static func rateProblem(_ wanted: [String: String], in found: [String: [Place]], before: Memory) -> String? {
+        guard wanted["frameRateLimit"] != nil || wanted["desiredFPS"] != nil else { return nil }
+        guard let rate = wanted["frameRateLimit"], ["30", "60"].contains(rate),
+              wanted["desiredFPS"] == rate, wanted["vSync"] == "1" else {
+            return "the three requested frame rate settings are incomplete or inconsistent"
+        }
+        for key in rateKeys {
+            guard let places = found[key] else { return "the game’s settings have no \(key)" }
+            guard places.count == 1 else { return "the game’s settings contain \(key) more than once" }
+            let present = places[0].text
+            guard let value = wanted[key], let new = formed(value, like: present),
+                  (key == "vSync" && ["true", "false"].contains(present)) ||
+                  Double(present).map({ $0.isFinite && $0 >= 0 }) == true else {
+                return "the game’s \(key) has an unsupported value"
+            }
+            if let entry = before.keys[key], changedInGame(present, new: new, entry: entry) {
+                return "\(key) changed in the game since the previous launch"
+            }
+        }
+        return nil
+    }
+
+    private static func changedInGame(_ present: String, new: String, entry: Memory.Entry) -> Bool {
+        !same(present, entry.wrote) && same(new, entry.wrote) && !same(present, entry.original)
+    }
+
     /// Writes the wanted values and puts back those an earlier start changed and nobody wants any more. Returns what it
     /// did, a line each; a line that starts with NOTE is for the player. Only for a closed game: it writes this file too.
     static func apply(_ wanted: [String: String], to file: URL, memory: URL) throws -> [String] {
@@ -44,7 +74,14 @@ enum GameSettings {
         var after = before
         var edits: [(range: Range<Int>, text: String)] = []
 
-        for (key, entry) in before.keys.sorted(by: { $0.key < $1.key }) where wanted[key] == nil {
+        // A skipped request keeps any remembered originals for a later restore.
+        var skipped: [String] = []
+        if let reason = rateProblem(wanted, in: found, before: before) {
+            skipped = rateKeys
+            said.append("NOTE The FPS limit request was skipped because \(reason). All three frame rate settings were left unchanged.")
+        }
+
+        for (key, entry) in before.keys.sorted(by: { $0.key < $1.key }) where wanted[key] == nil && !skipped.contains(key) {
             after.keys[key] = nil
             guard let place = found[key], place.count == 1 else { continue }
             if same(place[0].text, entry.wrote) {
@@ -55,7 +92,7 @@ enum GameSettings {
             }
         }
 
-        for (key, value) in wanted.sorted(by: { $0.key < $1.key }) {
+        for (key, value) in wanted.sorted(by: { $0.key < $1.key }) where !skipped.contains(key) {
             guard let place = found[key] else {
                 said.append("NOTE The game's settings have no \(key), so it was left out.")
                 continue
@@ -69,7 +106,7 @@ enum GameSettings {
                 said.append("NOTE \(key) cannot be \(value): the game has \(present) there. It was left out.")
                 continue
             }
-            if let entry = before.keys[key], !same(present, entry.wrote), same(new, entry.wrote), !same(present, entry.original) {
+            if let entry = before.keys[key], changedInGame(present, new: new, entry: entry) {
                 // Changed since our last start, while the launcher's own choice stayed the same: the newer choice counts.
                 said.append("NOTE \(key) was changed to \(present) in the game since. It stays that way until you change it in the launcher.")
                 continue

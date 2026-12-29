@@ -526,9 +526,14 @@ impl Menu {
         if toggle || act.is_some() || self.notice.is_some_and(|(_, until)| now >= until) {
             self.notice = None;
         }
+        // These shortcuts bypass act. They take over the prompts and
+        // interrupt held row movement just like a fresh keyboard action.
+        if toggle || view {
+            self.signs = 0;
+            self.repeat = None;
+        }
         if toggle {
             self.open = !self.open;
-            self.repeat = None;
             if self.open {
                 self.timer.suspend(now);
             }
@@ -1987,6 +1992,42 @@ mod tests {
         m.buttons(&[None; PADS], &plain);
         pad_poll(&mut m, 0, down, hid(6));
         assert_eq!(m.row, 3);
+    }
+
+    #[test]
+    fn reopening_by_keyboard_restores_the_keyboard_prompts() {
+        for owner in [None, Some(5)] {
+            let mut sources = PadSources::default();
+            sources.hid[0] = owner;
+            let mut m = Menu::default();
+            tap(&mut m, F7);
+            assert_eq!(pad_poll(&mut m, 0, 0, sources), 0);
+            assert_eq!(pad_poll(&mut m, 0, B, sources), 0);
+            assert!(!m.open && m.signs != 0);
+            assert_eq!(pad_poll(&mut m, 0, 0, sources), 0);
+            tap(&mut m, F7);
+            assert!(m.open);
+            assert_eq!((m.extra() >> 3) & 3, 0);
+        }
+    }
+
+    #[test]
+    fn a_view_shortcut_interrupts_held_pad_navigation() {
+        let down = super::super::DOWN;
+        let sources = PadSources::default();
+        let mut m = Menu::default();
+        tap(&mut m, F7);
+        assert_eq!(pad_poll(&mut m, 0, 0, sources), 0);
+        assert_eq!(pad_poll(&mut m, 0, down, sources), 0);
+        assert_eq!((m.row, m.signs), (1, 1));
+        tap(&mut m, F6);
+        assert!(m.first_person() && m.open);
+        m.last_poll = Some(REPEAT_AFTER_US);
+        assert_eq!(pad_poll(&mut m, 0, down, sources), 0);
+        assert_eq!((m.row, m.signs, m.repeat), (1, 0, None));
+        assert_eq!(pad_poll(&mut m, 0, 0, sources), 0);
+        assert_eq!(pad_poll(&mut m, 0, down, sources), 0);
+        assert_eq!((m.row, m.signs), (2, 1));
     }
 
     #[test]

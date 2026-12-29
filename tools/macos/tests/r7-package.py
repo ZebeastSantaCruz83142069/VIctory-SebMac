@@ -26,7 +26,8 @@ known = re.search(
     r"grep -Fqx ((?:-e 'Runtime release [^']+'\s+)+)\"\$rt/PROVENANCE\.txt\"; then\s+track_segments=1 archive_tag_required=1",
     start_sh,
 )
-assert known and {"v0.1.7", pack["RELEASE"]} <= set(re.findall(r"-e 'Runtime release ([^']+)'", known.group(1))), known
+driver_releases = ("v0.1.7", "v0.1.8", pack["RELEASE"])
+assert known and set(driver_releases) <= set(re.findall(r"-e 'Runtime release ([^']+)'", known.group(1))), known
 
 
 def reject(command, env, message):
@@ -84,7 +85,12 @@ def staged_build(src, runtime, env):
     seed = src / "launcher/app/Resources/first-pipelines.txt"
     seed.parent.mkdir(parents=True, exist_ok=True)
     seed.write_text("0" * 32 + "\n")
-    git("add", ".gitignore", "tools", "Cargo.lock", "launcher/app/Resources/first-pipelines.txt")
+    notice = src / pack["OPUS_LICENSE"]
+    notice.parent.mkdir(parents=True, exist_ok=True)
+    original_notice = (ROOT / pack["OPUS_LICENSE"]).read_bytes()
+    notice.write_bytes(original_notice)
+    git("add", ".gitignore", "tools", "Cargo.lock", "launcher/app/Resources/first-pipelines.txt", pack["OPUS_LICENSE"])
+    assert pack["OPUS_LICENSE"] in git("ls-files", "--", *pack["EXE_SOURCES"]).splitlines()
     git("commit", "-qm", "fixture")
     original = git("rev-parse", "HEAD")
     refused("build-manifest.txt")
@@ -92,7 +98,7 @@ def staged_build(src, runtime, env):
     wine_stamp.write_text("0" * 64 + "\n")
     refused("Wine patch set differs")
     wine_stamp.write_text(regular)
-    for name in ("tools/macos/zver-r7.sh", "tools/macos/forjavi-play.sh", "tools/macos/metal-contact-rays.sh"):
+    for name in (pack["OPUS_LICENSE"], "tools/macos/zver-r7.sh", "tools/macos/forjavi-play.sh", "tools/macos/metal-contact-rays.sh"):
         source = src / name
         saved = source.read_bytes()
         source.write_bytes(saved + b"\n# unsaved release change\n")
@@ -160,6 +166,16 @@ def staged_build(src, runtime, env):
     refused("Executable sources changed")
     stamp(revised)
 
+    # A bridge-only build cannot reuse an executable stamped with a different notice.
+    notice.write_bytes(original_notice + b"\n")
+    git("commit", "-qam", "changed notice fixture")
+    stamp(git("rev-parse", "HEAD"), revised)
+    refused("Executable sources changed")
+    notice.write_bytes(original_notice)
+    git("commit", "-qam", "restore notice fixture")
+    revised = git("rev-parse", "HEAD")
+    stamp(revised)
+
     def race(folder):
         pack["freeze"](folder)
         (folder.parents[1] / pack["BINARY"]).write_text("replaced after preflight\n")
@@ -187,7 +203,13 @@ def staged_build(src, runtime, env):
     head = git("rev-parse", "HEAD")
     stamp(head, revised)
     pack["stage"](src, runtime)
-    provenance = (runtime / "PROVENANCE.txt").read_text()
+    raw_provenance = (runtime / "PROVENANCE.txt").read_bytes()
+    assert original_notice and raw_provenance.endswith(original_notice)
+    assert raw_provenance.count(original_notice) == 1
+    assert not (runtime / pack["OPUS_LICENSE"]).exists()
+    provenance = raw_provenance.decode("utf-8")
+    declarations = [line for line in provenance.splitlines() if line.startswith(("Runtime release ", "Runtime feature "))]
+    assert declarations == [f"Runtime release {pack['RELEASE']}", *(f"Runtime feature {item}" for item in pack["FEATURES"])]
     assert f"Checkout at staging {head} clean" in provenance
     assert f"Wine patch set {optional.strip()}" in provenance
     for item in pack["BRIDGE_SOURCES"]:
@@ -290,12 +312,12 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
                                          env=dict(supplied, FORJAVI_DRY_RUN="1"), text=True)
         for label in ("CPU", "GPU"):
             assert (f"VICTORY_METAL_{label}_TIMES=" in output) == (value == "1"), value
-    # The new release and its predecessor both require the controller driver.
+    # Keep checking the controller driver when rolling back to either prior release.
     # Even a consistent list of all other hashes must fail on the missing entry.
     listing = runtime / "RELEASE.sha256"
     metadata = runtime / "PROVENANCE.txt"
     original_list, original_metadata = listing.read_text(), metadata.read_text()
-    for version in ("v0.1.7", pack["RELEASE"]):
+    for version in driver_releases:
         metadata.write_text(original_metadata.replace(f"Runtime release {pack['RELEASE']}", f"Runtime release {version}"))
         rows = [row for row in original_list.splitlines() if not row.endswith(("/winebus.so", "  PROVENANCE.txt"))]
         rows.append(f"{pack['digest'](metadata)}  PROVENANCE.txt")

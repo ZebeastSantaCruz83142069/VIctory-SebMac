@@ -3,7 +3,8 @@
 //! `VICTORY_POSTFX_DOF`, `VICTORY_POSTFX_HEAT_HAZE`; each `0` leaves its
 //! effect out, unset keeps the title's picture). [`Options::postfx`] says
 //! which; [`apply`] patches the console code in [`super::prepare_for`]
-//! before anything reads it, and the shader cache keys on the set asked.
+//! before anything reads it, and the shader cache keys a program on those that
+//! change it.
 //!
 //! Ported from vodka-macos e64c6ae (mathiash98/vodka-macos, GPL-3.0,
 //! `crates/larp-shader/src/emit/postfx.rs`), which ported it from Darner
@@ -12,8 +13,8 @@
 //! vignette from a VIctory-MTrv0-Ultra build (2026-11-29) and the gradient
 //! after ZiZc3's VI-Patch "No Dark Edges". The matchers are theirs, shape for
 //! shape and constant for constant. Left out here: vodka's per-program cache
-//! keys (the shader cache keys the whole translation on the set asked,
-//! `victory-gpu` `shader_cache`), its code rules by hash (we have none), and
+//! keys (the shader cache keys each program on those of the set asked that
+//! change it, [`strips_in`], `victory-gpu` `shader_cache`), its code rules by hash (we have none), and
 //! its thread-local scope (the set comes with the options).
 //!
 //! What each leaves out: the composite's vignette; the screen gradient behind
@@ -30,7 +31,8 @@
 use crate::gfx10::{self, Fields, Operand};
 use crate::native::{HwStage, NativeProgram};
 
-/// Which effects a translation leaves out.
+/// Which effects a translation leaves out. The shader cache keys a program on
+/// those of them it carries ([`strips_in`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Strips {
     pub vignette: bool,
@@ -42,6 +44,16 @@ pub struct Strips {
 impl Strips {
     pub fn any(self) -> bool {
         self != Strips::default()
+    }
+
+    /// Those of both.
+    pub fn or(self, other: Strips) -> Strips {
+        Strips {
+            vignette: self.vignette || other.vignette,
+            gradient: self.gradient || other.gradient,
+            dof: self.dof || other.dof,
+            heat_haze: self.heat_haze || other.heat_haze,
+        }
     }
 }
 
@@ -476,6 +488,26 @@ fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
         out.extend(heat_haze_patch(native));
     }
     out
+}
+
+/// Those of `asked` that change the program in `container`: only they are part
+/// of what its translation depends on (`victory-gpu` `shader_cache` keys it by
+/// them). None where the container is not read.
+pub fn strips_in(container: &[u8], asked: Strips) -> Strips {
+    if !asked.any() {
+        return asked;
+    }
+    let Ok(native) = super::native_of(container) else {
+        return Strips::default();
+    };
+    let one = |only: Strips| !patches(&native, only).is_empty();
+    let none = Strips::default();
+    Strips {
+        vignette: asked.vignette && one(Strips { vignette: true, ..none }),
+        gradient: asked.gradient && one(Strips { gradient: true, ..none }),
+        dof: asked.dof && one(Strips { dof: true, ..none }),
+        heat_haze: asked.heat_haze && one(Strips { heat_haze: true, ..none }),
+    }
 }
 
 /// Patches `native` with what `strips` leaves out; the number of words

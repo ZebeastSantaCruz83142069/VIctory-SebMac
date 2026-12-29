@@ -82,7 +82,7 @@ impl Module {
 
     /// Whether handle `h` is an unordered view's (`None`: it is no annotated
     /// handle).
-    fn unordered(&self, h: V) -> Option<bool> {
+    pub(super) fn unordered(&self, h: V) -> Option<bool> {
         let V::Inst(i) = h else { return None };
         if self.op_name(i) != Some("annotateHandle") {
             return None;

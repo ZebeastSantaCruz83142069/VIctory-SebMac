@@ -181,9 +181,20 @@ pub(crate) struct MetalTexture {
 #[cfg(test)]
 thread_local! {
     /// Tests make lazy render targets on their own thread without the switch.
-    static TEST_LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static TEST_LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests leave out mip levels on their own thread without `VICTORY_METAL_TEX_MIP_DROP`.
     static TEST_DROP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+// Keep a synthetic target lazy even when the shipping profile is not.
+#[cfg(test)]
+pub(crate) fn lazily<T>(f: impl FnOnce() -> T) -> T {
+    TEST_LAZY.with(|c| {
+        let previous = c.replace(true);
+        let made = f();
+        c.set(previous);
+        made
+    })
 }
 
 /// Whether candidates are made lazily (`super::rt_usage::lazy`).
@@ -2799,23 +2810,51 @@ fn subresource_spans(layout: &victory_formats::texture::Layout, slices: u32, mip
 /// Fast content hash of a subresource's tiled bytes: `1` if every byte is 0,
 /// else `(hash | 4)` (never a sentinel).
 fn hash_bytes(bytes: &[u8]) -> u64 {
-    tiled_hash::<false>(bytes)
+    if hash_mix() { verified_hash(bytes) } else { tiled_hash::<false>(bytes) }
+}
+
+/// Extend coverage to tracked pages and first uploads as in ZverDVD
+/// 0.6.5 (098a8d38, inspired by Florida Driving Sim v0.10.2). Use the
+/// existing SebMac verifier's rotation for every path.
+/// The switch is per process. No hash here is persistent.
+#[inline]
+fn hash_mix() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HASH_MIX.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_METAL_HASH_MIX").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("VICTORY_METAL_HASH_MIX=1 enabled for texture uploads and dirty pages");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HASH_MIX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Use the same hash at verification and upload, including the first upload.
 /// An odd multiplier leaves a change in bit 63 in that bit alone. Two such
 /// changes in the same lane (e.g. two A8 texels 32 bytes apart) then cancel.
-/// Swap the halves between blocks only for the selected untracked textures.
+/// Selected untracked textures always swap the halves between blocks.
 fn verified_hash(bytes: &[u8]) -> u64 {
     tiled_hash::<true>(bytes)
 }
 
-fn tiled_hash<const VERIFY: bool>(bytes: &[u8]) -> u64 {
-    const PRIME: u64 = 0x0100_0000_01b3;
-    let mix = |h: u64, word: u64| {
-        let h = (h ^ word).wrapping_mul(PRIME);
-        if VERIFY { h.rotate_left(32) } else { h }
-    };
+#[inline]
+fn tiled_word<const MIX: bool>(h: u64, word: u64) -> u64 {
+    let h = (h ^ word).wrapping_mul(HashLanes::PRIME);
+    if MIX { h.rotate_left(32) } else { h }
+}
+
+fn tiled_hash<const MIX: bool>(bytes: &[u8]) -> u64 {
+    const PRIME: u64 = HashLanes::PRIME;
+    let mix = tiled_word::<MIX>;
     let mut h0 = 0xcbf2_9ce4_8422_2325u64;
     let mut h1 = 0xaf63_dc4c_8601_ec8cu64;
     let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
@@ -2860,10 +2899,10 @@ impl HashLanes {
         Self { h: [0xcbf2_9ce4_8422_2325, 0xaf63_dc4c_8601_ec8c, 0x9e37_79b9_7f4a_7c15, 0x517c_c1b7_2722_0a95], nz: 0 };
 
     #[inline]
-    fn block(&mut self, w: [u64; 4]) {
+    fn block<const MIX: bool>(&mut self, w: [u64; 4]) {
         self.nz |= w[0] | w[1] | w[2] | w[3];
         for (h, w) in self.h.iter_mut().zip(w) {
-            *h = (*h ^ w).wrapping_mul(Self::PRIME);
+            *h = tiled_word::<MIX>(*h, w);
         }
     }
 
@@ -2888,38 +2927,46 @@ fn hash_words(b: &[u8; 32]) -> [u64; 4] {
 /// index. The same values as a call per range gives, without reading the
 /// subresource twice; ranges that do not fit the blocks are hashed apart.
 fn hash_sub_and_pages(sub: &[u8], pages: &[(usize, usize, usize)], out: &mut Vec<(usize, u64)>) -> u64 {
+    if hash_mix() {
+        sub_and_pages::<true>(sub, pages, out)
+    } else {
+        sub_and_pages::<false>(sub, pages, out)
+    }
+}
+
+fn sub_and_pages<const MIX: bool>(sub: &[u8], pages: &[(usize, usize, usize)], out: &mut Vec<(usize, u64)>) -> u64 {
     let fits = pages.iter().all(|&(_, lo, hi)| lo % 32 == 0 && hi % 32 == 0 && lo <= hi && hi <= sub.len())
         && pages.windows(2).all(|w| w[0].2 <= w[1].1);
     if !fits {
-        let whole = hash_bytes(sub);
-        out.extend(pages.iter().map(|&(index, lo, hi)| (index, if whole == 1 { 1 } else { hash_bytes(&sub[lo..hi]) })));
+        let whole = tiled_hash::<MIX>(sub);
+        out.extend(pages.iter().map(|&(index, lo, hi)| (index, if whole == 1 { 1 } else { tiled_hash::<MIX>(&sub[lo..hi]) })));
         return whole;
     }
     let mut whole = HashLanes::NEW;
     let mut at = 0;
     for &(index, lo, hi) in pages {
         for b in sub[at..lo].as_chunks::<32>().0 {
-            whole.block(hash_words(b));
+            whole.block::<MIX>(hash_words(b));
         }
         let mut page = HashLanes::NEW;
         for b in sub[lo..hi].as_chunks::<32>().0 {
             let w = hash_words(b);
-            whole.block(w);
-            page.block(w);
+            whole.block::<MIX>(w);
+            page.block::<MIX>(w);
         }
         out.push((index, if page.nz == 0 { 1 } else { page.folded() | 4 }));
         at = hi;
     }
     let (blocks, rest) = sub[at..].as_chunks::<32>();
     for b in blocks {
-        whole.block(hash_words(b));
+        whole.block::<MIX>(hash_words(b));
     }
     let (mut h, mut nz) = (whole.folded(), whole.nz);
     let (words, bytes) = rest.as_chunks::<8>();
     for &c in words {
         let w = u64::from_le_bytes(c);
         nz |= w;
-        h = (h ^ w).wrapping_mul(HashLanes::PRIME);
+        h = tiled_word::<MIX>(h, w);
     }
     for &b in bytes {
         nz |= u64::from(b);
@@ -3299,6 +3346,11 @@ pub(crate) fn repoint_promoted(m: &super::Metal) {
 }
 
 impl MetalTexture {
+    /// Can a compute pass write the target, keeping the usual promotion checks?
+    pub(crate) fn shader_write_possible(&self) -> bool {
+        self.usage & 2 != 0 || (self.lazy.is_some() && format::shader_writable(self.format))
+    }
+
     /// mac (`VICTORY_METAL_R8_ATOMICS`): an R8Uint texture kept as R32Uint
     /// ([`super::wide_r8`]).
     pub(crate) fn wide_r8(&self) -> bool {
@@ -3390,6 +3442,16 @@ impl MetalTexture {
         views.insert(key, v);
         super::streaming::tick(super::streaming::C::ViewMade);
         Some(v)
+    }
+
+    /// A promotion redirects the old texture's handle and all its views
+    /// at submit time. Its successor cannot itself be promoted. Compare
+    /// the recorded targets directly, even if promotion happened while
+    /// a batch was being gathered. No cloned Arc or map lookup is needed.
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        self.handle == other.handle
+            || self.successor.get().is_some_and(|n| n.handle == other.handle)
+            || other.successor.get().is_some_and(|n| n.handle == self.handle)
     }
 
     /// The texture it was promoted to, if it was (`VICTORY_METAL_RT_LAZY_USAGE`).
@@ -4755,6 +4817,139 @@ mod tests {
         assert_eq!(checked_sum(at, bytes.len(), Some(&t)), (sum, true));
     }
 
+    fn with_hash_mix(on: bool, f: impl FnOnce()) {
+        struct Restore(Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_HASH_MIX.set(self.0);
+            }
+        }
+        let _restore = Restore(TEST_HASH_MIX.replace(Some(on)));
+        f();
+    }
+
+    #[test]
+    fn paired_alpha_matches_verified_pages_and_odd_tails() {
+        let page = crate::watch::PAGE;
+        for n in (64..=128).chain([page - 1, page, page + 1]) {
+            let mut bytes = vec![0u8; n];
+            bytes[0] = 27;
+            let old = verified_hash(&bytes);
+            let ordinary = tiled_hash::<false>(&bytes);
+            for alpha in [7, 15, 23, 31] {
+                bytes[alpha] = 128;
+                bytes[alpha + 32] = 128;
+                let changed = verified_hash(&bytes);
+                assert_ne!(changed, old, "{alpha}, {n} bytes");
+                for on in [false, true] {
+                    with_hash_mix(on, || {
+                        let expected = if on { changed } else { ordinary };
+                        assert_eq!(hash_bytes(&bytes), expected);
+                        assert_eq!(verified_hash(&bytes), changed);
+                        for fast in [false, true] {
+                            let mut hits = 0;
+                            assert_eq!(page_hash_again(&bytes, old, fast, &mut hits), expected);
+                            assert_eq!(hits, 0);
+                        }
+                        for end in [64, n] {
+                            let mut out = Vec::new();
+                            assert_eq!(hash_sub_and_pages(&bytes, &[(3, 0, end)], &mut out), expected);
+                            assert_eq!(out, [(3, hash_bytes(&bytes[..end]))]);
+                        }
+                    });
+                }
+                bytes[alpha] = 0;
+                bytes[alpha + 32] = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn paired_alpha_uploads_match_for_tracked_sampled_and_verified_strips() {
+        use crate::metal::small_looks::TEST_A_FRAME;
+        use crate::metal::streaming::{Switch, test_set};
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED paired_alpha_uploads_match_for_tracked_sampled_and_verified_strips: no Metal bridge");
+            return;
+        };
+        if !crate::watch::fault_tracking() {
+            println!("SKIPPED paired_alpha_uploads_match_for_tracked_sampled_and_verified_strips: needs write watch");
+            return;
+        }
+        let (_, desc) = crate::resource::texture_memory(crate::resource::test_texture(13, 1, 28, 1)).unwrap();
+        let layout = crate::resource::texture_layout(&desc).unwrap().planes[0].layout.clone();
+        assert_eq!(layout.size, 256);
+        // Same odd-width RGBA8 strip in watched memory and ordinary RAM.
+        // One changed alpha is visible to the sampled check, one isn't.
+        const LEN: usize = 1 << 16;
+        let watched = crate::watch::tests::pool(1);
+        // SAFETY: two fresh test allocations, released after GPU completion.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize };
+        let (plain, out) = (alloc(), alloc());
+        assert_ne!(plain, 0);
+        assert_ne!(out, 0);
+        let w = m.wrap(out as *const u8, LEN).unwrap();
+        with_hash_mix(true, || {
+            for one_pass in [false, true] {
+                let _mode = test_set(Switch::HashOnePass, one_pass);
+                let make_strip = |mem, small| {
+                    let previous = TEST_A_FRAME.replace(Some(if small { 8 } else { 0 }));
+                    let t = make(mem, &desc, 0, None).unwrap();
+                    TEST_A_FRAME.set(previous);
+                    assert_eq!(t.small, small);
+                    t
+                };
+                let strips = [make_strip(watched, false), make_strip(plain, false), make_strip(plain, true)];
+                let put = |x: usize, value: u32| {
+                    assert!(x < 13);
+                    for mem in [watched, plain] {
+                        // SAFETY: both own at least 256 aligned bytes. A watched store opens its page.
+                        unsafe { ((mem + 4 * x) as *mut u32).write_volatile(value) };
+                    }
+                };
+                let rgb = if one_pass { 0x0056_7800 } else { 0x0012_3400 };
+                for x in 0..13 {
+                    put(x, rgb | x as u32);
+                }
+                let mut s = Stream::default();
+                let mut holds = Vec::new();
+                for (i, t) in strips.iter().enumerate() {
+                    holds.push(t.refresh(1, &mut s).expect("initial upload"));
+                    assert_eq!(t.tracked_state.load(Ordering::Relaxed), if i == 0 { 1 } else { 2 });
+                    assert!(t.refresh(2, &mut s).is_none());
+                }
+                for x in [1, 9] {
+                    put(x, 0x8000_0000 | rgb | x as u32);
+                }
+                for (i, t) in strips.iter().enumerate() {
+                    holds.push(t.refresh(3, &mut s).expect("two changed alpha bytes"));
+                    assert!(t.refresh(4, &mut s).is_none());
+                    s.download(t.handle, 0, 0, [0; 3], [13, 1, 1], w.handle, i as u64 * 256, 256, 256);
+                }
+                let errors = m.errors();
+                let serial = m.submit(&mut s).expect("submit");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+                assert_eq!(m.errors(), errors);
+                for i in 0..3 {
+                    for x in 0..13 {
+                        // SAFETY: submitted readbacks are complete, each row has space for 64 words.
+                        let got = unsafe { ((out + i * 256 + 4 * x) as *const u32).read() };
+                        let alpha = if matches!(x, 1 | 9) { 0x8000_0000 } else { 0 };
+                        assert_eq!(got, alpha | rgb | x as u32, "one pass {one_pass}, path {i}, x {x}");
+                    }
+                }
+                drop((holds, strips));
+            }
+        });
+        m.release(w.handle);
+        crate::watch::tests::free(watched);
+        // SAFETY: our allocations, no remaining GPU users.
+        unsafe {
+            VirtualFree(plain as *mut _, 0, MEM_RELEASE);
+            VirtualFree(out as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
     #[test]
     fn the_sampled_checksum_sees_a_changed_sample_and_is_never_zero() {
         let mut bytes = vec![0u8; 8192];
@@ -6029,18 +6224,27 @@ mod tests {
         // The title's mask, larger ones, and one whose bytes are not all reached (no bit is set in it).
         for (w, h, format, bytes) in [(320, 180, 62, 1), (640, 360, 62, 1), (200, 100, 62, 1), (129, 129, 62, 1), (100, 200, 57, 2), (320, 180, 42, 4)] {
             let mut others = near(3);
+            // Exercise narrow_or on actual byte pictures even if the launcher
+            // enables wider backing by default. The other test exercises both.
+            let previous = super::super::wide_r8::FORCED.replace(Some(false));
             let t = unordered(w, h, 0, format);
+            super::super::wide_r8::FORCED.set(previous);
             others.extend(near(6));
             let mark = crate::descriptor::host::narrow_words(&[3, 0, 0, 0, w, 0, h, 1 | 1 << 16, format, 1, 0, 1, 4, 0], None);
             let groups = [w.div_ceil(test_programs::MASK_THREADS) + 1, h.div_ceil(test_programs::MASK_THREADS) + 1, 1];
-            let count = |host: &victory_shader::emit::HostShader, mark: u32| {
-                let (texels, changed) = after_a_dispatch(&t, bytes, &others, host, groups, mark);
+            let count = |target: &MetalTexture, bytes: usize, host: &victory_shader::emit::HostShader, mark: u32| {
+                let (w, h) = (target.width, target.height);
+                let (texels, changed) = after_a_dispatch(target, bytes, &others, host, groups, mark);
                 let at = |i: usize| texels[i * bytes..][..bytes].iter().rev().fold(0u32, |v, &b| v << 8 | u32::from(b));
                 let set = |i: usize| if mark == NARROW_PICTURE { 0 } else { 1 << ((i % w as usize + i / w as usize) & 7) };
                 ((0..(w * h) as usize).filter(|&i| at(i) != set(i)).count(), changed)
             };
-            println!("{w}x{h} format {format}: without it (texels wrong, bytes changed nearby) {:?}", count(&off, 0));
-            assert_eq!(count(&on, mark), (0, 0), "{w}x{h} format {format}: texels wrong, bytes changed nearby");
+            // An unmodified InterlockedOr on R8 or R16 can overwrite
+            // unrelated allocations on Apple7. Exercise its entire dispatch
+            // in an R32_UINT control large enough for the extra groups.
+            let control = unordered(groups[0] * test_programs::MASK_THREADS, groups[1] * test_programs::MASK_THREADS, 0, 42);
+            assert_eq!(count(&control, 4, &off, 0), (0, 0), "{w}x{h} format {format}: dword control");
+            assert_eq!(count(&t, bytes, &on, mark), (0, 0), "{w}x{h} format {format}: texels wrong, bytes changed nearby");
         }
     }
 

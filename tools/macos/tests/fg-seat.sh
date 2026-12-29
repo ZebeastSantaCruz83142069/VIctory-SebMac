@@ -6,10 +6,20 @@
 # Requires macOS with Metal; no game. The CPU draws every picture, the one
 # half way between two of them too, so what a generated frame should show is known exactly. The last four pictures count, in the fast
 # drives all of those from one street lamp to the next: as the car passes one its own shadow swings around it.
-# FG_SEAT_GLASS=1..5 and FG_SEAT_MIRROR=1..14 are separate tests with --drive 3 --view seat.
+# FG_SEAT_GLASS=1..9 and FG_SEAT_MIRROR=1..21 are separate tests with --drive 3 --view seat.
+# Glass 8 ramps opacity along one windshield streak. A two-level
+# change in the inputs and midpoint must not lose a whole color.
+# Glass 9 paints an opaque stripe with plausible matching endpoint
+# colors. The light behind it must remain completely hidden.
+# FG_SEAT_RED=1 reruns the same checks for saturated red taillights.
+# Modes 17..21 require FG_SEAT_RED=1 and byte equality. A broad panel,
+# unrelated red/white lights, a dim prior companion, switching LEDs and
+# distinct red/amber lights must not be treated as a moving taillight pair.
 # Mirrors 1..4 move in either direction with and without cabin sway. 5..9 are
 # stationary, blinking, repeated, alternating and far-depth controls.
-# Modes 5..12 must remain byte-identical with tracking on and off.
+# Modes 5..12 and 15..16 must remain byte-identical with tracking on and off.
+# Mode 15 holds each pair of stationary indicators for two real frames.
+# Mode 16 tests a switching indicator beside a one-row glint.
 # 13 and 14 score full narrow lamps and their centers during fast motion.
 # Usage: sh tools/macos/tests/fg-seat.sh [--bridge FILE] [--drive 0..10] [--view seat|chase] [--out FOLDER]
 # Each drive runs with the values of v0.1.7 (VICTORY_FRAMEGEN_CABIN=0, _SHADE=1, _TRAFFIC=0, _LAMP=1: "before") and with those of R7 now
@@ -43,7 +53,7 @@ grep -q 'CABIN_FG' "$src" && has=1 || has=0
 if [ -n "${FG_SEAT_MIRROR:-}" ]; then
     grep -q '#if MIRROR_FG' "$src" && grep -q '@"MIRROR_FG": @(mirror_enabled)' "$here/fg-motion.sh" || { echo 'Mirror tracking unavailable' >&2; exit 2; }
 fi
-if [ "${FG_SEAT_GLASS:-}" = 5 ]; then
+if [ "${FG_SEAT_GLASS:-}" = 5 ] || [ "${FG_SEAT_GLASS:-}" = 6 ] || [ "${FG_SEAT_GLASS:-}" = 7 ] || [ "${FG_SEAT_GLASS:-}" = 8 ] || [ "${FG_SEAT_GLASS:-}" = 9 ]; then
     grep -q '#if GLASS_FG' "$src" || { echo 'Glass tracking unavailable' >&2; exit 2; }
 fi
 tmp=$(mktemp -d)
@@ -77,7 +87,7 @@ enum { SCORED = 4, BAND = 12 };
 // How many of the last pictures count: where the car is fast all of those from one street lamp to the next, because its shadow swings around it as it passes one.
 static int scored_(int d) { return drives[d].step < 2 ? SCORED : (int)ceilf(LAMP_EVERY/drives[d].step); }
 struct pose { float x, z, yaw; };
-static int mirror;
+static int mirror, red_lights;
 struct moment { struct pose car[3]; float n; float wheel, sway[2]; BOOL night, seat; int extra; }; // car[0]: the camera's own
 struct eye { float at[3], right[3], ahead[3], down[3], n; };
 enum { SKY, ROAD_, STANDS, CABIN, OWN, AHEAD, ONCOMING, WHEEL };
@@ -171,6 +181,37 @@ static int reflection(const struct moment *m, float x, float y, float *rgb) {
     // An unrelated stationary light and a matching pair on another surface.
     if (mirror==10 && fabsf(u-27)<7.f && b<.19f*scale) lamp=YES;
     if ((mirror==11 || mirror==12) && fabsf(u-27-((int)m->n%2 ? 4.5f : -4.5f))<4.f && b<.19f*scale) lamp=YES;
+    // A-A-B and B-B-A switches evade the one-frame reversal check.
+    if (mirror==15) {
+        const float phase=((int)m->n/2)%2 ? 4.5f : -4.5f;
+        lamp=fminf(fabsf(u-phase),fabsf(u-27.f-phase))<4.f && b<.19f*scale;
+    }
+    // Start dark so neither reversal nor repeated positions reject
+    // the switch. A thin streak must not count as a second lamp.
+    if (mirror==16) {
+        const int phase=(int)m->n%3;
+        const float offset=phase==1 ? -4.5f : 4.5f;
+        lamp=phase && ((fabsf(u-offset)<4.f && b<.19f*scale) ||
+                       (fabsf(u-27.f-offset)<4.f && b<.75f));
+    }
+    if (mirror>=17) {
+        // The lamps line up in A and B. A four-step LED sequence holds
+        // no reliable pair one step earlier. The fourth step is blank.
+        const int phase=(int)m->n%4;
+        const float d=u-10.f*(phase-1), x=fabsf(fabsf(d)-13.f);
+        const float halfwidth=mirror==17 ? 11.f : 4.f;
+        const BOOL on=phase!=3 && !(mirror==20 && phase==0);
+        lamp=on && x<halfwidth && b<4.f;
+        if (rgb) {
+            rgb[0]=lamp ? 1.f : .09f; rgb[1]=lamp ? .10f : .09f; rgb[2]=lamp ? .065f : .1035f;
+            if (lamp && d>0) {
+                if (mirror==18) { rgb[1]=.94f; rgb[2]=.80f; }
+                if (mirror==19 && phase==0) rgb[0]=.425f;
+                if (mirror==21) rgb[1]=.49f;
+            }
+        }
+        return lamp ? 1 : b<4.f && x<halfwidth+8.f ? 2 : 0;
+    }
     // Continuous narrow reflections. In the overlap-free part, neither
     // unwarped endpoint is bright. Score the center separately as mode 14.
     if (mirror==13 || mirror==14) {
@@ -178,7 +219,7 @@ static int reflection(const struct moment *m, float x, float y, float *rgb) {
         const float dx = fabsf(fabsf(u-mid)-13.0f);
         lamp = dx<3.0f && b<4.0f;
         if (rgb) {
-            rgb[0]=lamp?1.0f:.09f; rgb[1]=lamp?.94f:.09f; rgb[2]=lamp?.80f:.1035f;
+            rgb[0]=lamp?1.0f:.09f; rgb[1]=lamp?(red_lights?.10f:.94f):.09f; rgb[2]=lamp?(red_lights?.065f:.80f):.1035f;
         }
         if (lamp) return mirror==14 && dx>1.5f ? 0 : 1;
         return b<4.0f && dx>3.5f && dx<9.5f ? 2 : 0;
@@ -187,7 +228,7 @@ static int reflection(const struct moment *m, float x, float y, float *rgb) {
     if (rgb) {
         const float k=(fabsf(X)<.95f && Y>=.16f && Y<1.08f) ? .14f :
             (fabsf(X)<.72f && Y>=1.08f && Y<1.38f) ? .07f : v>0 ? .09f : .035f;
-        rgb[0]=lamp ? 1.0f : k; rgb[1]=lamp ? .94f : k; rgb[2]=lamp ? .80f : k*1.15f;
+        rgb[0]=lamp ? 1.0f : k; rgb[1]=lamp ? (red_lights ? .10f : .94f) : k; rgb[2]=lamp ? (red_lights ? .065f : .80f) : k*1.15f;
     }
     if (lamp) return 1;
     if (mirror==8 || mirror>=10) return b<.19f*scale && fabsf(u)<20 ? 2 : 0;
@@ -269,12 +310,12 @@ static struct hit seen(const struct moment *m, const struct eye *e, float x, flo
 // motion. FG_SEAT_GLASS=1 fixed, 2 swaying, 3 world, 4 repeating scenery.
 // The controls use drive 3 in seat view. The spacing of 4 matches one camera step.
 static int pane;
-// Mode 5 tests a stationary translucent streak with moving color behind
+// Modes 5 to 7 test a stationary translucent streak with moving color behind
 // it. The two background colors have equal 1:2:1 luminance. Hold the
 // light fixed in the world and cross the streak at the last true midpoint.
 static struct eye cross_eye;
 static float glass_x(const struct moment *m, const struct eye *e, float x, float y) {
-    if (pane==5) return x*(.5f*OW)+537.5f;
+    if (pane>=5) return x*(.5f*OW)+537.5f;
     float u = x;
     if (pane == 2) { u -= m->sway[0]; y -= m->sway[1]; }
     if (pane >= 3) {
@@ -289,14 +330,28 @@ static float glass_x(const struct moment *m, const struct eye *e, float x, float
 static struct hit shown(const struct moment *m, const struct eye *e, float x, float y) {
     struct hit h = seen(m, e, x, y);
     if ((m->extra & GLOW) && h.id != CABIN && h.id != WHEEL) glow(m, e, x, y, h.c);
-    if (pane==5 && h.id==SKY) {
+    if (pane>=5 && h.id==SKY) {
         const float z=h.z/sqrtf(e->n);
         float P[3], u, v;
         for (int j=0; j<3; ++j) P[j]=e->at[j]+z*(e->right[j]*x*SL+e->ahead[j]+e->down[j]*y*SL);
         const BOOL red=project_(&cross_eye,P,&u,&v) && fabsf(u*(.5f*OW)+537.5f)<1.8f;
-        h.c[0]=red ? .80f : .05f; h.c[1]=.10f; h.c[2]=red ? .05f : .80f;
-        if (y>-.34f && y<-.14f && fabsf(glass_x(m,e,x,y))<1.4f)
-            for (int j=0; j<3; ++j) h.c[j]=.75f*h.c[j]+.25f*(j==2 ? .90f : .72f);
+        if (pane>=6) {
+            // Equal luminance again. The red increase is now balanced by
+            // two smaller changes, neither of which reaches 48 levels alone.
+            h.c[0]=red ? .55f : .12f; h.c[1]=red ? .12f : .28f; h.c[2]=red ? .11f : .22f;
+        } else {
+            h.c[0]=red ? .80f : .05f; h.c[1]=.10f; h.c[2]=red ? .05f : .80f;
+        }
+        if (y>-.34f && y<-.14f && fabsf(glass_x(m,e,x,y))<1.4f) {
+            if (pane==9) {
+                // Opaque pigment. Its color is independent of the world.
+                const float end[]={.12f,.28f,.22f}, pigment=.58f+.80f*(y+.34f);
+                for (int j=0;j<3;j++) h.c[j]=(1-pigment)*end[j]+pigment*(j==2 ? .90f : .72f);
+            } else {
+                const float opacity=pane==7 ? .75f : pane==8 ? .22f+3.0f*(y+.34f) : .25f;
+                for (int j=0; j<3; ++j) h.c[j]=(1-opacity)*h.c[j]+opacity*(j==2 ? .90f : .72f);
+            }
+        }
         return h;
     }
     const float glass_y = y - (pane==2 ? m->sway[1] : 0);
@@ -400,22 +455,55 @@ static void keep(const char *folder, int d, BOOL seat, const char *what, const u
     char f[1024]; if (snprintf(f, sizeof f, "%s/seat-%d-%s-%s.ppm", folder, d, seat ? "seat" : "chase", what) >= (int)sizeof f) return;
     FILE *o = fopen(f, "wb"); if (!o) return; fprintf(o, "P6\n%d %d\n255\n", OW, OH); for (int i = 0; i < OW*OH; ++i) fwrite(p + 4*i, 1, 3, o); fclose(o);
 }
+// Sample the same fixed crossing as glass 6, with a gradual change
+// in opacity along the streak. Ignore gaps and discontinuities in source
+// or ground truth. A hard choice between two colors would leave a seam.
+static BOOL paneRamp(int on,const uint8_t *a,const uint8_t *b,const uint8_t *mid,
+                     const uint8_t *got,const uint16_t *where) {
+    int count=0, links=0, peak=0, previous=-2;
+    double error=0;
+    for (int y=0;y<OH;y++) {
+        const int i=y*OW+422,j=4*i;
+        if (!(where[i]&(1u<<R_GLASS))) continue;
+        if (pane==9) {
+            if (memcmp(a+j,b+j,3) || memcmp(b+j,mid+j,3)) return NO;
+        } else if (b[j+2]<86 || a[j+2]<86 || b[j]>170 || a[j]>170 || mid[j]<138 ||
+            mid[j+2]>215 || abs((int)a[j]-b[j])>2) return NO;
+        ++count;
+        int input=0,jump=0;
+        for (int c=0;c<3;c++) {
+            error+=abs((int)got[j+c]-mid[j+c]);
+            if (previous!=y-1) continue;
+            const int k=j+c,l=k-4*OW;
+            input=fmax(input,fmax(abs((int)b[k]-b[l]),fmax(abs((int)a[k]-a[l]),abs((int)mid[k]-mid[l]))));
+            jump=fmax(jump,abs(((int)got[k]-mid[k])-((int)got[l]-mid[l])));
+        }
+        if (previous==y-1 && input<=2) { ++links; if (jump>peak) peak=jump; }
+        previous=y;
+    }
+    const double mae=error/(3.*fmax(1,count));
+    printf("pane ramp arm %d samples %d links %d MAE %.3f peak residual jump %d\n",on,count,links,mae,peak);
+    if (count<160 || links<150) return NO;
+    if (!on) return YES;
+    return pane==9 ? error==0 : peak<=12 && mae<20.0;
+}
 static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, const char *folder) {
-    struct maker m[2] = {{0}}; struct score off[3] = {{{0}}}; float step[2][64]; int found[2] = {0}, ground[2] = {0}; BOOL ok = YES; const int frames = drives[d].frames, last = mirror==6 || (mirror==8 || mirror>=10) ? 8 : scored_(d);
+    struct maker m[2] = {{0}}; struct score off[3] = {{{0}}}; float step[2][64]; int found[2] = {0}, ground[2] = {0}; BOOL ok = YES; const int frames = drives[d].frames, last = mirror==16 ? 12 : mirror==6 || (mirror==8 || mirror>=10) ? 8 : scored_(d);
     double cross_mae[2]={0};
-    if (pane==5) {
+    if (pane>=5) {
         const struct moment ref=moment_of(d,frames-1.5f,seat);
         cross_eye=eye_of(&ref);
     }
-    uint8_t *base = mirror>=5 && mirror<13 ? malloc(OW*OH*4) : NULL;
-    if (mirror>=5 && mirror<13 && !base) return NO;
+    const BOOL control=(mirror>=5 && mirror<=12) || mirror>=15;
+    uint8_t *base = control ? malloc(OW*OH*4) : NULL;
+    if (control && !base) return NO;
     for (int on = 0; on < 2; ++on) {
         cabin = on; shade = on ? 2 : 1; traffic = on ? 2 : 0; lamp = on ? 2 : 1;
         if (mirror) {
             // Hold every other feature fixed on both arms.
             cabin = 1; shade = 2; traffic = 2; lamp = 2; mirror_enabled = on;
         }
-        if (pane==5) {
+        if (pane>=5) {
             // Change glass tracking alone.
             cabin=1; shade=2; traffic=2; lamp=2; mirror_enabled=0; glass_enabled=on;
         }
@@ -451,24 +539,40 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
             }
             for (int on = 0; on < 2; ++on) {
                 uint8_t *q = make(&m[on], a, b, 513); if (!q) return NO;
-                if (pane==5 && n==frames-1) {
-                    int count=0, red=0;
+                if (pane>=8 && n==frames-1) {
+                    ok &= paneRamp(on,older,p,want,q,where);
+                } else if (pane>=5 && n==frames-1) {
+                    int count=0, kept=0;
                     double err=0;
                     for (int y=0; y<OH; ++y) {
                         const int i=y*OW+422, j=4*i;
                         if (!(where[i] & (1u<<R_GLASS))) continue;
-                        if (!(older[j+2]>195 && older[j]<70 && p[j+2]>195 && p[j]<70 && want[j]>185 && want[j+2]<80)) {
+                        const BOOL valid = pane==7
+                            ? older[j+2]>180 && older[j]<150 && p[j+2]>180 && p[j]<150 && want[j]>170 && want[j+2]>175
+                            : pane==6
+                            ? older[j+2]>90 && older[j]<80 && p[j+2]>90 && p[j]<80 && want[j]>140 && want[j+2]<85
+                            : older[j+2]>195 && older[j]<70 && p[j+2]>195 && p[j]<70 && want[j]>185 && want[j+2]<80;
+                        if (!valid) {
                             fprintf(stderr,"invalid projected crossing at row %d\n", y);
                             return NO;
                         }
-                        ++count; red+=q[j]>q[j+2]+90;
+                        ++count;
+                        kept+=pane==7 ? q[j+1]>130 && q[j+2]>160 : q[j]>q[j+2]+(pane==6 ? 50 : 90);
                         for (int c=0; c<3; ++c) err+=abs((int)q[j+c]-want[j+c]);
                     }
                     if (count<160) { fprintf(stderr,"empty crossing, %d samples\n",count); return NO; }
                     cross_mae[on]=err/(3.0*count);
-                    printf("crossing arm %d red %d/%d MAE %.2f\n",on,red,count,cross_mae[on]);
-                    ok &= red>=0.95*count && cross_mae[on]<36.0;
-                    if (on) ok &= cross_mae[1]<=cross_mae[0]+0.5;
+                    printf("crossing arm %d %s %d/%d MAE %.2f\n",on,pane==7 ? "opaque" : "red",kept,count,cross_mae[on]);
+                    if (pane==7) {
+                        // Retaining the measured streak is within 16 codes.
+                        // Losing it to the red background misses by about 99.
+                        if (on) ok &= kept>=0.95*count && cross_mae[1]<20.0;
+                    } else ok &= kept>=0.95*count && cross_mae[on]<36.0;
+                    if (on) {
+                        ok &= cross_mae[1]<=cross_mae[0]+0.5;
+                        // The bare moving background can have the right hue but lacks the streak.
+                        if (pane==6) ok &= cross_mae[1]<15.0;
+                    }
                 }
                 const uint32_t *w = (const uint32_t *)m[on].keys.contents + 4*DW*DH + 4; // CAM_AT
                 step[on][n] = ((const float *)w)[11]; if (scored) { found[on] += (w[36] & 2u) != 0; ground[on] += (*(const uint32_t *)m[on].held[m[on].now].contents & 1u) != 0; add(&off[on], q, want, where);
@@ -504,11 +608,11 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
         printf("  %-24s %8ld  %6.2f %5.1f%%  %6.2f %5.1f%%", names_[r], off[0].n[r]/last, e[2], w[2], e[0], w[0]); if (HAS_CABIN) printf("  %6.2f %5.1f%%  %s", e[1], w[1], fine ? "ok" : "WORSE"); printf("\n");
     }
     if (mirror && (off[1].n[R_MLAMP]<(mirror==14 ? 300 : 400) || off[1].n[R_MTRAIL]<400)) return NO;
-    if (mirror && (mirror<=4 || mirror>=13)) for (int r=R_MLAMP; r<=R_MTRAIL; ++r) {
+    if (mirror && !control) for (int r=R_MLAMP; r<=R_MTRAIL; ++r) {
         ok &= off[1].sum[r] < .85*off[0].sum[r] && off[1].wrong[r] < .9*off[0].wrong[r];
         ok &= off[1].sum[r] < off[2].sum[r] && off[1].wrong[r] < off[2].wrong[r];
     }
-    if (mirror>=13) {
+    if (mirror==13 || mirror==14) {
         // Fast narrow lights must retain their bright center and leave
         // neither endpoint behind on the mirror.
         for (int r=R_MLAMP; r<=R_MTRAIL; ++r)
@@ -524,7 +628,7 @@ static BOOL run(id<MTLDevice> dev, id<MTLCommandQueue> queue, int d, BOOL seat, 
         ok &= copy < (pane<3 ? 0.02 : 0.01);
     }
     if (HAS_CABIN) { // The step itself has to be right, and from the seat the whole picture nearer to the truth for it.
-        const BOOL right = found[1] == last && fabsf(step[1][frames-1] - drives[d].step) < 0.02f*drives[d].step + 0.004f, nearer = !seat || (mirror>=5 && mirror<13 ? off[1].sum[R_ALL]==off[0].sum[R_ALL] : off[1].sum[R_ALL] < off[0].sum[R_ALL]);
+        const BOOL right = found[1] == last && fabsf(step[1][frames-1] - drives[d].step) < 0.02f*drives[d].step + 0.004f, nearer = !seat || (control ? off[1].sum[R_ALL]==off[0].sum[R_ALL] : off[1].sum[R_ALL] < off[0].sum[R_ALL]);
         // The road near the car goes with the car's speed, and an oncoming car is where it was (by day; at night only its lamps show).
         const double road = off[1].sum[R_ROAD]/fmax(off[1].n[R_ROAD], 1); const BOOL runs = road < (drives[d].extra ? 1.8 : 1.2), there = d || off[1].sum[R_CARS] < 0.7*off[0].sum[R_CARS];
         if (!runs) printf("  the road near the car does not go with it\n"); if (!there) printf("  the other cars are not where they were\n"); ok &= runs && there;
@@ -546,11 +650,16 @@ int main(int count, char **args) { @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> queue = [dev newCommandQueue]; if (!queue || count < 3) return 2;
     pane = getenv("FG_SEAT_GLASS") ? atoi(getenv("FG_SEAT_GLASS")) : 0;
     mirror = getenv("FG_SEAT_MIRROR") ? atoi(getenv("FG_SEAT_MIRROR")) : 0;
-    if (mirror && (mirror<1 || mirror>14 || !HAS_CABIN || pane || atoi(args[1])!=3 || strcmp(args[2],"seat"))) {
-        fprintf(stderr,"FG_SEAT_MIRROR=1..14 needs --drive 3 --view seat and a compatible bridge\n"); return 2;
+    if (getenv("FG_SEAT_RED")) {
+        if (strcmp(getenv("FG_SEAT_RED"),"1") || !mirror) { fprintf(stderr,"FG_SEAT_RED=1 needs a mirror case\n"); return 2; }
+        red_lights=1;
+        puts("Red reflection, moving or blinking with the selected mirror pattern");
     }
-    if (pane && (pane<1 || pane>5 || (pane==5 && !HAS_CABIN) || atoi(args[1])!=3 || strcmp(args[2], "seat"))) {
-        fprintf(stderr,"FG_SEAT_GLASS=1..5 needs --drive 3 --view seat\n"); return 2;
+    if (mirror && (mirror<1 || mirror>21 || (mirror>=17 && !red_lights) || !HAS_CABIN || pane || atoi(args[1])!=3 || strcmp(args[2],"seat"))) {
+        fprintf(stderr,"FG_SEAT_MIRROR=1..21 needs --drive 3 --view seat and a compatible bridge (17..21 also need FG_SEAT_RED=1)\n"); return 2;
+    }
+    if (pane && (pane<1 || pane>9 || (pane>=5 && !HAS_CABIN) || atoi(args[1])!=3 || strcmp(args[2], "seat"))) {
+        fprintf(stderr,"FG_SEAT_GLASS=1..9 needs --drive 3 --view seat\n"); return 2;
     }
     const BOOL ok = run(dev, queue, atoi(args[1]), !strcmp(args[2], "seat"), count > 3 ? args[3] : NULL); printf("  %s\n", !HAS_CABIN ? "measured only" : ok ? "passed" : "FAILED"); return !ok;
 } }

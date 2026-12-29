@@ -8,6 +8,7 @@ import Foundation
 @MainActor func startChecks(_ t: Checks) async throws {
     try admissionChecks(t)
     try gameSettingsChecks(t)
+    try frameRateSettingsChecks(t)
     try await endChecks(t)
     try await runnerChecks(t)
 }
@@ -67,6 +68,61 @@ private let sample = """
       <videoCardDescription>Xbox Series S</videoCardDescription>
     </rage__fwSystemSettingsCollection>
     """.replacingOccurrences(of: "\n", with: "\r\n")
+
+@MainActor private func frameRateSettingsChecks(_ t: Checks) throws {
+    let standard = Compose.run(Profile(name: "Standard"))
+    let thirty = Compose.run(Profile(name: "30", values: ["performance.limit": "30"]))
+    let sixty = Compose.run(Profile(name: "60", values: ["performance.limit": "60"]))
+    t.expect(standard.changes.isEmpty && thirty.changes.isEmpty, "Standard and 30 leave the game’s own frame limit alone")
+    t.equal(Compose.optionsFile(sixty), "", "60 requests no clock or presentation override")
+    t.equal(Compose.gameFile(sixty), "frameRateLimit=60\ndesiredFPS=60\nvSync=1\n", "60 requests the three settings together")
+
+    let folder = t.folder / "frame-rate"
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let file = folder / "settings.xml", memory = folder / "launcher/memory.json"
+    let request = ["frameRateLimit": "60", "desiredFPS": "60", "vSync": "1"]
+    let cap = #"<frameRateLimit value="30" />"#
+    let target = #"<desiredFPS value="30.000000" />"#
+    let sync = #"<vSync value="2" />"#
+    let original = sample.replacingOccurrences(of: sync, with: cap + target + sync)
+    func write(_ text: String) throws { try Data(text.utf8).write(to: file) }
+    func set(_ wanted: [String: String]) throws -> [String] { try GameSettings.apply(wanted, to: file, memory: memory) }
+    func skipped(_ wanted: [String: String], _ text: String, _ why: String) throws {
+        try write(text)
+        let notes = try set(wanted)
+        t.expect(notes.count == 1 && notes[0].hasPrefix("NOTE ") && notes[0].contains(why), "one FPS skip note names \(why)")
+        t.equal(try Data(contentsOf: file), Data(text.utf8), "no partial frame settings for \(why)")
+    }
+    try skipped(request, original.replacingOccurrences(of: cap, with: ""), "frameRateLimit")
+    try skipped(request, original.replacingOccurrences(of: target, with: target + target), "desiredFPS")
+    try skipped(request, original.replacingOccurrences(of: sync, with: #"<vSync value="unknown" />"#), "vSync")
+    try skipped(request, original.replacingOccurrences(of: cap, with: #"<frameRateLimit value="-1" />"#), "frameRateLimit")
+    try skipped(["frameRateLimit": "60", "vSync": "1"], original, "incomplete")
+    t.expect(!FileManager.default.fileExists(atPath: memory.path), "skipped requests own no settings")
+
+    try write(original)
+    _ = try set(request)
+    let applied = try String(contentsOf: file, encoding: .utf8)
+    let expected = original.replacingOccurrences(of: cap, with: #"<frameRateLimit value="60" />"#)
+        .replacingOccurrences(of: target, with: #"<desiredFPS value="60.000000" />"#)
+        .replacingOccurrences(of: sync, with: #"<vSync value="1" />"#)
+    t.equal(applied, expected, "only the three frame settings change, each in its original format")
+    let remembered = try Data(contentsOf: memory)
+    let edited = original.replacingOccurrences(of: target, with: #"<desiredFPS value="40.000000" />"#)
+    try skipped(request, edited, "desiredFPS")
+    t.equal(try Data(contentsOf: memory), remembered, "an in-game change keeps the original frame settings for later")
+    try write(applied)
+    _ = try set([:])
+    t.equal(try Data(contentsOf: file), Data(original.utf8), "returning to Standard restores the three original values")
+
+    try write(sample)
+    var mixed = request
+    mixed["motionBlur"] = "0"
+    _ = try set(mixed)
+    let blurOnly = sample.replacingOccurrences(of: #"<motionBlur value="true""#, with: #"<motionBlur value="false""#)
+    t.equal(try Data(contentsOf: file), Data(blurOnly.utf8), "skipping the frame request leaves other settings available")
+}
 
 @MainActor private func gameSettingsChecks(_ t: Checks) throws {
     let folder = t.folder / "game-settings"
@@ -395,7 +451,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
 /// An upgrade must preserve those values, even if the first preflight fails.
 @MainActor private func upgradeChecks(_ t: Checks, runner: Runner) async throws {
     let files = FileManager.default
-    let oldName = Builds.installedName, newName = oldName + "-v0.1.8"
+    let oldName = Builds.installedName, newName = oldName + "-v0.1.9"
     let current = Paths.support / "current.json", preferences = Paths.support / "preferences.json"
     let saved = t.folder / "saved-runtime"
     defer {
@@ -620,7 +676,7 @@ private func standIn(_ name: String, seconds: Int = 20, code: Int = 0, logText: 
     let olderPlan = await r.dryRun(noMenu, build: build, preferences: preferences)
     let currentLines = Set(currentPlan.text.components(separatedBy: .newlines))
     let olderLines = Set(olderPlan.text.components(separatedBy: .newlines))
-    t.expect(currentPlan.ok && currentLines.contains("VICTORY_MOD_MENU=0"), "v0.1.8 receives the player's off switch")
+    t.expect(currentPlan.ok && currentLines.contains("VICTORY_MOD_MENU=0"), "v0.1.9 receives the player's off switch")
     t.expect(olderPlan.ok && !olderLines.contains { $0.hasPrefix("VICTORY_MOD_MENU=") }, "older runtimes receive no overlay option")
     t.expect(currentLines.contains("VICTORY_PAD_RUMBLE=1") && olderLines.contains("VICTORY_PAD_RUMBLE=1"), "both runtimes keep ordinary controller switches")
     preferences.tablesFile = (t.folder / "user tables.bin").path

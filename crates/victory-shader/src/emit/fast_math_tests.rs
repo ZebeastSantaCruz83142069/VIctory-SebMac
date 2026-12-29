@@ -238,7 +238,7 @@ const MAX_V1_V1_CLAMP: [u32; 2] = [0xD510_8000, 0x101 | 0x101 << 9];
 /// A one-thread compute program that copies four root constants (s0..s3)
 /// into v1..v4, runs `body`, and stores v0 to a raw buffer, lowered with
 /// `mac`.
-fn lowered(body: &[u32], mac: Mac) -> lower::Lowered {
+pub(super) fn lowered(body: &[u32], mac: Mac) -> lower::Lowered {
     let mut words = vec![0xBE85_0380, 0xF408_0202, 0xFA00_0000];
     words.extend((0..4u32).map(|i| 0x7E00_0200 | (i + 1) << 17 | i));
     words.extend_from_slice(body);
@@ -602,6 +602,8 @@ const V_MIN3_F32: u32 = 0x151;
 const V_MAX3_F32: u32 = 0x154;
 const V_MED3_F32: u32 = 0x157;
 const V_FMA_F32: u32 = 0x14B;
+const V_MAD_F32: u32 = 0x141;
+const V_MUL_F32: u32 = 0x08;
 /// `v_max_f32 v5, v1, v1 clamp` (VOP3): the title's saturate.
 const SATURATE_V5: [u32; 2] = [0xD510_8005, 0x101 | 0x101 << 9];
 /// `v_add_f32 v0, v5, v4`: a float reader of v5 whose result is stored.
@@ -638,6 +640,8 @@ fn the_minimum_and_maximum_test_programs_are_what_their_comments_say() {
     };
     assert_eq!(text(&[vop2(V_MAX_F32, 5, vg(1), 2)]), "v_max_f32 v5, v1, v2");
     assert_eq!(text(&[ADD_V0_V5_V4]), "v_add_f32 v0, v5, v4");
+    assert_eq!(text(&[vop2(V_MUL_F32, 5, vg(1), 2)]), "v_mul_f32 v5, v1, v2");
+    assert_eq!(text(&vop3_v5(V_MAD_F32, false)), "v_mad_f32 v5, v1, v2, v3");
     assert_eq!(text(&[mov(6, 5)]), "v_mov_b32 v6, v5");
     assert_eq!(text(&vop3_v5(V_MAX3_F32, false)), "v_max3_f32 v5, v1, v2, v3");
     assert_eq!(text(&vop3_v5(V_MIN3_F32, false)), "v_min3_f32 v5, v1, v2, v3");
@@ -715,6 +719,31 @@ fn medians_of_a_nan_and_zeros_before_a_reciprocal_cost_what_they_must() {
     }
 }
 
+/// `Mac::contract` marks the program's own sums and products, with no
+/// instruction more or less, and nothing where it has none.
+#[test]
+fn sums_and_products_of_the_program_may_be_fused() {
+    let fuse = Mac { contract: true, ..Mac::default() };
+    let mad = vop3_v5(V_MAD_F32, false);
+    for (what, body, marked) in [
+        ("a product and a sum", vec![vop2(V_MUL_F32, 5, vg(1), 2), ADD_V0_V5_V4], true),
+        ("a multiply-add", mad.iter().copied().chain([mov(0, 5)]).collect(), true),
+        ("a maximum", vec![vop2(V_MAX_F32, 0, vg(1), 2)], false),
+        ("one rounding already", vop3_v5(V_FMA_F32, false).into_iter().chain([mov(0, 5)]).collect(), false),
+        ("a conversion", vec![CVT_V2_V1, mov(0, 2)], false),
+    ] {
+        let (off, on) = (lowered(&body, Mac::default()), lowered(&body, fuse));
+        assert_eq!(off.shape.instructions, on.shape.instructions, "{what}");
+        assert_eq!(off.dxil != on.dxil, marked, "{what}");
+        // `Mac::loose`: the same places, with flags of its own, whether the
+        // other switch is on or not.
+        let loose = lowered(&body, Mac { loose: true, ..Mac::default() });
+        assert_eq!(off.shape.instructions, loose.shape.instructions, "{what}");
+        assert_eq!((off.dxil != loose.dxil, on.dxil != loose.dxil), (marked, marked), "{what}");
+        assert_eq!(loose.dxil, lowered(&body, Mac { loose: true, ..fuse }).dxil, "{what}");
+    }
+}
+
 /// A result whose bits something reads keeps the exact form: stored as it
 /// is, or moved as well as added.
 #[test]
@@ -780,5 +809,78 @@ fn readers_are_told_apart_by_how_they_take_the_value() {
     }
     for name in ["v_mov_b32", "v_cndmask_b32", "v_cmp_class_f32", "v_cmp_lt_f16", "v_cmp_lt_i32", "v_cvt_f16_f32", "v_and_b32", "v_fma_mix_f32"] {
         assert!(!float_op(name), "{name}");
+    }
+}
+
+/// `Mac::legacy_zero`: a plain legacy product is 0 beside a zero only where
+/// the program itself made the other factor of what may be zero; there one
+/// comparison more, and without the plain product nothing changes.
+#[test]
+fn a_legacy_product_is_tested_beside_a_made_infinity_alone() {
+    let plain = Mac { fast_math: true, plain_legacy_mul: true, ..Mac::default() };
+    let zero = Mac { legacy_zero: true, ..plain };
+    // v5 = op(v1).
+    let vop1 = |op: u32, src: u32| 0x7E00_0000 | 5 << 17 | op << 9 | src;
+    let [rcp, log, rsq, exp, sqrt] = [0x2A, 0x27, 0x2E, 0x25, 0x33].map(|op| vop1(op, vg(1)));
+    let times = |src, by| vop2(V_MUL_LEGACY_F32, 0, src, by);
+    // v3 = max(1.0, v1), and its reciprocal.
+    let kept = [vop2(V_MAX_F32, 3, 242, 1), vop1(0x2A, vg(3))];
+    for (what, body, tests) in [
+        ("two numbers read", vec![times(vg(1), 2)], 0),
+        ("a reciprocal", vec![rcp, times(vg(5), 2)], 3),
+        ("on the other side", vec![rcp, times(vg(2), 5)], 3),
+        ("a reciprocal root", vec![rsq, times(vg(5), 2)], 3),
+        ("a logarithm", vec![log, times(vg(5), 2)], 3),
+        ("an exponential", vec![exp, times(vg(5), 2)], 0),
+        ("a root", vec![sqrt, times(vg(5), 2)], 0),
+        ("one of a number not below 1", kept.into_iter().chain([times(vg(5), 2)]).collect(), 0),
+        ("itself", vec![rcp, times(vg(5), 5)], 0),
+        ("one that is not legacy", vec![rcp, vop2(V_MUL_F32, 0, vg(5), 2)], 0),
+        ("two of them", vec![rcp, 0x7E00_0000 | 4 << 17 | 0x2E << 9 | vg(2), times(vg(5), 4)], 5),
+    ] {
+        let (off, on) = (lowered(&body, plain), lowered(&body, zero));
+        assert_eq!(on.shape.instructions, off.shape.instructions + tests, "{what}");
+        assert_eq!(on.dxil != off.dxil, tests != 0, "{what}");
+        let exact = Mac { plain_legacy_mul: false, ..plain };
+        assert!(tests == 0 || lowered(&body, exact).shape.instructions >= on.shape.instructions, "{what}");
+    }
+}
+
+/// `Mac::fast_floats`: the places `Mac::contract` marks and no other, each
+/// value with flags of its own, whatever the other two switches are.
+#[test]
+fn fast_floats_mark_what_may_be_fused() {
+    use super::FastFloats::{Every, Near};
+    for (what, body, marked) in [
+        ("a product and a sum", vec![vop2(V_MUL_F32, 5, vg(1), 2), ADD_V0_V5_V4], true),
+        ("a maximum", vec![vop2(V_MAX_F32, 0, vg(1), 2)], false),
+        ("a reciprocal", vec![0x7E00_5400 | vg(1)], false),
+    ] {
+        let others = [Mac::default(), Mac { contract: true, ..Mac::default() }, Mac { loose: true, ..Mac::default() }];
+        let made: Vec<_> = others.iter().map(|&m| lowered(&body, m).dxil).chain([Near, Every].map(|fast_floats| lowered(&body, Mac { fast_floats, ..Mac::default() }).dxil)).collect();
+        let different = made.iter().collect::<std::collections::BTreeSet<_>>().len();
+        assert_eq!(different, if marked { 5 } else { 1 }, "{what}");
+        for fast_floats in [Near, Every] {
+            let alone = lowered(&body, Mac { fast_floats, ..Mac::default() });
+            assert!(others.iter().all(|&m| lowered(&body, Mac { fast_floats, ..m }).dxil == alone.dxil), "{what}");
+        }
+    }
+}
+
+/// `Mac::norm_products`: a typed load's normalized codes, of either kind, by
+/// two products and no division; the other kinds as they were. (That the
+/// products give every code's number is `lower::buffer`'s test.)
+#[test]
+fn normalized_codes_are_made_by_products() {
+    // tbuffer_load_format_x v0 from the buffer at s8.
+    let load = |format: u32| [0x3A << 26 | format << 19, 0x80 << 24 | 2 << 16];
+    let on = Mac { norm_products: true, ..Mac::default() };
+    // 8_8_8_8 unorm and snorm, 2_10_10_10 unorm, 16_16 unorm and snorm; 8_8_8_8
+    // uscaled, uint and sint, 16_16 float, 32 float.
+    for (format, fewer) in [(56, true), (57, true), (50, true), (23, true), (24, true), (58, false), (60, false), (61, false), (29, false), (22, false)] {
+        let [off, new] = [Mac::default(), on].map(|m| lowered(&load(format), m));
+        let (was, is) = (off.shape.instructions, new.shape.instructions);
+        assert_eq!(fewer, is < was, "format {format}: {was} and {is} instructions");
+        assert_eq!(fewer, off.dxil != new.dxil, "format {format}");
     }
 }

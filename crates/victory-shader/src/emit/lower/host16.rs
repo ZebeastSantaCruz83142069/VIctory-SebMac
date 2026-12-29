@@ -1,3 +1,4 @@
+// Round-to-nearest conversion by bobaknabe (HybridMac), adapted via ZverDVD for SebMac on 2026-12-29. See NOTICE.md.
 //! Mac (`Mac::f16_host`, `emit::Options::f16_host`, `VICTORY_F16_HOST=1`;
 //! from notmytempo, credit ryriiiigh): 16-bit float results through the
 //! host's own conversion.
@@ -43,9 +44,25 @@
 //! An f32 denormal is read as a zero of its sign by the exact forms; the
 //! host's conversion gives a zero too (they are far below f16's least
 //! denormal), of the host's sign.
+//!
+//! Metal is a host of the first kind: Apple's converter makes of
+//! `legacyF32ToF16` a clamp of the finite numbers to 65,504, an AND that
+//! drops the 13 low bits of the f32 and a narrowing (six AIR instructions),
+//! so every result is rounded toward zero, whatever the program asks for. With
+//! `Mac::f16_nearest` (`Options::f16_nearest`, `VICTORY_F16_NEAREST=1`,
+//! changed from HybridMac by bobaknabe, 26 December 2026,
+//! <https://github.com/TheHandsomeShr3k/HybridMac>, GPL-3.0-or-later: the
+//! native half of its exact `narrow16`) a nearest-even result is DXIL's own
+//! `fptrunc` to a 16-bit float, which the converter hands on as it is. With
+//! `Mac::f16_unbounded` an overflow is then an infinity, as on the console;
+//! without it a finite number is kept within 65,504 first, as the converter
+//! did ([`Lower::within_f16`]), for programs whose results might outlive the
+//! frame. Results rounded toward zero stay as above: what the converter cuts off is
+//! not all that a denormal half loses, so their step back is still needed
+//! below 2^-14.
 
 use super::Lower;
-use crate::emit::bitcode::{Bin, V};
+use crate::emit::bitcode::{Bin, Cast, V, pred};
 
 /// In this crate's tests, `name=1` in the environment turns a Mac switch on
 /// for every translation, so that the whole suite runs with it
@@ -75,6 +92,15 @@ impl Lower<'_> {
     /// host puts there.
     pub(super) fn narrow16_host(&mut self, f: V) -> V {
         let c = self.cur;
+        if self.x.mac.f16_nearest && self.mode16 != Some(3) {
+            crate::emit::switched::note(crate::emit::switched::F16_NEAREST);
+            let f = if self.x.mac.f16_unbounded { f } else { self.within_f16(f) };
+            // (Widened from an i16: the upper bits are clear.)
+            let (half, short) = (self.s.m.half(), self.s.m.int(16));
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
+            let h = self.s.m.cast(c, Cast::Bitcast, h, short);
+            return self.s.m.cast(c, Cast::ZExt, h, self.s.t.i32);
+        }
         let h = if self.mode16 == Some(3) {
             self.f16_toward_zero(f)
         } else {
@@ -82,5 +108,21 @@ impl Lower<'_> {
         };
         let low = self.s.m.i32(0xFFFF);
         self.s.m.bin(c, Bin::And, h, low)
+    }
+
+    /// `f`, or the f16 furthest from zero of its sign where it is a number
+    /// beyond that; infinities and NaNs as they are: what Apple's converter
+    /// does before its `legacyF32ToF16` narrows. (The class by the bits, as
+    /// there: a float compare may take it that there are no infinities.)
+    fn within_f16(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let infinity = self.s.m.i32(0x7F80_0000);
+        let exponent = self.s.m.bin(c, Bin::And, x, infinity);
+        let special = self.s.m.cmp(c, pred::EQ, exponent, infinity);
+        let (least, most) = (self.s.m.f32(0xC77F_E000), self.s.m.f32(0x477F_E000));
+        let near = self.binary(35, f, least);
+        let near = self.binary(36, near, most);
+        self.s.m.select(c, special, f, near)
     }
 }

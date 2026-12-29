@@ -24,6 +24,7 @@ use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+static FOLDER: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 static NOT_STORED: AtomicU64 = AtomicU64::new(0);
@@ -42,6 +43,7 @@ pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
         Ok(cache) => {
             tracing::info!(dir = %dir.display(), "shader cache");
             let _ = CACHE.set(cache);
+            let _ = FOLDER.set(dir.clone());
             Some(dir)
         }
         Err(e) => {
@@ -209,6 +211,12 @@ pub fn halves_shared_lds() -> bool {
 /// (`VICTORY_HALVES_LDS_ORDER=1`; the rule is in `mac_switches`).
 pub fn halves_lds_order() -> bool {
     crate::mac_switches::lds_order()
+}
+
+/// The offline diagnostic translator uses the same per-container selector
+/// as a live pipeline. The hash is the full container's first 16 hex digits.
+pub fn halves_lds_order_for(hash: &str) -> bool {
+    crate::mac_switches::lds_order_for(hash)
 }
 
 /// Whether lane reads across 32-lane halves are handed over through
@@ -879,6 +887,25 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And a pulled mesh program that writes only the channels its pixel
+    // program reads (`VICTORY_METAL_PULL_LEAN=reads`): by the channels kept,
+    // in the order of the vertex program's outputs; none, nothing.
+    let key = match options.pull_keep.filter(|_| options.mesh_pull && !options.mesh_pull_merged) {
+        Some(keep) => {
+            let mut h = blake3::Hasher::new();
+            h.update(&key);
+            h.update(b"mesh pull keep");
+            h.update(&[keep.count]);
+            h.update(keep.masks());
+            // (`VICTORY_METAL_PULL_LEAN=f16`; nothing without it, so the
+            // forms of `reads` alone keep their place.)
+            if keep.half {
+                h.update(b"16-bit elements as they are");
+            }
+            *h.finalize().as_bytes()
+        }
+        None => key,
+    };
     // And a pulled mesh program that writes each primitive once
     // (`VICTORY_METAL_PULL_ONCE=1`); off, nothing.
     let key = if options.mesh_pull && options.mesh_pull_once {
@@ -916,6 +943,55 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"halves site slots");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // ZverDVD 0.6.5. Hash the additional fixed-size choices as one record
+    // rather than running the hasher independently for each enabled pass.
+    // Keep the order stable. The channel masks above have variable length.
+    let passes = [
+        options.f16_const,
+        options.first_active,
+        options.class_bits,
+        options.number_chains,
+        options.own_lamps,
+        options.guard_chains,
+        options.low_or,
+        options.typed_fuse,
+        options.lds_bounds,
+        options.srv_gvn,
+        options.fenced_counts,
+        options.memory_marks_once,
+        options.first_cascade,
+        options.last_step,
+        options.root_powers,
+        options.barrier_pairs,
+        options.fast_floats == victory_shader::emit::FastFloats::Near,
+        options.fast_floats == victory_shader::emit::FastFloats::Every,
+        options.legacy_zero && options.plain_legacy_mul,
+        options.norm_products,
+        options.decided_selects,
+        options.guarded_work,
+        options.joint_arms,
+        options.native_constants,
+        options.cube_arrays,
+        options.quad_slopes,
+        options.typed_integer,
+        options.f16_host && options.f16_nearest,
+        options.f16_host && options.f16_nearest && options.f16_unbounded,
+        options.contract,
+        options.loose,
+        options.mesh_pull && options.mesh_pull_own_checks,
+        options.halves_walk_copies,
+        options.lane_pairs,
+        options.split_shadow_tile().is_some(),
+    ];
+    let key = if passes.contains(&true) {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"zverdvd 0.6.5 shader passes 1");
+        h.update(&passes.map(u8::from));
         *h.finalize().as_bytes()
     } else {
         key
@@ -1000,12 +1076,16 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         hiz_guard: false,
         hiz_margin: 0,
         lod_mask: false,
+        cube_arrays: false,
+        quad_slopes: false,
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
         f16_host: crate::mac_switches::f16_host(),
         native_f16: crate::mac_switches::native_f16(),
         f16_lean: crate::mac_switches::f16_lean(),
+        f16_const: crate::mac_switches::f16_const(),
+        first_active: crate::mac_switches::first_active(),
         typed_gap: crate::mac_switches::typed_gap(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
@@ -1043,6 +1123,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         // Only for a pull variant's compute form, which asks for it
         // (`VICTORY_METAL_PULL_ONCE`).
         mesh_pull_once: false,
+        mesh_pull_own_checks: false,
+        pull_keep: None,
         // Only for a rectangle list's second vertex program
         // (`crate::pipeline::Shader::translate_rectangles`).
         rect_vertices: false,
@@ -1067,20 +1149,68 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         med3_nan: crate::mac_switches::med3_nan(),
         // mac: `VICTORY_RCP_FAST`.
         rcp_fast: crate::mac_switches::rcp_fast() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::Rcp),
+        // mac: `VICTORY_CLASS_BITS`.
+        class_bits: crate::mac_switches::class_bits(),
+        // mac: `VICTORY_NUMBER_CHAINS`.
+        number_chains: crate::mac_switches::number_chains(),
+        // mac: `VICTORY_OWN_LAMPS`.
+        own_lamps: crate::mac_switches::own_lamps(),
+        // mac: `VICTORY_GUARD_CHAINS`.
+        guard_chains: crate::mac_switches::guard_chains(),
+        // mac: `VICTORY_LOW_OR`, `VICTORY_TYPED_FUSE`, `VICTORY_LDS_BOUNDS`,
+        // `VICTORY_SRV_GVN`.
+        low_or: crate::mac_switches::low_or(),
+        typed_fuse: crate::mac_switches::typed_fuse(),
+        // mac: `VICTORY_TYPED_INTEGER`.
+        typed_integer: crate::mac_switches::typed_integer(),
+        lds_bounds: crate::mac_switches::lds_bounds(),
+        srv_gvn: crate::mac_switches::srv_gvn(),
+        // Per program (`options_for`, `VICTORY_FAR_TREES_FENCE`).
+        fenced_counts: false,
+        // No title-specific allowlists for these optional paths.
+        memory_marks_once: false,
+        guarded_work: false,
+        joint_arms: false,
+        native_constants: false,
+        // mac: `VICTORY_FIRST_CASCADE`, `VICTORY_LAST_STEP`,
+        // `VICTORY_ROOT_POWERS`.
+        first_cascade: crate::mac_switches::first_cascade(),
+        last_step: crate::mac_switches::last_step(),
+        root_powers: crate::mac_switches::root_powers(),
+        // mac: `VICTORY_BARRIER_PAIRS`.
+        barrier_pairs: crate::mac_switches::barrier_pairs(),
+        // mac: `VICTORY_DXIL_FAST_MATH`, `VICTORY_LEGACY_ZERO`.
+        fast_floats: crate::mac_switches::fast_floats(),
+        legacy_zero: crate::mac_switches::legacy_zero(),
+        norm_products: crate::mac_switches::norm_products(),
+        decided_selects: crate::mac_switches::decided_selects(),
+        // mac: `VICTORY_F16_NEAREST`.
+        f16_nearest: crate::mac_switches::f16_nearest(),
+        // Per program (`options_for`).
+        f16_unbounded: false,
+        // Per program (`options_for`, `VICTORY_FLOAT_CONTRACT`).
+        contract: false,
+        // Per program (`options_for`, `VICTORY_FLOAT_LOOSE`).
+        loose: false,
         // mac: `VICTORY_LOOP_CONSTANTS`.
         loop_constants: crate::mac_switches::loop_constants() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::Loops),
         // mac: `VICTORY_POSTFX_*`.
         postfx: crate::mac_switches::postfx(),
-        // Per program (`options_of`, `VICTORY_FOG_FIX`).
+        // Per program (`options_for`, `VICTORY_FOG_FIX`).
         fog_fix: false,
-        // Per program (`options_of`, `VICTORY_WATER_FIX`).
+        shadow_tile: None,
+        // Per program (`options_for`, `VICTORY_WATER_FIX`).
         water_fix: false,
-        // Per program (`options_of`, `VICTORY_METAL_NARROW_OR`).
+        // Per program (`options_for`, `VICTORY_METAL_NARROW_OR`).
         narrow_or: false,
         // mac: `VICTORY_HALVES_SITE_SLOTS`.
         halves_site_slots: crate::mac_switches::site_slots() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::Slots),
         // mac: `VICTORY_NOFENCE`.
         own_reads: crate::mac_switches::nofence() && crate::mac_switches::ab_second() != Some(crate::mac_switches::Second::NoFence),
+        // Per program (`options_for`, `VICTORY_HALVES_WALK_COPIES`).
+        halves_walk_copies: false,
+        // mac: `VICTORY_LANE_PAIRS`.
+        lane_pairs: crate::mac_switches::lane_pairs(),
     }
 }
 
@@ -1113,9 +1243,38 @@ fn conservative_hiz(hash: &str) -> bool {
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there.
 pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
-    // Share the run's options instead of querying Wine for every container
-    // during preparation. Per-program changes remain local to options_of.
-    host_shader_with(container, crate::translation_options())
+    // Live pipelines call road_normals in Shader::with_hash and pass the
+    // kept bytes to host_shader_with. Only the warm-up receives raw bytes.
+    let (kept, digest) = warm_input(container);
+    host_shader_for(&kept, crate::translation_options(), digest)
+}
+
+/// The exact bytes and cache identity used by a live shader. On the common
+/// borrowed path, use this same digest for the remaining rules too.
+fn warm_input(container: &[u8]) -> (std::borrow::Cow<'_, [u8]>, blake3::Hash) {
+    let original = blake3::hash(container);
+    let kept = crate::road_normals::container(container, &original);
+    let digest = match &kept {
+        std::borrow::Cow::Borrowed(_) => original,
+        std::borrow::Cow::Owned(bytes) => blake3::hash(bytes),
+    };
+    (kept, digest)
+}
+
+/// `options` for a program's first translation, with what hangs on its stage:
+/// the one rule for the title's pipelines (`crate::pipeline::Shader`) and the
+/// warm-up ([`host_shader`]), so that the one finds what the other made.
+/// `hash`: the title's, 16 digits. What hangs on the program alone is
+/// [`options_for`]'s.
+pub(crate) fn first_options(compute: bool, hash: &str, options: victory_shader::emit::Options) -> victory_shader::emit::Options {
+    victory_shader::emit::Options {
+        // mac: a compute program built without bounds checks guards its writes.
+        store_guard_all: compute && crate::mac_switches::nobounds_all_hash(hash),
+        // mac: `VICTORY_NOFENCE=all` changes compute programs alone; the others
+        // keep the cache key they have without it.
+        own_reads: options.own_reads && compute,
+        ..options
+    }
 }
 
 /// [`host_shader`] made from `options` instead of this run's (cached under
@@ -1124,25 +1283,91 @@ pub(crate) fn host_shader_with(
     container: &[u8],
     options: victory_shader::emit::Options,
 ) -> (Result<HostShader, String>, bool) {
-    let options = options_of(container, options);
-    let translate =
-        |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
+    host_shader_for(container, options, blake3::hash(container))
+}
+
+fn host_shader_for(
+    container: &[u8],
+    options: victory_shader::emit::Options,
+    full: blake3::Hash,
+) -> (Result<HostShader, String>, bool) {
+    let options = options_for(container, options, full);
+    let translate = |c: &[u8]| {
+        let mut made = victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
+        if options.split_shadow_tile().is_some() {
+            let hash = &full.to_hex()[..16];
+            if let Err(why) = &made {
+                tracing::warn!(hash, why, "VICTORY_SHADOW_TILE_WAVES: retrying the original program");
+                let original = victory_shader::emit::Options { shadow_tile: None, ..options };
+                made = victory_shader::emit::translate_with(c, original).map_err(|e| e.to_string());
+            } else {
+                tracing::info!(hash, "VICTORY_SHADOW_TILE_WAVES: both halves reduce the tile depths");
+            }
+        }
+        if options.halves_walk_copies {
+            crate::mac_switches::walk_copies_made(c, victory_shader::emit::walk_copies_used());
+        }
+        if options.lane_pairs {
+            crate::mac_switches::lane_pairs_made(c, victory_shader::emit::lane_pairs_made());
+        }
+        made
+    };
     let build = translation_build(options);
-    match CACHE.get() {
+    let (made, hit) = match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
         None => (translate(container), false),
+    };
+    if options.cube_arrays && made.is_ok() {
+        crate::mac_switches::cube_arrays_met(full, false, hit);
     }
+    if options.quad_slopes && made.is_ok() {
+        crate::mac_switches::quad_slopes_met(false, hit);
+    }
+    (made, hit)
 }
 
 /// `options` for the program in `container`: with what the switches say of it
 /// by its hash.
+#[cfg(test)]
 fn options_of(container: &[u8], options: victory_shader::emit::Options) -> victory_shader::emit::Options {
+    options_for(container, options, blake3::hash(container))
+}
+
+fn options_for(
+    container: &[u8],
+    options: victory_shader::emit::Options,
+    full: blake3::Hash,
+) -> victory_shader::emit::Options {
     use crate::mac_switches::{Second, second_asked};
 
     let mut options = options;
     // The same program may match several rules. Hash its bytes just once.
-    let digest = blake3::hash(container).to_hex();
+    let digest = full.to_hex();
     let hash = &digest[..16];
+    options.lds_order |= crate::mac_switches::lds_order_for(hash);
+    options.cube_arrays = crate::mac_switches::cube_arrays() && victory_shader::emit::reads_cube_array(hash);
+    options.quad_slopes = options.quad_swap && crate::mac_switches::quad_slopes() && victory_shader::emit::takes_quad_slopes(hash);
+    options.f16_unbounded = crate::mac_switches::f16_unbounded_for(hash);
+    options.fenced_counts = crate::mac_switches::fenced_counts_for(hash);
+    options.loose = crate::mac_switches::loose_for(hash);
+    options.contract = !options.loose && crate::mac_switches::contract_for(hash);
+    options.decided_selects |= crate::mac_switches::decided_selects_for(hash);
+    options.halves_walk_copies = options.halves_walk && crate::mac_switches::walk_copies_for(hash);
+    options.lane_pairs &= crate::mac_switches::lane_pairs_for(hash);
+    static SHADOW_TILE: OnceLock<bool> = OnceLock::new();
+    // Only the two named 16x16 compute programs can return a proof.
+    // Validate the native reduction before selecting the cache key.
+    if options.host_wave32 && options.halves_exchange && !options.lane_pairs
+        && !options.mesh_pull && !options.thread_counts
+        && *SHADOW_TILE.get_or_init(|| crate::switch::on("VICTORY_SHADOW_TILE_WAVES"))
+    {
+        options.shadow_tile = victory_shader::emit::shadow_tile_for(container, hash, |bytes| {
+            blake3::hash(bytes).as_bytes()[..8].try_into().expect("eight bytes")
+        });
+    }
+    let asked = options.postfx;
+    options.postfx = postfx_for(full.as_bytes(), asked, || Some(victory_shader::emit::strips_in(container, asked)))
+        .unwrap_or(asked);
     crate::lamp_log::material_options(hash, &mut options);
     // The fog classifier alone (mac, `VICTORY_FOG_FIX=1`).
     options.fog_fix = crate::mac_switches::fog_fix() && victory_shader::emit::fog_fix_for(&digest);
@@ -1188,7 +1413,9 @@ fn options_of(container: &[u8], options: victory_shader::emit::Options) -> victo
     // pipeline may already have requested its compute guard.
     let needs_guard = !options.store_guard_all && crate::mac_switches::nobounds_all_hash(hash);
     let compute_f16 = crate::mac_switches::f16_native() == crate::mac_switches::F16Native::Compute;
-    if (needs_guard || compute_f16) && victory_shader::emit::is_compute(container) {
+    let compute = (needs_guard || compute_f16 || options.own_reads) && victory_shader::emit::is_compute(container);
+    options.own_reads &= compute;
+    if compute {
         options.store_guard_all |= needs_guard;
         if compute_f16 {
             options.native_f16 = true;
@@ -1213,6 +1440,27 @@ fn options_of(container: &[u8], options: victory_shader::emit::Options) -> victo
     options
 }
 
+/// Those of `asked` (`VICTORY_POSTFX_*`, one set a run) that change the program
+/// of full hash `hash`: found by `find` once and kept, for the runs after this
+/// one too ([`crate::postfx_kept`]). None asked, nothing is.
+fn postfx_for(hash: &[u8; 32], asked: victory_shader::emit::Strips, find: impl FnOnce() -> Option<victory_shader::emit::Strips>) -> Option<victory_shader::emit::Strips> {
+    static KEPT: OnceLock<Mutex<crate::postfx_kept::Kept>> = OnceLock::new();
+    if !asked.any() {
+        return Some(asked);
+    }
+    let kept = KEPT.get_or_init(|| {
+        let kept = FOLDER.get().map(|f| crate::postfx_kept::Kept::open(f)).unwrap_or_default();
+        tracing::info!(programs = kept.len(), "the screen effects of programs known from earlier runs");
+        Mutex::new(kept)
+    });
+    if let Some(found) = kept.lock().unwrap_or_else(|e| e.into_inner()).get(hash, asked) {
+        return Some(found);
+    }
+    let found = find()?;
+    kept.lock().unwrap_or_else(|e| e.into_inner()).keep(hash, asked, found);
+    Some(found)
+}
+
 /// What a program built without the converter's bounds checks (`listed` by
 /// `VICTORY_METAL_NOBOUNDS`, or `Options::store_guard_all`) checks itself:
 /// its stores to buffer views of the heap stay inside them, and an access of
@@ -1225,6 +1473,15 @@ fn unchecked(options: &mut victory_shader::emit::Options, listed: bool) {
     options.memory_guard |= options.store_guard;
 }
 
+/// Missing source bytes are retryable. A translator refusal for a complete
+/// input remains a normal cache entry.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MissingSource;
+
+#[cfg(any(windows, test))]
+type Linked = Result<(HostShader, Option<HostShader>), String>;
+
 /// Linked translation of a mesh shader and optional paired pixel shader,
 /// cached on disk by `(translation_build, mesh_hash, pixel_hash, merge_rows)`.
 /// `load` runs only on cache misses so warm hits avoid cloning raw containers.
@@ -1235,16 +1492,68 @@ pub(crate) fn host_linked(
     options: victory_shader::emit::Options,
     merge_rows: u8,
     load: impl Fn() -> (Vec<u8>, Option<Vec<u8>>) + Send + Sync,
-) -> (Result<(HostShader, Option<HostShader>), String>, bool) {
+) -> Result<(Linked, bool), MissingSource> {
+    let mut options = options;
+    let pixel_key = pixel_hash.map(|h| blake3::Hash::from(*h).to_hex());
+    options.cube_arrays = crate::mac_switches::cube_arrays()
+        && pixel_key.as_ref().is_some_and(|h| victory_shader::emit::reads_cube_array(&h[..16]));
+    options.quad_slopes = options.quad_swap && crate::mac_switches::quad_slopes()
+        && pixel_key.as_ref().is_some_and(|h| victory_shader::emit::takes_quad_slopes(&h[..16]));
+    // Read a pair at most once on the cold path. A missing spill is transient,
+    // never a negative answer in the effects journal or the shader cache.
+    let mut pair = None;
+    if options.postfx.any() {
+        let asked = options.postfx;
+        let mesh = postfx_for(mesh_hash, asked, || {
+            let m = &pair.get_or_insert_with(&load).0;
+            (!m.is_empty()).then(|| victory_shader::emit::strips_in(m, asked))
+        }).ok_or(MissingSource)?;
+        let pixel = match pixel_hash {
+            None => Default::default(),
+            Some(h) => postfx_for(h, asked, || {
+                let p = pair.get_or_insert_with(&load).1.as_deref()?;
+                (!p.is_empty()).then(|| victory_shader::emit::strips_in(p, asked))
+            }).ok_or(MissingSource)?,
+        };
+        options.postfx = mesh.or(pixel);
+    }
+    let pending = Mutex::new(pair);
+    let sources = || pending.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_else(&load);
     let input = linked_key(translation_build(options), mesh_hash, pixel_hash, merge_rows);
-    let translate = move || {
-        let (mesh, pixel) = load();
-        victory_shader::emit::translate_linked(&mesh, pixel.as_deref(), options, merge_rows)
+    let (made, hit) = linked_from(CACHE.get(), &input, pixel_hash.is_some(), sources, |mesh, pixel| {
+        victory_shader::emit::translate_linked(mesh, pixel, options, merge_rows)
             .map_err(|e| e.to_string())
+    })?;
+    if options.cube_arrays && made.is_ok() && let Some(h) = pixel_hash {
+        crate::mac_switches::cube_arrays_met(blake3::Hash::from(*h), true, hit);
+    }
+    if options.quad_slopes && made.is_ok() {
+        crate::mac_switches::quad_slopes_met(true, hit);
+    }
+    Ok((made, hit))
+}
+
+#[cfg(any(windows, test))]
+fn linked_from(
+    cache: Option<&Cache>,
+    input: &[u8],
+    has_pixel: bool,
+    load: impl Fn() -> (Vec<u8>, Option<Vec<u8>>) + Send + Sync,
+    make: impl Fn(&[u8], Option<&[u8]>) -> Linked + Send + Sync,
+) -> Result<(Linked, bool), MissingSource> {
+    let sources = OnceLock::new();
+    let ready = || {
+        let (mesh, pixel) = sources.get_or_init(&load);
+        !mesh.is_empty() && pixel.is_some() == has_pixel && pixel.as_ref().is_none_or(|p| !p.is_empty())
     };
-    match CACHE.get() {
-        Some(cache) => cached_linked(cache, &input, translate),
-        None => (translate(), false),
+    let translate = || {
+        let (mesh, pixel) = sources.get().expect("checked linked sources");
+        make(mesh, pixel.as_deref())
+    };
+    match cache {
+        Some(cache) => cached_linked(cache, input, ready, translate),
+        None if ready() => Ok((translate(), false)),
+        None => Err(MissingSource),
     }
 }
 
@@ -1294,8 +1603,20 @@ impl<F: Fn() -> Result<(HostShader, Option<HostShader>), String> + Send + Sync> 
 fn cached_linked(
     cache: &Cache,
     input: &[u8],
-    translate: impl Fn() -> Result<(HostShader, Option<HostShader>), String> + Send + Sync,
-) -> (Result<(HostShader, Option<HostShader>), String>, bool) {
+    ready: impl Fn() -> bool + Sync,
+    translate: impl Fn() -> Linked + Send + Sync,
+) -> Result<(Linked, bool), MissingSource> {
+    // The cache invokes convert only on a miss. Check availability there,
+    // before encoding any result, keeping the converter identity unchanged.
+    struct Checked<'a>(&'a dyn Converter, &'a (dyn Fn() -> bool + Sync));
+    impl Converter for Checked<'_> {
+        fn id(&self) -> &'static str { self.0.id() }
+        fn version(&self) -> u32 { self.0.version() }
+        fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+            anyhow::ensure!((self.1)(), "linked shader source unavailable");
+            self.0.convert(input)
+        }
+    }
     let converter = TranslateLinked {
         translate,
         ran: AtomicBool::new(false),
@@ -1303,20 +1624,21 @@ fn cached_linked(
     };
     let take_made = || converter.made.lock().unwrap_or_else(|e| e.into_inner()).take();
     for _ in 0..2 {
-        let Ok(path) = cache.get_or_convert(&converter, input) else { break };
+        let Ok(path) = cache.get_or_convert(&Checked(&converter, &ready), input) else { break };
         if let Some(pair) = take_made() {
             MISSES.fetch_add(1, Ordering::Relaxed);
-            return (pair, false);
+            return Ok((pair, false));
         }
         if let Some(pair) = crate::read_file(&path).ok().and_then(|b| decode_linked(&b)) {
             let hit = !converter.ran.load(Ordering::Relaxed);
             (if hit { &HITS } else { &MISSES }).fetch_add(1, Ordering::Relaxed);
-            return (pair, hit);
+            return Ok((pair, hit));
         }
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (take_made().unwrap_or_else(|| (converter.translate)()), false)
+    if !ready() { return Err(MissingSource); }
+    Ok((take_made().unwrap_or_else(|| (converter.translate)()), false))
 }
 
 /// [`translation_build`]'s part for the marks (mac, prep115): each kind of
@@ -1910,7 +2232,12 @@ mod tests {
             let guard = compute && switches::nobounds_all_hash(hash);
             let f16 = compute && switches::f16_native() == switches::F16Native::Compute;
             let live = options_of(container, Options { store_guard_all: guard, ..run });
-            let prepared = options_of(container, run);
+            let (kept, identity) = warm_input(container);
+            assert!(matches!(&kept, std::borrow::Cow::Borrowed(_)));
+            assert_eq!(identity, blake3::hash(container));
+            let prepared = options_for(&kept, run, identity);
+            assert_eq!(prepared, options_of(container, run));
+            assert_eq!(prepared.shadow_tile, None);
             assert_eq!(prepared, live);
             assert_eq!(translation_build(prepared), translation_build(live));
             assert_eq!(prepared.store_guard_all, guard);
@@ -1973,6 +2300,77 @@ mod tests {
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { halves_whole_wave: false, ..off }));
     }
 
+    /// Each choice can change generated instructions. A disabled parent
+    /// must not split the cache just because an unused sub-option is set.
+    #[test]
+    fn zverdvd_pass_keys_are_independent() {
+        use victory_shader::emit::{FastFloats, Options};
+        let off = Options::default();
+        let mut keys = std::collections::HashSet::new();
+        let mut distinct = |o| assert!(keys.insert(*translation_build(o)), "duplicate key for {o:?}");
+        distinct(off);
+        macro_rules! single {
+            ($($field:ident),* $(,)?) => {
+                $(distinct(Options { $field: true, ..off });)*
+            };
+        }
+        single!(
+            f16_const, first_active, class_bits, number_chains, own_lamps, guard_chains, low_or,
+            typed_fuse, lds_bounds, srv_gvn, fenced_counts, memory_marks_once, first_cascade,
+            last_step, root_powers, barrier_pairs, norm_products, decided_selects, guarded_work,
+            joint_arms, native_constants, cube_arrays, quad_slopes, typed_integer, contract, loose,
+            halves_walk_copies, lane_pairs, plain_legacy_mul, f16_host,
+        );
+        distinct(Options { fast_floats: FastFloats::Near, ..off });
+        distinct(Options { fast_floats: FastFloats::Every, ..off });
+        distinct(Options { plain_legacy_mul: true, legacy_zero: true, ..off });
+        let nearest = Options { f16_host: true, f16_nearest: true, ..off };
+        distinct(nearest);
+        distinct(Options { f16_unbounded: true, ..nearest });
+        for extra in [
+            Options { legacy_zero: true, ..off },
+            Options { f16_nearest: true, f16_unbounded: true, ..off },
+            Options { mesh_pull_own_checks: true, ..off },
+        ] {
+            assert_eq!(translation_build(off), translation_build(extra));
+        }
+    }
+
+    #[test]
+    fn pulled_vertices_are_keyed_by_masks_packing_and_checks() {
+        use victory_shader::emit::{Options, PullKeep};
+        let off = Options::default();
+        let pull = Options { mesh_pull: true, ..off };
+        let merged = Options { mesh_pull_merged: true, ..pull };
+        let keep = PullKeep { count: 3, masks: [15; 32], half: false };
+        let mut one = keep;
+        one.masks[2] = 1;
+        let lean = |k, o| Options { pull_keep: Some(k), ..o };
+        for base in [off, merged] {
+            assert_eq!(translation_build(base), translation_build(lean(keep, base)));
+        }
+        let variants = [
+            pull, lean(keep, pull), lean(one, pull), lean(PullKeep { half: true, ..one }, pull),
+            lean(PullKeep { count: 2, ..keep }, pull), Options { mesh_pull_own_checks: true, ..pull },
+        ];
+        let keys = variants.map(translation_build);
+        for (i, key) in keys.iter().enumerate() {
+            assert!(!keys[..i].contains(key), "{i}");
+        }
+        one.masks[4] = 0;
+        assert_eq!(translation_build(lean(one, pull)), keys[2]);
+    }
+
+    #[test]
+    fn transient_effect_lookup_is_retriable() {
+        use victory_shader::emit::Strips;
+        let hash = blake3::hash(b"missing shader then reloaded");
+        let asked = Strips { dof: true, ..Strips::default() };
+        assert_eq!(postfx_for(hash.as_bytes(), asked, || None), None);
+        assert_eq!(postfx_for(hash.as_bytes(), asked, || Some(asked)), Some(asked));
+        assert_eq!(postfx_for(hash.as_bytes(), asked, || unreachable!()), Some(asked));
+    }
+
     /// `VICTORY_SHADER_CLEAN` changes translations, so the cache keys on it
     /// and on which passes; off, the key is the one without it.
     #[test]
@@ -1982,6 +2380,13 @@ mod tests {
         let dead = victory_shader::emit::Options { shader_clean: victory_shader::emit::clean::DEAD, ..off };
         assert_ne!(translation_build(off), translation_build(all));
         assert_ne!(translation_build(all), translation_build(dead));
+        use victory_shader::emit::clean::{ALL, MEET, NEED, SKIPS};
+        let with = |passes| translation_build(victory_shader::emit::Options { shader_clean: passes, ..off });
+        let base = ALL & !(NEED | MEET);
+        let keys = [0, base, base | NEED, base | MEET, ALL, ALL | SKIPS, 449].map(with);
+        for (n, k) in keys.iter().enumerate() {
+            assert!(!keys[..n].contains(k), "{n}");
+        }
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { shader_clean: 0, ..all }));
     }
 
@@ -2130,6 +2535,17 @@ mod tests {
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { typed_gap: false, ..off }));
     }
 
+    /// So do typed loads as integers alone (`Options::typed_integer`).
+    #[test]
+    fn the_cache_keys_on_typed_integer() {
+        use victory_shader::emit::Options;
+        let off = Options::default();
+        let of = |typed_gap, typed_fuse, typed_integer| *translation_build(Options { typed_gap, typed_fuse, typed_integer, ..off });
+        let keys: std::collections::BTreeSet<[u8; 32]> = (0..8).map(|n| of(n & 1 != 0, n & 2 != 0, n & 4 != 0)).collect();
+        assert_eq!(keys.len(), 8);
+        assert_eq!(of(false, false, false), *translation_build(off));
+    }
+
     /// Quad permutations as one quad operation (`Options::quad_swap`)
     /// change translations, so the cache keys on them, apart from the f16
     /// switch's; off, the key is the one without.
@@ -2180,6 +2596,29 @@ mod tests {
         let first = victory_shader::emit::Options { halves_fast_first: true, ..off };
         assert_ne!(translation_build(first), translation_build(victory_shader::emit::Options { halves_site_slots: true, ..first }));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { halves_site_slots: false, ..off }));
+    }
+
+    /// The walk through a region's copies (`Options::halves_walk_copies`)
+    /// changes translations, so the cache keys on it; off, the key is the one
+    /// without it.
+    #[test]
+    fn the_cache_keys_on_halves_walk_copies() {
+        let off = victory_shader::emit::Options { halves_walk: true, ..Default::default() };
+        let on = victory_shader::emit::Options { halves_walk_copies: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let sited = victory_shader::emit::Options { halves_site_slots: true, ..off };
+        assert_ne!(translation_build(on), translation_build(sited));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { halves_walk_copies: false, ..off }));
+    }
+
+    /// Two console lanes to a thread (`Options::lane_pairs`) is another
+    /// program, so the cache keys on it; off, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_lane_pairs() {
+        let off = victory_shader::emit::Options { host_wave32: true, halves_site_slots: true, ..Default::default() };
+        let on = victory_shader::emit::Options { lane_pairs: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { lane_pairs: false, ..off }));
     }
 
     /// The first lane handed over at one barrier
@@ -2472,6 +2911,33 @@ mod tests {
     }
 
     #[test]
+    fn linked_missing_inputs_retry_but_real_refusals_are_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let key = linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 0);
+        for (mesh, pixel) in [(vec![], Some(vec![2])), (vec![1], Some(vec![])), (vec![1], None)] {
+            let attempt = linked_from(Some(&cache), &key, true, || (mesh.clone(), pixel.clone()),
+                |_, _| panic!("missing source reached translator"));
+            assert_eq!(attempt, Err(MissingSource));
+            assert!(walk(dir.path()).is_empty());
+        }
+        let load = || (vec![1], Some(vec![2]));
+        let mut mesh = shader();
+        mesh.stage = HwStage::Ms;
+        let pair = Ok((mesh, Some(shader())));
+        let made = linked_from(Some(&cache), &key, true, load, |_, _| pair.clone());
+        assert_eq!(made, Ok((pair.clone(), false)));
+        let hit = |key: &[u8]| linked_from(Some(&cache), key, true,
+            || panic!("warm hit loaded source"), |_, _| panic!("warm hit translated"));
+        assert_eq!(hit(&key), Ok((pair, true)));
+        let other = linked_key(&[7; 32], &[3; 32], Some(&[2; 32]), 0);
+        let refused = Err("unsupported mesh".to_owned());
+        let made = linked_from(Some(&cache), &other, true, load, |_, _| refused.clone());
+        assert_eq!(made, Ok((refused.clone(), false)));
+        assert_eq!(hit(&other), Ok((refused, true)));
+    }
+
+    #[test]
     fn linked_translations_round_trip_and_cache() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
@@ -2490,8 +2956,8 @@ mod tests {
             Ok((ms.clone(), Some(ps.clone())))
         };
         let key_a = linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 0);
-        assert_eq!(cached_linked(&cache, &key_a, translate).1, false);
-        assert_eq!(cached_linked(&cache, &key_a, translate).1, true);
+        assert_eq!(cached_linked(&cache, &key_a, || true, translate).unwrap().1, false);
+        assert_eq!(cached_linked(&cache, &key_a, || true, translate).unwrap().1, true);
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 1));
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], None, 0));

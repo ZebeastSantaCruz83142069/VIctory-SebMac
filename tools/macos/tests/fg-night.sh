@@ -42,13 +42,173 @@ OBJC
 static const char *PROBE =
 "\nkernel void hold_probe(uint i [[thread_position_in_grid]], constant K &k [[buffer(0)]], constant uint *none [[buffer(2)]],\n"
 "    device uint *held [[buffer(4)]], constant float4 *at [[buffer(5)]], T frame [[texture(0)]], T depthA [[texture(4)]], T mvA [[texture(5)]])\n"
-"{ float3 o; const float2 c = at[i].xy + 0.5f; held[i] = hold_at(k, int2(at[i].xy), none, none, frame, frame, depthA, mvA, true, c, c + float2(0.0f, at[i].w), at[i].z, at[i].w, float2(0.0f), o) ? 1u : 0u; }\n";
+"{ float3 o; const float2 c = at[i].xy + 0.5f; held[i] = hold_at(k, int2(at[i].xy), none, none, frame, frame, depthA, mvA, true, c, c + float2(0.0f, at[i].w), at[i].z, at[i].w, float2(0.0f), o) ? 1u : 0u; }\n"
+"kernel void turn_probe(constant K &k [[buffer(0)]], const device uint *keys [[buffer(1)]], constant uint *now [[buffer(2)]],\n"
+"    device float4 *result [[buffer(3)]], T a [[texture(0)]], T b [[texture(1)]], T depth [[texture(2)]], T dil [[texture(3)]]) {\n"
+"    const float3 x(0,2,8); const float2 u = x.xy / x.z;\n"
+"    const float4 way = float4(half4(car_near(k, keys, dil, float3(0,0.5f,0), u)));\n"
+"    float3 light = float3(0);\n"
+"    const bool ok = way.w > 0 && goes_along(k, now, a, b, depth, depth, to_pixel(u, float2(k.osz)), x, way.xyz, light);\n"
+"    result[0] = way; result[1] = float4(light, ok ? 1.0f : 0.0f);\n"
+"}\n"
+"kernel void paint_probe(uint lane [[thread_position_in_grid]], constant K &k [[buffer(0)]], constant uint *now [[buffer(2)]],\n"
+"    device float4 *result [[buffer(3)]], T a [[texture(0)]], T b [[texture(1)]], T depthA [[texture(2)]], T depthB [[texture(3)]]) {\n"
+"    const float3 X(0,2,8), way(lane ? .24f : -.24f,0,3);\n"
+"    float2 qa,qb; float ratio=99, ignored=0; float3 value(0);\n"
+"    const bool va=IN_A(X,qa), vb=IN_B(X,qb);\n"
+"    const bool support=va!=vb && (va ? half_on(k,now,WAY_B_HALF,a,depthA,k.rszA,X,-way,ratio,ignored)\n"
+"                                    : half_on(k,now,WAY_A_HALF,b,depthB,k.rsz,X,way,ratio,ignored));\n"
+"    const bool ok=goes_along(k,now,a,b,depthA,depthB,to_pixel(X.xy/X.z,float2(k.osz)),X,way,value);\n"
+"    result[2*lane]=float4(value,ok?1.0f:0.0f); result[2*lane+1]=float4(va?1.0f:0.0f,vb?1.0f:0.0f,support?1.0f:0.0f,ratio);\n"
+"}\n";
+// A moving beam with a hard edge crosses a flat road during a turn. The
+// caster travels mostly forward. Its small sideways movement reverses
+// sign between B's axes and the halfway axes. Moving the samples in B's
+// axes therefore selects the other lighting state at the midpoint.
+static BOOL turn_light(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    enum { R=512, W=1024, CAMERA=4*R*R+4, WAY=816+2*81+4 };
+    const struct fg_k k = { .rsz={R,R}, .rsz_a={R,R}, .osz={W,W}, .vscale={1,1}, .vscale_a={1,1}, .t=.5f, .flags=513, .nearp=.1f, .farp=1e8f };
+    NSError *error=nil;
+    id<MTLComputePipelineState> pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"turn_probe"] error:&error];
+    if (!pipe) { NSLog(@"%@",error); return NO; }
+    id<MTLBuffer> keys=[dev newBufferWithLength:(CAMERA+64)*4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> now=[dev newBufferWithLength:1024*4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out=[dev newBufferWithLength:32 options:MTLResourceStorageModeShared];
+    assert(keys && now && out);
+    float *z=malloc(R*R*sizeof *z);
+    assert(z);
+    for (int i=0;i<R*R;i++) z[i]=.05f*fmaxf((i/R+.5f-R/2)/(R/2),0); // y=2 metres
+    id<MTLTexture> depth=texture(dev,R,R,MTLPixelFormatR32Float,z,4);
+    free(z);
+    int bad=0;
+    for (int n=0;n<8;n++) @autoreleasepool {
+        const int sign=n<2 ? -1 : 1;
+        const float edge=(n&1) ? -.0625f : .0625f;
+        const float angle=n==4 || n==5 ? 0 : sign*6.0f*(float)M_PI/180;
+        const float l=1.2f, h=.4f, c=cosf(angle), s=sinf(angle), C=cosf(2*angle), S=sinf(2*angle);
+        // Two copies of H carry B to the midpoint and the midpoint to A.
+        const float H[12]={c,0,s*l,0, 0,1,0,0, -s/l,0,c,h};
+        const float inv[12]={c,0,-s*l,s*l*h, 0,1,0,0, s/l,0,c,-c*h};
+        const float ba[12]={C,0,S*l,s*l*h, 0,1,0,0, -S/l,0,C,(1+c)*h};
+        const float ab[12]={C,0,-S*l,s*l*h*(1+2*c), 0,1,0,0, S/l,0,C,-(c+C)*h};
+        uint32_t *cam=(uint32_t *)keys.contents+CAMERA, *way=(uint32_t *)now.contents+WAY;
+        memcpy(cam,ba,48); memcpy(cam+12,ab,48); memcpy(cam+40,H,48); cam[36]=n==7 ? 0 : 2;
+        memcpy(way+12,H,48); memcpy(way+24,inv,48);
+        // One tracked bumper beside the tested ground point. Control
+        // cases use a world-fixed bumper and a missing camera estimate.
+        const float dx=n==6 ? 0 : -sign*.25f, dz=n==6 ? 0 : 4;
+        const float mx=c*dx+s*l*dz, mz=-s*dx/l+c*dz;
+        const int ix=(int)((1+sign*.15f)*(R/2)), iy=(int)(1.15f*(R/2));
+        const float x=8*(ix+.5f-R/2)/(R/2), y=8*(iy+.5f-R/2)/(R/2);
+        const float xa=C*(x-dx)+S*l*(8-dz)+ba[3], za=-S/l*(x-dx)+C*(8-dz)+ba[11];
+        float (*v)[4]=calloc(R*R,sizeof *v); assert(v);
+        float *m=v[iy*R+ix];
+        m[0]=(xa/za-x/8)*(R/2); m[1]=(y/za-y/8)*(R/2); m[2]=.1f/8; m[3]=4+za/8;
+        id<MTLTexture> dil=texture(dev,R,R,MTLPixelFormatRGBA32Float,v,16);
+        free(v);
+        // Inverse-project each pixel onto the road, then light it using
+        // the physical beam position at that endpoint, independently of FG.
+        id<MTLTexture> frame[2];
+        for (int j=0;j<2;j++) {
+            uint8_t (*p)[4]=malloc(W*W*sizeof *p); assert(p);
+            for (int i=0;i<W*W;i++) {
+                const float a=(i%W+.5f-W/2)/(W/2), b=(i/W+.5f-W/2)/(W/2), z0=2/fmaxf(.001f,b);
+                const float X=c*a*z0+(j ? s*l*z0 : -s*l*(z0-h));
+                const int level=sign*(X-(j ? .5f : -.5f)*mx)>edge ? 204 : 32;
+                p[i][0]=p[i][1]=p[i][2]=level; p[i][3]=255;
+            }
+            frame[j]=texture(dev,W,W,MTLPixelFormatRGBA8Unorm,p,4); free(p);
+        }
+        id<MTLCommandBuffer> cb=[queue commandBuffer]; id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+        [enc setComputePipelineState:pipe]; [enc setBytes:&k length:sizeof k atIndex:0];
+        [enc setBuffer:keys offset:0 atIndex:1]; [enc setBuffer:now offset:0 atIndex:2]; [enc setBuffer:out offset:0 atIndex:3];
+        [enc setTexture:frame[0] atIndex:0]; [enc setTexture:frame[1] atIndex:1]; [enc setTexture:depth atIndex:2]; [enc setTexture:dil atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status!=MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); return NO; }
+        const float *r=out.contents;
+        const float want=edge<0 ? 204 : 32;
+        BOOL ok=n>=6 ? r[3]==0 && r[7]==0 : r[3]==1 && r[7]==1 && fabsf(r[0]-mx)<.004f && fabsf(r[1])<.004f && fabsf(r[2]-mz)<.004f;
+        if (n<6) for (int j=4;j<7;j++) ok &= fabsf(r[j]-want)<1;
+        if (!ok) printf("turn case %d way %.4f/%.4f expected %.4f/%.4f, light %.1f expected %.1f, valid %.0f/%.0f\n",n,r[0],r[2],mx,mz,r[4],want,r[3],r[7]);
+        bad+=!ok;
+    }
+    printf("moving light in turns and controls %d/8\n",8-bad);
+    return !bad;
+}
 enum { N = 128, HELD = 1024 + 768*480 + 240*81*12 };
+// One real view contains a closer vehicle. The other sees a road
+// point whose painted color or bridge shadow is fixed in world space.
+// The vehicle moves, but casts no shadow here. Check that the intended
+// low-contrast, single-view branch was reached in every case.
+static BOOL fixed_paint(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    enum { R=512, W=768, WAY=816+2*81+4 };
+    enum { solid, yellow, dash, bar, bridge, under, ramp };
+    const struct fg_k k={.rsz={R,R},.rsz_a={R,R},.osz={W,W},.vscale={1,1},.vscale_a={1,1},
+                         .t=.5f,.flags=513,.nearp=.1f,.farp=1e8f};
+    NSError *err=nil;
+    id<MTLComputePipelineState> pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"paint_probe"] error:&err];
+    if (!pipe) { NSLog(@"%@",err); return NO; }
+    id<MTLBuffer> now=[dev newBufferWithLength:4*HELD options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out=[dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    assert(now && out);
+    float *m=now.contents;
+    memset(m,0,4*HELD); m[5]=.5f;
+    const float matrices[]={1,0,0,0,0,1,0,0,0,0,1,1.5f, 1,0,0,0,0,1,0,0,0,0,1,-1.5f};
+    memcpy(m+WAY+12,matrices,sizeof matrices);
+    float *z=malloc(R*R*sizeof *z);
+    uint8_t (*p)[4]=malloc(W*W*sizeof *p);
+    assert(z && p);
+    for (int i=0;i<R*R;i++) z[i]=.05f*fmaxf((i/R+.5f-R/2)/(R/2),0);
+    id<MTLTexture> floorZ=texture(dev,R,R,MTLPixelFormatR32Float,z,4);
+    for (int i=0;i<R*R;i++) z[i]=.03f;
+    id<MTLTexture> blocker=texture(dev,R,R,MTLPixelFormatR32Float,z,4);
+    free(z);
+    for (int i=0;i<W*W;i++) { p[i][0]=192; p[i][1]=24; p[i][2]=12; p[i][3]=255; }
+    id<MTLTexture> hidden=texture(dev,W,W,MTLPixelFormatRGBA8Unorm,p,4);
+    int bad=0,total=0;
+    for (int j=0;j<2;j++) for (int test=solid;test<=ramp;test++) @autoreleasepool {
+        // Independently intersect the ray with the y=2 plane and shade
+        // the world point. Both traversals meet X=0, Z=8 at the midpoint.
+        for (int i=0;i<W*W;i++) {
+            const float d=2/fmaxf(.01f,(i/W+.5f-W/2)/(W/2));
+            const float x=d*(i%W+.5f-W/2)/(W/2), z=d+(j?1.5f:-1.5f)-8;
+            const BOOL lane=fabsf(x)<.09f, shade=(j?z:-z)>-.45f && (j?z:-z)<3.55f;
+            int gray=test==solid?144:test==bar && fabsf(z)<.11f?224:test==dash && lane && fabsf(z)<1.5f?224:
+                     test==ramp?150+(int)roundf(fmaxf(-24,fminf(24,12*z))):96;
+            int dim=(test==bridge || test==under) && shade ? 2 : 1;
+            const BOOL stripe=(test==yellow || test==under) && lane;
+            p[i][0]=(stripe?224:gray)/dim; p[i][1]=(stripe?176:gray)/dim; p[i][2]=(stripe?32:gray)/dim; p[i][3]=255;
+        }
+        id<MTLTexture> visible=texture(dev,W,W,MTLPixelFormatRGBA8Unorm,p,4);
+        id<MTLCommandBuffer> cb=[queue commandBuffer];
+        id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+        [e setComputePipelineState:pipe]; [e setBytes:&k length:sizeof k atIndex:0];
+        [e setBuffer:now offset:0 atIndex:2]; [e setBuffer:out offset:0 atIndex:3];
+        [e setTexture:j?hidden:visible atIndex:0]; [e setTexture:j?visible:hidden atIndex:1];
+        [e setTexture:j?blocker:floorZ atIndex:2]; [e setTexture:j?floorZ:blocker atIndex:3];
+        [e dispatchThreads:MTLSizeMake(2,1,1) threadsPerThreadgroup:MTLSizeMake(2,1,1)];
+        [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status!=MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); free(p); return NO; }
+        const int expected[][3]={{144,144,144},{224,176,32},{224,224,224},{224,224,224},{48,48,48},{112,88,16},{150,150,150}};
+        for (int lane=0;lane<2;lane++) {
+            const float *v=(const float *)out.contents+lane*8;
+            BOOL ok=v[3]==1 && v[4]==1-j && v[5]==j && v[6]==1 && fabsf(v[7])<.30f;
+            for (int c=0;c<3;c++) ok &= fabsf(v[c]-expected[test-solid][c])<=(test==ramp?2:1);
+            if (!ok) printf("fixed road case %d view %d direction %d rgb %.1f %.1f %.1f valid %.0f/%.0f/%.0f/%.0f r=%.3f\n",
+                            test-solid,j,lane,v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7]);
+            bad+=!ok; ++total;
+        }
+    }
+    free(p);
+    printf("fixed lane paint and bridge shadows %d/%d\n",total-bad,total);
+    return bad==0;
+}
 int main(void) { @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> queue = [dev newCommandQueue]; NSError *err = nil;
     MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.preprocessorMacros = @{@"STABLE_FG": @1, @"FILL_FG": @1, @"CUT_PCT": @(FG_CUT_PCT), @"CUT_LOG_FG": @0, @"RIM_FG": @1, @"EDGE_FG": @1, @"CAMERA_FG": @1, @"PLANE_FG": @1,
-                                @"LIGHT_FG": @1, @"SLOPE_FG": @1, @"ROAD_FG": @1, @"LEFT_FG": @1, @"HALO_FG": @1, @"DETAIL_FG": @1, @"SHADE_FG": @2, @"TRAFFIC_FG": @2};
+                                @"LIGHT_FG": @1, @"SLOPE_FG": @1, @"ROAD_FG": @1, @"LEFT_FG": @1, @"HALO_FG": @1, @"DETAIL_FG": @1, @"SHADE_FG": @2, @"TRAFFIC_FG": @2, @"LAMP_FG": @2};
     id<MTLLibrary> lib = [dev newLibraryWithSource:[[NSString stringWithUTF8String:MVFG_SOURCE] stringByAppendingString:[NSString stringWithUTF8String:PROBE]] options:opts error:&err];
     if (!lib) { NSLog(@"%@", err); return 1; }
     id<MTLComputePipelineState> pipe = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"hold_probe"] error:&err]; assert(pipe);
@@ -81,6 +241,8 @@ int main(void) { @autoreleasepool {
         all += 4; bad += wrong;
     }
     printf("what hid the road: %d of %d right\n", all - bad, all);
+    bad += !turn_light(dev,queue,lib);
+    bad += !fixed_paint(dev,queue,lib);
     return bad != 0;
 } }
 OBJC
@@ -212,7 +374,13 @@ static BOOL exit_score(const struct scene *s, const uint8_t *q, const uint8_t *b
         const ExitStat r=stat[k];
         const BOOL pole=k==NX_POST || k==NX_RIM;
         BOOL pass=r.n>=100 && (!pole || 2*r.miss<r.n);
-        if (base && pole) pass &= r.lost==0;
+        // Even without a reference, protect the newly visible wall at
+        // both scales and exposures. Score the moving post separately.
+        if (k==NX_GAP && ga==gb) pass &= 20*r.miss<r.n && r.error<5*r.n;
+        // Across a lighting transition the revealed surface should take
+        // the intermediate exposure. Keep markings and post edges intact.
+        if (k==NX_GAP && ga!=gb) pass &= 5*r.miss<r.n && r.error<9*r.n;
+        if (base && (pole || (ga!=gb && k==NX_LINE))) pass &= r.lost==0;
         if (base && ga==gb) {
             if (k==NX_FLAT || k==NX_LINE) pass &= (k==NX_FLAT && r.prior ? confirmed>r.lost : r.miss<=r.prior);
             if (k==NX_GAP) pass &= (r.prior ? r.fixed>r.lost && r.error<r.before : !r.miss);

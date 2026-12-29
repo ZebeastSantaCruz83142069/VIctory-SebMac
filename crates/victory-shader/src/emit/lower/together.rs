@@ -137,8 +137,9 @@ fn values(p: &Program, ctx: &ValuesCtx, together: &[bool]) -> Set<Value> {
     }
 }
 
-/// The scalars that are the same in every thread of a group ([`values`]) in
-/// a program whose blocks `together` the whole group runs together.
+/// The scalars that are the same in every thread of a group ([`values`])
+/// in a program whose blocks `together` the whole group runs together
+/// (`emit::lockstep`; from WinMac #610, c227f1c).
 pub(crate) fn group_values(p: &Program, io: &Io, res: &Resources, together: &[bool]) -> Set<Value> {
     values(p, &ValuesCtx::new(p, io, res), together)
 }
@@ -363,10 +364,10 @@ pub(super) fn blocks(x: &Parts, group: &[bool]) -> Together {
         })
         .collect();
     // From every block, down to what holds (the module notes).
-    let ctx = ValuesCtx::new(x.p, x.io, x.res);
+    let ctx = ValuesCtx::new(p, x.io, x.res);
     let mut together = vec![true; n];
     loop {
-        let same = values(x.p, &ctx, &together);
+        let same = values(p, &ctx, &together);
         let mut next = vec![true; n];
         for (k, &d) in branches.iter().enumerate() {
             if decided(x, &same, d, group) {

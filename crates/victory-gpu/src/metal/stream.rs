@@ -1,3 +1,5 @@
+// Indirect counts adapted 2026-12-29 from HybridMac by bobaknabe (17f0c32)
+// via ZverDVD 0.6.5, GPL-3.0-or-later. See the HybridMac notice.
 //! mac: the plain command stream the Metal library encodes
 //! (tools/macos/metal-bridge.sh, `submit`): 64-bit words, each command a
 //! header word (kind in bits 0-15, its length in words, header included, in
@@ -72,9 +74,12 @@ pub(crate) enum Kind {
     /// One upscaling by the library's own upscaler
     /// (`VICTORY_METAL_UPSCALER=metalfx`, [`Stream::upscale`]).
     Upscale = 29,
+    WireResolve = 30,
+    SmallPass = 31,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
+#[derive(Clone, Copy)]
 pub(crate) enum Indirect<'a> {
     Draw { primitive: u64 },
     Indexed { primitive: u64, wide: bool, index: (Handle, u64) },
@@ -131,6 +136,29 @@ pub(crate) struct GeometryIndices {
     pub(crate) address: u64,
 }
 
+/// [`Stream::wire_resolve`]: `dst` (an upscaler's output, float or RGB9E5 packed in R32Uint, of `size`) darkened toward
+/// `color` (linear), and to at most the part `dark` of itself (0: not by that), by `coverage` times `gain` where the wire
+/// is not behind the scene depth. Both wires' targets are of `size`, with [`super::wire_overlay::SAMPLES`] samples.
+pub(crate) struct WireResolve {
+    pub(crate) coverage: Handle,
+    /// The nearest wire's depth; one minus it where the scene's is not reversed.
+    pub(crate) wire_depth: Handle,
+    pub(crate) dst: Handle,
+    pub(crate) size: [u32; 2],
+    pub(crate) gain: f32,
+    /// How far behind the scene depth a wire may be: a factor where it is reversed, else a distance in it.
+    pub(crate) bias: f32,
+    pub(crate) color: [f32; 3],
+    pub(crate) reversed: bool,
+    /// The upscaler's jitter in output pixels: the scene depth has it, and the coverage what is left of it once the
+    /// draws were moved ([`Stream::pass_of_wires`]).
+    pub(crate) look: [f32; 2],
+    /// The upscaler's input over its output.
+    pub(crate) scale: [f32; 2],
+    pub(crate) depth_resource_id: u64,
+    pub(crate) dark: f32,
+}
+
 /// Two floats as one word, the first in the low half.
 fn pair(a: f32, b: f32) -> u64 {
     u64::from(a.to_bits()) | u64::from(b.to_bits()) << 32
@@ -145,6 +173,9 @@ pub(crate) type Handle = u64;
 pub(crate) enum Fix {
     /// `words[handle]` a buffer, `words[offset]` the byte offset in it.
     Place { handle: usize, offset: usize },
+    /// An indirect record or its count word. If its mapping is gone, a
+    /// prior write to scratch must not supply a new group or vertex count.
+    Counts { handle: usize, offset: usize },
     /// `words[word]` a GPU address.
     Gpu { word: usize },
     /// The 8 bytes at byte `byte` of argument unit `unit`: a GPU address.
@@ -173,6 +204,17 @@ pub(crate) struct Fixup {
     pub(crate) fix: Fix,
 }
 
+/// What [`Stream::wire_marks`] tells of.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum WireMark {
+    /// A pass of wires ([`Stream::pass_of_wires`]) of `view`, its first operand word at `op`: how far its draws were moved
+    /// as it was recorded, and their viewports (the first one's first word, and how many).
+    Pass { op: usize, view: super::wire_overlay::View, moved: [f32; 2], viewports: Vec<(usize, usize)> },
+    /// The `number`th upscale recorded, of this jitter (input pixels). Zero
+    /// closes the view without recording a sample for the jitter predictor.
+    Upscale { number: u64, jitter: [f32; 2] },
+}
+
 /// A recorded stream.
 #[derive(Default)]
 pub(crate) struct Stream {
@@ -190,6 +232,7 @@ pub(crate) struct Stream {
     /// other data: the GPU wrote into it and the title crashed, and
     /// released ones faulted the GPU).
     fixups: Vec<Fixup>,
+    wires: Vec<WireMark>,
     /// The first operand word of the last command recorded.
     last_op: usize,
     /// The argument unit the last command kept.
@@ -486,6 +529,60 @@ impl Stream {
     /// `K_PASS_HALF_B`, read for its "ab clearpass" line alone).
     pub(crate) const PASS_HALF_B_BIT: u64 = 1 << 17;
 
+    /// In the same operand: the pass draws overhead wires into their targets
+    /// (the bridge's `K_PASS_WIRES`), which are cleared where it is the first
+    /// since they were put over a picture, else loaded.
+    pub(crate) const PASS_WIRES_BIT: u64 = 1 << 21;
+
+    /// Marks the pass just begun, which has no depth, as one of
+    /// `VICTORY_WIRE_OVERLAY`'s (`PASS_WIRES_BIT`), its draws moved by `moved`
+    /// output pixels against the upscaler's jitter (in the depth's clear word) for a picture of `view`.
+    pub(crate) fn pass_of_wires(&mut self, view: super::wire_overlay::View, moved: [f32; 2]) {
+        debug_assert_eq!(self.words[self.last_op - 1] & 0xffff, Kind::Pass as u64);
+        debug_assert_eq!(self.words[self.last_op + 40], 0, "a depth target");
+        self.words[self.last_op + 42] |= Self::PASS_WIRES_BIT;
+        self.words[self.last_op + 43] = pair(moved[0], moved[1]);
+        self.wires.push(WireMark::Pass { op: self.last_op, view, moved, viewports: Vec::new() });
+    }
+
+    /// mac (`VICTORY_WIRE_OVERLAY`; from WinMac 219b658d, GPL-3.0-or-later): [`Stream::viewports`] of a draw in the pass of
+    /// wires begun last, which are moved by what that pass was told.
+    pub(crate) fn wire_viewports(&mut self, viewports: &[[f32; 6]]) {
+        self.viewports(viewports);
+        let place = (self.last_op + 1, viewports.len());
+        match self.wires.last_mut() {
+            Some(WireMark::Pass { viewports, .. }) => viewports.push(place),
+            _ => debug_assert!(false, "outside a pass of wires"),
+        }
+    }
+
+    /// Says that the `number`th upscale, of `jitter`, stands here.
+    pub(crate) fn upscale_of_wires(&mut self, number: u64, jitter: [f32; 2]) {
+        self.wires.push(WireMark::Upscale { number, jitter });
+    }
+
+    /// Its passes of wires and its upscales, in their order.
+    pub(crate) fn wire_marks(&self) -> &[WireMark] {
+        &self.wires
+    }
+
+    /// Moves in `words` (a copy of this stream's, with the addresses of now or without) the draws of the passes of wires
+    /// `to` names (which mark, and by how much now) by that instead of what they were recorded with, and has the passes
+    /// say so.
+    pub(crate) fn move_wires(&self, words: &mut [u64], to: &[(usize, [f32; 2])]) {
+        for &(mark, now) in to {
+            let Some(WireMark::Pass { op, moved, viewports, .. }) = self.wires.get(mark) else { continue };
+            words[op + 43] = pair(now[0], now[1]);
+            for &(at, n) in viewports {
+                for v in 0..n {
+                    let word = &mut words[at + 3 * v];
+                    let (x, y) = (f32::from_bits(*word as u32), f32::from_bits((*word >> 32) as u32));
+                    *word = pair(x + moved[0] - now[0], y + moved[1] - now[1]);
+                }
+            }
+        }
+    }
+
     /// Whether the passes recorded from here on are of half B.
     pub(crate) fn set_half_b(&mut self, b: bool) {
         self.half_b = b;
@@ -496,6 +593,13 @@ impl Stream {
     pub(crate) fn pass_reads_depth(&mut self) {
         debug_assert_eq!(self.words[self.last_op - 1] & 0xffff, Kind::Pass as u64);
         self.words[self.last_op + 42] |= Self::PASS_DEPTH_READ_ONLY_BIT;
+    }
+
+    /// Stencil can become read-only independently. Its action word has
+    /// the same spare bit as depth, so neither load nor store changes.
+    pub(crate) fn pass_reads_stencil(&mut self) {
+        debug_assert_eq!(self.words[self.last_op - 1] & 0xffff, Kind::Pass as u64);
+        self.words[self.last_op + 46] |= Self::PASS_DEPTH_READ_ONLY_BIT;
     }
 
     pub(crate) fn end_pass(&mut self) {
@@ -598,6 +702,77 @@ impl Stream {
             Kind::PullArgs,
             &[0, arguments.len() as u64, heaps.0, heaps.1, record_at, ring_at, compute, stride, x, y, z, merged, user.0, user.1, u64::from(touched)],
         );
+    }
+
+    /// mac (`VICTORY_WIRE_OVERLAY`; from WinMac 0e60f97 and d58509e1, GPL-3.0-or-later): darkens an upscaler's output by
+    /// the wires ([`WireResolve`]), if any pass of theirs was encoded since the last. Outside a render pass.
+    pub(crate) fn wire_resolve(&mut self, r: &WireResolve) {
+        self.push(
+            Kind::WireResolve,
+            &[
+                r.coverage,
+                r.wire_depth,
+                r.dst,
+                u64::from(r.size[0]) | u64::from(r.size[1]) << 32,
+                pair(r.gain, r.bias),
+                pair(r.color[0], r.color[1]),
+                u64::from(r.color[2].to_bits()) | u64::from(r.reversed) << 32,
+                pair(r.look[0], r.look[1]),
+                pair(r.scale[0], r.scale[1]),
+                r.depth_resource_id,
+                pair(r.dark, 0.0),
+            ],
+        );
+    }
+
+    /// mac (`VICTORY_METAL_SMALL_PASSES`): kernel `which` (0: pairs of samples along x, 1: along y) over
+    /// `size` texels of `target`, a 2D view of one level that shaders may write. Its resources are in
+    /// `heap` at the slots the title program's user data word `user` gives, its sampler is the first of
+    /// the static ones at GPU address `samplers`. Behind all work recorded before it and before all
+    /// recorded after it, as a pass is. Outside a render pass.
+    pub(crate) fn small_pass(&mut self, which: u64, heap: Handle, samplers: u64, user: u32, target: Handle, size: (u32, u32)) {
+        self.push(Kind::SmallPass, &[which, heap, samplers, u64::from(user), target, u64::from(size.0) | u64::from(size.1) << 32]);
+    }
+
+    /// Says of the open pass that a kernel of [`Self::small_pass`] could stand for it: for the times of
+    /// the two (`VICTORY_METAL_GPU_TIMES`), nothing is drawn or changed.
+    pub(crate) fn small_pass_left(&mut self) {
+        self.push(Kind::SmallPass, &[2]);
+    }
+
+    /// mac (`VICTORY_WIRE_OVERLAY`; from WinMac 0e60f97): `other`'s commands after this stream's, with its
+    /// argument bytes and the title addresses to resolve.
+    pub(crate) fn append(&mut self, other: &Stream) {
+        if other.commands == 0 {
+            return;
+        }
+        let (w, u) = (self.words.len(), self.bytes.len());
+        self.words.extend_from_slice(&other.words);
+        self.bytes.extend_from_slice(&other.bytes);
+        self.patches.extend(other.patches.iter().map(|&(word, at)| (word + w, at + u)));
+        self.fixups.extend(other.fixups.iter().map(|f| Fixup {
+            fix: match f.fix {
+                Fix::Place { handle, offset } => Fix::Place { handle: handle + w, offset: offset + w },
+                Fix::Counts { handle, offset } => Fix::Counts { handle: handle + w, offset: offset + w },
+                Fix::Gpu { word } => Fix::Gpu { word: word + w },
+                Fix::Bytes { unit, byte } => Fix::Bytes { unit: unit + u, byte },
+                Fix::PairIndex { unit, byte, first, uav } => Fix::PairIndex { unit: unit + u, byte, first, uav },
+                Fix::WrapOffset { unit, byte } => Fix::WrapOffset { unit: unit + u, byte },
+            },
+            va: f.va,
+            len: f.len,
+        }));
+        self.wires.extend(other.wires.iter().cloned().map(|mark| match mark {
+            WireMark::Pass { op, view, moved, viewports } => {
+                WireMark::Pass { op: op + w, view, moved, viewports: viewports.into_iter().map(|(at, n)| (at + w, n)).collect() }
+            }
+            upscale => upscale,
+        }));
+        self.commands += other.commands;
+        self.last_op = other.last_op + w;
+        self.last_kept = other.last_kept + u;
+        self.last_barrier = other.last_barrier;
+        (self.dry_prev, self.dry_barriers) = (false, 0);
     }
 
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).
@@ -724,6 +899,17 @@ impl Stream {
         self.patches.push((self.words.len() + 6, at));
         let [color, depth, motion, exposure, output] = textures;
         self.push(Kind::Upscale, &[color, depth, motion, exposure, output, 0, constants.len() as u64]);
+    }
+
+    /// A rejected upscale invalidates temporal inputs in submission order.
+    /// Preserve the full command length, with no textures or constant patch.
+    pub(crate) fn missing_upscale(&mut self, wires: bool) {
+        // The bridge discards wire coverage at this command. End the CPU
+        // association at the same point, even across appended lists.
+        if wires {
+            self.upscale_of_wires(0, [0.0; 2]);
+        }
+        self.push(Kind::Upscale, &[0; 7]);
     }
 
     /// Clears a UAV buffer (`mode == 0`) or writable texture view (`mode 1..=9`).
@@ -869,6 +1055,21 @@ impl Stream {
         self.fixups.push(Fixup { va, len, fix });
     }
 
+    /// Only these two addresses can supply the counts in the most recent
+    /// indirect command. Index and vertex data retain their usual fixups.
+    pub(crate) fn fix_indirect_counts(&mut self, records: u64, len: u64, count: Option<u64>, zeros: bool) {
+        let mut add = |slot: usize, va, len| {
+            let handle = self.last_op + slot;
+            let offset = handle + 1;
+            let fix = if zeros { Fix::Counts { handle, offset } } else { Fix::Place { handle, offset } };
+            self.fixups.push(Fixup { va, len, fix });
+        };
+        add(1, records, len);
+        if let Some(va) = count {
+            add(5, va, 4);
+        }
+    }
+
     /// The last command's operand `operand` holds title address `va`'s GPU
     /// address.
     pub(crate) fn fix_gpu(&mut self, operand: usize, va: u64, len: u64) {
@@ -895,6 +1096,15 @@ impl Stream {
     /// argument addresses sealed to those bytes; `None` when nothing moved.
     /// Valid while the returned bytes live.
     pub(crate) fn resolved(&self, resolve: impl Fn(u64, u64, bool) -> (Handle, u64, u64, u64, Option<u32>)) -> Option<(Vec<u64>, Vec<u128>)> {
+        self.resolved_with_counts(resolve, super::pages::scratch_handle, super::pages::zeros)
+    }
+
+    fn resolved_with_counts(
+        &self,
+        resolve: impl Fn(u64, u64, bool) -> (Handle, u64, u64, u64, Option<u32>),
+        scratch: impl Fn() -> Option<Handle>,
+        zeros: impl Fn() -> Option<Handle>,
+    ) -> Option<(Vec<u64>, Vec<u128>)> {
         if self.fixups.is_empty() {
             return None;
         }
@@ -909,40 +1119,72 @@ impl Stream {
             unsafe { bytes.as_ptr().cast::<u8>().add(unit * 16 + byte).cast::<u32>().read_unaligned() }
         };
         let mut last_root: Option<(u64, (Handle, u64, u64, u64, Option<u32>))> = None;
-        let now: Vec<(Handle, u64, u64, u64, Option<u32>)> = self
-            .fixups
-            .iter()
-            .map(|f| {
+        // Resolve in recording order, including pinning and repeated root views.
+        // Before the first changed value every write would reproduce the original
+        // bytes. From that point onward apply all writes, even equal ones, since
+        // a later fixup may overlap one already applied.
+        let mut patched = None;
+        for f in &self.fixups {
+            let (handle, offset, wrap_offset, gpu, id) =
                 if matches!(f.fix, Fix::PairIndex { .. } | Fix::WrapOffset { .. }) {
                     if let Some((va, res)) = last_root
                         && va == f.va
                     {
-                        return res;
+                        res
+                    } else {
+                        let res = resolve(f.va, f.len, true);
+                        last_root = Some((f.va, res));
+                        res
                     }
-                    let res = resolve(f.va, f.len, true);
-                    last_root = Some((f.va, res));
-                    res
                 } else {
                     resolve(f.va, f.len, false)
+                };
+            // Resolve once and compare the actual substitute. The existing
+            // scratch path still covers long ranges or refused allocations.
+            let (handle, offset) = if matches!(f.fix, Fix::Counts { .. })
+                && f.len <= super::pages::ZERO_BYTES
+                && (handle == 0 || Some(handle) == scratch())
+                && let Some(zero) = zeros().filter(|&z| z != 0)
+            {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static MISSED: AtomicU64 = AtomicU64::new(0);
+                let n = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(n, bytes = f.len, "VICTORY_METAL_INDIRECT_ZEROS: released indirect counts read as zero");
                 }
-            })
-            .collect();
-        let moved = self.fixups.iter().zip(&now).any(|(f, &(handle, offset, wrap_offset, gpu, id))| match f.fix {
-            Fix::Place { handle: h, offset: o } => self.words[h] != handle || self.words[o] != offset,
-            Fix::Gpu { word } => self.words[word] != gpu,
-            Fix::Bytes { unit, byte } => read_u64(&self.bytes, unit, byte) != gpu,
-            Fix::PairIndex { unit, byte, first, uav } => {
-                read_u32(&self.bytes, unit, byte) != super::pages::pair_index_of(first, id) + u32::from(uav)
+                (zero, 0)
+            } else {
+                (handle, offset)
+            };
+            if patched.is_none() {
+                let moved = match f.fix {
+                    Fix::Place { handle: h, offset: o } | Fix::Counts { handle: h, offset: o } => {
+                        self.words[h] != handle || self.words[o] != offset
+                    }
+                    Fix::Gpu { word } => self.words[word] != gpu,
+                    Fix::Bytes { unit, byte } => read_u64(&self.bytes, unit, byte) != gpu,
+                    Fix::PairIndex {
+                        unit,
+                        byte,
+                        first,
+                        uav,
+                    } => {
+                        read_u32(&self.bytes, unit, byte)
+                            != super::pages::pair_index_of(first, id) + u32::from(uav)
+                    }
+                    Fix::WrapOffset { unit, byte } => {
+                        read_u32(&self.bytes, unit, byte) != wrap_offset as u32
+                    }
+                };
+                if !moved {
+                    continue;
+                }
             }
-            Fix::WrapOffset { unit, byte } => read_u32(&self.bytes, unit, byte) != wrap_offset as u32,
-        });
-        if !moved {
-            return None;
-        }
-        let (mut words, mut bytes) = (self.words.clone(), self.bytes.clone());
-        for (f, &(handle, offset, wrap_offset, gpu, id)) in self.fixups.iter().zip(&now) {
+            let (words, bytes) = patched.get_or_insert_with(|| (self.words.clone(), self.bytes.clone()));
             match f.fix {
-                Fix::Place { handle: h, offset: o } => (words[h], words[o]) = (handle, offset),
+                Fix::Place { handle: h, offset: o } | Fix::Counts { handle: h, offset: o } => {
+                    (words[h], words[o]) = (handle, offset)
+                }
                 Fix::Gpu { word } => words[word] = gpu,
                 // SAFETY: as in `read_u64`.
                 Fix::Bytes { unit, byte } => unsafe {
@@ -959,6 +1201,7 @@ impl Stream {
                 },
             }
         }
+        let (mut words, bytes) = patched?;
         let base = bytes.as_ptr() as u64;
         for &(word, at) in &self.patches {
             words[word] = base + at as u64 * 16;
@@ -986,6 +1229,48 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mac (`VICTORY_WIRE_OVERLAY`): a pass of wires moved at the submission has the words of one recorded so, in the copy
+    /// alone, and no other pass and no other viewport changes.
+    #[test]
+    fn wires_are_moved_at_the_submission_and_nothing_else() {
+        let view = crate::metal::wire_overlay::View { input: [1120, 630], output: [1920, 1080], reversed: true, near: 0.1 };
+        let port = |x: f32, y: f32| [x, y, 1920.0, 1080.0, 0.0, 1.0];
+        // (Values a float holds exactly, so that moved twice is moved once.)
+        let build = |first: [f32; 2], second: [f32; 2]| {
+            let mut s = Stream::default();
+            s.viewports(&[port(5.0, 6.0)]);
+            for moved in [first, second] {
+                let mut draw = Stream::default();
+                draw.draw(3, 0, 3, 1, 0);
+                s.pass(&[(Attachment { texture: 7, ..Default::default() }, [0.0; 4])], None, None, (1920, 1080), 4, 1);
+                s.pass_of_wires(view, moved);
+                for at in [-0.25f32, 0.25] {
+                    s.wire_viewports(&[port(at - moved[0], at - moved[1]), port(1.0 - moved[0], 2.0 - moved[1])]);
+                    s.append(&draw);
+                }
+                s.end_pass();
+            }
+            s.upscale_of_wires(3, [0.5, 0.25]);
+            s.viewports(&[port(8.0, 9.0)]);
+            // Behind what a list recorded before.
+            let mut whole = Stream::default();
+            whole.fill(1, 0, 4, 1);
+            whole.append(&s);
+            whole
+        };
+        let (was, now) = ([0.5, -0.25], [-0.125, 0.75]);
+        let s = build(was, was);
+        assert_eq!(s.wire_marks().len(), 3);
+        let mut words = s.words().to_vec();
+        s.move_wires(&mut words, &[]);
+        assert_eq!(words, s.words());
+        s.move_wires(&mut words, &[(1, now)]);
+        assert_eq!(words, build(was, now).words());
+        s.move_wires(&mut words, &[(0, now)]);
+        assert_eq!(words, build(now, now).words());
+        assert_eq!(s.words(), build(was, was).words());
+    }
 
     #[test]
     fn barriers_one_after_another_keep_the_hints_of_both() {
@@ -1033,6 +1318,85 @@ mod tests {
         assert_eq!(marked[43], plain[43] | Stream::PASS_DEPTH_READ_ONLY_BIT);
         assert_eq!(marked[43] & 0xffff, 1);
         assert!(plain.iter().zip(marked).enumerate().all(|(i, (a, b))| i == 43 || a == b));
+    }
+
+    #[test]
+    fn indirect_counts_redirect_only_lost_records_and_count_words_on_replay() {
+        let mut draw = Stream::default();
+        draw.indirect(
+            Indirect::Indexed { primitive: 3, wide: true, index: (9, 96) },
+            (7, 32), 20, 3, Some((8, 64)), 65535,
+        );
+        draw.fix_indirect_counts(0x1000, 60, Some(0x2000), true);
+        draw.fix_place(10, 11, 0x3000, 80);
+        // The overlay can append one draw multiple times behind other work.
+        let mut s = Stream::default();
+        s.barrier();
+        s.append(&draw);
+        s.append(&draw);
+        let original = s.sealed().to_vec();
+        let live = |va: u64, len: u64, root: bool| -> (Handle, u64, u64, u64, Option<u32>) {
+            assert!(!root);
+            match (va, len) {
+                (0x1000, 60) => (7, 32, 0, 0, None),
+                (0x2000, 4) => (8, 64, 0, 0, None),
+                (0x3000, 80) => (9, 96, 0, 0, None),
+                _ => panic!("unexpected lookup"),
+            }
+        };
+        assert!(s.resolved_with_counts(live, || None, || panic!("live counts")).is_none());
+        for (records, count) in [(true, false), (false, true), (true, true)] {
+            let resolve = |va, len, root| match va {
+                0x1000 if records => (31, 0, 0, 0, None), // writable scratch
+                0x2000 if count => (0, 0, 0, 0, None),    // scratch unavailable
+                0x3000 => (31, 0, 0, 0, None),            // ordinary index data
+                _ => live(va, len, root),
+            };
+            let (words, _) = s.resolved_with_counts(resolve, || Some(31), || Some(32)).expect("moved");
+            let mut expected = original.clone();
+            for op in [2, 19] {
+                if records {
+                    expected[op + 1..op + 3].copy_from_slice(&[32, 0]);
+                }
+                if count {
+                    expected[op + 5..op + 7].copy_from_slice(&[32, 0]);
+                }
+                expected[op + 10..op + 12].copy_from_slice(&[31, 0]);
+            }
+            assert_eq!(words, expected);
+        }
+        assert_eq!(s.words(), original.as_slice());
+        assert!(s.resolved_with_counts(live, || Some(31), || panic!("restored counts")).is_none());
+    }
+
+    #[test]
+    fn indirect_counts_respect_the_zero_buffer_limit_and_keep_live_remaps() {
+        let limit = super::super::pages::ZERO_BYTES;
+        for (len, on, mapped, zeros, expected) in [
+            (limit, true, (31, 0), Some(32), (32, 0)),
+            (limit + 16, true, (31, 0), Some(32), (31, 0)),
+            (16, false, (31, 0), Some(32), (31, 0)),
+            (16, true, (31, 0), None, (31, 0)),
+            (16, true, (31, 0), Some(0), (31, 0)),
+            (16, true, (41, 128), Some(32), (41, 128)),
+        ] {
+            let mut s = Stream::default();
+            s.indirect(Indirect::Draw { primitive: 3 }, (7, 32), 16, (len / 16) as u32, None, 65535);
+            s.fix_indirect_counts(0x1000, len, None, on);
+            let (words, _) = s.resolved_with_counts(
+                |va, bytes, root| {
+                    assert_eq!((va, bytes, root), (0x1000, len, false));
+                    (mapped.0, mapped.1, 0, 0, None)
+                },
+                || Some(31),
+                || {
+                    assert!(on && len <= limit && mapped.0 == 31);
+                    zeros
+                },
+            ).expect("moved");
+            assert_eq!((words[2], words[3]), expected);
+            assert_eq!(&words[6..8], &[0, 0], "no count buffer");
+        }
     }
 
     #[test]
@@ -1086,6 +1450,75 @@ mod tests {
         let pair = unsafe { bytes.as_ptr().cast::<u32>().read_unaligned() };
         let offset = unsafe { bytes.as_ptr().cast::<u32>().add(1).read_unaligned() };
         assert_eq!((pair, offset), (119, 0x80));
+    }
+
+    #[test]
+    fn a_later_address_can_restore_an_overlapping_argument() {
+        use std::cell::RefCell;
+        let mut s = Stream::default();
+        let original = [0xa5u8; 24];
+        s.dispatch(9, [64, 1, 1], (3, 4), &original, [1, 1, 1]);
+        s.fix_bytes(&[
+            ArgFix::Gpu {
+                byte: 8,
+                va: 0x1000,
+                len: 4,
+            },
+            ArgFix::Gpu {
+                byte: 8,
+                va: 0x2000,
+                len: 4,
+            },
+            ArgFix::Gpu {
+                byte: 8,
+                va: 0x3000,
+                len: 4,
+            },
+            ArgFix::PairIndex {
+                byte: 0,
+                va: 0x4000,
+                first: 100,
+                uav: true,
+            },
+            ArgFix::WrapOffset {
+                byte: 4,
+                va: 0x4000,
+            },
+            ArgFix::Gpu {
+                byte: 16,
+                va: 0x5000,
+                len: 4,
+            },
+        ]);
+        let calls = RefCell::new(Vec::new());
+        let (w, b) = s
+            .resolved(|va, len, root| {
+                calls.borrow_mut().push((va, len, root));
+                let gpu = if va == 0x2000 || va == 0x5000 {
+                    va
+                } else {
+                    u64::from_le_bytes([0xa5; 8])
+                };
+                (0, 0, 0x40, gpu, Some(5))
+            })
+            .expect("patches");
+        assert_eq!(
+            *calls.borrow(),
+            [
+                (0x1000, 4, false),
+                (0x2000, 4, false),
+                (0x3000, 4, false),
+                (0x4000, 1, true),
+                (0x5000, 4, false)
+            ]
+        );
+        assert_eq!(w[4], b.as_ptr() as u64);
+        let head = b[0].to_le_bytes();
+        assert_eq!(&head[..4], &111u32.to_le_bytes());
+        assert_eq!(&head[4..8], &0x40u32.to_le_bytes());
+        assert_eq!(&head[8..], &[0xa5; 8]);
+        assert_eq!(&b[1].to_le_bytes()[..8], &0x5000u64.to_le_bytes());
+        assert_eq!(s.bytes[0], u128::from_le_bytes([0xa5; 16]));
     }
 
     #[test]

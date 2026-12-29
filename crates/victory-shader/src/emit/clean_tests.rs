@@ -46,7 +46,7 @@ fn a_program_gets_the_clean_up_of_its_scope() {
     assert_eq!(Shader::new(false).clean, base);
     {
         let _outer = CleanScope::new(clean::ALL);
-        assert_eq!(Shader::new(true).clean, clean::ALL);
+        assert_eq!(Shader::new(true).clean, clean::ALL | base);
         {
             let _inner = CleanScope::new(clean::DEAD | 1 << 20);
             assert_eq!(
@@ -55,7 +55,7 @@ fn a_program_gets_the_clean_up_of_its_scope() {
                 "bits past the passes are dropped"
             );
         }
-        assert_eq!(Shader::new(true).clean, clean::ALL);
+        assert_eq!(Shader::new(true).clean, clean::ALL | base);
     }
     assert_eq!(Shader::new(false).clean, base);
     // The suite's switch, when it is set.
@@ -110,6 +110,7 @@ fn the_clean_up_option_reaches_the_translation() {
     let report = check::take(&on.dxil).expect("the passes ran on the module written");
     check::arm(false);
     assert!(report.after.1 <= report.before.1, "{report:?}");
+    assert_eq!(report.barriers, (0, 0), "a pixel program cannot meet at a group barrier");
     assert_eq!(report.differs, None);
     assert_eq!(
         (report.ssa_before.as_deref(), report.ssa_after.as_deref()),

@@ -25,7 +25,13 @@ typedef unsigned long long u64;
 static double clock_now = 1000.0; // the made up clock of the single-threaded cases
 static _Atomic int real_time;
 static double real_now(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
-static void nap(unsigned us) { if (atomic_load(&real_time)) (usleep)(us); else clock_now += us * 1e-6; }
+static unsigned preempt_us;
+static void nap(unsigned us)
+{
+    if (atomic_load(&real_time)) { (usleep)(us); return; }
+    clock_now += (us + preempt_us) * 1e-6;
+    preempt_us = 0;
+}
 #define usleep(us) nap(us)
 OBJC
     sed -n '/^\/\/ FG_WAIT_BEGIN/,/^\/\/ FG_WAIT_END/p' "$src"
@@ -133,6 +139,28 @@ static void cases(void)
     NEAR(due_in(0.025), 0);
     fg_due = clock_now + 30;
     NEAR(due_in(0.025), 0);
+
+    // A lead learnt for presentAtTime only changes absolute title
+    // submission. A relative hold starts at the previous shown title.
+    for (int d = -1; d <= 1; d += 2) {
+        reset();
+        fg_lead = d * 0.008;
+        shown(1, clock_now - 0.005, 0.0);
+        const double remaining = fg_made_done(2, 0.025, 0);
+        if (fabs(remaining - (0.020 + 0.014)) > 1e-6) {
+            fprintf(stderr, "relative hold due in %.3f ms instead of 20.0 when absolute lead is %+.1f ms\n",
+                    (remaining - 0.014) * 1e3, fg_lead * 1e3);
+            exit(1);
+        }
+        // The actual preceding title was later than its estimate.
+        reset();
+        fg_lead = d * 0.008;
+        (void)fg_made_done(2, 0.025, 0);
+        clock_now += 0.010;
+        shown(1, clock_now - 0.002, 0.0);
+        clock_now += 0.004;
+        NEAR(fg_made_late(2), 0.019 + 0.014);
+    }
 
     // The display never says that it showed the generated picture. The title's frame waits for the watch and no longer, and
     // goes at once: that is what brings the other one to the screen.
@@ -273,6 +301,26 @@ static void cases(void)
     before = clock_now;
     fg_turn_first(); // nothing waits
     assert(logged == 1 && clock_now == before);
+    // One oversleep consumes the budget, even if fewer than 100 polls ran.
+    // With no callback we must still release the pending title exactly once.
+    const unsigned delayed[] = { 16130, 41000 };
+    for (int i = 0; i < 2; i++) {
+        reset();
+        title(1, 0.030);
+        before = clock_now;
+        preempt_us = delayed[i];
+        fg_turn_first();
+        const double elapsed = clock_now - before;
+        const double expected = fmax(0.025, (delayed[i] + 250) * 1e-6);
+        if (fabs(elapsed - expected) > 0.000002 || preempt_us || logged != 1 ||
+            fg_turn.drawable || fg_n_hurried != 1) {
+            fprintf(stderr, "Delayed wake %u us, elapsed %.3f ms, expected %.3f ms\n",
+                    delayed[i], elapsed * 1000.0, expected * 1000.0);
+            exit(1);
+        }
+        seen(1, clock_now);
+        assert(logged == 1);
+    }
 
     // How late the display is, learnt and asked for less, stays within two steps of 1/240 s.
     reset();

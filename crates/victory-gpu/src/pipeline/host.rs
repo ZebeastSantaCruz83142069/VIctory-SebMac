@@ -32,6 +32,10 @@ pub(crate) struct GraphicsState {
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     pub(crate) depth_format: DXGI_FORMAT,
+    /// mac: the title's own depth format was the console's 16-bit one with
+    /// stencil (118; `depth_format` is what stands in, `resource::pc_format`):
+    /// for `VICTORY_D16S8_BIAS` (`super::metal::depth_bias`).
+    pub(crate) title_d16_s8: bool,
     pub(crate) samples: DXGI_SAMPLE_DESC,
 }
 
@@ -83,6 +87,7 @@ impl Default for GraphicsState {
             topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED,
             targets: D3D12_RT_FORMAT_ARRAY::default(),
             depth_format: DXGI_FORMAT_UNKNOWN,
+            title_d16_s8: false,
             samples: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -257,6 +262,7 @@ impl GraphicsState {
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.title_d16_s8 = f == crate::resource::D16_S8;
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => {}
@@ -284,8 +290,10 @@ impl GraphicsState {
             })
             .collect();
         let depth_bounds = if self.depth_bounds { " depth bounds" } else { "" };
+        // A scaled constant bias must not share the unscaled pipeline's key.
+        let bias = if super::metal::bias_scaled(self) { " d16s8 bias" } else { "" };
         format!(
-            "{:?} {} {:?} {:?} {inputs:?} {} {} {:?} {} {:?}{depth_bounds}",
+            "{:?} {} {:?} {:?} {inputs:?} {} {} {:?} {} {:?}{depth_bounds}{bias}",
             self.blend,
             self.sample_mask,
             self.rasterizer,

@@ -12,10 +12,21 @@ use crate::structure::Map;
 /// Mac: the clean-up passes over a finished module (from notmytempo), off
 /// unless `emit::Options::shader_clean` asks for them.
 pub(crate) mod opt;
+/// Mac: whether a program made an infinity itself.
+mod made_infinite;
 /// Mac: constants read in loops shared by a thread group.
 pub(crate) mod loop_constants;
+/// Mac: chains of comparisons of one number looked up in tables.
+pub(crate) mod number_chains;
 /// Mac: reads of textures a program writes, before it writes any.
 pub(crate) mod own_reads;
+/// Mac: a pulled mesh program that checks its buffer reads itself.
+pub(crate) mod own_checks;
+/// Mac: two console lanes to a thread.
+pub(crate) mod pairs;
+/// Runs a compute module by a whole thread group, for the tests.
+#[cfg(test)]
+pub(crate) mod simt;
 /// Mac: a vertex program that completes rectangle lists by itself.
 pub(crate) mod rect_vertices;
 
@@ -64,6 +75,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[derive(Clone)]
 struct Global {
     name: String,
     ty: Ty,
@@ -213,6 +225,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[derive(Clone)]
 struct Func {
     name: String,
     ty: Ty,
@@ -224,6 +237,7 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[derive(Clone)]
 enum MdDef {
     Str(String),
     Value(Ty, V),
@@ -232,7 +246,7 @@ enum MdDef {
 
 /// One hand-over between the host waves of a thread group, as `lower::exchange` wrote it: every thread stores to slots,
 /// the group meets at a barrier, and every thread loads. Its barriers keep every other access to its slots apart from
-/// its own, so it can go as a whole ([`opt::MEET`]).
+/// its own, so it can go as a whole ([`opt::MEET`]). From WinMac #610 (itar3), as what follows.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Meeting {
     /// Its instructions: the stores to the slots, the group barriers, and the loads.
@@ -283,7 +297,9 @@ pub(crate) enum Votes {
     First,
 }
 
-#[derive(Default)]
+// (A copy of it: a pass that finds too late that it has too much to look
+// through puts the program back as it was, `opt::last_step`.)
+#[derive(Default, Clone)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: Map<TypeDef, u32>,
@@ -305,17 +321,37 @@ pub(crate) struct Module {
     /// then taken instead. [`Module::extract`] chooses. Mac
     /// (`lower::pages`, from VIctory-macOS #595 5311f00c).
     pub tails: Map<V, [Option<(V, V)>; 4]>,
-    /// The handle of the title-memory page table: what is reached through a
-    /// read of it is title memory by address (`opt::same`).
+    /// The handles of the host's own tables (the page table, the view strides): no program of the title writes them,
+    /// whatever buffers it stores to (`opt::same`).
     pub host_tables: Vec<V>,
-    /// The hand-overs between the halves of the console's waves ([`Module::met`]).
+    /// The hand-overs between the halves of the console's waves ([`Module::met`]). Notes for [`opt::MEET`] alone:
+    /// nothing written depends on them without it.
     pub meetings: Vec<Meeting>,
     /// Loads of what one lane of the reader's console wave handed over, and that lane's number: every lane of the wave
     /// that asks for the same one loads the same slot.
     pub lane_reads: Vec<(V, V)>,
     /// Whether the thread group is one console wave, so that what a wave's lanes hold alike all its threads do.
     pub one_wave: bool,
+    /// Float sums and products the host may fuse with one another ([`Module::contract`]).
+    contracts: std::collections::HashSet<u32>,
+    /// Whether those may also give a zero of the other sign and divide by a reciprocal ([`LOOSE`];
+    /// `emit::Options::loose`).
+    pub loose: bool,
+    /// Or everything [`FastFloats`](crate::emit::FastFloats) says, whatever `loose` does.
+    pub fast: crate::emit::FastFloats,
 }
+
+/// The fast-math flags of a sum or product the host may fuse: `contract` alone.
+const FUSED: u64 = 1 << 5;
+/// And with [`Module::loose`]: `nsz`, `arcp` and `contract`. Not bit 0, which DXIL's LLVM 3.7 calls "unsafe algebra":
+/// the newer LLVM of Apple's converter reads it as every flag there is, "no NaNs" and "no infinities" among them
+/// (seen in its output, 23 December 2026), and the program's own tests for them could then go.
+const LOOSE: u64 = 1 << 3 | 1 << 4 | FUSED;
+/// Those and `afn` (a near function), by the bit the newer LLVM of Apple's converter has for it. Not `reassoc` (in
+/// another order): it lets `(x + large) - large`, which rounds `x`, be `x`.
+const NEAR: u64 = LOOSE | 1 << 6;
+/// What the WinMac port writes: LLVM 3.7's "unsafe algebra", `nsz` and `arcp`. The converter reads it as every flag.
+const EVERY: u64 = 1 | 1 << 3 | 1 << 4;
 
 impl Module {
     /// How many instructions there are: where the next one made will be, for [`Module::met`].
@@ -605,6 +641,37 @@ impl Module {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
     }
+    /// `v`; if it is an f32 sum, difference or product, one the host may fuse
+    /// with another so marked (LLVM's `contract`: a product and the sum that
+    /// takes it, rounded once). Mac (`emit::Options::contract`).
+    pub fn contract(&mut self, v: V) -> V {
+        if let V::Inst(i) = v
+            && matches!(self.insts[i as usize].op, Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, ..))
+            && matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
+        {
+            self.contracts.insert(i);
+        }
+        v
+    }
+    /// The flags of those marked.
+    fn float_flags(&self) -> u64 {
+        use crate::emit::FastFloats;
+        match self.fast {
+            FastFloats::Off if self.loose => LOOSE,
+            FastFloats::Off => FUSED,
+            FastFloats::Near => NEAR,
+            FastFloats::Every => EVERY,
+        }
+    }
+    /// Whether `v` is so marked.
+    pub fn may_contract(&self, v: V) -> bool {
+        matches!(v, V::Inst(i) if self.contracts.contains(&i))
+    }
+    /// How many of those there are.
+    #[cfg(test)]
+    pub fn contracted(&self) -> usize {
+        self.contracts.len()
+    }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
     }
@@ -696,6 +763,22 @@ impl Module {
         let V::Inst(i) = phi else { panic!() };
         self.insts[i as usize].op = Op::Phi(incoming);
     }
+    /// A new block that takes over how `block` ends; `block` is left open.
+    pub fn split_end(&mut self, block: usize) -> usize {
+        let rest = self.new_block();
+        let end = self.blocks[block].term.take();
+        for &next in successors(end).iter() {
+            for n in 0..self.blocks[next].phis.len() {
+                let phi = self.blocks[next].phis[n] as usize;
+                if let Op::Phi(ways) = &mut self.insts[phi].op {
+                    ways.iter_mut().filter(|w| w.1 == block).for_each(|w| w.1 = rest);
+                }
+            }
+        }
+        self.blocks[rest].term = end;
+        rest
+    }
+
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
     }
@@ -739,6 +822,7 @@ impl Module {
             for &i in b.phis.iter().chain(&b.body).filter(|&&i| plan.live[i as usize]) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
+                u.native_half |= self.types[inst.ty.0 as usize] == TypeDef::Half;
                 for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
                 let Op::Call(f, args) = &inst.op else { continue };
                 let name = self.funcs[*f as usize].name.as_str();
@@ -840,6 +924,21 @@ impl Module {
     #[cfg(test)]
     pub fn written_calls(&self, name: &str) -> usize {
         self.written_call_blocks(name).len()
+    }
+
+    /// Mac: the written calls of functions named in `names`, block by block:
+    /// the block, the name, and argument `arg` where it is an integer constant.
+    #[cfg(test)]
+    pub fn written_order(&self, names: &[&str], arg: usize) -> Vec<(usize, String, Option<i64>)> {
+        let plan = self.plan();
+        let written = plan.layout.iter().flat_map(|&b| self.blocks[b].body.iter().map(move |&i| (b, i))).filter(|(_, i)| plan.live[*i as usize]);
+        written
+            .filter_map(|(b, i)| {
+                let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+                let name = &self.funcs[*f as usize].name;
+                names.contains(&name.as_str()).then(|| (b, name.clone(), args.get(arg).and_then(|&a| self.int_value(a))))
+            })
+            .collect()
     }
 
     /// Binary operations `which` that [`Module::write`] writes.
@@ -1893,8 +1992,12 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    // (The fourth operand is the fast-math flags: 1 << 4 is `arcp`.)
+                    // (The fourth operand is the fast-math flags: 1 << 3 is `nsz`,
+                    // 1 << 4 `arcp`, 1 << 5 `contract`.)
                     Op::Bin(Bin::DivArcp, a, b) => w.record(2, &[rel(*a), rel(*b), Bin::SDiv as u64, 1 << 4]),
+                    Op::Bin(op, a, b) if self.contracts.contains(&i) => {
+                        w.record(2, &[rel(*a), rel(*b), *op as u64, self.float_flags()]);
+                    }
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
@@ -1981,6 +2084,8 @@ pub struct Uses {
     pub wave: bool,
     /// 64-bit integers.
     pub int64: bool,
+    /// 16-bit floats.
+    pub native_half: bool,
 }
 
 /// Kept globals/functions and 0-based live instruction offsets computed in one pass.

@@ -1,38 +1,38 @@
-# VIctory Launcher 1.1.11 (build 15)
+# VIctory Launcher 1.1.12 (build 16)
 
-**VIctory-SebMac v0.1.8** · [Release notes](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.8) · [Build the launcher](#build-the-launcher)
+**VIctory-SebMac v0.1.9** · [Release notes](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.9) · [Build the launcher](#build-the-launcher)
 
-The [VIctory-SebMac v0.1.8 ZIP](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip) contains the SwiftUI launcher for Apple silicon on macOS 26 or later, instructions, checksums and matching source. You can open the app and explore profiles without game files.
+The [VIctory-SebMac v0.1.9 ZIP](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.9/VIctory-SebMac-v0.1.9-macOS-arm64.zip) contains the SwiftUI launcher for Apple silicon on macOS 26 or later, instructions, checksums and matching source. You can open the app and explore profiles without game files.
 
 **Play requires a local R7 Visual runtime.** Build it on your Mac with Rosetta 2 and Apple tooling. You also need your own compatible game files, an authorized local `bcpack-tables.bin` for packed textures and an idle Wine prefix for the first start. Check [which local inputs you need](../../docs/sebmac-setup.md#2-check-local-inputs) before starting a build.
 
 ## First launch
 
-1. Download **VIctory-SebMac-v0.1.8-macOS-arm64.zip** and its [SHA-256 file](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip.sha256) from the [v0.1.8 release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.8). In the download folder, run `shasum -a 256 -c VIctory-SebMac-v0.1.8-macOS-arm64.zip.sha256`. Extract the ZIP once the check reports `OK`.
-2. **If you already have a launcher, quit it and rename the new app to VIctory Launcher 1.1.11.app before moving it.** Move the new app into `~/Applications`. Keep both copies. Choosing **Replace** can delete your only [compatible texture tables](#upgrade-an-existing-installation). This build is ad hoc signed and has no Apple notarization. If macOS blocks it, you can [build the app locally](#build-the-launcher) from the reviewed source.
-3. Complete **steps 1 and 2** of [Build R7 for v0.1.8](../../docs/sebmac-setup.md) for the Git checkout, local inputs and one-time seed. The **Setup guide** button on an empty Play or Builds page opens the same instructions. Staging requires a successful `sh tools/macos/build-stamped.sh` in that checkout. Run the following command once, skipping it if you already completed step 3 of the setup guide.
+1. Download **VIctory-SebMac-v0.1.9-macOS-arm64.zip** and its [SHA-256 file](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.9/VIctory-SebMac-v0.1.9-macOS-arm64.zip.sha256) from the [v0.1.9 release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.9). In the download folder, run `shasum -a 256 -c VIctory-SebMac-v0.1.9-macOS-arm64.zip.sha256`. Extract the ZIP once the check reports `OK`.
+2. **If you already have a launcher, quit it and rename the new app to VIctory Launcher 1.1.12.app before moving it.** Move the new app into `~/Applications`. Keep both copies. Choosing **Replace** can delete your only [compatible texture tables](#upgrade-an-existing-installation). This build is ad hoc signed and has no Apple notarization. If macOS blocks it, you can [build the app locally](#build-the-launcher) from the reviewed source.
+3. Complete **steps 1 and 2** of [Build R7 for v0.1.9](../../docs/sebmac-setup.md) for the Git checkout, local inputs and one-time seed. The **Setup guide** button on an empty Play or Builds page opens the same instructions. Staging requires a successful `sh tools/macos/build-stamped.sh` in that checkout. Run the following command once, skipping it if you already completed step 3 of the setup guide.
 
 ```sh
-python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v0.1.8"
+python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v0.1.9"
 ```
 
-4. Open the new app in Finder. Check **About VIctory Launcher** for version **1.1.11** (build 15). Open **Builds → Refresh**, select **v0.1.8** with its short manifest ID and choose **Verify files**. The folder name keeps `1.0.0-R7` for compatibility. Running the packer without a destination stages a different runtime for the developer apps.
+4. Open the new app in Finder. Check **About VIctory Launcher** for version **1.1.12** (build 16). Open **Builds → Refresh**, select **v0.1.9** with its short manifest ID and choose **Verify files**. The folder name keeps `1.0.0-R7` for compatibility. Running the packer without a destination stages a different runtime for the developer apps.
 5. In **Launch options**, choose the folder containing `game_scarlett_master.exe` if it differs from the selected build’s default. New R7 builds use `~/Games/VIctory/game-view`. Under **Packed textures**, choose your local file or leave automatic lookup enabled if a [compatible file is already present](../../docs/sebmac-setup.md#packed-textures).
 6. Close other Wine sessions and press **Play**. Leave at least 8 GiB free for caches and allow time for [shader preparation](#shaders-before-the-first-start).
 
 ## Upgrade an existing installation
 
-**v0.1.8 follows v0.1.7.** Earlier builds include v0.1.6, V1.05, v0.1.4 and v1.0.2, newest first. Find the stable release under **Builds → Check for updates** or download it from GitHub.
+**v0.1.9 follows v0.1.8.** Earlier builds include v0.1.7, v0.1.6, V1.05, v0.1.4 and v1.0.2, newest first. Find the stable release under **Builds → Check for updates** or download it from GitHub.
 
 - **Back up important saves first.** Builds in this app share `~/Library/Application Support/VIctory-SebMac/1.0.0-R7/wineprefix-play`. Keep your existing play prefix, preferences, saves and caches. A working installation does not need a fresh seed.
 - **Keep your compatible texture tables.** The app, source and packer omit `bcpack-tables.bin`. Automatic lookup checks the older app at `~/Applications/VIctory Launcher.app`, local R7 installations and `~/Library/Application Support/VIctory-SebMac/bcpack-tables.bin`. If your only file is in a renamed app or one under `/Applications`, keep that app and [select the file in place](../../docs/sebmac-setup.md#packed-textures). A manual choice stays active until you select **Use automatic lookup**.
-- **Choose the runtime explicitly.** The launcher remembers the previous build by folder name. If that folder is missing, it prefers the original **Installed** folder, then the most recently packaged build with a version suffix. Choose custom folders manually. For the [v0.1.8 changes](../../docs/changes-v0.1.8.md), stage the matching runtime in a fresh folder, select it in **Builds** and check the **Selected** badge. The original measured build is labeled **v1.00 · Visual**. To roll back, quit the game, select your previous runtime and verify it in the same list.
+- **Choose the runtime explicitly.** The launcher remembers the previous build by folder name. If that folder is missing, it prefers the original **Installed** folder, then the most recently packaged build with a version suffix. Choose custom folders manually. For the [v0.1.9 changes](../../docs/changes-v0.1.9.md), stage the matching runtime in a fresh folder, select it in **Builds** and check the **Selected** badge. The original measured build is labeled **v1.00 · Visual**. To roll back, quit the game, select your previous runtime and verify it in the same list.
 - **Keep your profile edits.** Switching builds leaves your current profile in place. To keep edits when switching profiles, choose **Profiles → Save as new…** first.
 - **Keep staged runtimes private.** They contain local Wine and Apple dependencies. Verification detects accidental file changes relative to the runtime’s own manifest. Use only trusted builds.
 
 ## Shaders before the first start
 
-**Preparing shaders** translates the game’s shaders. **Building shaders for this Mac** asks Metal to compile matching pipelines in advance. The second step needs a v0.1.4, V1.05, v0.1.6, v0.1.7 or v0.1.8 runtime. Older releases that reject `--listed` fall back to shader translation alone. Pipelines that cannot be prepared ahead of time may still cause pauses during loading or play.
+**Preparing shaders** translates the game’s shaders. **Building shaders for this Mac** asks Metal to compile matching pipelines in advance. The second step needs a v0.1.4, V1.05, v0.1.6, v0.1.7, v0.1.8 or v0.1.9 runtime. Older releases that reject `--listed` fall back to shader translation alone. Pipelines that cannot be prepared ahead of time may still cause pauses during loading or play.
 
 - **Skip** continues to the game. **Cancel** stops this launch. Completed cache entries remain available. The next start retries unfinished preparation.
 - After an upgrade, expect a preparation pass even with existing caches. Changes to the runtime, Metal bridge, Apple converter, macOS, game files, pipeline list or relevant settings may trigger another pass. Starting with V1.05, a missing or changed Metal segment from an earlier preparation triggers a retry. New segments saved during play do not invalidate the cache.
@@ -85,15 +85,15 @@ For **M2 Pro · 16 GB**, choose **M2 Pro** and then **16 GB memory**. Check both
 - **Display → 1440p and higher upscaling** filters the 1080p scene before the separate HUD. Select **Smooth scaling** and **1920 × 1080** output. The fitted picture must be at least 2560 × 1440. A smaller window or the **Pixel art** lens bypasses the filter. The display mode stays the same. On M1 Max, this option starts off. Use **Standard** to keep smoke and dust shadows.
 - **Ray-traced contact shading** uses short Metal rays against a mesh built from the visible depth image. Only nearby surfaces can add contact shade. Hidden objects and off-screen geometry cannot contribute. It requires a compatible GPU, Series S, current depth data and **Light from walls and ground → Worked out from the picture**. R7 bypasses it on M1 and M2. It does not enable full-scene ray tracing.
 
-The launcher enables these two switches for v0.1.7 and v0.1.8 runtimes that declare support. It omits them on older builds without changing your saved settings. Compatible filtering and water settings still apply. Either effect may reduce frame rate. On moving edges, check for shimmer or incorrect shading as surfaces appear. Return to Standard to compare. The frame-delivery and menu features are independent of these choices.
+The launcher enables these two switches for v0.1.7, v0.1.8 and v0.1.9 runtimes that declare support. It omits them on older builds without changing your saved settings. Compatible filtering and water settings still apply. Either effect may reduce frame rate. On moving edges, check for shimmer or incorrect shading as surfaces appear. Return to Standard to compare. The frame-delivery and menu features are independent of these choices.
 
 Hardware evidence here is limited to a 64 GB M1 Max. Base M1 and M2, M1 Pro, M2 Pro, M2 through M5 Max, Ultra and lower memory configurations have no hardware validation for this release. An 8 GB machine falls below every memory tier. The base M1 and M2 presets prioritize a lighter workload. Both soften the picture and preserve Standard draw distance, texture settings and sound. **More frames** is a separate, softer picture option. It replaces a hardware pair. For a custom combination, set the memory tier first, change **Render resolution** in Display and save a new profile. See [earlier v0.1.7 preset measurements](../../docs/benchmarks-v0.1.7.md#memory-of-the-presets).
 
 ## Victory-SebMac Mod Menu
 
-Choose R7 v0.1.8 in **Builds** and leave **Controls → In-game overlay → Victory-SebMac Mod Menu** on. With the game in front, park and press **F6** to switch views. Press **F7** to open the panel. Hold **Fn** too if the keys control media. Use **1–5** to change pages or use the controller after opening the panel. **Esc** closes it. The game keeps running and choices last for the session. The v0.1.7 runtime retains its original menu. See [controls, effects and camera requirements](../../docs/mod-menu.md).
+Choose R7 v0.1.9 in **Builds** and leave **Controls → In-game overlay → Victory-SebMac Mod Menu** on. With the game in front, park and press **F6** to switch views. Press **F7** to open the panel. Hold **Fn** too if the keys control media. Use **1–5** to change pages or use the controller after opening the panel. **Esc** closes it. The game keeps running and choices last for the session. The v0.1.7 runtime retains its original menu. See [controls, effects and camera requirements](../../docs/mod-menu.md).
 
-## Getting around in 1.1.11
+## Getting around in 1.1.12
 
 - On **Play**, choose the active profile next to the Play button. **Quick settings** opens the exact control for output resolution, render resolution or frame generation. **Last session** opens the corresponding entry in the history, even during another run.
 - The **2×** setting requests one generated frame per pair. **Real FPS** measures frames rendered by the game. **Displayed FPS** includes generated frames delivered to the display. **Sessions** uses medians of qualifying log samples and shows the slowest continuous 30 seconds when enough samples exist. The graph leaves gaps for missing data. These summaries can miss short stalls.

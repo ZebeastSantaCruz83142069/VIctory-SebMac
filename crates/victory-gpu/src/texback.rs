@@ -14,6 +14,13 @@
 //! Without them, in the mission after the boat cutscene the boat sinks into
 //! a pit in the water and the mission fails.
 //!
+//! The phone camera draws into a linear 960x536 R8G8B8A8_UNORM target.
+//! Metal records the attachment when its render pass begins. The CPU needs
+//! those bytes for the gallery's JPEG. The default list adds `960x536f28`
+//! for new photos. Explicit lists replace it and `1` still selects water alone.
+//! Target identified by bgrishin (WinMac #533). Tests adapted 2026-12-29
+//! from Animacustoms/ZverDVD 0.6.5 (098a8d38), GPL-3.0-or-later.
+//!
 //! For textures of the kinds the switch names:
 //!
 //! 1. a draw or dispatch that binds one for unordered access through a
@@ -118,6 +125,7 @@ fn parse(value: Option<&str>) -> Result<Vec<Kind>, String> {
 fn describe(&(w, h, f): &Kind) -> String {
     let name = match f {
         16 => " (R32G32_FLOAT)",
+        28 => " (R8G8B8A8_UNORM)",
         36 => " (R16G16_UINT)",
         41 => " (R32_FLOAT)",
         _ => "",
@@ -135,13 +143,16 @@ fn start_line(kinds: &[Kind]) -> String {
     )
 }
 
-/// Tests: the water's kinds, whatever the environment, while any test that
+#[cfg(test)]
+const PHOTO: &str = "960x536f28";
+
+/// Tests use the water and photo targets, whatever the environment, while any test that
 /// asked for them runs (two did at once, and the one done first turned them
 /// off under the other).
 #[cfg(test)]
 static FORCED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Turns the water's kinds on for a test until what this gives is dropped.
+/// Turns the tested kinds on until the guard is dropped.
 #[cfg(test)]
 pub(crate) fn force() -> Forced {
     FORCED.fetch_add(1, Ordering::Relaxed);
@@ -163,8 +174,8 @@ impl Drop for Forced {
 fn kinds() -> &'static [Kind] {
     #[cfg(test)]
     if FORCED.load(Ordering::Relaxed) != 0 {
-        static WATER_KINDS: OnceLock<Vec<Kind>> = OnceLock::new();
-        return WATER_KINDS.get_or_init(|| parse(Some(WATER)).unwrap_or_default());
+        static TESTED: OnceLock<Vec<Kind>> = OnceLock::new();
+        return TESTED.get_or_init(|| parse(Some(&format!("{WATER},{PHOTO}"))).unwrap());
     }
     static KINDS: OnceLock<Vec<Kind>> = OnceLock::new();
     KINDS.get_or_init(|| {
@@ -940,6 +951,16 @@ mod tests {
     }
 
     #[test]
+    fn the_profile_names_the_water_and_the_photo() {
+        let profile = include_str!("../../../tools/macos/play-main-mac.sh");
+        let mut names = profile.lines().filter_map(|line| line.strip_prefix("d VICTORY_TEXTURE_BACK "));
+        assert_eq!(parse(names.next()).unwrap(), parse(Some(&format!("{WATER},{PHOTO}"))).unwrap());
+        assert_eq!(names.next(), None);
+        assert_eq!(parse(Some(PHOTO)), Ok(vec![(960, 536, 28)]));
+        assert!(start_line(&parse(Some(PHOTO)).unwrap()).ends_with("960x536 f28 (R8G8B8A8_UNORM)"));
+    }
+
+    #[test]
     fn the_start_line_names_the_kinds() {
         let line = start_line(&parse(Some("1")).unwrap());
         assert!(line.contains("copied back"), "{line}");
@@ -1069,6 +1090,31 @@ mod tests {
         let mut again = vec![0xcdu8; layout.size as usize];
         let short = &mapped[..subs[2].offset as usize + 100];
         assert!(matches!(tile_all(&layout, 3, &subs, short, &mut again), Err((Error::TooSmall, 2, 0))));
+    }
+
+    #[test]
+    fn the_photos_linear_rows_are_filled_whole() {
+        let t = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: 960,
+            height: 536,
+            depth_or_array: 1,
+            mips: 1,
+            format: 28,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        }).unwrap();
+        let layout = &t.planes[0].layout;
+        assert!(layout.addressable());
+        assert_eq!(layout.size, 960 * 536 * 4);
+        let (subs, total) = footprints(960, 536, 4, 1);
+        let mapped: Vec<u8> = (0..total as u32 / 4).flat_map(|i| (i.wrapping_mul(0x9e37_79b1) | 1).to_le_bytes()).collect();
+        let mut tiled = vec![0u8; layout.size as usize];
+        tile_all(layout, 1, &subs, &mapped, &mut tiled).unwrap();
+        for (x, y) in [(0, 0), (959, 0), (0, 1), (480, 267), (959, 535)] {
+            assert_eq!(layout.offset(0, x, y, 0).unwrap(), u64::from(y * 3840 + x * 4));
+        }
+        assert!(tiled == mapped, "photo bytes differ from the original rows");
     }
 
     /// A pipe and bank XOR mode is not tiled (these are refused when

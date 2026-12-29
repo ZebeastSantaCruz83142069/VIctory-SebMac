@@ -401,7 +401,7 @@ final class Hand {
     app.builds = []
     await hand.settle(250)
     t.expect(hand.find("Mod Menu settings", "AXButton") == nil, "setup does not promise a live menu without a runtime")
-    let guide = "https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.8/docs/sebmac-setup.md"
+    let guide = "https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.9/docs/sebmac-setup.md"
     t.expect(hand.openedURLs.isEmpty, "an empty installation opens no site by itself")
     t.expect(await hand.press("Setup guide", "AXButton"), "the empty Play page offers setup")
     t.equal(hand.openedURLs.map(\.absoluteString), [guide], "the guide matches the release tag")

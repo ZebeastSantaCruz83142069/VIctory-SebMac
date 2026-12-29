@@ -1,9 +1,9 @@
 //! Mac: [`super::meet`] on small groups written as `lower::exchange` writes them, by name and at random; each is run
 //! whole before and after ([`super::group`]).
 
-use super::super::{Attr, Bin, First, Module, Skip, Term, V, Votes, pred};
+use super::super::{Attr, Bin, First, Module, Skip, Term, Ty, V, Votes, pred};
 use super::group::{Did, Group, differs};
-use super::{ALL, DEAD, MEET};
+use super::{ALL, DEAD, MEET, MODULE, SKIPS};
 
 /// A program under construction: the block being written, and what it calls.
 struct Kit {
@@ -24,7 +24,9 @@ impl Kit {
         let two = m.func_ty(i32t, vec![i32t, i32t]);
         m.ptr(two);
         let load = m.function("dx.op.cbufferLoadLegacy.i32", two, Some(Attr::ReadOnly), false);
-        let store = m.function("dx.op.bufferStore.i32", two, Some(Attr::NoUnwind), false);
+        let four = m.func_ty(i32t, vec![i32t; 4]);
+        m.ptr(four);
+        let store = m.function("dx.op.rawBufferStore.i32", four, Some(Attr::NoUnwind), false);
         let one = m.func_ty(i32t, vec![i32t]);
         m.ptr(one);
         let id = m.function("dx.op.flattenedThreadIdInGroup.i32", one, Some(Attr::ReadNone), false);
@@ -44,9 +46,36 @@ impl Kit {
         self.m.call(self.b, self.load, vec![k, n])
     }
 
+    /// Descriptor `at` of the heap as a view with the properties `props`.
+    fn handle(&mut self, at: u32, props: u32) -> V {
+        let i32t = self.m.int(32);
+        let ty = self.m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let fields = [self.m.i32(props), self.m.i32(0)];
+        let fields = self.m.aggregate(ty, &fields);
+        let ty = self.m.func_ty(i32t, vec![i32t, i32t, ty]);
+        self.m.ptr(ty);
+        let annotate = self.m.function("dx.op.annotateHandle", ty, Some(Attr::ReadNone), false);
+        let (k, at) = (self.m.i32(216), self.m.i32(at));
+        self.m.call(self.b, annotate, vec![k, at, fields])
+    }
+
+    /// Place `n` of a view the program can only read through: a texture, or a raw buffer (as what it stores to is).
+    fn view(&mut self, n: u32, texture: bool) -> V {
+        let (name, k, kind) = if texture { ("dx.op.textureLoad.i32", 66, 2) } else { ("dx.op.rawBufferLoad.i32", 139, 11) };
+        let handle = self.handle(3, kind);
+        let i32t = self.m.int(32);
+        let ty = self.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        self.m.ptr(ty);
+        let load = self.m.function(name, ty, Some(Attr::ReadOnly), false);
+        let (k, n) = (self.m.i32(k), self.m.i32(n));
+        self.m.call(self.b, load, vec![k, handle, n])
+    }
+
+    /// A store to a raw buffer.
     fn write(&mut self, at: u32, x: V) {
-        let at = self.m.i32(at);
-        self.m.call(self.b, self.store, vec![at, x]);
+        let handle = self.handle(4, 11 | 1 << 12);
+        let (k, at) = (self.m.i32(140), self.m.i32(at));
+        self.m.call(self.b, self.store, vec![k, handle, at, x]);
     }
 
     /// A store by the lanes `own` holds in.
@@ -154,10 +183,26 @@ impl Kit {
 
     /// What the group decides from `own` by `by`, for the branch of the block being written.
     fn decide(&mut self, own: V, by: Votes) -> V {
-        let waves = self.size.iter().product::<u32>().div_ceil(32);
-        let i32t = self.m.int(32);
-        let array = self.m.array(waves, i32t);
+        let array = self.decision_slots();
         let slots = *self.decisions.get_or_insert_with(|| self.m.global("lockstep", array, 3));
+        self.decide_at(slots, own, by, true)
+    }
+
+    /// The same with slots of its own and one barrier, as `emit::Options::halves_site_slots` writes a branch on no cycle.
+    fn decide_once(&mut self, own: V, by: Votes) -> V {
+        let array = self.decision_slots();
+        let slots = self.m.global(&format!("lockstep_{}", self.slots), array, 3);
+        self.slots += 1;
+        self.decide_at(slots, own, by, false)
+    }
+
+    fn decision_slots(&mut self) -> Ty {
+        let i32t = self.m.int(32);
+        self.m.array(self.size.iter().product::<u32>().div_ceil(32), i32t)
+    }
+
+    fn decide_at(&mut self, slots: V, own: V, by: Votes, again: bool) -> V {
+        let waves = self.size.iter().product::<u32>().div_ceil(32);
         let t = self.m.bool(true);
         let vote = if by == Votes::All { self.m.bin(self.b, Bin::Xor, own, t) } else { own };
         let bits = self.ballot(vote);
@@ -179,7 +224,9 @@ impl Kit {
                 all = self.m.bin(self.b, Bin::Or, all, x);
             }
         }
-        self.barrier();
+        if again {
+            self.barrier();
+        }
         let p = if by == Votes::All { pred::EQ } else { pred::NE };
         let group = self.m.cmp(self.b, p, all, zero);
         self.m.met(from, Some(Skip { block: self.b, group, own, by }));
@@ -194,6 +241,11 @@ impl Kit {
         (0..12).map(|n| Group::run(&self.m, INPUTS[n / 2], self.size, n % 2 != 0)).collect()
     }
 
+    /// The same where the waves read different values from half the places of the title's memory.
+    fn runs_apart(&self) -> Vec<Did> {
+        (0..12).map(|n| Group::apart(&self.m, INPUTS[n / 2], self.size, n % 2 != 0, 2)).collect()
+    }
+
     /// Ends the program, runs `passes` over it and checks that every thread does what it did. Returns the barriers
     /// written without and with them, and the group's meetings in both.
     fn clean(self, passes: u32) -> ([usize; 2], [u32; 2], Module) {
@@ -204,7 +256,12 @@ impl Kit {
         self.m.terminate(self.b, Term::Ret);
         let (plain, want) = (self.barriers(), self.runs());
         assert_eq!(want.iter().find_map(|d| d.fault.clone()), None, "the program as made {name}");
+        let apart = self.runs_apart();
         self.m.optimise(passes);
+        // Whatever the halves read, no lane waits for one that does not come.
+        for (n, (a, b)) in apart.iter().zip(&self.runs_apart()).enumerate() {
+            assert!(a.fault.is_some() || b.fault.is_none(), "input {n} {name}, reads apart: {:?}", b.fault);
+        }
         let got = self.runs();
         for (n, (a, b)) in want.iter().zip(&got).enumerate() {
             assert_eq!(differs(a, b), None, "input {n} {name}");
@@ -235,10 +292,56 @@ fn a_hand_over_nothing_reads_goes() {
     }
 }
 
+/// A chain of comparisons with a hand-over in each link that nothing reads: no chain until the clean-up has been
+/// through it, and then a table (why `Shader::finish` looks for them twice).
+#[test]
+fn a_chain_shows_once_its_hand_overs_are_gone() {
+    let program = || {
+        let mut k = Kit::new([8, 8, 1]);
+        let i32t = k.m.int(32);
+        let number = k.field(1);
+        let limit = k.field(0);
+        let bit = k.m.cmp(k.b, pred::IULT, k.flat, limit);
+        let join = k.m.new_block();
+        let what = k.m.phi(join, i32t);
+        let mut ways = Vec::new();
+        for n in 0..10 {
+            k.votes(bit, false);
+            let (with, brings) = (k.m.i32(n), k.m.i32(100 + n * n));
+            let other = k.m.cmp(k.b, pred::NE, number, with);
+            let (hit, next) = (k.m.new_block(), k.m.new_block());
+            k.m.terminate(k.b, Term::CondBr(other, next, hit));
+            k.m.terminate(hit, Term::Br(join));
+            ways.push((brings, hit));
+            k.b = next;
+        }
+        ways.push((limit, k.b));
+        k.m.terminate(k.b, Term::Br(join));
+        k.m.set_phi(what, ways);
+        k.b = join;
+        k.write(0, what);
+        k
+    };
+    // As it was made: nothing to take.
+    let mut plain = program();
+    plain.m.terminate(plain.b, Term::Ret);
+    assert_eq!(plain.m.tabulate_number_chains(), 0);
+    let (barriers, _, m) = program().clean(DEAD | MEET);
+    assert_eq!(barriers, [10, 0]);
+    let mut k = Kit { m, ..program() };
+    assert_eq!(k.m.tabulate_number_chains(), 1);
+    for (n, (a, b)) in plain.runs().iter().zip(&k.runs()).enumerate() {
+        assert_eq!(differs(a, b), None, "input {n}");
+    }
+}
+
 /// A skip round code in which some lanes store: each lane goes round it by itself, unless the group meets there.
 #[test]
 fn a_lane_goes_round_code_by_itself_where_nothing_in_it_meets() {
-    for (inside, want) in [(false, [2, 0]), (true, [3, 2])] {
+    // (Without `SKIPS` the branch stays the group's; its second barrier has nothing to keep away.)
+    for (passes, inside, want) in
+        [(DEAD | MEET | SKIPS, false, [2, 0]), (DEAD | MEET | SKIPS, true, [3, 2]), (DEAD | MEET, false, [2, 1]), (DEAD | MEET, true, [3, 2])]
+    {
         let mut k = Kit::new([8, 8, 1]);
         let limit = k.field(1);
         let own = k.m.cmp(k.b, pred::IULT, k.flat, limit);
@@ -251,8 +354,64 @@ fn a_lane_goes_round_code_by_itself_where_nothing_in_it_meets() {
         k.m.terminate(k.b, Term::Br(join));
         k.b = join;
         k.write(1, limit);
-        let (barriers, ..) = k.clean(DEAD | MEET);
-        assert_eq!(barriers, want);
+        let (barriers, ..) = k.clean(passes);
+        assert_eq!(barriers, want, "passes {passes}, inside {inside}");
+    }
+}
+
+/// The lanes with work all in one half: where something in the code asks for the whole console wave, the other half
+/// has to come along for it, though none of its lanes does anything there. Where nothing does it need not.
+#[test]
+fn a_half_without_work_still_comes_where_the_other_asks_for_it() {
+    for size in SIZES {
+        for (upper, inside, want) in [(true, true, [3, 2]), (false, true, [3, 2]), (true, false, [2, 0]), (false, false, [2, 0])] {
+            let mut k = Kit::new(size);
+            // Which lanes of a console wave: some of the upper half's, or some of the lower's.
+            let (lanes, few) = (k.m.i32(63), k.m.i32(if upper { 36 } else { 20 }));
+            let lane = k.m.bin(k.b, Bin::And, k.flat, lanes);
+            let own = k.m.cmp(k.b, if upper { pred::IUGE } else { pred::IULT }, lane, few);
+            let group = k.decide(own, Votes::Idle);
+            let (then, join) = (k.m.new_block(), k.m.new_block());
+            k.m.terminate(k.b, Term::CondBr(group, then, join));
+            k.b = then;
+            let x = if inside {
+                // What both halves hold: that of the other one is not 0 unless it is there to store it.
+                let limit = k.field(1);
+                let all = k.m.cmp(k.b, pred::NE, k.flat, limit);
+                k.votes(all, false)
+            } else {
+                k.flat
+            };
+            k.write_if(own, 0, x);
+            k.m.terminate(k.b, Term::Br(join));
+            k.b = join;
+            k.write(1, k.flat);
+            let (barriers, ..) = k.clean_named(DEAD | MEET | SKIPS, &format!("upper {upper}, inside {inside}"));
+            assert_eq!(barriers, want, "{size:?}, upper {upper}, inside {inside}");
+        }
+    }
+}
+
+/// A decision with slots of its own and one barrier has none to give away, and is a barrier for the one before it.
+#[test]
+fn a_meeting_with_one_barrier_keeps_it() {
+    for passes in [DEAD | MEET, MODULE] {
+        let mut k = Kit::new([8, 8, 2]);
+        for n in 0..3 {
+            let limit = k.field(4 + n);
+            let own = k.m.cmp(k.b, pred::IULT, k.flat, limit);
+            // The one in the middle as without the switch.
+            let group = if n == 1 { k.decide(own, Votes::Any) } else { k.decide_once(own, Votes::Any) };
+            let (then, join) = (k.m.new_block(), k.m.new_block());
+            k.m.terminate(k.b, Term::CondBr(group, then, join));
+            k.b = then;
+            // (Every lane stores: the branch is the group's.)
+            k.write(n, k.flat);
+            k.m.terminate(then, Term::Br(join));
+            k.b = join;
+        }
+        let (barriers, ..) = k.clean(passes);
+        assert_eq!(barriers, [4, 3], "passes {passes}");
     }
 }
 
@@ -275,6 +434,38 @@ fn a_first_lane_read_of_what_all_hold_is_none() {
         }
         let (barriers, ..) = k.clean(DEAD | MEET);
         assert_eq!(barriers, [1, left], "alike {alike}, read outside {outside}");
+    }
+}
+
+/// The same of what a view the program can only read gives, if it stores to nothing of the kind (it stores to a
+/// buffer here, by another descriptor: that may be the same one). That rests on both halves reading the same there:
+/// where they do not, each stores its own, and the check's groups that read apart see it. A constant buffer's field is
+/// the same in any case.
+#[test]
+fn a_first_lane_read_of_a_view_rests_on_both_halves_reading_the_same() {
+    // What is read (a view: whether of a texture), the barriers left, and whether the program rests on that.
+    for (view, left, rests) in [(Some(true), 0, true), (Some(false), 6, false), (None, 0, false)] {
+        let mut k = Kit::new([8, 8, 1]);
+        let limit = k.field(2);
+        let bit = k.m.cmp(k.b, pred::IULT, k.flat, limit);
+        // (Some of these places are among those read apart.)
+        for n in 0..6 {
+            let read = match view {
+                Some(texture) => k.view(n, texture),
+                None => k.field(3 + n),
+            };
+            let x = k.m.select(k.b, bit, read, k.flat);
+            let first = k.first(x, bit, false);
+            k.write_if(bit, n, first);
+        }
+        k.m.terminate(k.b, Term::Ret);
+        let (want, apart) = (k.runs(), k.runs_apart());
+        k.m.optimise(DEAD | MEET);
+        assert_eq!(k.barriers(), left, "view {view:?}");
+        assert!(want.iter().zip(&k.runs()).all(|(a, b)| differs(a, b).is_none()), "view {view:?}");
+        let got = k.runs_apart();
+        assert!(got.iter().all(|d| d.fault.is_none()), "view {view:?}");
+        assert_eq!(apart.iter().zip(&got).any(|(a, b)| differs(a, b).is_some()), rests, "view {view:?}");
     }
 }
 
@@ -325,7 +516,13 @@ fn a_decision_needs_one_barrier_where_another_follows() {
 #[test]
 fn a_lane_decides_by_itself_where_the_others_do_nothing() {
     // Whether what the lanes with the bit differ in decides too, or a lane without it stores.
-    for (differ, outside, left) in [(false, false, 0), (true, false, 1), (false, true, 1)] {
+    // (Without `SKIPS` the branch stays the group's.)
+    for (passes, differ, outside, left) in [
+        (DEAD | MEET | SKIPS, false, false, 0),
+        (DEAD | MEET | SKIPS, true, false, 1),
+        (DEAD | MEET | SKIPS, false, true, 1),
+        (DEAD | MEET, false, false, 1),
+    ] {
         let mut k = Kit::new([8, 8, 1]);
         let limit = k.field(5);
         let bit = k.m.cmp(k.b, pred::IULT, k.flat, limit);
@@ -347,8 +544,33 @@ fn a_lane_decides_by_itself_where_the_others_do_nothing() {
             k.m.terminate(k.b, Term::Br(join));
         }
         k.b = join;
-        let (barriers, ..) = k.clean(DEAD | MEET);
-        assert_eq!(barriers, [2, left], "differ {differ}, stored outside {outside}");
+        let (barriers, ..) = k.clean(passes);
+        assert_eq!(barriers, [2, left], "passes {passes}, differ {differ}, stored outside {outside}");
+    }
+}
+
+/// A decision on what a view gives that the program can only read through, while it stores to a buffer by another
+/// descriptor: of a buffer it stays the group's (that may be the one stored to), of a texture it need not.
+#[test]
+fn a_decision_on_a_buffer_the_program_may_write_stays_the_groups() {
+    for (texture, left) in [(false, 1), (true, 0)] {
+        let mut k = Kit::new([8, 8, 1]);
+        let limit = k.field(5);
+        let bit = k.m.cmp(k.b, pred::IULT, k.flat, limit);
+        let (read, two) = (k.view(6, texture), k.m.i32(2));
+        let u = k.m.cmp(k.b, pred::IULT, read, two);
+        let own = k.m.bin(k.b, Bin::And, bit, u);
+        let group = k.decide(own, Votes::Any);
+        let (then, other, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(group, then, other));
+        for (n, b) in [(0, then), (1, other)] {
+            k.b = b;
+            k.write_if(bit, n, limit);
+            k.m.terminate(k.b, Term::Br(join));
+        }
+        k.b = join;
+        let (barriers, ..) = k.clean(DEAD | MEET | SKIPS);
+        assert_eq!(barriers, [2, left], "texture {texture}");
     }
 }
 
@@ -429,8 +651,9 @@ impl Gen {
                 self.k.m.bin(b, op, x, y)
             }
             2 => {
+                // (Two of the five from a view, which the waves may read apart.)
                 let n = self.next(5) as u32;
-                self.k.field(n)
+                if n < 3 { self.k.field(n) } else { self.k.view(n, true) }
             }
             3 => {
                 let c = self.cond();
@@ -632,9 +855,10 @@ fn random_group(seed: u64) -> Kit {
 fn random_groups_do_what_they_did() {
     let (mut barriers, mut met) = ([0; 2], [0; 2]);
     for seed in 1..=120 {
-        for passes in [MEET, ALL] {
+        for passes in [MEET, MEET | SKIPS, ALL | MEET, MODULE] {
             let (b, m, _) = random_group(seed).clean_named(passes, &format!("program {seed}, passes {passes}"));
-            for n in 0..2 {
+            // (How much goes is asked of all of it.)
+            for n in 0..if passes & SKIPS != 0 { 2 } else { 0 } {
                 barriers[n] += b[n];
                 met[n] += m[n];
             }

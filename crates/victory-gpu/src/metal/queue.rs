@@ -384,6 +384,7 @@ pub(crate) fn present(
 ) {
     // mac: the frames' times by half (`VICTORY_METAL_AB=<a switch of ours>`).
     crate::ab_frames::presented();
+    super::wire_overlay::presented();
     let Some(m) = super::metal() else {
         return;
     };
@@ -512,7 +513,11 @@ fn pay(owed: &mut Owed) {
     }
     for (address, what, bytes) in std::mem::take(&mut owed.writes) {
         crate::crash_trail::note(crate::crash_trail::Kind::BackValue, address, bytes as u64, 0, 0);
-        what.write(address as *mut u8, bytes);
+        // A list recorded before an unmap can reach this queue after the
+        // mapping is gone. Keep the original store and write-watch path.
+        if super::unpaid::mark_lands(address, bytes) {
+            what.write(address as *mut u8, bytes);
+        }
     }
     for (fence, value) in &owed.signals {
         crate::fence::set(fence.address() as This, *value);
@@ -527,10 +532,16 @@ fn pump(s: &mut State) {
     }
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
-    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
-        let mut batch_words: Vec<u64> = Vec::new();
+    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>, words: usize| {
+        // Already counted by submit_batch. Reserve before taking the mapping guard.
+        // The stream and at most one barrier per segment fit. A generated prelude
+        // can still grow the vector in the ordinary way.
+        let mut batch_words: Vec<u64> = Vec::with_capacity(words + items.len());
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
-        let mut o = Owed::default();
+        let mut o = Owed {
+            segments: Vec::with_capacity(items.len()),
+            ..Owed::default()
+        };
         let mut any_commands = false;
         let mut pending_barrier = false;
         // Hold `BUILDING.read()` across `move_epoch` / address resolution AND
@@ -593,11 +604,18 @@ fn pump(s: &mut State) {
                     res
                 };
                 segment.expand_rects();
+                let own_words = batch_words.len();
                 if let Some((w, b)) = resolved {
                     batch_words.extend_from_slice(&w);
                     keep_bytes.push(b);
                 } else {
                     batch_words.extend_from_slice(segment.stream.words());
+                }
+                // Correct the wire pass offset in submission order. This also handles
+                // pinned segments and preserves the recorded offsets for a later replay.
+                let wires_to = super::wire_overlay::submitted(&segment.stream);
+                if !wires_to.is_empty() {
+                    segment.stream.move_wires(&mut batch_words[own_words..], &wires_to);
                 }
                 any_commands = true;
             }
@@ -634,7 +652,7 @@ fn pump(s: &mut State) {
             let w = seg.stream.words().len();
             let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
-                submit_chunk(std::mem::take(&mut chunk));
+                submit_chunk(std::mem::take(&mut chunk), words);
                 non_empty = 0;
                 words = 0;
                 first = false;
@@ -646,7 +664,7 @@ fn pump(s: &mut State) {
             chunk.push((seg, barrier));
         }
         if !chunk.is_empty() {
-            submit_chunk(chunk);
+            submit_chunk(chunk, words);
         }
     };
     let mut run = |queue: usize, segments: Vec<Arc<Segment>>| {
@@ -909,13 +927,31 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
     }
     workers();
     complete();
-    let mut s = state();
-    if s.held.holds_work(queue as usize) {
+    signal_locked(&mut state(), queue as usize, fence, value);
+}
+
+fn signal_locked(s: &mut State, queue: usize, fence: This, value: u64) {
+    if s.held.holds_work(queue) {
         crate::fence::keep(fence);
-        s.held.push(queue as usize, Item::Signal(fence as usize, value));
-        pump(&mut s);
+        s.held.push(queue, Item::Signal(fence as usize, value));
     } else {
         enqueue_signal(HeldFence::keep(fence), value);
+    }
+    // A different queue may already need this signal. Once it is in the
+    // FIFO, pending_fence_value can admit that work behind it. An immediate
+    // payment produces no completion to wake the blocked queue.
+    pump_if_held(s);
+}
+
+// Called only from the title's CPU fence method after it releases the
+// waiters lock. The submit and completion workers use fence::set directly.
+pub(crate) fn cpu_signaled() {
+    pump_if_held(&mut state());
+}
+
+fn pump_if_held(s: &mut State) {
+    if !s.held.is_empty() {
+        pump(s);
     }
 }
 
@@ -1313,6 +1349,82 @@ mod tests {
         assert_eq!(crate::fence::value(f), 9);
         crate::fence::set(f, 1);
         assert_eq!(pending_fence_value(owner.address()), 1, "no old signal left in the FIFO");
+    }
+
+    #[test]
+    fn a_free_queue_wakes_cross_queue_fence_waits_in_fifo_order() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED a_free_queue_wakes_cross_queue_fence_waits_in_fifo_order: no Metal bridge");
+            return;
+        }
+        // Local held state excludes the completion worker's 50 ms sweep.
+        // Pin the submit worker before the first signal to make the exact
+        // FIFO order observable without clocks or an early CPU payment.
+        let mut s = State { refreshed: u64::MAX, held: Held::new() };
+        let queues = std::array::from_fn::<_, 3, _>(|_| crate::queue::test_queue());
+        let [q1, q2, q3] = queues.map(|q| q as usize);
+        let a = HeldFence::for_test();
+        let b = HeldFence::for_test();
+        let (fa, fb) = (a.address() as This, b.address() as This);
+        let pause = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = pause.0.lock().unwrap();
+        enqueue_submit(SubmitJob::Sync(pause.clone()));
+
+        // The two waiters cannot satisfy each other. Q1 must first reach
+        // A7. Insert Q3 first so reaching A7 needs another pump iteration.
+        s.held.push(q3, Item::FenceWait(HeldFence::keep(fb), 9));
+        signal_locked(&mut s, q3, fa, 8);
+        s.held.push(q2, Item::FenceWait(HeldFence::keep(fa), 7));
+        signal_locked(&mut s, q2, fb, 9);
+        signal_locked(&mut s, q1, fa, 6);
+        let blocked = s.held.holds_work(q2) && s.held.holds_work(q3);
+        let below = (pending_fence_value(a.address()), pending_fence_value(b.address()));
+        signal_locked(&mut s, q1, fa, 7);
+        let drained = s.held.is_empty();
+        let visible = (crate::fence::value(fa), crate::fence::value(fb));
+        let fifo: Vec<_> = SUBMIT.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|job| match job {
+            SubmitJob::Signal { fence, value, .. } if [a.address(), b.address()].contains(&fence.address()) => {
+                Some((fence.address(), *value))
+            }
+            _ => None,
+        }).collect();
+
+        // Let the signals go even when checking the old behavior.
+        pump(&mut s);
+        drop(gate);
+        flush_submits();
+        for q in queues {
+            crate::object::release_ref(q);
+        }
+        assert!(blocked);
+        assert_eq!(below, (6, 0));
+        assert!(drained, "a free producer deferred the consumers until another call");
+        assert_eq!(visible, (0, 0), "a pending GPU signal became visible to the CPU");
+        assert_eq!(fifo, [(a.address(), 6), (a.address(), 7), (b.address(), 9), (a.address(), 8)]);
+    }
+
+    #[test]
+    fn cpu_fence_signal_pumps_waiting_metal_queue() {
+        if !super::super::on() || super::super::metal().is_none() {
+            println!("SKIPPED cpu_fence_signal_pumps_waiting_metal_queue: no Metal bridge");
+            return;
+        }
+        let q = crate::queue::test_queue();
+        let owner = HeldFence::for_test();
+        let f = owner.address() as This;
+        let signal = crate::object::slot::<extern "system" fn(This, u64) -> crate::object::HRESULT>(f, 0x50);
+        wait(q, f, 7);
+        let blocked = state().held.holds_work(q as usize);
+        assert_eq!(signal(f, 6), crate::object::S_OK);
+        let below = state().held.holds_work(q as usize);
+        assert_eq!(signal(f, 7), crate::object::S_OK);
+        let ready = !state().held.holds_work(q as usize);
+        // The unpatched path also needs to leave the shared queue clean.
+        run_ready();
+        crate::object::release_ref(q);
+        assert!(blocked && below, "a CPU signal below the target released the queue");
+        assert!(ready, "the CPU signal left Metal waiting for a present or timer");
+        assert_eq!(crate::fence::value(f), 7);
     }
 
     #[test]

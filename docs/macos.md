@@ -118,6 +118,19 @@ Later work replaces the Windows host underneath the title. That needs a Rosetta 
 
 Run `./setup.sh` from the top of the repository. It checks the Mac, installs the Homebrew tools, builds checksum-verified x86_64 GMP, Nettle, GnuTLS, FreeType and SDL2, builds CrossOver Wine, adds D3DMetal from the Game Porting Toolkit in Downloads, and builds VIctory. The only manual step is downloading the toolkit from Apple. A clean run on an M4 on 24 November 2026 finished without help, and the full suite then passed (343 passed, 0 failed).
 
+### R7 defaults in v0.1.9
+
+R7 keeps the v0.1.8 settings below and adds these switches. The [launch script](../tools/macos/zver-r7.sh) lists every default.
+
+- `VICTORY_FRAMEGEN_TRAIL=1` keeps nearly stationary trim out of the road history at the rear tires in generated frames. `=0` brings the behavior of v0.1.8 back.
+- `VICTORY_FRAMEGEN_WIRES=1` follows overhead wires against open sky in generated frames. `=0` leaves the standard wire overlay alone.
+- `VICTORY_WIRE_OVERLAY=1` draws eligible wires from the coverage and depth of the current frame.
+- `VICTORY_FRAMEGEN_HITCH=1` skips one generated frame after a severe stall. `=0` brings the behavior of v0.1.8 back.
+- `VICTORY_AMBIENT_LAYERS=1` keeps separate depths in the ambient light grid.
+- `VICTORY_METAL_COPY_OVERLAP=1` orders compute copies that write the same game memory through different Metal buffers.
+- `VICTORY_DSTORAGE_BATCH=oldest` favors older storage requests. `=1` is the v0.1.8 value.
+- `VICTORY_METALFX_EDGE_BOUNDS=0` keeps the measured edge limit off. See [checking trails](#checking-trails-behind-the-car) before changing it.
+
 ### R7 defaults in v0.1.8
 
 R7 keeps the v0.1.7 settings below and adds these switches.
@@ -505,6 +518,7 @@ None of these changes the default. Each is read from the environment when the ga
 | `VICTORY_FRAMEGEN_DETAIL=1` | Off by default; with `VICTORY_FRAMEGEN_ROAD=1`. A generated frame is sampled from two pictures between their pixels, which takes fine detail from it: every other picture shown was softer than its neighbours. It gets that detail back, within the colours around each pixel. Where the picture steps from light to dark within a pixel, as in leaves before the sky, nothing is added: sharpened, they are lone dots. On 36 recorded pairs with a known middle frame, the median of the title's own fine detail far away is 80 % instead of 74, on the road 66 instead of 61. |
 | `VICTORY_FRAMEGEN_SHADE=2` | `2` in R7 from v0.1.8, `1` before; off by default; with `VICTORY_FRAMEGEN_ROAD=1`. In a street under trees the spots of light on the road were taken for a change of the car's own shadow: each generated frame had marbled, torn patches behind and beside the car. The car's shadow is what stays dark at the same place of the screen for a dozen frames, no farther to its side than about its own width (a verge in the shade stays dark as well); everything else is carried along with the road as the title drew it, and close to that shadow the newer frame's own pixels stand. Road that something nearer hides in both frames is not drawn: a rock beside the road had a bright bite taken out of it. Only below 1.3 m a frame and only while spots run by; elsewhere the picture is the same bit for bit. On 13 recorded pairs with a known middle frame: wrong patches near the car 143 to 109, elsewhere 235 to 180, mean error 7 % lower, 1.3 ms less GPU time for such a frame. With `1`, road darker than the brightest road beside the car for a dozen frames counts as the car's shadow. Between street lamps, and by day beside white lines, that is nearly all of it: it stood still in every generated frame, half a step from its place. With `2` only a place where the shadow's edge shows in the frames themselves is held, everything else is carried along, and a white line no longer counts as the brightest road. Drawn drives, road nearer than 25 m, levels off with `1` and with `2`: night at 0.8 m a frame 5.1 to 0.4 from behind the car and 2.1 to 0.7 from the driver's seat, by day under trees at 0.6 m 9.6 to 0.3 and 4.1 to 0.9. Not measured in the game yet. |
 | `VICTORY_FRAMEGEN_LAMP=2` | `2` in R7 from v0.1.8, `1` before; off by default; with `VICTORY_FRAMEGEN_ROAD=1`. At night the car drives in light that stands still on the screen: a pool of it around the car, its own lamps. Road that had just come out of the dark into that light was drawn as dark as it was remembered, a black strip behind and beside the car in every generated frame, bright again in the next real one. With `1` a place is as bright as both frames show it at this place of the screen, if the same ground looks different in the two; paint, joints and shadows on the road look the same in both and are left alone. With `2` the road behind the car is made of both frames as well: what stands still on the screen there (the car's own shadow, the pools of its lamps) is mixed from what the two show at that very place, what lies on the road (its grain, joints and paint, the pool of a street lamp) is moved along, and which of the two a place is, is told by what the frames agree on. When the car passes a street lamp its shadow swings round and both used to tear, in about a third of the generated frames at speed. The glow of other cars' lamps on the road and the shadows under those cars go along with their cars. Where the light changes on both sides of the car at once (the shadow of a bridge, a flash) the strip behind it is still taken from the newer frame. Checked on drawn drives with a known middle frame (`tools/macos/tests/fg-seat.sh`, `fg-night.sh`, `fg-motion.sh`, `fg-rear.sh`; 1280 x 720 to 1920 x 1080), road behind the car over a whole street lamp to the next, levels off and share plainly wrong with v0.1.7 and with it: night 6.66 and 14.0 % to 3.82 and 3.0 % at 2.0 m a frame, 7.44 and 15.7 % to 3.82 and 2.5 % at 2.6 m; day 4.33 and 2.0 % to 3.41 and 1.4 % at 3.0 m. Not measured in the game yet. `1` restores the previous behavior, `0` turns both off. |
+| `VICTORY_FRAMEGEN_TRAIL=1` | On with stable road generation in v0.1.9. Rejects nearly stationary trim from the ground history at the rear tires. When both frames show moving ground there, only ground motion and lighting may restore it. Set to 0 for the previous behavior. |
 | `VICTORY_FRAMEGEN_QUEUE=1` | Off by default; with `VICTORY_FRAMEGEN=mvfg` or `=metalfx`. In the game (23 December 2026, a frame of 57 ms) every picture was shown with it, and it is what lets the title's frame stand near the middle between its generated neighbours: see `VICTORY_FRAMEGEN_PACE=even` and `=seen` below. The generated picture and the title's frame go to the display by a command queue of their own. On the title's queue the title's frame is handed over once a drawable is free, which is when the picture before it reaches the display; by then the title has committed much of its next frame, and the picture waits behind that work and is shown late. On its own queue it waits for its pictures alone (a shared event the title's queue signals after the copy and after the generation; a buffer that ends in an error signals from its handler, a replaced queue from the CPU). A slot of the ring is not written again before its last picture is drawn: up to six slots instead of three. `VICTORY_FRAMEGEN_TIMES=1` logs when each picture was handed over, when the GPU drew it and when the display showed it; `VICTORY_FRAMEGEN_QUEUE_AB=<n>` uses the queue in every other stretch of n frames only, for comparing the two in one run. |
 | `VICTORY_FRAMEGEN_FREE=1` | Off by default; with `VICTORY_FRAMEGEN_QUEUE=1`. The thread that hands the pictures to the display does so without the bridge's submit lock. The thread that encodes the title's work holds that lock for a batch at a time and takes it again at once while more are waiting, so a finished picture could wait for the last of them; the display's own queue needs no order with the title's, as an event says when a picture is there. By halves with `VICTORY_METAL_AB=display_free`. |
 | `VICTORY_FRAMEGEN_FIRST=1` | Off by default. The same thread runs in macOS's user-interactive class (47). It was made like any other (31), under the title's recording threads (40 with `VICTORY_THREAD_PRIORITY=record_high`), our streaming workers and the pool (36), for a few tenths of a millisecond of work a picture. By halves with `VICTORY_METAL_AB=display_first`; `=display` turns both. With `VICTORY_FRAMEGEN_TIMES=1` each picture's line says when its frame was told of (`put`), when this thread began with it (`woke`), had a drawable (`drawable`) and was past the lock (`through`), and the half (`side`). |
@@ -582,7 +596,60 @@ None of these changes the default. Each is read from the environment when the ga
 
 To find what the estimate costs on the GPU in a scene, `VICTORY_AMBIENT_PROBE=<n>` leaves its passes out in turn, each step for `n` frame lines: nothing, the gather, the creases' shade, the reflections' hold, the keeping, the raising, every pass. The estimate's line ends with the step the frame line above it was measured with (`probe (VICTORY_AMBIENT_PROBE) step 1 of 7: these frames were recorded without the gather ...`), so one run gives the frame line's GPU time with and without each part. The picture changes with the steps. Each pass is also named among its list's pipelines (`[ambient estimate: gather]` and so on), so a `slow host submission` or `slow host list` line says when a slow list holds one. In a diagnostics build with `VICTORY_GPU_TIMING=1` and `VICTORY_D3D12_DRED=1`, a slow list also logs `slow list commands by kind`, since GPU timestamps read 0 under D3DMetal.
 
+## Checking the first playable frame on Standard
+
+From v0.1.9, the first 1920×1080 menu picture lets the R7 MetalFX and MVFG path prepare the usual 1280×720 scaler in the background. The first real upscale still checks the dimensions, formats, exposure and content sizing. A different request takes precedence. A failed early build can retry, and the first temporal frame starts with fresh history.
+
+The worker prepares the output shaders and, with ambient estimation enabled, the lighting shaders. Lighting buffers and history are initialized on the first real request. A missing output shader gets one fresh attempt on demand. A missing lighting pass triggers a retry of the entire set to keep writers and readers consistent. If both output paths fail, the renderer discards the old temporal history and reports the first lost output.
+
+With `VICTORY_FRAMEGEN_TIMES=1`, the `UPMODE use` lines report what ran. Mode 0 scales the source directly, 1 sharpens the MetalFX result, and 2 packs the MetalFX result without sharpening. The cumulative counts are `plain`, `resets` and `copies`. A reset can have several causes. Add the corresponding values to decode `reason` (1 for a title cut, 2 for first use, 4 for a change of context or depth convention, 8 for a change of scaler, 16 for a missed present and 32 for a gap of at least 500 ms). Preparation time alone does not tell you how many frames used mode 0.
+
+On a Mac with MetalFX, run the following from the source root. These checks use generated inputs and leave game files alone.
+
+```sh
+sh tools/macos/tests/upscale-early.sh
+sh tools/macos/tests/fg-slots.sh
+sh tools/macos/tests/fg-night.sh --ramps
+sh tools/macos/tests/fg-corner.sh
+sh tools/macos/tests/fg-motion.sh
+for pane in 6 7 8 9; do
+    FG_SEAT_GLASS=$pane sh tools/macos/tests/fg-seat.sh --drive 3 --view seat
+done
+```
+
+The pane tests include a varying windshield streak and an opaque stripe. Check both, since applying a glass correction to painted trim can reveal the road through it.
+
+## Checking trails behind the car
+
+These controls affect different stages of rendering. Keep the same render size, sharpness, route and camera. Test one change at a time. The [R7 profile](../tools/macos/zver-r7.sh) and the bridge supply the defaults. An older launcher may lack their individual controls.
+
+| Setting | Standard | What to compare |
+| --- | --- | --- |
+| `VICTORY_FRAMEGEN_TRAIL` | `1` with stable road generation | Lane paint and the shadow below the tires in generated pictures. Set `0` to restore the previous road history. |
+| `VICTORY_METALFX_EDGE_BOUNDS` | `0` | Try `4` to limit color left on the road at the lower edge of the body in real frames. Check generated frames for new edge errors. `2` uses a shorter history. `0` leaves the normal sharpened result alone. |
+| `VICTORY_FRAMEGEN_WIRES` | `1` | Overhead wires moving against open sky in generated pictures. Set `0` to keep the standard wire overlay alone. |
+
+The edge check uses a prepared color input, reversed depth, motion and exposure. It supports 1.5× through 2× scaling. It runs after MetalFX on the sharpening path with the wire or shadow preparation pass active. With the 1280 × 720 render grid, two R32Uint history textures occupy about 7 MiB before alignment. Ambiguous surfaces keep the original result. Wire tracking requires camera fitting, separate HUD composition, the wire overlay and compatible SDR targets through 1920 × 1080. It skips the pair on a cut, incompatible capture, failed camera fit or overflow.
+
+These synthetic checks exercise the two rendering stages. A finer reference compares each changed pixel with 256 independent samples. The rear test also checks moving traffic, visible lamp changes, poles and the inside of the bumper.
+
+```sh
+sh tools/macos/tests/fg-trailing.sh
+sh tools/macos/tests/fg-rear.sh --r7-lamps --cross --scale 1.5
+sh tools/macos/tests/wire-overlay.sh
+sh tools/macos/tests/wire-motion.sh
+for width in 1280 1152 1024 960; do
+    EDGE_WIDTH=$width EDGE_TRUTH=16 EDGE_PACKED=1 VICTORY_METALFX_FAST_PACK=1 \
+        VICTORY_METAL_SHARPEN_TILE=1 sh tools/macos/tests/upscale-edge.sh cyan slide halton
+done
+EDGE_CASES="cut exposure motion stairs lock turn lamp" sh tools/macos/tests/upscale-edge.sh cyan slide r2
+```
+
+For the rear test, `ghost_pct` uses only cases where the endpoint is already far from the reference midpoint. A pixel can qualify for either or both endpoints. The percentage describes the difficult samples in that region. In the edge test, a return code of 2 signals a missing test condition, including an edge with no coverage.
+
 ## Selected ZverDVD changes
+
+See [v0.1.9 changes and test scope](changes-v0.1.9.md).
 
 For current values, see [R7 defaults in v0.1.7](#r7-defaults-in-v017).
 See [source credits](../NOTICE.md#selected-changes-through-zverdvd-040) for the
@@ -593,11 +660,12 @@ predict SebMac frame times.
 
 | Switch | What it does | Historical upstream result |
 |---|---|---|
-| `VICTORY_METAL_SKIP_DISPATCH=<hash>,...` | With `VICTORY_AMBIENT=estimate` and `VICTORY_ALPHA_LIGHT=0`, skip direct and indirect dispatches for 33 lighting programs. Keep the barriers and the programs needed by the phone display and the counter clears. Mixing in original light or enabling the ambient probe also disables the skip. A saved full list from the earlier profile migrates in memory. Custom lists retain their other entries. | Earlier results used a different list. |
-| `VICTORY_DSTORAGE_BATCH=1` | Prefer the eligible batch with the fewest bytes remaining. `oldest` tries earlier status requests first. This optional setting changes queue priority while keeping completion ordering and starvation protection. | No matched local comparison yet. |
+| `VICTORY_METAL_SKIP_DISPATCH=<hash>,...` | With `VICTORY_AMBIENT=estimate` and `VICTORY_ALPHA_LIGHT=0`, skip direct and indirect dispatches for 32 lighting programs in the preview. Keep the barriers and the programs needed by the phone display and the counter clears. Mixing in original light or enabling the ambient probe also disables the skip. A saved full list from the earlier profile migrates in memory. Custom lists retain their other entries. | Earlier results used a different list. |
+| `VICTORY_DSTORAGE_BATCH=1` | Prefer the eligible batch with the fewest bytes remaining. `oldest` tries earlier status requests first. The preview selects `oldest` for status requests and keeps completion ordering and starvation protection. | No matched local comparison yet. |
 | `VICTORY_METAL_RECT_VERTEX=1` | Rectangle lists whose vertex program allows it (tiled lighting, weathering) are completed by that program and drawn as triangles. Before, a mesh program completed them, and an M1 Max waits before a pass that draws meshes indirectly after compute work. | GPU −1.7 ± 0.3 ms |
 | `VICTORY_METAL_NOBOUNDS_ALL=1` | Every compute program of the title is built without the converter's bounds checks. Its writes to buffer views stay inside the view, an access of title memory that no page holds stays in our own empty page, other reads are not checked. `VICTORY_METAL_BOUNDS_KEEP=<hash>,...` keeps the checks of the programs it names, and graphics programs keep theirs. Part of the shader cache's key. | GPU −0.8 to −1.0 ms |
 | `VICTORY_NOFENCE=1` | The 32 programs that gather the volumetric light read a texture through a read-only view until they first write it, so the converter puts no fence there. `all` or a list of hashes takes other programs. Part of the shader cache's key. | −0.75 ± 0.08 ms in those programs |
+| `VICTORY_METAL_COPY_OVERLAP=1` | On in Standard from v0.1.9. With compute copies enabled, two Metal buffers referring to the same range of game memory receive a barrier if one copy writes bytes used by the other. Separate game addresses remain distinct. Use `count` to observe without adding barriers or `0` to use only buffer identity. |
 | `VICTORY_METAL_COPIES_IN_COMPUTE=1` | A run of small buffer copies (whole words, 1 MiB at most each) beside compute work is made by a kernel in the compute encoder that is open, not in a blit encoder between two others. Memory barriers keep the order. | −0.46 ± 0.07 ms between encoders |
 | `VICTORY_METAL_PULL_ONE_ENC=1` | The kernels that prepare a pass's pulled meshes share one encoder with the preparation before them. | −0.29 ± 0.08 ms between encoders |
 | `VICTORY_HALVES_SITE_SLOTS=1` | One barrier fewer in the two programs of the sun's shadows; see the table above. | −0.16 ± 0.10 ms |
