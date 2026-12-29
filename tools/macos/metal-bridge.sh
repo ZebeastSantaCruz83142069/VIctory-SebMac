@@ -3492,12 +3492,17 @@ static void fg_turn_seen(u64 pair, double at, int hand)
 // generated picture has replaced what was on the screen. Its handler runs under a millisecond later.
 static void fg_turn_first(void)
 {
-    for (int i = 0; i < 100; i++) { // 25 ms at most
+    // A scheduler delay is part of the 25 ms budget. Keep the iteration
+    // limit too, so a stuck clock or interrupted sleep cannot strand a pair.
+    const double deadline = fg_clock() + 0.025;
+    for (int i = 0; i < 100; i++) {
         os_unfair_lock_lock(&fg_turn_lock);
         const int waits = fg_turn.drawable != nil;
         os_unfair_lock_unlock(&fg_turn_lock);
         if (!waits) break;
-        usleep(250);
+        const double left = deadline - fg_clock();
+        if (!(left > 0.0)) break;
+        usleep((unsigned)ceil(fmin(250.0, left * 1e6)));
     }
     fg_turn_go(1);
 }
