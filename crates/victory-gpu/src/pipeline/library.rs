@@ -731,7 +731,10 @@ struct MetalHistory {
 
 impl MetalHistory {
     const fn new() -> Self {
-        Self { late: AtomicBool::new(false), last: Mutex::new(None) }
+        Self {
+            late: AtomicBool::new(false),
+            last: Mutex::new(None),
+        }
     }
 
     // The first request wakes one existing worker. A new request during
@@ -741,7 +744,9 @@ impl MetalHistory {
     }
 
     fn remaining(last: Option<Instant>, at: Instant, interval: Duration) -> Duration {
-        last.map_or(Duration::ZERO, |t| interval.saturating_sub(at.saturating_duration_since(t)))
+        last.map_or(Duration::ZERO, |t| {
+            interval.saturating_sub(at.saturating_duration_since(t))
+        })
     }
 
     // Called with the work queue locked. Never wait here for disk I/O.
@@ -751,7 +756,9 @@ impl MetalHistory {
         }
         match self.last.try_lock() {
             Ok(last) => Self::remaining(*last, clock(), LATE_EVERY),
-            Err(std::sync::TryLockError::Poisoned(e)) => Self::remaining(*e.into_inner(), clock(), LATE_EVERY),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                Self::remaining(*e.into_inner(), clock(), LATE_EVERY)
+            }
             Err(std::sync::TryLockError::WouldBlock) => LATE_EVERY,
         }
     }
@@ -771,7 +778,11 @@ impl MetalHistory {
                 Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
             }
         };
-        let interval = if self.late.load(Ordering::Acquire) { LATE_EVERY } else { SAVE_EVERY };
+        let interval = if self.late.load(Ordering::Acquire) {
+            LATE_EVERY
+        } else {
+            SAVE_EVERY
+        };
         if !force && !Self::remaining(*last, clock(), interval).is_zero() {
             return Ok(None);
         }
@@ -800,13 +811,23 @@ pub(super) fn history_idle() -> Duration {
 }
 
 fn save_history(dir: &std::path::Path, metal: bool, force: bool) {
-    if metal && !force && !USED_CHANGED.load(Ordering::Acquire) && !METAL_HISTORY.late.load(Ordering::Acquire) {
+    if metal
+        && !force
+        && !USED_CHANGED.load(Ordering::Acquire)
+        && !METAL_HISTORY.late.load(Ordering::Acquire)
+    {
         return;
     }
-    let write = || save_early(dir, &USED_CHANGED, || {
-        used().as_ref().map(Used::list).unwrap_or_default()
-    });
-    let result = if metal { METAL_HISTORY.save(force, Instant::now, write) } else { write() };
+    let write = || {
+        save_early(dir, &USED_CHANGED, || {
+            used().as_ref().map(Used::list).unwrap_or_default()
+        })
+    };
+    let result = if metal {
+        METAL_HISTORY.save(force, Instant::now, write)
+    } else {
+        write()
+    };
     match result {
         Err(e) => tracing::warn!(error = %e, "early pipeline list not saved, will retry"),
         Ok(Some(early)) => tracing::info!(early, "saved early pipeline list"),
@@ -1817,20 +1838,40 @@ mod tests {
         assert!(history.request());
         assert_eq!(history.idle(|| start), Duration::ZERO);
         let clock = std::cell::Cell::new(start);
-        assert_eq!(history.save(false, || clock.get(), || {
-            clock.set(t(250)); // measure from disk completion
-            Ok(Some(1))
-        }).unwrap(), Some(1));
+        assert_eq!(
+            history
+                .save(
+                    false,
+                    || clock.get(),
+                    || {
+                        clock.set(t(250)); // measure from disk completion
+                        Ok(Some(1))
+                    }
+                )
+                .unwrap(),
+            Some(1)
+        );
         for ms in [251, 500, 1100, 2249] {
             assert_eq!(history.request(), ms == 251);
-            assert_eq!(history.save(false, || t(ms), || panic!("early write")).unwrap(), None);
+            assert_eq!(
+                history
+                    .save(false, || t(ms), || panic!("early write"))
+                    .unwrap(),
+                None
+            );
         }
         assert_eq!(history.idle(|| t(2249)), Duration::from_millis(1));
         // No new batch. The worker wakes on its own shortened idle timer.
         assert_eq!(history.idle(|| t(2250)), Duration::ZERO);
-        assert_eq!(history.save(false, || t(2250), || Ok(Some(2))).unwrap(), Some(2));
+        assert_eq!(
+            history.save(false, || t(2250), || Ok(Some(2))).unwrap(),
+            Some(2)
+        );
         assert_eq!(history.idle(|| t(2250)), SAVE_EVERY);
-        assert_eq!(history.save(false, || t(22400), || Ok(Some(3))).unwrap(), Some(3));
+        assert_eq!(
+            history.save(false, || t(22400), || Ok(Some(3))).unwrap(),
+            Some(3)
+        );
     }
 
     #[test]
@@ -1848,7 +1889,10 @@ mod tests {
         std::fs::remove_dir(&target).unwrap();
         assert_eq!(history.idle(|| start), LATE_EVERY);
         assert_eq!(history.save(false, || start, write).unwrap(), None);
-        assert_eq!(history.save(false, || start + LATE_EVERY, write).unwrap(), Some(1));
+        assert_eq!(
+            history.save(false, || start + LATE_EVERY, write).unwrap(),
+            Some(1)
+        );
         assert_eq!(std::fs::read_to_string(target).unwrap(), "a".repeat(32));
         assert_eq!(history.idle(|| start + LATE_EVERY), SAVE_EVERY);
     }
@@ -1871,10 +1915,16 @@ mod tests {
         std::thread::scope(|s| {
             for _ in 0..8 {
                 s.spawn(|| {
-                    history.save(false, || start, || {
-                        writes.fetch_add(1, Ordering::Relaxed);
-                        Ok(Some(1))
-                    }).unwrap();
+                    history
+                        .save(
+                            false,
+                            || start,
+                            || {
+                                writes.fetch_add(1, Ordering::Relaxed);
+                                Ok(Some(1))
+                            },
+                        )
+                        .unwrap();
                 });
             }
         });
@@ -1895,11 +1945,19 @@ mod tests {
         assert!(history.request());
         std::thread::scope(|s| {
             s.spawn(|| {
-                history.save(false, || start, || save_early(dir.path(), &dirty, || {
-                    began.wait();
-                    resume.wait();
-                    vec!["a".repeat(32)]
-                })).unwrap();
+                history
+                    .save(
+                        false,
+                        || start,
+                        || {
+                            save_early(dir.path(), &dirty, || {
+                                began.wait();
+                                resume.wait();
+                                vec!["a".repeat(32)]
+                            })
+                        },
+                    )
+                    .unwrap();
             });
             began.wait();
             dirty.store(true, Ordering::Relaxed);
@@ -1911,9 +1969,18 @@ mod tests {
             assert_eq!(busy, LATE_EVERY);
             assert_eq!(skipped.unwrap(), None);
             // The explicit shutdown save bypasses the two second minimum.
-            assert_eq!(history.save(true, || start, || save_early(dir.path(), &dirty, || {
-                vec!["b".repeat(32), "a".repeat(32)]
-            })).unwrap(), Some(2));
+            assert_eq!(
+                history
+                    .save(
+                        true,
+                        || start,
+                        || save_early(dir.path(), &dirty, || {
+                            vec!["b".repeat(32), "a".repeat(32)]
+                        })
+                    )
+                    .unwrap(),
+                Some(2)
+            );
         });
         let target = dir.path().join(EARLY_FILE);
         let text = std::fs::read_to_string(&target).unwrap();
@@ -1921,9 +1988,16 @@ mod tests {
         assert!(next.wants(&"b".repeat(32), true));
         assert_eq!(next.list(), ["b".repeat(32), "a".repeat(32)]);
         assert_eq!(history.idle(|| start), SAVE_EVERY);
-        assert_eq!(history.save(false, || start + SAVE_EVERY, || {
-            save_early(dir.path(), &dirty, || panic!("stale delayed snapshot"))
-        }).unwrap(), None);
+        assert_eq!(
+            history
+                .save(
+                    false,
+                    || start + SAVE_EVERY,
+                    || { save_early(dir.path(), &dirty, || panic!("stale delayed snapshot")) }
+                )
+                .unwrap(),
+            None
+        );
         assert_eq!(std::fs::read_to_string(target).unwrap(), text);
     }
 

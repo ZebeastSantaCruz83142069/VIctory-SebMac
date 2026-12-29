@@ -922,28 +922,40 @@ impl Stream {
         // a later fixup may overlap one already applied.
         let mut patched = None;
         for f in &self.fixups {
-            let (handle, offset, wrap_offset, gpu, id) = if matches!(f.fix, Fix::PairIndex { .. } | Fix::WrapOffset { .. }) {
-                if let Some((va, res)) = last_root
-                    && va == f.va
-                {
-                    res
+            let (handle, offset, wrap_offset, gpu, id) =
+                if matches!(f.fix, Fix::PairIndex { .. } | Fix::WrapOffset { .. }) {
+                    if let Some((va, res)) = last_root
+                        && va == f.va
+                    {
+                        res
+                    } else {
+                        let res = resolve(f.va, f.len, true);
+                        last_root = Some((f.va, res));
+                        res
+                    }
                 } else {
-                    let res = resolve(f.va, f.len, true);
-                    last_root = Some((f.va, res));
-                    res
-                }
-            } else {
-                resolve(f.va, f.len, false)
-            };
+                    resolve(f.va, f.len, false)
+                };
             if patched.is_none() {
                 let moved = match f.fix {
-                    Fix::Place { handle: h, offset: o } => self.words[h] != handle || self.words[o] != offset,
+                    Fix::Place {
+                        handle: h,
+                        offset: o,
+                    } => self.words[h] != handle || self.words[o] != offset,
                     Fix::Gpu { word } => self.words[word] != gpu,
                     Fix::Bytes { unit, byte } => read_u64(&self.bytes, unit, byte) != gpu,
-                    Fix::PairIndex { unit, byte, first, uav } => {
-                        read_u32(&self.bytes, unit, byte) != super::pages::pair_index_of(first, id) + u32::from(uav)
+                    Fix::PairIndex {
+                        unit,
+                        byte,
+                        first,
+                        uav,
+                    } => {
+                        read_u32(&self.bytes, unit, byte)
+                            != super::pages::pair_index_of(first, id) + u32::from(uav)
                     }
-                    Fix::WrapOffset { unit, byte } => read_u32(&self.bytes, unit, byte) != wrap_offset as u32,
+                    Fix::WrapOffset { unit, byte } => {
+                        read_u32(&self.bytes, unit, byte) != wrap_offset as u32
+                    }
                 };
                 if !moved {
                     continue;
@@ -1105,24 +1117,58 @@ mod tests {
         let original = [0xa5u8; 24];
         s.dispatch(9, [64, 1, 1], (3, 4), &original, [1, 1, 1]);
         s.fix_bytes(&[
-            ArgFix::Gpu { byte: 8, va: 0x1000, len: 4 },
-            ArgFix::Gpu { byte: 8, va: 0x2000, len: 4 },
-            ArgFix::Gpu { byte: 8, va: 0x3000, len: 4 },
-            ArgFix::PairIndex { byte: 0, va: 0x4000, first: 100, uav: true },
-            ArgFix::WrapOffset { byte: 4, va: 0x4000 },
-            ArgFix::Gpu { byte: 16, va: 0x5000, len: 4 },
+            ArgFix::Gpu {
+                byte: 8,
+                va: 0x1000,
+                len: 4,
+            },
+            ArgFix::Gpu {
+                byte: 8,
+                va: 0x2000,
+                len: 4,
+            },
+            ArgFix::Gpu {
+                byte: 8,
+                va: 0x3000,
+                len: 4,
+            },
+            ArgFix::PairIndex {
+                byte: 0,
+                va: 0x4000,
+                first: 100,
+                uav: true,
+            },
+            ArgFix::WrapOffset {
+                byte: 4,
+                va: 0x4000,
+            },
+            ArgFix::Gpu {
+                byte: 16,
+                va: 0x5000,
+                len: 4,
+            },
         ]);
         let calls = RefCell::new(Vec::new());
         let (w, b) = s
             .resolved(|va, len, root| {
                 calls.borrow_mut().push((va, len, root));
-                let gpu = if va == 0x2000 || va == 0x5000 { va } else { u64::from_le_bytes([0xa5; 8]) };
+                let gpu = if va == 0x2000 || va == 0x5000 {
+                    va
+                } else {
+                    u64::from_le_bytes([0xa5; 8])
+                };
                 (0, 0, 0x40, gpu, Some(5))
             })
             .expect("patches");
         assert_eq!(
             *calls.borrow(),
-            [(0x1000, 4, false), (0x2000, 4, false), (0x3000, 4, false), (0x4000, 1, true), (0x5000, 4, false)]
+            [
+                (0x1000, 4, false),
+                (0x2000, 4, false),
+                (0x3000, 4, false),
+                (0x4000, 1, true),
+                (0x5000, 4, false)
+            ]
         );
         assert_eq!(w[4], b.as_ptr() as u64);
         let head = b[0].to_le_bytes();

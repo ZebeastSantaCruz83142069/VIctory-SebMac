@@ -794,7 +794,9 @@ fn work(kind: usize) {
                 // receives no further work. Keep normal jobs ahead of timers.
                 let delay = super::library::history_idle();
                 if !delay.is_zero() {
-                    let (held, waited) = work.wait_timeout(queues, delay).unwrap_or_else(|e| e.into_inner());
+                    let (held, waited) = work
+                        .wait_timeout(queues, delay)
+                        .unwrap_or_else(|e| e.into_inner());
                     queues = held;
                     if !waited.timed_out() {
                         continue;

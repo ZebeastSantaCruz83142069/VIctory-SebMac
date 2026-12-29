@@ -533,7 +533,10 @@ fn pump(s: &mut State) {
         // can still grow the vector in the ordinary way.
         let mut batch_words: Vec<u64> = Vec::with_capacity(words + items.len());
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
-        let mut o = Owed { segments: Vec::with_capacity(items.len()), ..Owed::default() };
+        let mut o = Owed {
+            segments: Vec::with_capacity(items.len()),
+            ..Owed::default()
+        };
         let mut any_commands = false;
         let mut pending_barrier = false;
         // Hold `BUILDING.read()` across `move_epoch` / address resolution AND
