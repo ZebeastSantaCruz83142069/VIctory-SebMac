@@ -7688,4 +7688,51 @@ mod tests {
         }
         m.release(buf.handle);
     }
+
+    /// Adapted from ZverDVD 0.6.5 (098a8d38), following WinMac #533 by
+    /// bgrishin. The render target alone must trigger the copy, without a UAV.
+    #[test]
+    fn a_photo_drawn_into_a_linear_target_lands_in_title_memory() {
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED a_photo_drawn_into_a_linear_target_lands_in_title_memory: no Metal bridge");
+            return;
+        };
+        let _kinds = crate::texback::force();
+        let (photo, other) = (crate::resource::test_target(960, 536, 28), crate::resource::test_target(536, 536, 28));
+        let (layout, at, size) = crate::resource::title_texture(photo).expect("linear photo target");
+        assert_eq!((layout.desc.swizzle, size), (victory_formats::texture::Swizzle::LINEAR, 960 * 536 * 4));
+        // SAFETY: the target stays alive and neither the GPU nor a landing writes while the bytes are read.
+        let memory = || unsafe { std::slice::from_raw_parts(at as *const u8, size) };
+        assert!(memory().iter().all(|&b| b == 0));
+        let (_, other_at, other_size) = crate::resource::title_texture(other).expect("control target");
+        for (paint, expected) in [
+            ([1.0, 0.0, 0.2, 1.0], [255_u8, 0, 51, 255]),
+            ([0.2, 0.0, 1.0, 1.0], [51, 0, 255, 255]),
+        ] {
+            let mut r = Recording::default();
+            for (target, color) in [(photo, paint), (other, [0.0, 1.0, 0.0, 1.0])] {
+                r.clear_target(&RtvRecord::whole(target), color, &[]);
+                r.colors = vec![Some(RtvRecord::whole(target))];
+                assert!(r.pass());
+            }
+            r.close();
+            let backs: Vec<_> = r.done.iter().flat_map(|segment| segment.texbacks.iter().cloned()).collect();
+            assert_eq!(backs.len(), 1, "only the camera target should be copied back");
+            for segment in &r.done {
+                let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            }
+            assert_eq!(m.errors(), 0);
+            crate::texback::land_all_metal(&backs);
+            let wrong = memory().chunks_exact(4).position(|texel| texel != expected);
+            assert_eq!(wrong, None, "first incorrect camera texel");
+            drop(backs);
+            drop(r);
+            // SAFETY: the control resource is still live and all writes have completed.
+            let untouched = unsafe { std::slice::from_raw_parts(other_at as *const u8, other_size) };
+            assert!(untouched.iter().all(|&b| b == 0));
+        }
+        crate::object::release_ref(photo);
+        crate::object::release_ref(other);
+    }
 }
