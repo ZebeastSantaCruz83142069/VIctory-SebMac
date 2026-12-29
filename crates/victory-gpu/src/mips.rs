@@ -123,6 +123,9 @@ use std::sync::atomic::{AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 #[cfg(any(windows, test))]
+#[path = "metal/mip_ahead.rs"]
+pub(crate) mod mip_ahead;
+#[cfg(any(windows, test))]
 mod bands;
 pub mod gap;
 #[cfg(all(windows, test))]
@@ -456,10 +459,6 @@ fn push(queue: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
     let before = queue.len();
     queue.extend(ops);
     PENDING.fetch_add((queue.len() - before) as u64, std::sync::atomic::Ordering::Release);
-}
-
-fn queue(ops: impl IntoIterator<Item = Op>) {
-    push(&mut OPS.lock().unwrap_or_else(|e| e.into_inner()), ops);
 }
 
 /// Whether a submission must drain first, or wait for another thread that
@@ -1140,11 +1139,18 @@ pub fn landed(into: Destination, ok: bool) {
         let _ = into.texture();
         MADE_EARLY.fetch_add(1, Relaxed);
     }
+    #[cfg(windows)]
+    let mut start_ahead = false;
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
         if let Some(upload) = d.upload {
-            queue([upload]);
+            let mut ops = OPS.lock().unwrap_or_else(|e| e.into_inner());
+            push(&mut ops, [upload]);
+            #[cfg(windows)]
+            if let Some(Op::Upload { into, .. }) = ops.last() {
+                start_ahead = mip_ahead::note(into);
+            }
         }
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
@@ -1159,6 +1165,10 @@ pub fn landed(into: Destination, ok: bool) {
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+    #[cfg(windows)]
+    if start_ahead {
+        mip_ahead::start();
+    }
 }
 
 /// One piece of an upload: title level `level` of slice `slice` (a volume's
@@ -2141,6 +2151,8 @@ pub(crate) fn remade(n: u64) {
 /// stands now, the kept textures; and the premises found wrong since the
 /// start, when one of the counts moved since the line last said them.
 pub(crate) fn line(frames: u64) {
+    #[cfg(windows)]
+    mip_ahead::line(frames);
     let c: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     let mb = |i: usize| c[i] as f64 / (1 << 20) as f64;
     let (live, buffers, kept, kept_bytes, stored) = with_mips(|m| {
@@ -2428,6 +2440,8 @@ mod tests {
 
     /// [`super::take`], with no stream to wait for.
     fn take() -> Vec<Op> {
+        #[cfg(windows)]
+        let _burst = mip_ahead::seal();
         let ops = super::take();
         queued(ops.len() as u64);
         ops

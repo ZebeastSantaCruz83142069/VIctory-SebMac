@@ -36,6 +36,8 @@ use super::Stream;
 use super::texture::{MetalTexture, Staging};
 #[cfg(windows)]
 use crate::mips::Op;
+#[cfg(windows)]
+use crate::mips::mip_ahead;
 use crate::resource::ResourceDesc;
 
 /// A placed resource description as it is compared: words 1 and 13 are
@@ -122,6 +124,8 @@ pub(crate) struct Hosted {
     bytes: u64,
     #[cfg(windows)]
     texture: OnceLock<Option<Arc<MetalTexture>>>,
+    #[cfg(windows)]
+    making: Mutex<()>,
 }
 
 static PREVIEWS: AtomicU64 = AtomicU64::new(0);
@@ -164,6 +168,8 @@ impl Hosted {
             bytes,
             #[cfg(windows)]
             texture: OnceLock::new(),
+            #[cfg(windows)]
+            making: Mutex::new(()),
         }))
     }
 
@@ -180,21 +186,44 @@ impl Hosted {
     /// The Metal texture, made here if it is not yet; none: Metal made none.
     #[cfg(windows)]
     pub(crate) fn texture(&self) -> Option<&Arc<MetalTexture>> {
-        self.texture
-            .get_or_init(|| {
-                let made = super::texture::for_handle(&resource_desc(&self.key), self.first).map(Arc::new);
-                match &made {
-                    Some(_) => {
-                        MADE.fetch_add(1, Relaxed);
-                        MADE_BYTES.fetch_add(self.bytes, Relaxed);
-                    }
-                    None => {
-                        NOT_MADE.fetch_add(1, Relaxed);
-                    }
-                }
-                made
-            })
-            .as_ref()
+        if let Some(ready) = self.texture.get() {
+            return ready.as_ref();
+        }
+        mip_ahead::get_or_make(&self.texture, &self.making, mip_ahead::on(), mip_ahead::met, || {
+            let made = self.allocate();
+            if made.is_none() {
+                NOT_MADE.fetch_add(1, Relaxed);
+            }
+            made
+        })
+    }
+
+    #[cfg(windows)]
+    fn allocate(&self) -> Option<Arc<MetalTexture>> {
+        let t = super::texture::for_handle(&resource_desc(&self.key), self.first)?;
+        MADE.fetch_add(1, Relaxed);
+        MADE_BYTES.fetch_add(self.bytes, Relaxed);
+        Some(Arc::new(t))
+    }
+
+    /// Predict the ordinary single-image BC reads only. The byte budget
+    /// uses the size of a tight upload, which excludes extra MSAA storage.
+    #[cfg(windows)]
+    pub(crate) fn eligible_ahead(&self) -> bool {
+        let d = resource_desc(&self.key);
+        d.dimension == 3
+            && d.depth_or_array_size == 1
+            && d.sample_count == 1
+            && d.flags & 7 == 0
+            && (1..=16384).contains(&d.width)
+            && (1..=16384).contains(&d.height)
+            && super::format::compressed(super::format::pixel(crate::resource::pc_format(d.format)))
+    }
+
+    /// An empty texture only. Its upload and publication still require the drain.
+    #[cfg(windows)]
+    pub(crate) fn prepare(&self) -> mip_ahead::Attempt {
+        mip_ahead::prepare(&self.texture, &self.making, || self.allocate())
     }
 
     /// Whether Metal was asked for it yet (it made one or none).
@@ -480,6 +509,7 @@ pub(crate) fn drain(stream: &mut Stream) -> (Vec<Staging>, u64) {
         return (Vec::new(), 0);
     }
     crate::mips::submission();
+    let _burst = mip_ahead::seal();
     let ops = crate::mips::take();
     let n = ops.len() as u64;
     (record(stream, ops), n)
@@ -678,6 +708,8 @@ mod tests {
             recorded: std::sync::atomic::AtomicBool::new(false),
             #[cfg(windows)]
             texture: OnceLock::new(),
+            #[cfg(windows)]
+            making: Mutex::new(()),
         };
         let tail = make(4);
         let mut exact = make(0);

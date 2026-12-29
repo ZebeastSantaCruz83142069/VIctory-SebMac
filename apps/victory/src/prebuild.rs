@@ -19,6 +19,7 @@
 //! takes up to seconds for one, and a first run that waited for them while it
 //! played stood still for 15 s at a time.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -45,6 +46,27 @@ fn source_for(candidates: &[Candidate], owner: Option<u64>) -> Option<Found> {
     candidates.iter().copied()
         .min_by_key(|&(found, shader)| (owner.is_some() && shader != owner, found))
         .map(|(found, _)| found)
+}
+
+/// The index admits only parsed containers with supported native programs.
+/// Keep exactly the bytes the title passes, excluding any following records.
+/// Raw files live throughout preparation. Reuse a packed record's allocation
+/// until Prebuild takes its own copy of the shader.
+fn container_bytes(bytes: Cow<'_, [u8]>) -> Option<Cow<'_, [u8]>> {
+    if !bytes.starts_with(b"DXBC") {
+        return None;
+    }
+    let size = u32::from_le_bytes(bytes.get(0x18..0x1c)?.try_into().ok()?) as usize;
+    if !(0x20..=bytes.len()).contains(&size) {
+        return None;
+    }
+    Some(match bytes {
+        Cow::Borrowed(data) => Cow::Borrowed(&data[..size]),
+        Cow::Owned(mut data) => {
+            data.truncate(size);
+            Cow::Owned(data)
+        }
+    })
 }
 
 /// One pipeline to make: a graphics or compute record of the pack.
@@ -152,12 +174,10 @@ pub fn run(paths: &[PathBuf], threads: usize, listed_only: bool) -> Result<()> {
         named.blend.len(),
     );
 
-    let container = |code: &[u8], owner: Option<u64>| -> Option<(Vec<u8>, HwStage)> {
+    let container = |code: &[u8], owner: Option<u64>| {
         let (f, i, stage) = source_for(programs.get(&shaderpack::program_id(code)?)?, owner)?;
-        let bytes = sources[f][i].bytes()?;
-        // As the title passes it: the container's own size.
-        let size = u32::from_le_bytes(bytes.get(0x18..0x1c)?.try_into().ok()?) as usize;
-        Some((bytes.get(..size)?.to_vec(), stage))
+        let bytes = sources.get(f)?.get(i)?.bytes()?;
+        Some((container_bytes(bytes)?, stage))
     };
     // A job's pipeline, or why it has none.
     let prepare = |job: Job| -> Result<Prebuild, String> {
@@ -449,6 +469,77 @@ fn program_ids(bytes: &[u8]) -> Vec<([u8; 24], HwStage)> {
 
 #[cfg(test)]
 mod tests {
+    /// A structurally valid container with one empty, unsupported part.
+    fn synthetic_container() -> Vec<u8> {
+        let mut bytes = vec![0; 44];
+        bytes[..4].copy_from_slice(b"DXBC");
+        bytes[0x14] = 1;
+        bytes[0x18] = 44;
+        bytes[0x1c] = 1;
+        bytes[0x20] = 36;
+        bytes[36..40].copy_from_slice(b"TEST");
+        bytes
+    }
+
+    #[test]
+    fn container_bytes_borrow_raw_and_trim_owned_storage_in_place() {
+        use super::{Cow, Source, container_bytes, sgd5};
+        let expected = synthetic_container();
+        let mut file = expected.clone();
+        file.extend_from_slice(b"following record");
+        let raw = Source::Raw { offset: 0, data: &file };
+        let Cow::Borrowed(bytes) = container_bytes(raw.bytes().unwrap()).unwrap() else {
+            panic!("raw containers must borrow the file");
+        };
+        assert_eq!(bytes, expected.as_slice());
+        assert_eq!(bytes.as_ptr(), file.as_ptr());
+
+        // A single stored DEFLATE block in an SGD5 marker record.
+        let len = u16::try_from(file.len()).unwrap();
+        let n = 12 + 5 + u32::from(len);
+        let mut record = vec![0, 0x41];
+        for word in [n, 0x000d_dce7, n, u32::from(len)] {
+            record.extend_from_slice(&word.to_le_bytes());
+        }
+        record.push(1);
+        let length_at = record.len();
+        record.extend_from_slice(&len.to_le_bytes());
+        record.extend_from_slice(&(!len).to_le_bytes());
+        record.extend_from_slice(&file);
+        let packed = Source::Packed(sgd5::records(&record)[0]);
+        let unpacked = packed.bytes().unwrap();
+        assert!(matches!(&unpacked, Cow::Owned(_)));
+        let allocation = unpacked.as_ptr();
+        let Cow::Owned(bytes) = container_bytes(unpacked).unwrap() else {
+            panic!("unpacked bytes must keep their allocation");
+        };
+        assert_eq!(bytes, expected);
+        assert_eq!(bytes.as_ptr(), allocation);
+        // A length that no longer matches its stored block is never indexed.
+        record[length_at] ^= 1;
+        assert!(Source::Packed(sgd5::records(&record)[0]).bytes().is_none());
+    }
+
+    #[test]
+    fn container_bytes_reject_incomplete_inputs_and_index_skips_unsupported_parts() {
+        use super::{Container, Cow, container_bytes, program_ids};
+        let mut bytes = synthetic_container();
+        assert!(Container::parse(&bytes).is_ok());
+        assert!(program_ids(&bytes).is_empty());
+        for n in 0..bytes.len() {
+            assert!(container_bytes(Cow::Borrowed(&bytes[..n])).is_none());
+            assert!(container_bytes(Cow::Owned(bytes[..n].to_vec())).is_none());
+        }
+        for size in [0u32, 31, 45, u32::MAX] {
+            bytes[0x18..0x1c].copy_from_slice(&size.to_le_bytes());
+            assert!(container_bytes(Cow::Borrowed(&bytes)).is_none());
+            assert!(container_bytes(Cow::Owned(bytes.clone())).is_none());
+        }
+        bytes[0x18..0x1c].copy_from_slice(&44u32.to_le_bytes());
+        bytes[0] = b'?';
+        assert!(container_bytes(Cow::Borrowed(&bytes)).is_none());
+    }
+
     #[test]
     fn r7_retains_learned_order_and_distinct_fallback_keys() {
         let extra = super::r7_supplement();
