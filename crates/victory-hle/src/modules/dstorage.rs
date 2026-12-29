@@ -1723,9 +1723,15 @@ fn read_source<'a>(request: &Request, input: &'a mut Vec<u8>) -> Result<Cow<'a, 
         if size > input.capacity() {
             input.reserve_exact(size - input.len());
         }
-        input.resize(size, 0);
-        read_into(request, input)?;
-        return Ok(Cow::Borrowed(input));
+        // Keep the initialized prefix for the worker. Alternating small and
+        // large reads need no repeated zero fill. read_into either fills this
+        // entire slice or fails, and never exposes a previous request's tail.
+        if input.len() < size {
+            input.resize(size, 0);
+        }
+        let source = &mut input[..size];
+        read_into(request, source)?;
+        return Ok(Cow::Borrowed(source));
     }
     let mut bytes = vec![0; size];
     read_into(request, &mut bytes)?;
@@ -2389,12 +2395,13 @@ mod tests {
         let (_dir, file) = file_with(&bytes);
         let mut out = [0u8; 1];
         let mut scratch = Vec::new();
-        for (offset, size) in [(32, 4096), (64, 512)] {
+        for (offset, size) in [(32, 4096), (64, 512), (1, 512 * 1024), (13, 0), (3, 3), (17, 8192)] {
             let req = request(ZLIB, out.as_mut_ptr().cast(), 1, file, offset, size);
             let source = read_source(&req, &mut scratch).expect("file read");
             assert!(matches!(&source, Cow::Borrowed(_)));
             assert_eq!(source.as_ref(), &bytes[offset as usize..offset as usize + size]);
         }
+        assert_eq!(scratch.len(), 512 * 1024);
         let reused = scratch.as_ptr();
         let oversized = request(ZLIB, out.as_mut_ptr().cast(), 1, file, 0, bytes.len());
         let source = read_source(&oversized, &mut scratch).expect("large file read");
@@ -2407,6 +2414,9 @@ mod tests {
         assert!(read_source(&short, &mut scratch).is_err());
         let valid = request(ZLIB, out.as_mut_ptr().cast(), 1, file, 1, 8);
         assert_eq!(read_source(&valid, &mut scratch).unwrap().as_ref(), &bytes[1..9]);
+        let full = request(ZLIB, out.as_mut_ptr().cast(), 1, file, 0, 512 * 1024);
+        assert_eq!(read_source(&full, &mut scratch).unwrap().as_ref(), &bytes[..512 * 1024]);
+        assert_eq!(scratch.as_ptr(), reused);
     }
 
     #[test]
