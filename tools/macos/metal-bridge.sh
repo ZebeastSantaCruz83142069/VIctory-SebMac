@@ -3836,6 +3836,15 @@ struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2],
 static id<MTLTexture> fg_depth[FG_SLOTS], fg_motion[FG_SLOTS], fg_gen[FG_SLOTS], fg_pdepth, fg_pmotion, fg_dil, fg_lvl;
 static id<MTLBuffer> fg_pbuf, fg_keys;
 static struct fg_inputs fg_in[FG_SLOTS], fg_pin;
+// After a discontinuity, this frame can supply color and depth to the
+// next MVFG pair. Its motion still points into the old view. Tag the slot
+// before pacing can skip it. The preceding slot's reset never propagates.
+static int fg_pair_reset(int mode, struct fg_inputs *current, const struct fg_inputs *prior, int changed)
+{
+    const int reset = current->reset || !prior || changed || !prior->valid;
+    if (mode == 2 && reset) current->reset = 1;
+    return reset;
+}
 static u64 bm_number; // VICTORY_METAL_BLINK_METER: the number of the last upscaling
 static u64 fg_context = ~0ull;
 static _Atomic u64 fg_n_hitch;
@@ -4420,11 +4429,23 @@ static const char *MVFG_SOURCE =
     "            }\n"
     "        }\n"
     "#if STABLE_FG\n"
-    "        // Two missing samples on one smooth surface would win the scatter as a\n"
-    "        // stationary point. Bridge a short break only between agreeing measurements.\n"
-    "        else if (!measured && fd > 0.97f * bd && prepDepth(o) == bd) {\n"
+    "        // A sloped road or wall gives the nearest depth to a neighbor.\n"
+    "        // Its missing vector would win the scatter as a stationary point.\n"
+    "        // Restore the center only where reversed depth continues linearly\n"
+    "        // through both sides of the joint. Do not cross a step in depth.\n"
+    "        else if (!measured && fd > 0.97f * bd) {\n"
+    "            const float here = prepDepth(o);\n"
+    "            const int2 step = nearest - o;\n"
+    "            const bool sheet = here == bd || (here > 0.99f * bd &&\n"
+    "                abs(prepDepth(o - step) + bd - 2.0f * here) < 0.002f * bd &&\n"
+    "                abs(prepDepth(o + 2 * step) + here - 2.0f * bd) < 0.002f * bd);\n"
+    "            if (sheet && here != bd) {\n"
+    "                from = o;\n"
+    "                bm = mT(k, mvB, o, k.rsz, k.vscale, measured);\n"
+    "            }\n"
+    "            // Two missing samples need agreement across the break.\n"
     "            bool paired = false;\n"
-    "            for (int axis = 0; axis < 2; ++axis) {\n"
+    "            for (int axis = 0; sheet && !measured && axis < 2; ++axis) {\n"
     "                const int2 d = axis == 0 ? int2(2, 0) : int2(0, 2);\n"
     "                if (any(o - d < 0) || any(o + d >= int2(k.rsz))) continue;\n"
     "                if (max(prepDepth(o - d), prepDepth(o + d)) > 1.03f * bd) continue;\n"
@@ -9945,7 +9966,7 @@ static void fg_submit(struct present_args *a)
     ui_sequence(a->frame, w);
     if (fg_mvfg()) {
         atomic_fetch_add(&fg_n_real, 1);
-        BOOL reset = fg_in[w].reset || l < 0 || fresh || !fg_in[l].valid;
+        BOOL reset = fg_pair_reset(fg_mode(), &fg_in[w], l >= 0 ? &fg_in[l] : NULL, fresh);
         // Keep the hysteresis up to date even when the raw interval is a gap.
         BOOL too_fast = fg_in[w].valid && fg_too_fast(fg_dt);
         if (!fg_in[w].valid) { atomic_fetch_add(&fg_n_noin, 1); fg_mfx_last = -1; }
@@ -12351,23 +12372,7 @@ static const char *WIRE_RESOLVE_SOURCE =
     "using namespace metal;\n"
     "struct P { uint2 size; float gain; float k; packed_float3 color; uint reversed; float2 shift; float2 scale;\n"
     "    depth2d<float, access::read> depth; float2 look; float dark; float pad; };\n"
-    "static inline float covered(texture2d_ms<half, access::read> cov, texture2d_ms<float, access::read> wire, constant P &a, uint2 p) {\n"
-    "    float2 q = float2(p) + a.shift, f = fract(q);\n"
-    "    int2 b = int2(floor(q));\n"
-    "    const uint n = cov.get_num_samples();\n"
-    "    float c = 0.0f, near = 0.0f;\n"
-    "    for (int i = 0; i < 4; i++) {\n"
-    "        int2 o = int2(i & 1, i >> 1);\n"
-    "        float w = (o.x ? f.x : 1.0f - f.x) * (o.y ? f.y : 1.0f - f.y);\n"
-    "        if (!(w > 0.0f)) continue;\n"
-    "        uint2 t = uint2(clamp(b + o, int2(0), int2(a.size) - 1));\n"
-    "        for (uint s = 0; s < n; s++) {\n"
-    "            float v = min(float(cov.read(t, s).r), 1.0f);\n"
-    "            if (v > 0.0f) { c += w * v; near = max(near, wire.read(t, s).r); }\n"
-    "        }\n"
-    "    }\n"
-    "    c = saturate(c / float(n) * a.gain);\n"
-    "    if (c <= 0.0f) return 0.0f;\n"
+    "static inline float wire_scene_depth(constant P &a, uint2 p) {\n"
     "    int2 base = int2(floor((float2(p) + a.look + 0.5f) * a.scale - 0.5f));\n"
     "    // A larger backing texture may hold an unrelated view outside the active grid.\n"
     "    int2 active = max(int2(round(float2(a.size) * a.scale)), int2(1));\n"
@@ -12377,7 +12382,33 @@ static const char *WIRE_RESOLVE_SOURCE =
     "        float d = a.depth.read(uint2(clamp(base + int2(i & 1, i >> 1), int2(0), hi)));\n"
     "        scene = a.reversed ? max(scene, d) : min(scene, d);\n"
     "    }\n"
-    "    return (a.reversed ? near * a.k < scene : 1.0f - near > scene + a.k) ? 0.0f : c;\n"
+    "    return scene;\n"
+    "}\n"
+    "static inline float covered(texture2d_ms<half, access::read> cov, texture2d_ms<float, access::read> wire, constant P &a, uint2 p) {\n"
+    "    float2 q = float2(p) + a.shift, f = fract(q);\n"
+    "    int2 b = int2(floor(q));\n"
+    "    const uint n = cov.get_num_samples();\n"
+    "    float c = 0.0f, scene = 0.0f;\n"
+    "    bool sampled = false;\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        int2 o = int2(i & 1, i >> 1);\n"
+    "        float w = (o.x ? f.x : 1.0f - f.x) * (o.y ? f.y : 1.0f - f.y);\n"
+    "        if (!(w > 0.0f)) continue;\n"
+    "        uint2 t = uint2(clamp(b + o, int2(0), int2(a.size) - 1));\n"
+    "        for (uint s = 0; s < n; s++) {\n"
+    "            float v = min(float(cov.read(t, s).r), 1.0f);\n"
+    "            if (v > 0.0f) {\n"
+    "                // A visible strand cannot reveal other samples behind a pole.\n"
+    "                // Empty pixels never read either depth. Share one scene lookup\n"
+    "                // across all samples, including the fractional jitter taps.\n"
+    "                const float wire_z = wire.read(t, s).r;\n"
+    "                if (!sampled) { scene = wire_scene_depth(a, p); sampled = true; }\n"
+    "                if (a.reversed ? wire_z * a.k < scene : 1.0f - wire_z > scene + a.k) continue;\n"
+    "                c += w * v;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    return saturate(c / float(n) * a.gain);\n"
     "}\n"
     "static inline float3 blend_wire(float3 v, float3 target, float dark, float c) {\n"
     "    float3 vt = max(v, float3(0.0f));\n"
@@ -12440,11 +12471,12 @@ static int wire_current(u64 coverage, u64 depth, u64 present)
 struct wire_resolve_params { uint32_t size[2]; float gain, k; float color[3]; uint32_t reversed; float shift[2], scale[2]; u64 depth; float look[2], dark, pad; };
 _Static_assert(sizeof(struct wire_resolve_params) == 72, "the kernel's struct P");
 
-static id<MTLComputePipelineState> wire_resolve_pipeline(int packed)
+static id<MTLComputePipelineState> wire_resolve_compile(int packed, unsigned attempt)
 {
-    static id<MTLComputePipelineState> pipelines[2];
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    static id<MTLComputePipelineState> wire_sets[2][2];
+    static dispatch_once_t once[2];
+    dispatch_once(&once[attempt], ^{
+        __strong id<MTLComputePipelineState> *pipelines = wire_sets[attempt];
         NSError *e = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:@(WIRE_RESOLVE_SOURCE) options:nil error:&e];
         NSString *names[2] = { @"wire_resolve", @"wire_resolve_rgb9e5" };
@@ -12454,7 +12486,14 @@ static id<MTLComputePipelineState> wire_resolve_pipeline(int packed)
             if (!pipelines[i]) fprintf(stderr, "victory_metal: wire overlay resolve (%s): %s\n", names[i].UTF8String, e.localizedDescription.UTF8String ?: "?");
         }
     });
-    return pipelines[packed ? 1 : 0];
+    return wire_sets[attempt][packed ? 1 : 0];
+}
+
+static id<MTLComputePipelineState> wire_resolve_pipeline(int packed)
+{
+    // A failed menu compile gets one fresh attempt on real demand.
+    // Keep the two sets immutable for concurrent callers.
+    return wire_resolve_compile(packed, 0) ?: wire_resolve_compile(packed, 1);
 }
 
 // Encodes K_WIRE_RESOLVE's operands `o` on `compute`; 1 when dispatched.
@@ -14496,9 +14535,6 @@ static const char *UPSCALE_TIDY_SOURCE =
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    const int c = (int(lane.y)+4)*16+int(lane.x)+4, e = (int(lane.y)+2)*12+int(lane.x)+2; const float zc = z[c];\n"
-    "#ifndef NO_COPIES\n"
-    "    depth2.write(float4(zc, 0.0f, 0.0f, 0.0f), id); motion2.write(motion.read(id), id);\n"
-    "#endif\n"
     "    if (zc > 0.0f && k.dither != 0u) {\n"
     "        const half e0 = l[e]; half best = 0.0h, give = 0.0h;\n"
     "        for (int a = 0; a < 2; ++a) {\n"
@@ -14514,7 +14550,13 @@ static const char *UPSCALE_TIDY_SOURCE =
     "        }\n"
     "        if (give != 0.0h) whole.rgb *= exp(-0.5h*give);\n"
     "    }\n"
-    "    if (all(id < uint2(k.w, k.h))) out.write(tidy_color(whole), id);\n"
+    "    // Partial tiles still need every lane at the barriers below.\n"
+    "    if (all(id < uint2(k.w, k.h))) {\n"
+    "        out.write(tidy_color(whole), id);\n"
+    "#ifndef NO_COPIES\n"
+    "        depth2.write(float4(zc, 0.0f, 0.0f, 0.0f), id); motion2.write(motion.read(id), id);\n"
+    "#endif\n"
+    "    }\n"
     "    if (k.wires == 0u) return;\n"
     "    // Something thin: what lies three pixels off on both sides is far behind it (the tile, and a ring of one pixel round it). Points the noise would have dropped are no wire's.\n"
     "    uint slim = 0u; int2 q = int2(id);\n"
@@ -15277,6 +15319,8 @@ static void upscale_prepare_r7(void)
     // on the sharpening worker, after the upscaler's own passes.
     const char *lighting = getenv("VICTORY_AMBIENT");
     const BOOL prepare_ambient = lighting && !strcmp(lighting, "estimate");
+    const char *wires = getenv("VICTORY_WIRE_OVERLAY");
+    const BOOL prepare_wires = wires && !strcmp(wires, "1");
     const unsigned options = prepare_ambient ? ambient_opt() : 0;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         (void)upscale_compile(0);
@@ -15284,6 +15328,13 @@ static void upscale_prepare_r7(void)
             const u64 begin = fg_times() ? now_ns() : 0;
             (void)ambient_compile(options);
             if (begin) fprintf(stderr, "victory_metal: R7 ambient setup in %.2f ms\n", (now_ns() - begin) * 1e-6);
+        }
+        // The first world upscale asks for both kernels synchronously,
+        // even if this view contains no wires. Use the existing worker.
+        if (prepare_wires) {
+            const u64 begin = fg_times() ? now_ns() : 0;
+            const BOOL ready = wire_resolve_compile(0, 0) && wire_resolve_compile(1, 0);
+            if (begin) fprintf(stderr, "victory_metal: R7 wire resolve setup in %.2f ms, ready=%d\n", (now_ns() - begin) * 1e-6, ready);
         }
     });
     if (upscale_tidy_on()) (void)upscale_tidy_ready();
@@ -16276,7 +16327,9 @@ static NSMutableArray *dead_queues;
 static void recover_queue_locked(void)
 {
     if (!atomic_load(&queue_dead)) return;
-    wires_drawn = wires_depth = 0;
+    // Even when a replacement must wait, encoded inputs on the retired
+    // queue may never have been written. Discard all dependent histories.
+    missing_picture_locked();
     static int made, gave_up;
     static u64 last_ns;
     if (gave_up) return;
@@ -16308,11 +16361,6 @@ static void recover_queue_locked(void)
         gfence = ng;
         // (Pictures on the display's own queue wait for signals of the dead queue's buffers, which never come.)
         if (fg_event && fg_event.signaledValue < fg_event_value) fg_event.signaledValue = fg_event_value;
-        fg_road_slot = fg_mfx_last = -1;
-        // Discard inputs whose copies were on the retired queue. Neither
-        // temporal path can trust that queue's history.
-        memset(&fg_pin, 0, sizeof fg_pin);
-        up_previous = (struct upscale_history){0};
         os_unfair_lock_lock(&up_lock);
         if (up_state == 1 || up_state == 3 || up_early) {
             ++up_ticket;
@@ -19820,6 +19868,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 for (int i = 0; i < 11; i++) uf[i].u = uc[i];
                 id<MTLTexture> utitle = ucolor;
                 const BOOL utidy = us && upscale_tidy_on() && upscale_tidy_fits(ucolor, udepth, umotion, uc) && upscale_tidy_ready();
+                BOOL tidy_encoded = NO;
                 BOOL ucopied = NO; // the frame generator's copies are made by upscale_tidy
                 id<MTLComputePipelineState> uclean = us && !utidy && upscale_clean_on() && ucolor.pixelFormat == MTLPixelFormatRGBA16Float
                     ? upscale_clean_pipeline() : nil;
@@ -19844,6 +19893,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                             MTLBlitOption unused;
                             ucopied = fg_mvfg() && o[6] >= 80 && fg_capture_fit(udepth, umotion, uc, &unused);
                             upscale_tidy(compute, ucolor, udepth, umotion, up_clean, uc, up_number + 1, ucopied);
+                            tidy_encoded = YES;
                         } else {
                             [compute setComputePipelineState:uclean];
                             [compute setTexture:ucolor atIndex:0];
@@ -19878,7 +19928,8 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                         want_conc = 0;
                         compute_cause = ENC_CLEAR_UAV;
                         COMPUTE
-                        if (compute_dirty && !utidy) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        // A failed scratch allocation bypasses tidy and its input barrier.
+                        if (compute_dirty && !tidy_encoded) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         RESET_COMPUTE_CACHE();
                         [compute setComputePipelineState:upscale_react_pipeline()];
                         [compute setBytes:&ur length:sizeof ur atIndex:0];

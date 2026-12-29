@@ -583,6 +583,104 @@ static BOOL moving_edge(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibr
     }
     return YES;
 }
+// Three real pictures of a stripe moving over a sloped wall. Its next
+// position is also the start of the next pair. The nearest depth comes
+// from a diagonal with missing motion. A spurious zero wins the scatter
+// there and leaves a second stripe at the real rather than half position.
+static BOOL sloping_motion(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    enum { clean, missing, both, stopped, seam, disagree, cases };
+    enum { tiles = (R+7)/8, count = 4*R*R+4+64+8*32*18+W*W/4+8*tiles*tiles };
+    NSString *names[] = { @"mvfg_prep", @"mvfg_cut", @"mvfg_keys", @"mvfg_scatter", @"mvfg_tiled", @"mvfg_resolve_sdr" };
+    id<MTLComputePipelineState> pipe[6];
+    for (int i = 0; i < 6; ++i) {
+        NSError *err = nil;
+        pipe[i] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:names[i]] error:&err];
+        if (!pipe[i]) { NSLog(@"%@ %@",names[i],err); return NO; }
+    }
+    id<MTLBuffer> keys = [dev newBufferWithLength:count*4 options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                   width:R height:R mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> dil = [dev newTextureWithDescriptor:desc], level = [dev newTextureWithDescriptor:desc];
+    if (!keys || !dil || !level) return NO;
+    int wrong = 0, missed = 0, sampled = 0, frames = 0;
+    for (int scale = 3; scale <= 4; ++scale) for (int vert = 0; vert < 2; ++vert)
+    for (int speed = -16; speed <= 16; speed += 32) for (int phase = 0; phase < 2; ++phase)
+    for (int kind = 0; kind < cases; ++kind) @autoreleasepool {
+        const int side = scale*R/2, at = 34-phase*speed, cross = 22;
+        const int x = vert ? cross : at, y = vert ? at : cross;
+        const int dx = vert ? 0 : speed, dy = vert ? speed : 0;
+        const int mid = at*scale/2 + speed*scale/4, shift = speed*scale/2;
+        struct fg_k k = { .rsz={R,R}, .rsz_a={R,R}, .osz={side,side}, .vscale={1,1}, .vscale_a={1,1},
+            .t=0.5f, .flags=513u, .nearp=0.15f, .farp=10000 };
+        float depth[R*R];
+        __fp16 move[R*R][2];
+        uint32_t a[W*W], b[W*W];
+        for (int j = 0; j < R*R; ++j) {
+            depth[j] = .005f + .00001f * (vert ? j%R : j/R);
+            move[j][0] = dx;
+            move[j][1] = dy;
+        }
+        const int here = x+y*R, near = here+(vert ? 1-R : R-1);
+        if (kind != clean) move[near][vert] = -10000;
+        if (kind == both || kind == disagree) move[here][!vert] = 5000;
+        if (kind == stopped) move[here][vert] = 0;
+        if (kind == seam) depth[here] *= .995f;
+        if (kind == disagree) move[here+2][vert] = -speed;
+        const uint32_t ink = speed < 0 ? 0xff000000u : 0xffffffffu, base = ink ^ 0x00ffffffu;
+        for (int j = 0; j < side*side; ++j) {
+            const int pos = (vert ? j/side : j%side) - at*scale/2;
+            a[j] = abs(pos-shift) <= 1 ? ink : base;
+            b[j] = abs(pos) <= 1 ? ink : base;
+        }
+        id<MTLTexture> z = texture(dev,R,R,MTLPixelFormatR32Float,depth,4);
+        id<MTLTexture> img[] = {
+            texture(dev,side,side,MTLPixelFormatRGBA8Unorm,a,4), texture(dev,side,side,MTLPixelFormatRGBA8Unorm,b,4),
+            z, texture(dev,R,R,MTLPixelFormatRG16Float,move,4), z, field(dev,R,R,dx,dy,0), dil, level,
+            texture(dev,side,side,MTLPixelFormatRGBA8Unorm,NULL,4)
+        };
+        memset(keys.contents,0,count*4);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+        const uint32_t zero = 0;
+        [c setBytes:&k length:sizeof k atIndex:0];
+        [c setBuffer:keys offset:0 atIndex:1];
+        [c setBytes:&zero length:4 atIndex:2];
+        [c setBytes:&zero length:4 atIndex:4];
+        for (int j = 0; j < 9; ++j) [c setTexture:img[j] atIndex:j];
+        [c setTexture:img[0] atIndex:9];
+        for (int i = 0; i < (kind < stopped ? 6 : 1); ++i) {
+            const int groups = i == 1 || i == 4 ? (R+63)/64 : i == 5 ? side/8 : tiles, group = i == 4 ? 16 : 8;
+            [c setComputePipelineState:pipe[i]];
+            [c dispatchThreadgroups:MTLSizeMake(groups,groups,1) threadsPerThreadgroup:MTLSizeMake(group,group,1)];
+        }
+        [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); return NO; }
+        __fp16 v[4];
+        [dil getBytes:v bytesPerRow:sizeof v fromRegion:MTLRegionMake2D(x,y,1,1) mipmapLevel:0];
+        if (v[vert] != (kind < stopped ? speed : 0) || v[!vert] != 0) {
+            if (!wrong) NSLog(@"slope case %d at %d,%d speed %d got %g,%g",kind,x,y,speed,(double)v[0],(double)v[1]);
+            ++wrong;
+        }
+        if (kind >= stopped) continue;
+        ++frames;
+        [img[8] getBytes:a bytesPerRow:4*side fromRegion:MTLRegionMake2D(0,0,side,side) mipmapLevel:0];
+        for (int h = -2; h <= 2; ++h) for (int d = -abs(shift)/2-2; d <= abs(shift)/2+2; ++d) {
+            const int across = cross*scale/2+h;
+            const int p = vert ? (mid+d)*side + across : across*side + mid+d;
+            const uint32_t want = abs(d) <= 1 ? ink : base;
+            ++sampled;
+            if (a[p] != want) {
+                if (!missed) NSLog(@"stripe case %d at %d,%d speed %d offset %d,%d expected %08x got %08x",
+                                   kind,x,y,speed,d,h,want,a[p]);
+                ++missed;
+            }
+        }
+    }
+    printf("sloping motion: %d frames, %d incorrect vectors, %d wrong of %d stripe and background pixels\n",frames,wrong,missed,sampled);
+    return !wrong && !missed;
+}
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -605,6 +703,7 @@ int main(void) {
         if (!camera && !moving_edge(dev, queue, lib)) return 1;
         if (halo && !crossing(dev, queue, lib)) return 1;
         if (full && !same_keys(dev, queue, opts, lib)) return 1;
+        if (full && !sloping_motion(dev, queue, lib)) return 1;
         if (camera && !full && !tile_notes(dev, queue, lib)) return 1;
         id<MTLComputePipelineState> pipe = [dev newComputePipelineStateWithFunction:
             [lib newFunctionWithName:@"mvfg_resolve_sdr"] error:&err];

@@ -14,6 +14,26 @@ sh "$here/bridge-body.sh" core > "$tmp/body.m"
 # completed warmup immediately before publication. A real descriptor change
 # must finish even while the old worker is still held. Abort if a hook is lost.
 awk '
+    /^static id<MTLComputePipelineState> wire_resolve_compile\(/ {
+        wire_controls++
+        print "static int fixture_wire_refuse, fixture_wire_attempts;"
+        print "static dispatch_semaphore_t fixture_wire_done;"
+    }
+    /\*pipelines = wire_sets\[attempt\];/ {
+        wire_counts++
+        print "        fixture_wire_attempts++;"
+    }
+    /if \(!pipelines\[i\]\) fprintf.*wire overlay resolve/ {
+        wire_errors++
+        print "            if (i == 1 && fixture_wire_refuse > attempt) pipelines[i] = nil;"
+    }
+    /const BOOL ready = wire_resolve_compile\(0, 0\)/ {
+        wire_signal++
+        print
+        print "            dispatch_semaphore_signal(fixture_wire_done);"
+        next
+    }
+    END { if (wire_controls != 1 || wire_counts != 1 || wire_errors != 1 || wire_signal != 1) exit 1 }
     /^static BOOL up_early;$/ {
         controls++
         print "static int fixture_force_fail, fixture_hold, fixture_history;"
@@ -177,9 +197,25 @@ static void fixture_request(void) {
 static void fixture_recover(void) {
     pthread_mutex_lock(&submit_lock);
     id<MTLCommandQueue> q = queue;
+    // These commands were encoded, but the retired queue may never run
+    // them. None of its outputs may seed the next submission.
+    ambient_gather_done(1);
+    light_last.now = 1;
+    assert(ambient_ready(5, 1) && ambient_ready(6, 1));
+    wires_drawn = 7;
+    wires_depth = 8;
+    fg_pin.valid = 1;
+    fg_road_slot = fg_mfx_last = 1;
+    up_previous.at_ns = 1;
     atomic_store(&queue_dead, 1);
     recover_queue_locked();
     assert(q != queue && !atomic_load(&queue_dead));
+    if (ambient_ready(5, 1) || ambient_ready(6, 1) || light_last.depth || light_last.now) {
+        fprintf(stderr, "retired queue left lighting valid\n");
+        exit(2);
+    }
+    assert(!wires_drawn && !wires_depth && !fg_pin.valid && !up_previous.at_ns);
+    assert(fg_road_slot == -1 && fg_mfx_last == -1);
     pthread_mutex_unlock(&submit_lock);
 }
 
@@ -211,6 +247,10 @@ int main(int argc, char **argv) {
         fixture_hold = pending || mismatch || late;
         fixture_force_fail = !strcmp(argv[1], "failed");
         fixture_refuse = !strcmp(argv[1], "retry") ? 1 : !strcmp(argv[1], "lost") ? 2 : 0;
+        const int warm_wires = !strcmp(argv[1], "ready") || fixture_refuse;
+        setenv("VICTORY_WIRE_OVERLAY", warm_wires || qhd ? "1" : "0", 1);
+        fixture_wire_refuse = fixture_refuse;
+        fixture_wire_done = dispatch_semaphore_create(0);
         if (qhd) setenv("VICTORY_METAL_UPSCALE_QHD", "1", 1);
         else fixture_profile();
         fixture_enter = dispatch_semaphore_create(0);
@@ -238,6 +278,18 @@ int main(int argc, char **argv) {
             upscale_prepare_r7();
             upscale_prepare_r7(); // no second ticket
             pthread_mutex_unlock(&submit_lock);
+            if (warm_wires) {
+                fixture_wait(fixture_wire_done);
+                assert(fixture_wire_attempts == 1);
+                const u64 start = now_ns();
+                for (int i = 0; i < 2; i++) {
+                    assert(wire_resolve_pipeline(0));
+                    assert((wire_resolve_pipeline(1) != nil) == (fixture_wire_refuse != 2));
+                }
+                assert(fixture_wire_attempts == 1 + (fixture_wire_refuse != 0));
+                printf("upscale-early %s wire attempts %d, first lookups %.3f ms\n",
+                       argv[1], fixture_wire_attempts, (now_ns() - start) * 1e-6);
+            }
             if (fixture_hold) {
                 fixture_wait(fixture_enter);
                 fixture_want_state(ticket, 1, 1);

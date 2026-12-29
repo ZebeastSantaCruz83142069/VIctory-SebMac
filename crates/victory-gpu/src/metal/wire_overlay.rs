@@ -565,8 +565,8 @@ pub(crate) fn over(s: &mut Stream, dst: Handle, format: u64, readable: bool, u: 
         // on the CPU when the bridge discards this view's coverage.
         s.upscale_of_wires(0, [0.0; 2]);
     }
-    // (The formats the bridge's kernels write; with another one, or without them, the wires must stay in the scene. They
-    // are made at the first upscale, not at the first wire.)
+    // R7 can prepare both kernels in the menu. Check readiness at the first
+    // eligible upscale. Other formats or a failed compile keep wires in the scene.
     static KERNELS: OnceLock<bool> = OnceLock::new();
     let fits = finite
         && readable

@@ -17,6 +17,7 @@ trap 'rm -rf "$tmp"' EXIT
     sed -n '/^#define FG_SLOTS /p; /^\/\/ FG_SLOT_BEGIN/,/^\/\/ FG_SLOT_END/p' "$src"
     sed -n '/^\/\/ FG_WAIT_BEGIN/,/^\/\/ FG_WAIT_END/p' "$src"
     sed -n '/^struct fg_inputs {/p' "$src"
+    sed -n '/^static int fg_pair_reset(/,/^}$/p' "$src"
     echo 'static struct fg_inputs fg_pin; static int fg_road_slot, fg_mfx_last; static struct upscale_history up_previous; static u64 wires_drawn, wires_depth;'
     sed -n '/^\/\/ LIGHT_HISTORY_BEGIN/,/^\/\/ LIGHT_HISTORY_END/p' "$src"
     sed -n '/^static void reset_temporal_locked(void)$/,/^}$/p' "$src"
@@ -43,6 +44,21 @@ int main(void) {
     }
     assert(!fg_short(0.0221, limit, brief));
     assert(!fg_short(0.021, limit, 0));
+
+    // Missing present, changed HUD, absent motion and a camera cut.
+    // A skipped transition still marks the old motion for the next pair.
+    for (int reason = 0; reason < 4; ++reason) {
+        struct fg_inputs before = {.valid = reason != 2};
+        struct fg_inputs a = {.valid = 1, .reset = reason == 3};
+        struct fg_inputs b = {.valid = 1}, c = {.valid = 1};
+        assert(fg_pair_reset(2, &a, reason == 0 ? NULL : &before, reason == 1));
+        assert(a.reset && a.valid);
+        assert(!fg_pair_reset(2, &b, &a, 0));
+        assert(a.reset && !b.reset);
+        assert(!fg_pair_reset(2, &c, &b, 0) && !c.reset);
+    }
+    struct fg_inputs mfx = {.valid = 1};
+    assert(fg_pair_reset(3, &mfx, NULL, 0) && !mfx.reset);
 
     // Match the real MVFG cadence, including the newest interval.
     const double gaps[5]={0.061,0.059,0.060,0.058,0.150};

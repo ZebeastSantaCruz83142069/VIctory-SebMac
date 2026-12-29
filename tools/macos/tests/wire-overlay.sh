@@ -33,7 +33,9 @@ static id<MTLTexture> make(MTLPixelFormat format, int samples, BOOL writable) {
 static u64 pair(float a, float b) {
     float f[] = {a,b}; u64 result; memcpy(&result, f, 8); return result;
 }
-static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed, int reversed, int behind, float shift, int padded, float z, float fade, float visibility) {
+enum Band { VISIBLE_BAND, HIDDEN_BAND, CROSSING_BANDS, EMPTY_BAND };
+static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed, int reversed, enum Band band, float shift, int padded, float z, float fade, float visibility) {
+    const int behind = band == HIDDEN_BAND, mixed = band == CROSSING_BANDS;
     const int left = padded ? W-6 : L, right = padded ? W : R;
     id<MTLTexture> coverage = make(MTLPixelFormatR16Float,4,NO), wires = make(MTLPixelFormatR32Float,4,NO);
     id<MTLTexture> scene = make(MTLPixelFormatDepth32Float,1,NO);
@@ -53,7 +55,7 @@ static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed
     clear.depthAttachment.texture = scene;
     clear.depthAttachment.loadAction = MTLLoadActionClear;
     clear.depthAttachment.storeAction = MTLStoreActionStore;
-    clear.depthAttachment.clearDepth = z == .5f ? ((behind == reversed) ? .9 : .1) : 0;
+    clear.depthAttachment.clearDepth = mixed ? .5 : z == .5f ? ((behind == reversed) ? .9 : .1) : 0;
     [[b renderCommandEncoderWithDescriptor:clear] endEncoding];
     const int activeW = padded ? W-9 : W, activeH = padded ? H-5 : H;
     if (padded) {
@@ -64,7 +66,7 @@ static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed
         assert(z);
         float *depths = z.contents;
         for (int y=0; y<H; ++y) for (int x=0; x<W; ++x)
-            depths[y*stride+x] = ((behind ^ (x>=activeW || y>=activeH)) == reversed) ? .9f : .1f;
+            depths[y*stride+x] = mixed && x<activeW && y<activeH ? .5f : ((behind ^ (x>=activeW || y>=activeH)) == reversed) ? .9f : .1f;
         id<MTLBlitCommandEncoder> blit = [b blitCommandEncoder];
         [blit copyFromBuffer:z sourceOffset:0 sourceBytesPerRow:stride*4 sourceBytesPerImage:stride*H*4
                   sourceSize:MTLSizeMake(W,H,1) toTexture:scene destinationSlice:0 destinationLevel:0
@@ -83,7 +85,25 @@ static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed
     [r setScissorRect:(MTLScissorRect){left,0,right-left,H}];
     struct { float near, fade, weight, opacity; uint32_t reversed, pad[3]; } args = {.near=.1f, .fade=fade, .weight=.75f, .opacity=1, .reversed=reversed};
     [r setFragmentBytes:&args length:sizeof args atIndex:2];
-    [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    float visible[W] = {0};
+    if (band != EMPTY_BAND) [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (band == VISIBLE_BAND) for (int x=left; x<right; ++x) visible[x] = visibility;
+    if (mixed) {
+        // The first band is behind the scene. A front band begins halfway
+        // into one pixel and ends on an integer edge. Only its samples
+        // may contribute, even when the resolve spans multiple pixels.
+        const float front = 1.0f-z;
+        const double start = left+1.5;
+        [r setViewport:(MTLViewport){start,0,W-start,H,0,1}];
+        [r setScissorRect:(MTLScissorRect){left+1,0,3,H}];
+        [r setVertexBytes:&front length:sizeof front atIndex:0];
+        [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        MTLSamplePosition pos[4];
+        [device getDefaultSamplePositions:pos count:4];
+        for (int i=0; i<4; ++i) visible[left+1] += pos[i].x >= .5f ? .25f : 0.0f;
+        assert(visible[left+1] > 0 && visible[left+1] < 1);
+        visible[left+2] = visible[left+3] = 1;
+    }
     [r endEncoding];
     id<MTLComputeCommandEncoder> c = [b computeCommandEncoder];
     [c useResource:scene usage:MTLResourceUsageRead];
@@ -100,16 +120,17 @@ static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed
     [dst getBytes:data bytesPerRow:pitch fromRegion:all mipmapLevel:0];
     for (int i=0; i<W*H; i++) {
         const int x = i%W;
-        const int next = x+1<W ? x+1 : W-1;
-        const float f = behind ? 0 : visibility*.75f*((1-shift)*(x>=left && x<right) + shift*(next>=left && next<right));
+        const int next = shift < 0 ? (x ? x-1 : 0) : (x+1<W ? x+1 : W-1);
+        const float w = fabsf(shift);
+        const float f = .75f*((1-w)*visible[x] + w*visible[next]);
         const float mapped = (1-f)*.5f + f*.2f, want = mapped/(1-mapped);
         if (packed && f==0) assert(words[i] == white);
         if (!packed) assert(colors[i][3] == .25f);
         for (unsigned channel=0; channel<3; channel++) {
             float got = packed ? ldexpf((words[i] >> (9*channel))&511, (int)(words[i]>>27)-24) : colors[i][channel];
             if (fabsf(got-want) > .002f) {
-                fprintf(stderr, "wire mismatch at %d channel %u packed=%d reversed=%d behind=%d shift=%.2f got %.6f want %.6f\n",
-                        i, channel, packed, reversed, behind, shift, got, want);
+                fprintf(stderr, "wire mismatch at %d channel %u packed=%d reversed=%d band=%d shift=%.2f got %.6f want %.6f\n",
+                        i, channel, packed, reversed, band, shift, got, want);
                 abort();
             }
         }
@@ -148,7 +169,16 @@ int main(void) {
             one(q,ps,packed,1,0,0,0,.1f/187.5f,250,.5f);
             one(q,ps,packed,1,0,0,0,.1f/100,250,1);
         }
-        printf("wire-overlay: %d pixels passed, both depth conventions and distance fade, packed and float, visible and hidden, whole and half steps, padded and exact depth\n", 42*W*H);
+        const float shifts[] = {0,.25f,-.25f,.75f};
+        for (int i=0; i<32; ++i) @autoreleasepool {
+            const int rev = (i>>1)&1;
+            one(q,ps,i&1,rev,CROSSING_BANDS,shifts[i>>3],(i>>2)&1,rev ? .2f : .8f,0,1);
+        }
+        for (int i=0; i<4; ++i) @autoreleasepool {
+            one(q,ps,i&1,i>>1,EMPTY_BAND,i>>1 ? -.25f : 0,0,.5f,0,1);
+        }
+        assert(wires_steady==36 && wires_shifted==42);
+        printf("wire-overlay: %d pixels passed, both depth conventions and distance fade, packed and float, visible, hidden, empty and mixed coverage, signed fractional shifts, padded and exact depth\n", 78*W*H);
     }
 }
 OBJC
