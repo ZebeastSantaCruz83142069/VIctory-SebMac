@@ -162,6 +162,8 @@ export VICTORY_FRAMEGEN_ROAD=1
 export VICTORY_FRAMEGEN_UNCOVER=1
 # Follow moving lines backed by neighboring samples in both pictures.
 export VICTORY_FRAMEGEN_TRACK=1
+# Keep trim out of the history of road markings below the rear bumper.
+export VICTORY_FRAMEGEN_TRAIL=1
 # Follow overhead wires over open sky in generated pictures.
 export VICTORY_FRAMEGEN_WIRES=1
 # Combine writes to the same projected pixel within a full SIMD group.
@@ -173,9 +175,9 @@ export VICTORY_FRAMEGEN_LAMP=2  # generated frames: light that stands still on t
 export VICTORY_METALFX_WIRES=1  # wires and thin masts reach MetalFX as lines, not as strings of beads
 export VICTORY_METALFX_DITHER=1  # the dots at the edges of shadows are evened out before MetalFX
 export VICTORY_METAL_UPSCALER_SHARPEN=0.6  # drawn drives keep 2 to 5 % more of the detail than with 0.4 and edges stay clean; the launcher's slider wins
-export VICTORY_METALFX_REACTIVE=1  # road that a car or its shadow has just left keeps no trail of them
-# Limit colored fringes below a moving silhouette using four depth samples.
-export VICTORY_METALFX_EDGE_BOUNDS=4
+export VICTORY_METALFX_REACTIVE=1  # limit stale color on newly uncovered road
+# Keep measured depth bounds optional until generated edges also improve.
+export VICTORY_METALFX_EDGE_BOUNDS=0
 export VICTORY_FRAMEGEN_QUEUE=1
 export VICTORY_FRAMEGEN_PACE=seen
 export VICTORY_FRAMEGEN_HITCH=1
@@ -201,6 +203,8 @@ export VICTORY_METAL_RECT_VERTEX=1  # rectangles are drawn by their own vertex p
 export VICTORY_METAL_NOBOUNDS_ALL=1  # compute programs without the converter's bounds checks; their writes stay inside their views
 export VICTORY_NOFENCE=1  # the light in fog: its 32 programs read a texture without a fence until they first write it
 export VICTORY_HALVES_SITE_SLOTS=1  # one barrier fewer in the programs of the sun's shadows
+# Two Metal buffers can cover the same bytes of a larger mapping.
+export VICTORY_METAL_COPY_OVERLAP=1
 export VICTORY_METAL_COPIES_IN_COMPUTE=1  # small copies stay in the compute encoder that is open
 export VICTORY_METAL_PULL_ONE_ENC=1  # the work before a pass goes into one encoder
 export VICTORY_HEAP_SYNC_CACHE=thread2  # what a view was made is kept by thread

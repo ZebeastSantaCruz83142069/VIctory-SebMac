@@ -506,6 +506,10 @@ private func switchChecks(_ t: Checks) throws {
         "VICTORY_MOD_MENU": "1", "VICTORY_FRAMEGEN_HAND": "1", "VICTORY_FRAMEGEN_ORDER": "0",
         "VICTORY_FRAMEGEN_CABIN": "1", "VICTORY_FRAMEGEN_TRAFFIC": "2", "VICTORY_FRAMEGEN_SHADE": "2",
         "VICTORY_FRAMEGEN_LAMP": "2", "VICTORY_METAL_PREPARE_R7": "1",
+        "VICTORY_FRAMEGEN_TRAIL": "1", "VICTORY_FRAMEGEN_WIRES": "1", "VICTORY_METALFX_EDGE_BOUNDS": "0",
+        "VICTORY_METAL_COPY_OVERLAP": "1",
+        "VICTORY_FRAMEGEN_TRACK": "1", "VICTORY_FRAMEGEN_UNCOVER": "1", "VICTORY_FRAMEGEN_ROAD": "1",
+        "VICTORY_FRAMEGEN_STABLE": "1", "VICTORY_METALFX_WIRES": "1", "VICTORY_METALFX_DITHER": "1",
         "VICTORY_METAL_CULL_CUT": "0", "VICTORY_METALFX_REACTIVE": "1",
         "VICTORY_METAL_PRESENT_STRENGTH": "1.0", "VICTORY_METAL_UPSCALER_SHARPEN": "0.6",
         "VICTORY_HIDE_CURSOR": "1", "VICTORY_SKIP_INTRO": "1", "VICTORY_DSTORAGE_CHECK": "1", "VICTORY_VM_REGION_SHORT": "1",
@@ -532,6 +536,18 @@ private func switchChecks(_ t: Checks) throws {
     for (name, value) in profile {
         t.expect(all.contains { $0.name == name && $0.state == .used && $0.installed == value && !$0.isKept },
                  "\(name) matches the packaged Standard profile")
+    }
+    for name in ["VICTORY_FRAMEGEN_TRAIL", "VICTORY_FRAMEGEN_WIRES", "VICTORY_METALFX_EDGE_BOUNDS", "VICTORY_METAL_COPY_OVERLAP"] {
+        let item = all.first { $0.name == name }
+        let alternate = item?.installed == "0" ? (name == "VICTORY_METALFX_EDGE_BOUNDS" ? "4" : "1") : "0"
+        t.expect(item?.choices?.contains(alternate) == true, "\(name) has an independent alternate value")
+        if let item, let installed = item.installed {
+            let other = ["VICTORY_FRAMEGEN_DETAIL=1"]
+            let off = Switches.lines(of: Profile(name: "trial", extra: other), setting: item, to: .env(name, alternate))
+            t.equal(off, other + ["\(name)=\(alternate)"], "\(name) can be changed independently")
+            t.equal(Switches.lines(of: Profile(name: "trial", extra: off), setting: item, to: .env(name, installed)), other,
+                    "\(name) resets to Standard without clearing other choices")
+        }
     }
     for name in ["VICTORY_METAL_ANISOTROPY", "VICTORY_NO_ALPHA_IS_ONE", "VICTORY_MIPS_BURST_AHEAD", "VICTORY_METAL_PRESENT_ONE_PASS"] {
         t.expect(all.contains { $0.name == name && $0.state == .open && $0.installed == nil && !$0.isKept },

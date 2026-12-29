@@ -45,8 +45,8 @@ METAL_UPSCALER_JITTER | x,y | What the small shift of each frame is multiplied b
 METALFX_FAST_PACK | 1;0 | A shorter way to hand the picture to MetalFX and take it back. |
 METALFX_WIRES | 1;0 | Wires and thin masts are drawn as lines before MetalFX takes the picture, not as strings of beads. |
 METALFX_DITHER | 1;0 | The dots at the edges of shadows are evened out before MetalFX takes the picture. |
-METALFX_EDGE_BOUNDS | 4;2;0 | Reduce color trails under hard moving edges with up to four depth samples. | Requires MetalFX and the reactive pass at 1.5× to 2× scaling. Use 0 for the previous behavior.
-METALFX_REACTIVE | 1;0 | Road that a car or its shadow has just left keeps no trail of them, and what moves fast keeps more of its detail. |
+METALFX_EDGE_BOUNDS | 4;2;0 | Reduce color trails under hard moving edges with up to four depth samples. | Uses MetalFX sharpening with wire or shadow preparation at 1.5× to 2× scaling. Use 0 for the previous behavior.
+METALFX_REACTIVE | 1;0 | Reduce trails left by passing cars and shadows on newly uncovered road. |
 METALFX_CLEAN_INPUT | 1;0 | Broken pixels (negative or endless brightness) are cleaned before MetalFX takes the picture, so that they do not spread. | Shares the wire or dither pass when available. Otherwise it adds one pass per frame.
 METAL_SHARPEN_LIMIT | 1;0 | Keeps the sharpening from drawing bright or dark rims at hard edges. |
 METAL_SHARPEN_TILE | 1;0 | The sharpening reads each pixel once for a whole tile. The same picture, faster. |
@@ -90,7 +90,7 @@ FRAMEGEN_ORDER | 0;1 | With 1, two real frames may wait their turn while the gam
 FRAMEGEN_LIGHT | 1;0 | Keeps your car's own shadow whole in generated frames. | It needs _CAMERA and _PLANE. Faint outlines remain.
 FRAMEGEN_WIRES | 1;0 | Reduce doubled overhead wires against open sky in generated frames. | Requires 2× frame generation, camera tracking, a separate HUD and the wire overlay. Supports SDR output up to 1920×1080.
 FRAMEGEN_UNCOVER | 1;0 | Reduce streaks behind fast-moving poles when both frames show the same background. | Needs _ROAD. Set to 0 for the earlier behavior.
-FRAMEGEN_TRAIL | 1;0 | Keep bumper colors out of the road and restore moving road markings just behind your car. | On with stable road generation. Set to 0 for the earlier behavior.
+FRAMEGEN_TRAIL | 1;0 | Reduce bumper trails on moving road markings just behind your car. | On with stable road generation. Set to 0 for the earlier behavior.
 FRAMEGEN_TRACK | 1;0 | Preserve moving detail such as lines on a rear window when both frames agree on its position. | Needs _ROAD. Set to 0 for the earlier behavior.
 FRAMEGEN_COALESCE | 1;0 | Combine matching pixel updates when moving objects project onto the same area. | Needs _ROAD. Use 0 for separate updates.
 FRAMEGEN_DETAIL | 1;0 | Generated frames keep the fine detail of the real ones. | It needs _ROAD.
@@ -218,6 +218,7 @@ METAL_NOBOUNDS_ALL | 1;0 | All the programs that calculate run without checking 
 METAL_BOUNDS_KEEP | list of programs | These programs keep their memory checks. | It goes with VICTORY_METAL_NOBOUNDS_ALL=1.
 METAL_SKIP_DISPATCH | list of programs | Skip the selected lighting calculations when the layer supplies their replacement. | Requires VICTORY_AMBIENT=estimate, VICTORY_ALPHA_LIGHT=0, no original light mixed in and no ambient probe. Counter clears always run.
 METAL_RECT_VERTEX | 1;0 | Rectangles of light and weather are drawn as plain triangles. The same picture, faster. |
+METAL_COPY_OVERLAP | 1;0;count | Order overlapping compute copies across buffers that share an address range. | Requires METAL_COPIES_IN_COMPUTE. The count option only records dependencies.
 METAL_COPIES_IN_COMPUTE | 1;0 | Small copies are made between calculations, so that the GPU does not stop for them. |
 METAL_PULL_IN_TITLE | 1;0 | Reuse the current compute encoder for mesh work when barriers and fences allow it. |
 METAL_PULL_ONCE | 1;0 | Write the geometry for each primitive once during mesh processing. |
