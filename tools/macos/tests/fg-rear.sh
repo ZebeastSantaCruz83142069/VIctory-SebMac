@@ -2,6 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Synthetic MVFG rear-of-car regression. No title, Wine, assets or image output.
 # sh fg-rear.sh [--bridge /path/to/metal-bridge.sh] [--ablate] [--scale 1.5|5/3|1.875|2]
+# sh tools/macos/tests/fg-rear.sh --cross [--bridge FILE] [--scale 1.5|5/3|1.875|2]
+# Add --r7-lamps to exercise the launcher lighting and moving traffic paths.
+# The previous lamp level stays available for historical comparisons.
+# Compare only the road recovery at a fast bumper. The same source with
+# its earlier rejection restored in memory supplies the reference. Read
+# MAE as reference/candidate in SDR8. worse10 and better10 count changes
+# of >=10 error, lost/saved cross from <=6 to >=20 or back. Hold counts
+# pixels where substituting at least one endpoint would miss by >=20.
 # Check bright and dark trim at rest and under changing illumination.
 # sh tools/macos/tests/fg-rear.sh --chrome --scale 1.5
 # Repeat per scale. Pairs of numbers are TRACK_FG off/on. Peak and jump
@@ -33,12 +41,16 @@ ablate=0
 probe=0
 selftest=0
 v016=
+cross=0
+lamps=1
 chrome=0
-usage() { echo 'sh fg-rear.sh [--bridge FILE] [--scale 1.5|5/3|1.875|2] [--chrome] [--turn-v016 FILE] [--ablate] [--probe dev|holdout] [--score-selftest]'; }
+usage() { echo 'sh fg-rear.sh [--bridge FILE] [--scale 1.5|5/3|1.875|2] [--chrome] [--turn-v016 FILE] [--cross] [--r7-lamps] [--ablate] [--probe dev|holdout] [--score-selftest]'; }
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --bridge) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; bridge=$2; shift ;;
         --scale) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; scale=$2; shift ;;
+        --cross) cross=1 ;;
+        --r7-lamps) lamps=2 ;;
         --turn-v016) [ -n "${2-}" ] || { usage >&2; exit 2; }; v016=$2; shift ;;
         --chrome) chrome=1 ;;
         --ablate) ablate=1 ;;
@@ -72,7 +84,11 @@ LC_ALL=C /usr/bin/awk '
 }
 extract_fg "$bridge" > "$tmp/mvfg.inc" || { echo 'Unrecognized MVFG source or host layout' >&2; exit 2; }
 digest=$(/usr/bin/shasum -a 256 < "$tmp/mvfg.inc") || exit 2
-if [ "$chrome" = 1 ]; then
+if [ "$cross" = 1 ]; then
+    [ "$probe$ablate$selftest$chrome" = 0000 ] && [ -z "$v016" ] || { usage >&2; exit 2; }
+    printf '\n#define CROSS_PAIR 1\n' >> "$tmp/mvfg.inc"
+    label=rear_cross_v1
+elif [ "$chrome" = 1 ]; then
     [ "$probe$ablate$selftest" = 000 ] && [ -z "$v016" ] || { usage >&2; exit 2; }
     printf '\n#define REAR_CHROME 1\n' >> "$tmp/mvfg.inc"
     label=rear_chrome_v1
@@ -90,7 +106,8 @@ elif [ "$selftest" = 1 ]; then
     label=rear_scorer_v1
     if [ "$probe" = 0 ]; then probe=1; fi
 elif [ "$probe" = 0 ]; then label=rear_v1; else label=rear_probe_v1; fi
-printf '%s shader_abi_sha256=%s scale=%s ablate=%s\n' "$label" "${digest%% *}" "$scale" "$ablate"
+printf '%s shader_abi_sha256=%s scale=%s ablate=%s lamps=%s\n' "$label" "${digest%% *}" "$scale" "$ablate" "$lamps"
+printf '\n#define REAR_LAMP %s\n' "$lamps" >> "$tmp/mvfg.inc"
 cat > "$tmp/rear.m" <<'OBJC'
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -132,7 +149,7 @@ static BOOL ready(struct maker *m, id<MTLDevice> dev, id<MTLCommandQueue> queue,
         @"mvfg_light_sdr", @"mvfg_light", @"mvfg_slope", @"mvfg_slope_fill", @"mvfg_ground", @"mvfg_lit", @"mvfg_tones", @"mvfg_calm", @"mvfg_memory", @"mvfg_road", @"mvfg_long", @"mvfg_edges" };
     NSError *err = nil; MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.preprocessorMacros = @{@"STABLE_FG": @1, @"FILL_FG": @1, @"CUT_PCT": @(FG_CUT_PCT), @"CUT_LOG_FG": @0, @"RIM_FG": @1, @"EDGE_FG": @1, @"CAMERA_FG": @1, @"PLANE_FG": @1, @"LIGHT_FG": @1,
-                                @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road), @"DETAIL_FG": @(road), @"SHADE_FG": @(road ? 2 : 0), @"LAMP_FG": @(road), @"TRAFFIC_FG": @2};
+                                @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road), @"DETAIL_FG": @(road), @"SHADE_FG": @(road ? 2 : 0), @"LAMP_FG": @(road ? REAR_LAMP : 0), @"TRAFFIC_FG": @2};
 #ifdef REAR_CHROME
     NSMutableDictionary *defines=[opts.preprocessorMacros mutableCopy];
     defines[@"TRACK_FG"]=@(chromeTrack);
@@ -303,7 +320,66 @@ static void spin(int side,float u,float v,float distance,float *x,float *y) {
 static BOOL glint(Pose p,float u,float v) {
     return v>=-114 && v< -58 && fabsf(u-92*sinf(.31f*p.at)-.55f*(v+86))<6;
 }
+#ifdef CROSS_PAIR
+// Same analytic scene for color, visibility and velocity. The left pair
+// crosses in opposite directions. The right lane has an oncoming vehicle,
+// a matched-pace neighbor, and a slim moving antenna. The colored wires
+// test subpixel aliasing when a full-resolution static part misses depth.
+// A reference pixel counts as object interior only if all 4 samples agree.
+enum { EMPTY_X, CROSSING, CONTRARY, APPROACH, FIXED, SLIDE, WIRE, PULSE,
+       MISSED, REAR_X, OUT_X, REVEAL_X, EDGE_X, OCCLUDED_X, XR };
+static const char *xnames[]={"","cross","contrary","approach","fixed","slide",
+    "wire","pulse","missing_mv","bumper_in","bumper_out","reveal","aa_edge","new_road"};
+typedef struct { float z,dx,dy; int id; } Hit;
+static Hit traffic(Pose p,float x,float y) {
+    if (y<568 || y>963 || (x>746 && x<1185)) return (Hit){0};
+    const float t=p.at/STEP-20;
+    if (x<746) {
+        const float u=x-(526+32*t), v=y-(799+3*t);
+        const float r=x-(550-24*t), s=y-(871-2*t);
+        if (fabsf(x-699.25f-0.43f*t)<1.45f && y>776 && y<925)
+            return (Hit){3.8f,-0.43f,0,SLIDE};
+        if (fabsf(r)<86 && fabsf(s)<47 &&
+            (s> -25 || fabsf(r)<62))
+            return (Hit){4.3f,24,2,CONTRARY};
+        if (fabsf(u)<82 && fabsf(v)<58 &&
+            (v> -37 || fabsf(u)<55))
+            return (Hit){4.8f,-32,-3,CROSSING};
+        return (Hit){0};
+    }
+    // A thin bar and a second bar under alternating light. Widths straddle
+    // the render-grid pitch. Keep both bright enough to expose road leaks.
+    if (x>1240 && x<1536 && y>=896 && y<936) {
+        const int line=(int)((y-896)/5);
+        const float center=898.5f+5*line;
+        if (fabsf(y-center)<(line&2 ? .9f:.5f))
+            return (Hit){2.95f,0,0,(line&1)?PULSE:WIRE};
+    }
+    if (x>1463 && x<1618 && y>759 && y<882 &&
+        (y>784 || (x>1489 && x<1592))) return (Hit){3.1f,0,0,FIXED};
+    // Relative approach exceeds camera advance. The near endpoint can
+    // leave the field entirely. The history and midpoint remain analytic.
+    const float z=5.1f+3.35f*(3-t), fx=.5f*OW/LENS, cy=.5f*OH-DOWN*fx;
+    if (z>0 && fabsf((x-.5f*OW)*z/fx-1.97f)<.54f &&
+        fabsf((y-cy)*z/fx-1.52f)<.45f) {
+        const float d=-3.35f/(z+3.35f);
+        const int id=(y-cy)*z/fx>1.93f ? MISSED:APPROACH;
+        return (Hit){z,(x-.5f*OW)*d,(y-cy)*d,id};
+    }
+    return (Hit){0};
+}
+static void hue(Hit h,Pose p,float c[3]) {
+    static const float rgb[][3]={{0},{237,15,27},{49,225,15},{244,30,163},{244,196,28},
+        {35,36,246},{237,13,218},{245,36,14},{244,30,163}};
+    const float g=h.id==PULSE ? .77f+.23f*cosf(p.at/STEP*3.14159265f) : 1;
+    for(int k=0;k<3;++k) c[k]=rgb[h.id][k]*g/255;
+}
+#endif
 static void surface(Pose p, float x, float y, float c[3], float *z) {
+#ifdef CROSS_PAIR
+    const Hit obj=traffic(p,x,y);
+    if (obj.id) { *z=obj.z; hue(obj,p,c); return; }
+#endif
     const float u = x-p.x, v = y-p.y;
     const int mat = material(u,v);
     if (mat == AIR) {
@@ -403,6 +479,11 @@ static struct shot input(id<MTLDevice> dev, Pose p, Pose prev, const uint8_t *rg
             surface(p,x,y,c,&z);
             z=fminf(z,0.9f*FARP);
             depth[i]=NEARP*(FARP-z)/(z*(FARP-NEARP));
+#ifdef CROSS_PAIR
+            const Hit obj=traffic(p,x,y);
+            if (obj.id) { px+=obj.dx; py+=obj.dy; }
+            else
+#endif
             if (material(x-p.x,y-p.y)!=AIR) { px+=prev.x-p.x; py+=prev.y-p.y; }
             else if (probe && wheel(x-p.x,y-p.y)) {
                 spin(x<p.x?-1:1,x-p.x,y-p.y,prev.at-p.at,&px,&py);
@@ -410,6 +491,9 @@ static struct shot input(id<MTLDevice> dev, Pose p, Pose prev, const uint8_t *rg
             }
             else if (p.at!=prev.at) project(x,y,z,p.at-prev.at,&px,&py);
             mv[i][0]=(px-x)*DW/OW; mv[i][1]=(py-y)*DH/OH;
+#ifdef CROSS_PAIR
+            if (obj.id==MISSED) mv[i][0]=mv[i][1]=65504;
+#endif
         }
     });
     struct shot q={texture(dev,OW,OH,MTLPixelFormatRGBA8Unorm,rgba,4),
@@ -1107,6 +1191,125 @@ static int turnPairs(id<MTLDevice> dev,id<MTLCommandQueue> queue) {
     return bad?1:0;
 }
 #endif
+#ifdef CROSS_PAIR
+// This is the previous rejection in road_at. Remove only the exception
+// between two unique instructions. All other shader paths must match.
+// Refuse the comparison if the source changes under this fixture.
+static BOOL rejectedRoad(struct maker *m,id<MTLDevice> dev,id<MTLCommandQueue> queue) {
+    NSString *s=[NSString stringWithUTF8String:MVFG_SOURCE];
+    NSString *begin=@"if (abs(then - dG) > 0.1f * dG || length(v.xy - step) >= 0.25f * length(step) + 1.5f)";
+    NSString *end=@"        if ((plain_of_cell(now, (float2(o) + 0.5f) * sc, lim) & CELL_OPEN) == 0u && upright_at(k, depthB,";
+    if ([s componentsSeparatedByString:begin].count!=2 ||
+        [s componentsSeparatedByString:end].count!=2) return NO;
+    const NSUInteger lo=NSMaxRange([s rangeOfString:begin]), hi=[s rangeOfString:end].location;
+    if (hi<=lo || ![[s substringFromIndex:lo] hasPrefix:@" {\n"] ||
+        ![[s substringToIndex:hi] hasSuffix:@"        }\n"]) return NO;
+    __attribute__((objc_precise_lifetime)) NSString *prior =
+        [s stringByReplacingCharactersInRange:NSMakeRange(lo,hi-lo) withString:@"\n            return 0u;\n"];
+    const char *saved=MVFG_SOURCE;
+    MVFG_SOURCE=prior.UTF8String;
+    const BOOL ok=ready(m,dev,queue,YES);
+    MVFG_SOURCE=saved;
+    return ok;
+}
+typedef struct { unsigned n,changed,worse,better,lost,saved,hold; double a,b; int maxChannel; } XStats;
+static int xdiff(const uint8_t *a, const uint8_t *b) {
+    return abs(a[0]-b[0])+abs(a[1]-b[1])+abs(a[2]-b[2]);
+}
+static void xadd(XStats *s,const uint8_t *a,const uint8_t *b,const uint8_t *m,const uint8_t *r,const uint8_t *g) {
+    const int er=xdiff(r,m), eg=xdiff(g,m), jump=eg-er;
+    s->n++; s->a+=er; s->b+=eg; s->changed+=xdiff(g,r)>0;
+    s->worse+=jump>=30; s->better+=jump<=-30;
+    s->lost+=er<=18 && eg>=60; s->saved+=eg<=18 && er>=60;
+    s->hold+=xdiff(a,m)>=60 || xdiff(b,m)>=60;
+    for (int k=0;k<3;++k) {
+        int delta=abs(r[k]-g[k]);
+        if (delta>s->maxChannel) s->maxChannel=delta;
+    }
+}
+static void xscore(XStats *stats,Pose a,Pose m,Pose b,uint8_t *A,uint8_t *M,uint8_t *B,uint8_t *R,uint8_t *G) {
+    for (int y=568;y<960;++y) for (int x=270;x<1830;++x) {
+        const float u=x+.5f,v=y+.5f;
+        const int o=4*(y*OW+x);
+        int id=traffic(m,u,v).id;
+        for (int j=0;j<4;++j) {
+            const int q=traffic(m,x+.25f+.5f*(j&1),y+.25f+.5f*(j>>1)).id;
+            if (q!=id) { id=EDGE_X; break; }
+        }
+        if (id==EMPTY_X) {
+            if (traffic(a,u,v).id || traffic(b,u,v).id) id=OCCLUDED_X;
+            else if (fabsf(u-m.x)<155 && v-m.y>110) {
+                const unsigned region=regions(a,m,b,u-m.x,v-m.y);
+                if (region & BIT(REVEAL))
+                    xadd(&stats[REVEAL_X],A+o,B+o,M+o,R+o,G+o);
+                id=(region&BIT(INNER))?REAR_X:(region&BIT(OUTER))?OUT_X:EMPTY_X;
+            }
+        }
+        if (id) xadd(&stats[id],A+o,B+o,M+o,R+o,G+o);
+    }
+}
+static int crossingPairs(id<MTLDevice> dev,id<MTLCommandQueue> queue) {
+    struct maker ref={0},cur={0};
+    if (!ready(&cur,dev,queue,YES)) return 2;
+    if (!rejectedRoad(&ref,dev,queue)) {
+        fprintf(stderr,"Cannot isolate previous road_at decision\n"); return 2;
+    }
+    XStats stats[XR]={0};
+    Pose a=pose(TRACK,0);
+    uint8_t *A=paint(a,NO);
+    struct shot first=input(dev,a,pose(TRACK,-1),A);
+    for (int n=0;n<24;++n) @autoreleasepool {
+        const Pose b=pose(TRACK,n+1), m=middle(a,b);
+        uint8_t *B=paint(b,NO);
+        struct shot second=input(dev,b,a,B);
+        const unsigned flags=513u|(n?0:1024u);
+        uint8_t *R=make(&ref,first,second,flags),*G=make(&cur,first,second,flags);
+        if (!R || !G) return 2;
+        if (n>=16) {
+            const uint32_t *a0=ref.held[ref.now].contents,*a1=cur.held[cur.now].contents;
+            if ((a0[0]&7u)!=3u || (a1[0]&7u)!=3u || !a0[1] || !a1[1]) {
+                fprintf(stderr,"cross unlinked camera pair=%d history=%u/%u\n",n,a0[0],a1[0]); return 2;
+            }
+            if (memcmp(R,G,4*OW*(OH/3))) {
+                fprintf(stderr,"Unrelated change above road in pair %d\n",n); return 1;
+            }
+            for (int i=3;i<OW*OH*4;i+=4) if (G[i]!=255 || R[i]!=255) return 2;
+            uint8_t *M=paint(m,NO);
+            xscore(stats,a,m,b,A,M,B,R,G); free(M);
+        }
+        free(R); free(G); free(A); A=B; a=b; first=second;
+    }
+    free(A);
+    int bad=0,blind=0;
+    for (int i=1;i<XR;++i) {
+        const XStats r=stats[i];
+        const double d=fmax(1,3*r.n);
+        const BOOL moving=i==CROSSING || i==CONTRARY || i==APPROACH;
+        const BOOL road=i==OUT_X || i==REVEAL_X;
+        const BOOL weak=!r.n || ((road || moving || i==SLIDE || i==PULSE || i==MISSED) && !r.hold);
+        // Recover substantial misses on both narrow and wide road masks.
+        // Neither a no-op nor a broad change to the image should pass.
+        BOOL good;
+        if (road) {
+            good=r.saved && !r.lost && r.better>8*r.worse &&
+                 r.b<(i==OUT_X ? .95:.995)*r.a;
+        } else if (moving) {
+            // Allow at most one code value in one pixel per ten thousand
+            // between independently compiled moving-object paths.
+            good=r.maxChannel<=1 && r.changed*10000u<=r.n;
+        } else {
+            good=!r.changed;
+            if (i==FIXED || i==REAR_X) good &= !r.b;
+        }
+        printf("cross %-10s n=%u MAE=%.5f/%.5f changed=%u maxRGB=%d worse10=%u better10=%u lost=%u saved=%u hold=%u %s\n",
+            xnames[i],r.n,r.a/d,r.b/d,r.changed,r.maxChannel,r.worse,r.better,
+            r.lost,r.saved,r.hold,weak?"EMPTY":good?"ok":"FAIL");
+        bad+=!good; blind+=weak;
+    }
+    printf("rear_cross_v1 pairs=8 result=%s\n",blind?"INCONCLUSIVE":bad?"FAIL":"PASS");
+    return blind?2:bad?1:0;
+}
+#endif
 int main(int argc,char **argv) { @autoreleasepool {
     probe=argc>=3?atoi(argv[2]):0;
     if (probe) sceneID[SWERVE]=probe==2?"C04_holdout":"C03_dev";
@@ -1126,7 +1329,9 @@ int main(int argc,char **argv) { @autoreleasepool {
     printf("rear_chrome_v1 result=%s\n",status==2?"INCONCLUSIVE":status?"FAIL":"PASS");
     return status;
 #endif
-#ifdef TURN_V016_PAIR
+#ifdef CROSS_PAIR
+    return crossingPairs(dev,queue);
+#elif defined(TURN_V016_PAIR)
     return turnPairs(dev,queue);
 #endif
     const int count=argc>=2 && !strcmp(argv[1],"1")?2:1;

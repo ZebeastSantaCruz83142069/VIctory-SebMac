@@ -4006,6 +4006,13 @@ static int fg_lamp(void)
     const char *s = getenv("VICTORY_FRAMEGEN_LAMP");
     return s && fg_road() ? (strcmp(s, "2") == 0 ? 2 : strcmp(s, "1") == 0) : 0;
 }
+// In the small strip at the tires, keep stationary trim out of the road
+// history and recover ground motion where both real surfaces support it.
+static int fg_trail(void)
+{
+    const char *s = getenv("VICTORY_FRAMEGEN_TRAIL");
+    return fg_road() && fg_stable() && (!s || strcmp(s, "0") != 0);
+}
 #define FG_ROAD_BYTES (4u * (1024u + 768u * 480u + 240u * 81u * 12u)) // MVFG_SOURCE: MEM_HEAD, the road, LIT, LIE, RAW, NEAR, TINT, CAR, LEVELS
 static id<MTLBuffer> fg_road_mem[2]; // of the pair before and of this one, in turn
 static int fg_road_now, fg_road_slot = -1; // the one written last; the slot of the frame it is of (-1: none)
@@ -4049,6 +4056,9 @@ static const char *MVFG_SOURCE =
     "#endif\n"
     "#ifndef LAMP_FG\n"
     "#define LAMP_FG 0\n"
+    "#endif\n"
+    "#ifndef TRAIL_FG\n"
+    "#define TRAIL_FG (ROAD_FG && STABLE_FG)\n"
     "#endif\n"
     "#ifndef UNCOVER_FG\n"
     "#define UNCOVER_FG ROAD_FG\n"
@@ -7812,7 +7822,7 @@ static const char *MVFG_SOURCE =
     "    return is;\n"
     "}\n"
     "kernel void mvfg_memory(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]], const device uint *keys [[buffer(1)]],\n"
-    "                        const device uint *was [[buffer(2)]], device uint *now [[buffer(3)]], T frameB [[texture(1)]], T depthB [[texture(2)]])\n"
+    "                        const device uint *was [[buffer(2)]], device uint *now [[buffer(3)]], T frameB [[texture(1)]], T depthB [[texture(2)]], T mvB [[texture(3)]])\n"
     "{\n"
     "    const K k = kc;\n"
     "    if (id.x >= MEM_W || id.y >= MEM_H)\n"
@@ -7873,6 +7883,27 @@ static const char *MVFG_SOURCE =
     "        return;\n"
     "    }\n"
     "    bool seen = open_at(k, depthB, k.rsz, p / sc, rz_for(k, iz));\n"
+    "#if TRAIL_FG\n"
+    "    // At the tire contact patch, trim can fall inside open_at's depth\n"
+    "    // tolerance. Do not bake it into the road that comes out from under\n"
+    "    // the bumper. Compare measured motion with this point's projected\n"
+    "    // displacement, including any turn. An absent vector proves nothing.\n"
+    "    if (seen && iz >= 0.05f && (now[0] & 4u) == 0u) {\n"
+    "        const device uint *side = now + SIDE_AT + 2u * LIT_H;\n"
+    "        const float2 xy = cell_at(p, lim);\n"
+    "        if (side[1] > side[0] && xy.x >= float(side[0]) - 4.0f && xy.x <= float(side[1]) + 4.0f &&\n"
+    "            xy.y >= float(side[2]) - 16.0f && xy.y <= float(side[2]) + 8.0f) {\n"
+    "            bool measured;\n"
+    "            const float2 motion = mT(k, mvB, int2(p / sc), k.rsz, k.vscale, measured);\n"
+    "            const float3 a = carried(cam_of(k, keys, CAM_B_A), float4(to_unit(p, lim), 1.0f, iz));\n"
+    "            if (measured && a.z > 0.1f) {\n"
+    "                const float way = length((to_pixel(a.xy / a.z, lim) - p) / sc);\n"
+    "                if (way >= 8.0f && length(motion) < 0.12f * way + 1.0f)\n"
+    "                    seen = false;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "#endif\n"
     "    float dark = 0.0f, own = 0.0f, sure = 1.0f;\n"
     "    float3 n = float3(0.0f);\n"
     "    if (seen) {\n"
@@ -8078,7 +8109,7 @@ static const char *MVFG_SOURCE =
     "#endif\n"
     "// What takes longer: beside the car, behind it, and where its shadow lies.\n"
     "LONG_WAY bool road_long(const K k, int2 p, constant uint *was, constant uint *now, T frameA, T frameB, T depthB, T depthA, T mvA,\n"
-    "                        texture2d<float, access::write> outImg, float2 pa, float2 pb, float2 slope, float dG, float az, float bz, bool hereB)\n"
+    "                        texture2d<float, access::write> outImg, float2 pa, float2 pb, float2 slope, float dG, float az, float bz, bool hereB, bool recovered)\n"
     "{\n"
     "    const float t = k.t;\n"
     "    const float2 sc = float2(k.osz) / float2(k.rsz), scA = float2(k.osz) / float2(k.rszA), lim = float2(k.osz), c = float2(p) + 0.5f, step = pa - pb;\n"
@@ -8093,7 +8124,7 @@ static const char *MVFG_SOURCE =
     "    float3 own = float3(0.0f);\n"
     "    // (How much of road_behind counts, and what it says. Nothing where the road beside the car changes as well: a bridge's shadow, a flash.)\n"
     "    const float4 by = beside_at(now, c, lim);\n"
-    "    float ours = was[0] == 0u ? 0.0f : (1.0f - max(cross_, spotted(now) ? 0.0f : by.z * smoothstep(0.1f, 0.25f, by.w))) * behind_car(now, c, lim, la, lb);\n"
+    "    float ours = recovered || was[0] == 0u ? 0.0f : (1.0f - max(cross_, spotted(now) ? 0.0f : by.z * smoothstep(0.1f, 0.25f, by.w))) * behind_car(now, c, lim, la, lb);\n"
     "    if (ours > 0.0f) {\n"
     "        const float2 at_a = pa * sc, at_b = pb * sc;\n"
     "        const bool inA = all(at_a >= 1.0f) && all(at_a < lim - 1.0f), inB = all(at_b >= 1.0f) && all(at_b < lim - 1.0f);\n"
@@ -8423,7 +8454,7 @@ static const char *MVFG_SOURCE =
     "    const float2 pa = to_pixel(a.xy / a.z, s), pb = to_pixel(b.xy / b.z, s), step = pa - pb;\n"
     "    if (drive * saturate(0.25f * length(step * sc) - 1.0f) < 1.0f) // (slow ground: the pass after the next blends it in)\n"
     "        return 0u;\n"
-    "    bool quick = false, faint = false;\n"
+    "    bool quick = false, faint = false, recovered = false;\n"
     "\n"
     "    if (easy) {\n"
     "        const uint hA = plain_of_cell(was, c, lim), hB = plain_of_cell(now, c, lim), sA = plain_of_cell(was, pa * sc, lim), sB = plain_of_cell(now, pb * sc, lim);\n"
@@ -8444,8 +8475,31 @@ static const char *MVFG_SOURCE =
     "        const float2 from = (float2(p) + 0.5f) / sc - (1.0f - t) * v.xy;\n"
     "        const int2 o = clamp(int2(from), int2(0), int2(k.rsz) - 1);\n"
     "        const float then = v.z / max(carried(way_of(now, WAY_B_HALF), float4(to_unit(from, s), 1.0f, 1.0f / meters(k, max(v.z, 1e-9f)))).z, 0.1f);\n"
-    "        if (abs(then - dG) > 0.1f * dG || length(v.xy - step) >= 0.25f * length(step) + 1.5f)\n"
-    "            return 0u;\n"
+    "        if (abs(then - dG) > 0.1f * dG || length(v.xy - step) >= 0.25f * length(step) + 1.5f) {\n"
+    "            // A stationary foreground may have lent its motion to the first\n"
+    "            // road texel below it. Both undilated samples must actually be\n"
+    "            // the floor and move with it. Never cross a moving silhouette.\n"
+    "            if (!(TRAIL_FG && one && onA && onB && floorA && floorB && all(k.rszA == k.rsz) &&\n"
+    "                  dot(v.xy, v.xy) < 0.25f && dot(step, step) >= 64.0f &&\n"
+    "                  (now[0] & 2u) != 0u && !easy && (k.flags & F_RESET_A) == 0u))\n"
+    "                return 0u;\n"
+    "            // Keep this exception inside the measured contact area.\n"
+    "            const float2 where = cell_at(c, lim);\n"
+    "            constant uint *side = now + SIDE_AT + 2u * LIT_H;\n"
+    "            if (side[1] <= side[0] || where.x < float(side[0]) - 4.0f || where.x > float(side[1]) + 4.0f ||\n"
+    "                where.y < float(side[2]) - 16.0f || where.y > float(side[2]) + 8.0f) return 0u;\n"
+    "            recovered = true;\n"
+    "            // A depth sample at a single render pixel can straddle a\n"
+    "            // subpixel strip of the bumper. Require ground across the\n"
+    "            // four taps that support this pixel in output space.\n"
+    "            const float2 at = c / lim;\n"
+    "            const float4 covered = rz_of4(k, depthB.gather(nearClamp, at));\n"
+    "            const float4 prior = rz_of4(k, depthA.gather(nearClamp, at));\n"
+    "            if (any(max(abs(covered - dG), abs(prior - dG)) > 0.04f * dG)) return 0u;\n"
+    "            // Preserve subpixel trim when both colors already agree.\n"
+    "            const float3 change = abs(fetch(k,frameB,p).rgb - fetch(k,frameA,p).rgb);\n"
+    "            if (max(change.x, max(change.y, change.z)) < 10.0f) return 0u;\n"
+    "        }\n"
     "        if ((plain_of_cell(now, (float2(o) + 0.5f) * sc, lim) & CELL_OPEN) == 0u && upright_at(k, depthB, k.rsz, o, rzB(o), rows_under(plane_of(now), k.rsz, o)))\n"
     "            return 0u;\n"
     "    } else if (keys[KEYS_A(k) + seat] != 0u) {\n"
@@ -8460,7 +8514,9 @@ static const char *MVFG_SOURCE =
     "#if CARS_FG\n"
     "    const uint2 cell_ = uint2(cell_at(c, lim) + 0.5f);\n"
     "    const uint car = CAR_AT + 2u * (cell_.y * LIT_W + cell_.x);\n"
-    "    if (now[car + 1u] != 0u) {\n"
+    "    // Foreground motion was borrowed at these pixels. A light from a\n"
+    "    // moving car could put a lane marking in the wrong place again.\n"
+    "    if (!recovered && now[car + 1u] != 0u) {\n"
     "        const float z = meters(k, max(dG, 1e-9f));\n"
     "        float3 v;\n"
     "        if (goes_along(k, now, frameA, frameB, depthA, depthB, c, float3(to_unit(c, lim), 1.0f) * z, float3(float2(as_type<half2>(now[car])), as_type<half2>(now[car + 1u]).x), v)) {\n"
@@ -8516,7 +8572,9 @@ static const char *MVFG_SOURCE =
     "            return 1u;\n"
     "        }\n"
     "    }\n"
-    "    return hereB ? 3u : 2u; // (the pass after this one makes it)\n"
+    "    // 2 and 3 select the older and newer depth. Bit 2 requests the\n"
+    "    // ground lighting path on a recovered (always newer) sample.\n"
+    "    return recovered ? 7u : hereB ? 3u : 2u; // (the pass after this one makes it)\n"
     "}\n"
     "kernel void mvfg_road(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]], device uint *keys [[buffer(1)]],\n"
     "                      constant uint *was [[buffer(2)]], constant uint *now [[buffer(3)]], T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
@@ -8542,13 +8600,13 @@ static const char *MVFG_SOURCE =
     "    const uint way = uint(made[0]);\n"
     "    if (way < 2u)\n"
     "        return;\n"
-    "    const bool hereB = way == 3u;\n"
+    "    const bool hereB = (way & 3u) == 3u;\n"
     "    const float2 sc = float2(k.osz) / float2(k.rsz), scA = float2(k.osz) / float2(k.rszA), s = float2(k.rsz);\n"
     "    const float dG = hereB ? rzB(grid_cell(p, k.rsz, k.osz, sc)) : rzA(grid_cell(p, k.rszA, k.osz, scA));\n"
     "    const float4 q = float4(to_unit((float2(p) + 0.5f) / sc, s), 1.0f, 1.0f / meters(k, max(dG, 1e-9f)));\n"
     "    const float3 a = carried(way_of(now, WAY_B_HALF), q), b = carried(way_of(now, WAY_A_HALF), q);\n"
     "    made[0] = road_long(k, p, was, now, frameA, frameB, depthB, depthA, mvA, outImg, to_pixel(a.xy / a.z, s), to_pixel(b.xy / b.z, s),\n"
-    "                        slope_at(k, keys, float2(p) + 0.5f), dG, a.z, b.z, hereB) ? 1 : 0;\n"
+    "                        slope_at(k, keys, float2(p) + 0.5f), dG, a.z, b.z, hereB, (way & 4u) != 0u) ? 1 : 0;\n"
     "}\n"
     "#endif\n"
     "// (Before the main pass, which then has nothing to do at the places it makes: true there.)\n"
@@ -8749,7 +8807,7 @@ static BOOL fg_pipelines(void)
                                         @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road),
                                         @"UNCOVER_FG": @(fg_uncover()),
                                         @"TRACK_FG": @(fg_track()), @"COALESCE_FG": @(fg_coalesce()),
-                                        @"DETAIL_FG": @(fg_detail()), @"SHADE_FG": @(fg_shade()), @"LAMP_FG": @(fg_lamp())};
+                                        @"DETAIL_FG": @(fg_detail()), @"SHADE_FG": @(fg_shade()), @"LAMP_FG": @(fg_lamp()), @"TRAIL_FG": @(fg_trail())};
             if (fg_camera()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_CAMERA=1: what stands still in the world follows the camera's own step\n");
             if (fg_cabin()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_CABIN=1: the camera's step is found from what is farther away than its own car\n");
             if (fg_plane()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_PLANE=1: with the HUD on its own plane no text is looked for in the frames\n");
@@ -8761,6 +8819,7 @@ static BOOL fg_pipelines(void)
             if (fg_detail()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_DETAIL=1: generated frames keep the fine detail of the title's\n");
             if (fg_traffic()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_TRAFFIC=%d: what comes closer or goes away by itself is generated where it was at that time\n", fg_traffic());
             if (fg_shade()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_SHADE=%d: road under trees keeps its spots of light and shade\n", fg_shade());
+            if (fg_trail()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_TRAIL=1: guard the road at the rear tires\n");
             if (fg_lamp()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_LAMP=%d: light that stands still on the screen stays where it is at night\n", fg_lamp());
             if (fg_edges()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_EDGES=1: uncovered parts settle on the farther surface, still parts blend in\n");
             if (fg_rim()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_RIM=1: a shadow fixed to the camera holds its place at the bottom edge\n");
