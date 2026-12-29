@@ -582,6 +582,27 @@ None of these changes the default. Each is read from the environment when the ga
 
 To find what the estimate costs on the GPU in a scene, `VICTORY_AMBIENT_PROBE=<n>` leaves its passes out in turn, each step for `n` frame lines: nothing, the gather, the creases' shade, the reflections' hold, the keeping, the raising, every pass. The estimate's line ends with the step the frame line above it was measured with (`probe (VICTORY_AMBIENT_PROBE) step 1 of 7: these frames were recorded without the gather ...`), so one run gives the frame line's GPU time with and without each part. The picture changes with the steps. Each pass is also named among its list's pipelines (`[ambient estimate: gather]` and so on), so a `slow host submission` or `slow host list` line says when a slow list holds one. In a diagnostics build with `VICTORY_GPU_TIMING=1` and `VICTORY_D3D12_DRED=1`, a slow list also logs `slow list commands by kind`, since GPU timestamps read 0 under D3DMetal.
 
+## Checking the first playable frame on Standard
+
+In the v0.1.9 preview, the first 1920×1080 menu picture lets the R7 MetalFX and MVFG path prepare the usual 1280×720 scaler in the background. The first real upscale still checks the dimensions, formats, exposure and content sizing. A different request takes precedence. A failed early build can retry, and the first temporal frame starts with fresh history.
+
+With `VICTORY_FRAMEGEN_TIMES=1`, the `UPMODE use` lines report what ran. Mode 0 scales the source directly, 1 sharpens the MetalFX result, and 2 packs the MetalFX result without sharpening. The cumulative counts are `plain`, `resets` and `copies`. A reset can have several causes. Add the corresponding values to decode `reason` (1 for a title cut, 2 for first use, 4 for a change of context or depth convention, 8 for a change of scaler, 16 for a missed present and 32 for a gap of at least 500 ms). Preparation time alone does not tell you how many frames used mode 0.
+
+On a Mac with MetalFX, run the following from the source root. These checks use generated inputs and leave game files alone.
+
+```sh
+sh tools/macos/tests/upscale-early.sh
+sh tools/macos/tests/fg-slots.sh
+sh tools/macos/tests/fg-night.sh --ramps
+sh tools/macos/tests/fg-corner.sh
+sh tools/macos/tests/fg-motion.sh
+for pane in 6 7 8 9; do
+    FG_SEAT_GLASS=$pane sh tools/macos/tests/fg-seat.sh --drive 3 --view seat
+done
+```
+
+The pane tests include a varying windshield streak and an opaque stripe. Check both, since applying a glass correction to painted trim can reveal the road through it.
+
 ## Selected ZverDVD changes
 
 For current values, see [R7 defaults in v0.1.7](#r7-defaults-in-v017).
