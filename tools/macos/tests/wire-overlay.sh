@@ -180,6 +180,13 @@ int main(void) {
         wires_drawn=11; wires_depth=15; wires_since=7;
         assert(wire_current(11,15,7));
         assert(!wire_current(12,15,7) && !wire_current(11,16,7) && !wire_current(11,15,8));
+        assert(!wire_pass(11,15,8,pair(.25f,0)) && !wires_split);
+        assert(wire_pass(11,15,8,pair(.25f,-0.f)) && !wires_split);
+        assert(wire_pass(11,15,8,pair(-.25f,0)) && wires_split);
+        assert(wire_pass(11,15,8,pair(.25f,0)) && wires_split);
+        assert(!wire_pass(11,16,8,pair(.25f,0)) && !wires_split);
+        assert(wire_pass(11,16,8,pair(.25f,.5f)) && wires_split);
+        assert(!wire_pass(11,16,9,pair(.25f,.5f)) && !wires_split);
         NSError *err=nil;
         NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\n"
         "struct Out { float4 pos [[position]]; float4 tex [[user(texcoord0)]]; };\n"

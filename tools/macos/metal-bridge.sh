@@ -13012,6 +13012,29 @@ static int wire_current(u64 coverage, u64 depth, u64 present)
     return coverage && depth && wires_drawn == coverage && wires_depth == depth && wires_since == present;
 }
 
+// A resolve can undo one shift. A differently moved pass in the same
+// target has no shared sample grid, so keep the normal visible overlay
+// but do not reuse this coverage for a temporal correction.
+static int wires_split;
+static int wire_pass(u64 coverage, u64 depth, u64 present, u64 moved)
+{
+    const int append = wire_current(coverage, depth, present);
+    if (!append) {
+        wires_since = present;
+        wires_moved = moved;
+        wires_split = 0;
+    } else if (wires_moved != moved) {
+        float a[2], b[2];
+        memcpy(a, &wires_moved, 8); memcpy(b, &moved, 8);
+        wires_mixed++;
+        if (!(fabsf(a[0]-b[0]) < 1e-3f && fabsf(a[1]-b[1]) < 1e-3f)) wires_split = 1;
+    }
+    wires_drawn = coverage;
+    wires_depth = depth;
+    wires_passes++;
+    return append;
+}
+
 struct wire_resolve_params { uint32_t size[2]; float gain, k; float color[3]; uint32_t reversed; float shift[2], scale[2]; u64 depth; float look[2], dark, pad; };
 _Static_assert(sizeof(struct wire_resolve_params) == 72, "the kernel's struct P");
 
@@ -20058,13 +20081,8 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 }
                 if (o[42] & K_PASS_WIRES) {
                     const u64 now = atomic_load(&present_no);
-                    if (wire_current(o[0], o[5], now)) {
+                    if (wire_pass(o[0], o[5], now, o[43]))
                         for (int i = 0; i < 2; i++) pass.colorAttachments[i].loadAction = MTLLoadActionLoad;
-                        if (wires_moved != o[43]) wires_mixed++;
-                    } else { wires_since = now; wires_moved = o[43]; }
-                    wires_drawn = o[0];
-                    wires_depth = o[5];
-                    wires_passes++;
                 }
                 const u64 *dp = o + 40, *st = o + 44;
                 if (dp[0]) {
@@ -20672,7 +20690,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 RESET_COMPUTE_CACHE();
                 id<MTLTexture> dst = TOBJ(o[2]);
-                const BOOL track = upscaled == o[2] && fw_output == o[3] && fg_pin.valid && !fg_pin.reset &&
+                const BOOL track = !wires_split && upscaled == o[2] && fw_output == o[3] && fg_pin.valid && !fg_pin.reset &&
                                    fg_pin.inverted && (o[6] >> 32) &&
                                    (uint32_t)o[3] <= FW_WIDTH && (o[3] >> 32) <= FW_HEIGHT && atomic_load(&fw_ready);
                 struct wire_sink sink = {0};
