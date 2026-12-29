@@ -11,13 +11,15 @@ trap 'rm -rf "$tmp"' EXIT
     echo '#include <stdatomic.h>'
     echo '#include <stdint.h>'
     echo '#include <string.h>'
+    echo '#include <stdlib.h>'
+    sed -n '/^static int fw_overlay_mode(/,/^}$/p' "$src"
     echo 'typedef unsigned long long u64;'
     sed -n '/^static double fg_five\[5\]/,/^}$/p' "$src"
     sed -n '/^\/\/ UPSCALE_HISTORY_BEGIN/,/^\/\/ UPSCALE_HISTORY_END/p' "$src"
     sed -n '/^#define FG_SLOTS /p; /^\/\/ FG_SLOT_BEGIN/,/^\/\/ FG_SLOT_END/p' "$src"
     sed -n '/^\/\/ FG_WAIT_BEGIN/,/^\/\/ FG_WAIT_END/p' "$src"
     sed -n '/^struct fg_inputs {/p' "$src"
-    sed -n '/^static int fg_pair_reset(/,/^}$/p' "$src"
+    sed -n '/^static int fg_pair_reset(/,/^}$/p; /^static int fw_pair(/,/^}$/p' "$src"
     echo 'static struct fg_inputs fg_pin; static int fg_road_slot, fg_mfx_last; static struct upscale_history up_previous; static u64 wires_drawn, wires_depth;'
     sed -n '/^\/\/ LIGHT_HISTORY_BEGIN/,/^\/\/ LIGHT_HISTORY_END/p' "$src"
     sed -n '/^static void reset_temporal_locked(void)$/,/^}$/p' "$src"
@@ -146,14 +148,37 @@ int main(void) {
     assert(upscale_discontinuity(&h, 1000000008, 50, 2ull | (2ull << 32), scaler+1, 0, 12, 11) == 64u);
     assert(upscale_discontinuity(&h, 1000000009, 51, 2ull | (2ull << 32), scaler+1, 0, 12, 13) == 64u);
     assert(!upscale_discontinuity(&h, 1000000010, 52, 2ull | (2ull << 32), scaler+1, 0, 12, 13));
+    assert(fw_overlay_mode(NULL,NULL,NULL,NULL)==2);
+    assert(fw_overlay_mode("1","1","4","0.85")==2);
+    assert(fw_overlay_mode(" 0 ","1","4","0.85")==0);
+    assert(fw_overlay_mode("1","-1","4","0.85")==0);
+    assert(fw_overlay_mode("1","0","4","0.85")==0);
+    assert(fw_overlay_mode("1","1","4","0")==0);
+    assert(fw_overlay_mode("1","1","8","0.85")==1);
+    assert(fw_overlay_mode("1","1","16","0.85")==1);
+    // Physical frames must be adjacent and match the captured layer.
+    struct fg_inputs wa={.valid=1,.inverted=1,.wire_serial=11,.wire_size=1920ull|(1080ull<<32),.rsz={1280,720}};
+    struct fg_inputs wb=wa; wb.wire_serial++;
+    assert(fw_pair(&wa,&wb,12,1920,1080));
+    assert(!fw_pair(&wa,&wb,13,1920,1080) && !fw_pair(&wa,&wb,12,1280,720));
+    wb.reset=1; assert(!fw_pair(&wa,&wb,12,1920,1080)); wb.reset=0;
+    wa.reset=1; assert(!fw_pair(&wa,&wb,12,1920,1080)); wa.reset=0;
+    wb.inverted=0; assert(!fw_pair(&wa,&wb,12,1920,1080)); wb.inverted=1;
+    wa.rsz[1]=wb.rsz[1]=0; assert(!fw_pair(&wa,&wb,12,1920,1080)); wa.rsz[1]=wb.rsz[1]=720;
+    wa.wire_serial=0; assert(!fw_pair(&wa,&wb,12,1920,1080)); wa.wire_serial=11;
+    wb.rsz[0]++; assert(!fw_pair(&wa,&wb,12,1920,1080)); wb.rsz[0]--;
+    wb.planes[1]=.15f; assert(!fw_pair(&wa,&wb,12,1920,1080));
     // Even an upscale immediately before an empty present cannot seed the next pair.
     fg_pin.valid = fg_pin.reset = 1; fg_road_slot = 1; fg_mfx_last = 2;
+    fg_pin.wire_serial = fg_pin.wire_size = fg_pin.wire_target = 99;
     up_previous = h;
     wires_drawn = 17; wires_depth = 19;
     reset_temporal_locked();
     assert(wires_drawn == 17 && wires_depth == 19);
+    assert(!fg_pin.wire_serial && !fg_pin.wire_size && !fg_pin.wire_target);
     assert(!fg_pin.valid && !up_previous.at_ns && fg_road_slot == -1 && fg_mfx_last == -1);
     fg_pin.valid = fg_pin.reset = 1; fg_road_slot = 1; fg_mfx_last = 2;
+    fg_pin.wire_serial = fg_pin.wire_size = fg_pin.wire_target = 99;
     up_previous = h;
     assert(!ambient_ready(5,0) && !ambient_ready(6,0));
     ambient_gather_done(1);
@@ -168,6 +193,7 @@ int main(void) {
     missing_picture_locked();
     assert(!ambient_ready(5,0) && !ambient_ready(6,0));
     assert(!wires_drawn && !wires_depth);
+    assert(!fg_pin.wire_serial && !fg_pin.wire_size && !fg_pin.wire_target);
     assert(!fg_pin.valid && !fg_pin.reset && fg_road_slot == -1 && fg_mfx_last == -1);
     assert(upscale_discontinuity(&up_previous, 1000000011, 53, 2ull | (2ull << 32), scaler+1, 0, 12, 13));
     _Atomic int readers[FG_SLOTS];

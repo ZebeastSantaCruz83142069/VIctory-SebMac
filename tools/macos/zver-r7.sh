@@ -162,6 +162,8 @@ export VICTORY_FRAMEGEN_ROAD=1
 export VICTORY_FRAMEGEN_UNCOVER=1
 # Follow moving lines backed by neighboring samples in both pictures.
 export VICTORY_FRAMEGEN_TRACK=1
+# Follow overhead wires over open sky in generated pictures.
+export VICTORY_FRAMEGEN_WIRES=1
 # Combine writes to the same projected pixel within a full SIMD group.
 export VICTORY_FRAMEGEN_COALESCE=1
 # The picture itself (visual pass, 24 December 2026); each of them is off with =0.
@@ -172,6 +174,8 @@ export VICTORY_METALFX_WIRES=1  # wires and thin masts reach MetalFX as lines, n
 export VICTORY_METALFX_DITHER=1  # the dots at the edges of shadows are evened out before MetalFX
 export VICTORY_METAL_UPSCALER_SHARPEN=0.6  # drawn drives keep 2 to 5 % more of the detail than with 0.4 and edges stay clean; the launcher's slider wins
 export VICTORY_METALFX_REACTIVE=1  # road that a car or its shadow has just left keeps no trail of them
+# Limit colored fringes below a moving silhouette using four depth samples.
+export VICTORY_METALFX_EDGE_BOUNDS=4
 export VICTORY_FRAMEGEN_QUEUE=1
 export VICTORY_FRAMEGEN_PACE=seen
 export VICTORY_FRAMEGEN_HITCH=1

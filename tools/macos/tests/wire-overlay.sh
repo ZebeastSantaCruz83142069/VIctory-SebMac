@@ -18,6 +18,8 @@ typedef uint64_t u64;
 static id<MTLDevice> device;
 OBJC
     sed -n '/^struct vertex_input {/,/^};/p
+            /^static const char \*WIRE_TEMPORAL_SOURCE =/,/^    ".*";$/p
+            /^\/\/ WIRE_TEMPORAL_BEGIN/,/^\/\/ WIRE_TEMPORAL_END/p
             /^#define WIRE_OVERLAY_KIND /,/^static NTSTATUS make_graphics(/{ /^static NTSTATUS make_graphics(/!p; }
             /^static const char \*SMALL_PASS_SOURCE =/,/^}$/p' "$src"
     cat <<'OBJC'
@@ -33,6 +35,8 @@ static id<MTLTexture> make(MTLPixelFormat format, int samples, BOOL writable) {
 static u64 pair(float a, float b) {
     float f[] = {a,b}; u64 result; memcpy(&result, f, 8); return result;
 }
+static struct fw_set tracked;
+static int tracking;
 enum Band { VISIBLE_BAND, HIDDEN_BAND, CROSSING_BANDS, EMPTY_BAND };
 static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed, int reversed, enum Band band, float shift, int padded, float z, float fade, float visibility) {
     const int behind = band == HIDDEN_BAND, mixed = band == CROSSING_BANDS;
@@ -111,18 +115,49 @@ static void one(id<MTLCommandQueue> q, id<MTLRenderPipelineState> ps, int packed
     u64 o[] = {0,0,0,size,pair(1,reversed ? 1 : 0),pair(.25f,.25f),pair(.25f,0)|((u64)reversed<<32),
                pair(shift+.25f,0),pair((float)activeW/W,(float)activeH/H),0,0};
     wires_moved = pair(.25f,0);
-    assert(!wire_resolve(c,coverage,wires,dst,o)); // no scene depth
+    struct wire_sink sink = {tracked.start,tracked.capture[packed],tracked.active,tracked.layer[0]};
+    const struct wire_sink *tap = tracking ? &sink : NULL;
+    if (tracking) {
+        memset(sink.layer.contents,0xfe,sink.layer.length);
+        memset(sink.active.contents,0xfe,sink.active.length);
+    }
+    assert(!wire_resolve(c,coverage,wires,dst,o,tap)); // no scene depth
     o[9] = scene.gpuResourceID._impl;
-    o[3]++; assert(!wire_resolve(c,coverage,wires,dst,o)); o[3]--;
-    assert(wire_resolve(c,coverage,wires,dst,o));
+    assert(!wire_resolve(nil,coverage,wires,dst,o,tap)); // an unwritten layer must not receive a serial
+    o[3]++; assert(!wire_resolve(c,coverage,wires,dst,o,tap)); o[3]--;
+    assert(wire_resolve(c,coverage,wires,dst,o,tap));
     [c endEncoding]; [b commit]; [b waitUntilCompleted];
     assert(!b.error && b.status == MTLCommandBufferStatusCompleted);
     [dst getBytes:data bytesPerRow:pitch fromRegion:all mipmapLevel:0];
+    unsigned char seen[W*H] = {0};
+    int partial = 0;
+    if (tracking) {
+        uint32_t *active = sink.active.contents;
+        assert(active[0] <= W*H);
+        for (unsigned j=1;j<=active[0];j++) {
+            assert(active[j] < W*H && !seen[active[j]]);
+            seen[active[j]] = 1;
+        }
+        MTLSamplePosition pos[4];
+        [device getDefaultSamplePositions:pos count:4];
+        for (int j=0;j<4;j++) if (pos[j].x>=.5f) partial |= 1<<j;
+    }
     for (int i=0; i<W*H; i++) {
         const int x = i%W;
         const int next = shift < 0 ? (x ? x-1 : 0) : (x+1<W ? x+1 : W-1);
         const float w = fabsf(shift);
         const float f = .75f*((1-w)*visible[x] + w*visible[next]);
+        if (tracking) {
+            struct Rec { __fp16 z; uint16_t c; };
+            const struct Rec *r = (const struct Rec *)sink.layer.contents+i;
+            const float raw = mixed ? 1-z : z;
+            const float depth = f>0 ? (reversed ? raw : 1-raw) : 0;
+            const int mask = f>0 && !shift ? (mixed && x==left+1 ? partial : 15) : 0;
+            assert(fabsf((float)r->z-depth)<.001f);
+            assert(fabsf((float)(r->c&4095)/4095-f)<.001f);
+            assert((r->c>>12)==mask);
+            assert(seen[i]==(depth>0 && f>.003f));
+        }
         const float mapped = (1-f)*.5f + f*.2f, want = mapped/(1-mapped);
         if (packed && f==0) assert(words[i] == white);
         if (!packed) assert(colors[i][3] == .25f);
@@ -159,6 +194,12 @@ int main(void) {
         id<MTLRenderPipelineState> ps = wire_overlay_pipeline_of(vs,1,0,&p,p.err,sizeof p.err);
         if (!ps) fprintf(stderr,"%s\n",p.err);
         assert(ps && wire_overlay_fragment(0,p.err,sizeof p.err));
+        assert(fw_build(&tracked,device,WIRE_RESOLVE_SOURCE,WIRE_TEMPORAL_SOURCE));
+        tracked.active=[device newBufferWithLength:65537*4 options:MTLResourceStorageModeShared];
+        tracked.layer[0]=[device newBufferWithLength:W*H*4 options:MTLResourceStorageModeShared];
+        assert(tracked.active && tracked.layer[0]);
+        for (tracking=0;tracking<2;++tracking) {
+        wires_steady=wires_shifted=0;
         for (int i=0; i<32; i++) @autoreleasepool { one(q,ps,i&1,(i>>1)&1,(i>>2)&1,((i>>3)&1)*.5f,i>>4,.5f,0,1); }
         assert(wires_steady==16 && wires_shifted==16);
         // Reversed depth over clear sky, including the far plane itself.
@@ -178,7 +219,8 @@ int main(void) {
             one(q,ps,i&1,i>>1,EMPTY_BAND,i>>1 ? -.25f : 0,0,.5f,0,1);
         }
         assert(wires_steady==36 && wires_shifted==42);
-        printf("wire-overlay: %d pixels passed, both depth conventions and distance fade, packed and float, visible, hidden, empty and mixed coverage, signed fractional shifts, padded and exact depth\n", 78*W*H);
+        }
+        printf("wire-overlay: %d pixels passed with and without tracking, both depth conventions and distance fade, packed and float, visible, hidden, empty and mixed coverage, signed fractional shifts, padded and exact depth\n", 2*78*W*H);
     }
 }
 OBJC

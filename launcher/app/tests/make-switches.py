@@ -45,6 +45,7 @@ METAL_UPSCALER_JITTER | x,y | What the small shift of each frame is multiplied b
 METALFX_FAST_PACK | 1;0 | A shorter way to hand the picture to MetalFX and take it back. |
 METALFX_WIRES | 1;0 | Wires and thin masts are drawn as lines before MetalFX takes the picture, not as strings of beads. |
 METALFX_DITHER | 1;0 | The dots at the edges of shadows are evened out before MetalFX takes the picture. |
+METALFX_EDGE_BOUNDS | 4;2;0 | Reduce color trails under hard moving edges with up to four depth samples. | Requires MetalFX and the reactive pass at 1.5× to 2× scaling. Use 0 for the previous behavior.
 METALFX_REACTIVE | 1;0 | Road that a car or its shadow has just left keeps no trail of them, and what moves fast keeps more of its detail. |
 METALFX_CLEAN_INPUT | 1;0 | Broken pixels (negative or endless brightness) are cleaned before MetalFX takes the picture, so that they do not spread. | Shares the wire or dither pass when available. Otherwise it adds one pass per frame.
 METAL_SHARPEN_LIMIT | 1;0 | Keeps the sharpening from drawing bright or dark rims at hard edges. |
@@ -87,6 +88,7 @@ FRAMEGEN_HAND | 1;0 | Limit the wait for a generated frame when the display take
 FRAME_LATE | 1;log;2 to 40 | The game begins its next frame a little later where it would only wait for the GPU, so that the picture follows the controls sooner. A number is how many milliseconds of work the GPU keeps in hand (10). |
 FRAMEGEN_ORDER | 0;1 | With 1, two real frames may wait their turn while the game is ahead of the GPU. They reach the screen a little later. | Needs _PAIR=1, _QUEUE=1 and _PACE=seen.
 FRAMEGEN_LIGHT | 1;0 | Keeps your car's own shadow whole in generated frames. | It needs _CAMERA and _PLANE. Faint outlines remain.
+FRAMEGEN_WIRES | 1;0 | Reduce doubled overhead wires against open sky in generated frames. | Requires 2× frame generation, camera tracking, a separate HUD and the wire overlay. Supports SDR output up to 1920×1080.
 FRAMEGEN_UNCOVER | 1;0 | Reduce streaks behind fast-moving poles when both frames show the same background. | Needs _ROAD. Set to 0 for the earlier behavior.
 FRAMEGEN_TRAIL | 1;0 | Keep bumper colors out of the road and restore moving road markings just behind your car. | On with stable road generation. Set to 0 for the earlier behavior.
 FRAMEGEN_TRACK | 1;0 | Preserve moving detail such as lines on a rear window when both frames agree on its position. | Needs _ROAD. Set to 0 for the earlier behavior.

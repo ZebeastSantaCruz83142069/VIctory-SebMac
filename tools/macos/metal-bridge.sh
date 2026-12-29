@@ -3832,7 +3832,7 @@ static int fg_too_fast(double dt)
 // for comparing (nogap, noedge, noshade, nocore, noboth, nofringe; mvflip: the vectors point the other way), and
 // nogen takes the copies and generates nothing.
 struct fg_k { uint32_t rsz[2], rsz_a[2], osz[2]; float vscale[2], vscale_a[2], t; uint32_t level, flags; float nearp, farp; uint32_t pad; };
-struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2], planes[2], jitter[2], fov; u64 meter; };
+struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2], planes[2], jitter[2], fov; u64 meter, wire_target, wire_size, wire_serial; };
 static id<MTLTexture> fg_depth[FG_SLOTS], fg_motion[FG_SLOTS], fg_gen[FG_SLOTS], fg_pdepth, fg_pmotion, fg_dil, fg_lvl;
 static id<MTLBuffer> fg_pbuf, fg_keys;
 static struct fg_inputs fg_in[FG_SLOTS], fg_pin;
@@ -3844,6 +3844,16 @@ static int fg_pair_reset(int mode, struct fg_inputs *current, const struct fg_in
     const int reset = current->reset || !prior || changed || !prior->valid;
     if (mode == 2 && reset) current->reset = 1;
     return reset;
+}
+// A new capture is needed on both sides. Never use older metadata from a
+// presentation slot whose depth or color was skipped, replaced or reset.
+static int fw_pair(const struct fg_inputs *a, const struct fg_inputs *b, u64 serial, uint32_t w, uint32_t h)
+{
+    return w && h && a->rsz[0] && a->rsz[1] && a->valid && b->valid && !a->reset && !b->reset && a->inverted && b->inverted &&
+           a->wire_serial && b->wire_serial && b->wire_serial == serial && a->wire_serial == serial-1 &&
+           a->wire_size == b->wire_size && b->wire_size == (w | ((u64)h << 32)) &&
+           a->rsz[0] == b->rsz[0] && a->rsz[1] == b->rsz[1] &&
+           a->planes[0] == b->planes[0] && a->planes[1] == b->planes[1];
 }
 static u64 bm_number; // VICTORY_METAL_BLINK_METER: the number of the last upscaling
 static u64 fg_context = ~0ull;
@@ -8784,6 +8794,429 @@ static const char *MVFG_SOURCE =
     "}\n"
     "#endif\n";
 
+static const char *WIRE_TEMPORAL_SOURCE =
+    "// SPDX-License-Identifier: GPL-3.0-or-later\n"
+    "// Camera-derived motion for two post-upscale wire layers. Only the\n"
+    "// generated SDR frame can be changed. Geometry and the two real pictures\n"
+    "// stay intact. Wire records contain reversed depth and visible coverage.\n"
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct WS {\n"
+    "    uint2 size, inputSize;\n"
+    "    float n, f;\n"
+    "    uint cutPct, flags, ranks, limit;\n"
+    "};\n"
+    "struct WC { float4 x,y,z; };\n"
+    "static inline uint wTilesWide(constant WS& s) { return (s.size.x+7u)/8u; }\n"
+    "static inline uint wTiles(constant WS& s) { return wTilesWide(s)*((s.size.y+3u)/4u); }\n"
+    "static inline bool wInside(float2 p, constant WS& s) {\n"
+    "    return all(p>=6.0f) && all(p<float2(s.size)-6.0f);\n"
+    "}\n"
+    "static inline float wInv(float rz, constant WS& s) {\n"
+    "    const float n=min(s.n,s.f), f=max(s.n,s.f);\n"
+    "    return f>1e6f || f<=n ? rz/n : rz/n+(1.0f-rz)/f;\n"
+    "}\n"
+    "// One half of reversed depth, 12 bits of resolved visible coverage and\n"
+    "// four occupancy bits. Shifted samples have coverage but no exact mask.\n"
+    "static inline float2 wGet(ushort2 rec) {\n"
+    "    return float2(float(as_type<half>(rec.x)),float(rec.y&4095u)*(1.0f/4095.0f));\n"
+    "}\n"
+    "static inline WC wCamera(device const uint *keys, uint offset) {\n"
+    "    const device packed_uint4 *c=(const device packed_uint4 *)(keys+offset);\n"
+    "    return WC{as_type<float4>(uint4(c[0])),as_type<float4>(uint4(c[1])),as_type<float4>(uint4(c[2]))};\n"
+    "}\n"
+    "static inline float2 wProject(WC m, constant WS& s, float2 p, float iz, thread float &z) {\n"
+    "    const float2 mid=.5f*float2(s.size);\n"
+    "    const float4 q=float4((p-mid)/mid.x,1.0f,iz);\n"
+    "    z=dot(m.z,q);\n"
+    "    if (!(z>.5f && z<2.0f)) return float2(-16.0f);\n"
+    "    return mid+mid.x*float2(dot(m.x,q),dot(m.y,q))/z;\n"
+    "}\n"
+    "// Invert a projective transform at a fixed source inverse depth. Pixel\n"
+    "// centers live at (n + 0.5), independent of the title's input jitter.\n"
+    "static inline float2 wBack(WC m, constant WS& s, float2 p, float iz) {\n"
+    "    const float2 mid=.5f*float2(s.size), u=(p-mid)/mid.x;\n"
+    "    const float4 x=m.x-u.x*m.z, y=m.y-u.y*m.z;\n"
+    "    const float d=x.x*y.y-x.y*y.x;\n"
+    "    if (!(abs(d)>.25f)) return float2(-16.0f);\n"
+    "    const float a=x.z+iz*x.w, b=y.z+iz*y.w;\n"
+    "    return mid+mid.x*float2(x.y*b-a*y.y,a*y.x-x.x*b)/d;\n"
+    "}\n"
+    "static inline bool wMatch(float2 t, float iz, constant WS& s) {\n"
+    "    return t.y>.003f && abs(wInv(t.x,s)-iz)<.08f*iz;\n"
+    "}\n"
+    "static inline bool wSeen(const device ushort2 *w, constant WS& s, float2 p, float iz) {\n"
+    "    const uint at=uint(p.y)*s.size.x+uint(p.x);\n"
+    "    if (wMatch(wGet(w[at]),iz,s)) return true;\n"
+    "    const int2 origin=int2(p);\n"
+    "    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {\n"
+    "        const int2 q=origin+int2(x,y);\n"
+    "        const float2 diff=float2(q)+.5f-p;\n"
+    "        if (dot(diff,diff)<1.58f && wMatch(wGet(w[uint(q.y)*s.size.x+uint(q.x)]),iz,s)) return true;\n"
+    "    }\n"
+    "    return false;\n"
+    "}\n"
+    "static inline bool wOpen(texture2d<float,access::read> depth, constant WS &s, float2 p) {\n"
+    "    const uint2 xy=uint2(p*float2(s.inputSize)/float2(s.size));\n"
+    "    return depth.read(xy).x <= 0.00002f;\n"
+    "}\n"
+    "static inline void wAdd(device atomic_uint *work,constant WS& s,float2 p,uint z) {\n"
+    "    const uint2 a=(uint2(p-1.5f)/uint2(8,4)), b=(uint2(p+1.5f)/uint2(8,4));\n"
+    "    for(uint y=a.y;y<=b.y;++y) for(uint x=a.x;x<=b.x;++x) {\n"
+    "        const uint tile=y*wTilesWide(s)+x;\n"
+    "        // Keep the closest candidate for this tile. An incompatible\n"
+    "        // crossing is rejected by the per-pixel depth tests below.\n"
+    "        if (atomic_fetch_max_explicit(work+8+tile,z,memory_order_relaxed)==0u) {\n"
+    "            const uint at=atomic_fetch_add_explicit(work,1u,memory_order_relaxed);\n"
+    "            atomic_store_explicit(work+8+wTiles(s)+at,tile,memory_order_relaxed);\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "// A fresh list for each successfully captured real picture.\n"
+    "kernel void wire_start(device uint *active [[buffer(2)]]) {\n"
+    "    active[0]=0u;\n"
+    "}\n"
+    "// Two indirect argument triples. Neither pass visits the frame after\n"
+    "// a reset, failed fit, scene cut or a camera turn with no translation.\n"
+    "kernel void wire_clear(constant WS& s [[buffer(0)]], device const uint *keys [[buffer(1)]],\n"
+    "        device uint *work [[buffer(4)]],device const uint *active [[buffer(6)]],uint i [[thread_position_in_grid]]) {\n"
+    "    if(i>=wTiles(s)+8u) return;\n"
+    "    if(i!=4u) {\n"
+    "        work[i]=(i==1u || i==2u || i==5u || i==6u ? 1u : 0u);\n"
+    "        return;\n"
+    "    }\n"
+    "    work[4]=0u;\n"
+    "    if(!active[0] || active[0]>65536u) return;\n"
+    "    const uint base=s.inputSize.x*s.inputSize.y, cam=4u*base+4u, cut=2u*base;\n"
+    "    if (s.flags!=513u || !(keys[cam+36u]&2u) || !keys[cut] ||\n"
+    "        keys[cut+2u]*100u < keys[cut]*s.cutPct) return;\n"
+    "    WC m=wCamera(keys,cam+40u);\n"
+    "    if(length(float3(m.x.w,m.y.w,m.z.w))>.00025f) work[4]=(active[0]+63u)/64u;\n"
+    "}\n"
+    "kernel void wire_mark(constant WS& s [[buffer(0)]],device const uint *keys [[buffer(1)]],\n"
+    "        const device ushort2 *a [[buffer(2)]],const device ushort2 *b [[buffer(3)]],\n"
+    "        device atomic_uint *work [[buffer(4)]], device const uint *active [[buffer(6)]],\n"
+    "        texture2d<float,access::read> da [[texture(2)]],texture2d<float,access::read> db [[texture(3)]],\n"
+    "        uint i [[thread_position_in_grid]]) {\n"
+    "    if(i>=active[0]) return;\n"
+    "    const uint index=active[i+1u];\n"
+    "    if(index>=s.size.x*s.size.y) return;\n"
+    "    const uint2 p=uint2(index%s.size.x,index/s.size.x);\n"
+    "    const ushort2 rec=b[index];\n"
+    "    if((rec.y&4095u)<12u || !rec.x || rec.x>0x3c00u) return;\n"
+    "    const float2 wire=wGet(rec);\n"
+    "    const uint cam=4u*s.inputSize.x*s.inputSize.y+4u;\n"
+    "    const float2 pb=float2(p)+.5f;\n"
+    "    const float iz=wInv(float(wire.x),s);\n"
+    "    if(!wInside(pb,s) || !wOpen(db,s,pb)) return;\n"
+    "    const WC ab=wCamera(keys,cam), hb=wCamera(keys,cam+40u);\n"
+    "    float ratio,unused;\n"
+    "    const float2 pa=wProject(ab,s,pb,iz,ratio);\n"
+    "    if(!wInside(pa,s) || !wOpen(da,s,pa) || !wSeen(a,s,pa,iz/ratio)) return;\n"
+    "    const float2 mid=wProject(hb,s,pb,iz,unused);\n"
+    "    const float2 ghostB=wProject(hb,s,pb,0.0f,unused);\n"
+    "    if(!wInside(mid,s) || !wInside(ghostB,s)) return;\n"
+    "    const float gap=distance(mid,ghostB);\n"
+    "    if(gap<1.1f || gap>64.0f) return;\n"
+    "    const float2 ghostA=wProject(wCamera(keys,cam+52u),s,pa,0.0f,unused);\n"
+    "    if(!wInside(ghostA,s) || distance(mid,ghostA)<1.1f) return;\n"
+    "    const uint z=uint(rec.x);\n"
+    "    wAdd(work,s,mid,z); wAdd(work,s,ghostA,z); wAdd(work,s,ghostB,z);\n"
+    "}\n"
+    "static inline float wStrength(device const ushort2 *wire,constant WS& s,float2 p,float iz) {\n"
+    "    float2 u=p-.5f, f=fract(u);\n"
+    "    uint2 o=uint2(u);\n"
+    "    float c=0;\n"
+    "    for(uint j=0;j<4;j++) {\n"
+    "        const uint2 n=uint2(j&1u,j>>1u), q=o+n;\n"
+    "        float w=(n.x?f.x:1-f.x)*(n.y?f.y:1-f.y);\n"
+    "        const float2 z=wGet(wire[q.y*s.size.x+q.x]);\n"
+    "        if(w>.002f && z.y>0) {\n"
+    "            if(!wMatch(z,iz,s)) return -1;\n"
+    "            c+=w*z.y;\n"
+    "        }\n"
+    "    }\n"
+    "    return c;\n"
+    "}\n"
+    "constexpr sampler wLinear(coord::pixel,filter::linear,address::clamp_to_edge);\n"
+    "static inline bool wBackground(device const ushort2 *wire, constant WS& s,float2 p,\n"
+    "                            texture2d<float> img, texture2d<float,access::read> dep,\n"
+    "                            thread float3 &color) {\n"
+    "    // Only smooth background on two opposite, uncovered sides is eligible.\n"
+    "    const int2 root=int2(p);\n"
+    "    for (int i=0;i<2;i++) {\n"
+    "        int2 n=i ? int2(3,0) : int2(0,3);\n"
+    "        uint2 l=uint2(root-n), r=uint2(root+n);\n"
+    "        if(wire[l.y*s.size.x+l.x].y>0 || wire[r.y*s.size.x+r.x].y>0) continue;\n"
+    "        if(!wOpen(dep,s,float2(l)+.5f) || !wOpen(dep,s,float2(r)+.5f)) continue;\n"
+    "        float3 x=img.read(l).rgb, y=img.read(r).rgb;\n"
+    "        if(any(abs(x-y)>.04f)) continue;\n"
+    "        color=.5f*(x+y);\n"
+    "        return true;\n"
+    "    }\n"
+    "    return false;\n"
+    "}\n"
+    "// A second bilinear sample widens narrow lines twice. On a single\n"
+    "// contiguous strand, find its extent along a row or column directly\n"
+    "// from the covered MSAA positions. Conserve measured SDR darkening,\n"
+    "// even when the line opacity is distance-dependent.\n"
+    "struct Span { float center, width; float3 loss; };\n"
+    "static inline bool wSpan(device const ushort2 *wire, constant WS& s, int axis, float2 p, float iz,\n"
+    "                        texture2d<float> img, float3 bg, thread Span &span) {\n"
+    "    const int2 root=int2(p), along=axis ? int2(0,1) : int2(1,0);\n"
+    "    const uint ranks=s.ranks>>(8u*uint(axis));\n"
+    "    uint occ=0u;\n"
+    "    float3 loss=float3(0.0f);\n"
+    "    for(int i=-3;i<=3;i++) {\n"
+    "        uint2 t=uint2(root+i*along);\n"
+    "        const ushort2 r=wire[t.y*s.size.x+t.x];\n"
+    "        if(!r.y) continue;\n"
+    "        const uint mask=uint(r.y)>>12u;\n"
+    "        if(!mask || !wMatch(wGet(r),iz,s) || i==-3 || i==3) return false;\n"
+    "        for(uint j=0;j<4;j++)\n"
+    "            if(mask&(1u<<j)) occ|=1u<<(uint((i+2)*4)+((ranks>>(2u*j))&3u));\n"
+    "        const float3 line=img.read(t).rgb;\n"
+    "        if(any(line>bg+.02f)) return false;\n"
+    "        loss+=max(bg-line,float3(0.0f));\n"
+    "    }\n"
+    "    if(!occ) return false;\n"
+    "    const uint first=ctz(occ), shape=occ>>first;\n"
+    "    if(shape&(shape+1u)) return false;\n"
+    "    span.width=.25f*float(popcount(shape));\n"
+    "    span.center=float(root[axis])-2.0f+.25f*float(first)+.5f*span.width-p[axis];\n"
+    "    span.loss=loss;\n"
+    "    return true;\n"
+    "}\n"
+    "static inline bool wAlign(Span a, Span b, thread float3 &loss) {\n"
+    "    if (abs(a.center-b.center)>.50f || abs(a.width-b.width)>.50f || max(a.width,b.width)>2.5f) return false;\n"
+    "    float center=.5f*(a.center+b.center), width=.5f*(a.width+b.width);\n"
+    "    float overlap=max(0.0f,min(.5f,center+.5f*width)-max(-.5f,center-.5f*width));\n"
+    "    loss=.5f*(a.loss+b.loss)*(overlap/width);\n"
+    "    return true;\n"
+    "}\n"
+    "kernel void wire_finish(constant WS& s [[buffer(0)]],device const uint *keys [[buffer(1)]],\n"
+    "        const device ushort2 *a [[buffer(2)]],const device ushort2 *b [[buffer(3)]],\n"
+    "        device const uint *work [[buffer(4)]],texture2d<float> frameA [[texture(0)]],texture2d<float> frameB [[texture(1)]],\n"
+    "        texture2d<float,access::read> da [[texture(2)]], texture2d<float,access::read> db [[texture(3)]],\n"
+    "        texture2d<float,access::read> outImage [[texture(4)]],device half4 *edits [[buffer(5)]],\n"
+    "        uint2 tg [[threadgroup_position_in_grid]],uint2 lane [[thread_position_in_threadgroup]]) {\n"
+    "    const uint group=tg.x;\n"
+    "    if(group>=wTiles(s) || work[0]>s.limit) return;\n"
+    "    const uint ix=group*32u+lane.y*8u+lane.x;\n"
+    "    edits[ix]=half4(-1.0h);\n"
+    "    uint tile=work[8+wTiles(s)+group];\n"
+    "    if (tile>=wTiles(s)) return;\n"
+    "    uint2 p=uint2(tile%wTilesWide(s),tile/wTilesWide(s))*uint2(8,4)+lane;\n"
+    "    if(any(p>=s.size)) return;\n"
+    "    const float2 mid=float2(p)+.5f;\n"
+    "    const float iz=wInv(float(as_type<half>(ushort(work[8+tile]))),s);\n"
+    "    const uint cam=4*s.inputSize.x*s.inputSize.y+4u;\n"
+    "    const WC hm=wCamera(keys,cam+40u), ab=wCamera(keys,cam);\n"
+    "    const float2 bw=wBack(hm,s,mid,iz), bs=wBack(hm,s,mid,0.0f);\n"
+    "    if(!wInside(bw,s) || !wInside(bs,s)) return;\n"
+    "    float za,unused;\n"
+    "    const float2 aw=wProject(ab,s,bw,iz,za), asy=wProject(ab,s,bs,0.0f,unused);\n"
+    "    if(!wInside(aw,s) || !wInside(asy,s)) return;\n"
+    "    const float gap=min(distance(aw,asy),distance(bw,bs));\n"
+    "    if(gap<1.1f) return;\n"
+    "    const float iza=iz/za;\n"
+    "    float ta=wStrength(a,s,aw,iza), tb=wStrength(b,s,bw,iz);\n"
+    "    float ga=wStrength(a,s,asy,iza), gb=wStrength(b,s,bs,iz);\n"
+    "    if(min(min(ta,tb),min(ga,gb))<0.0f) return;\n"
+    "    const bool oldA=ga>.002f, oldB=gb>.002f;\n"
+    "    const bool current=(ta+tb)>.004f;\n"
+    "    if ((!current && !oldA && !oldB) || (oldA && oldB)) return;\n"
+    "    if(!wOpen(da,s,asy) || !wOpen(db,s,bs)) return;\n"
+    "    // Endpoints can both be open while a foreground surface crosses the\n"
+    "    // generated position. Use MVFG's own grid_cell and winning scatter\n"
+    "    // keys there. Its B sample is already depth-dilated and splatted into\n"
+    "    // a 2x2 footprint. Further dilation here would erase nearby coverage.\n"
+    "    // Key zero means no support, one is clear sky. Any surface or halo\n"
+    "    // flag wins over sky and must keep the generated color untouched.\n"
+    "    const uint2 cell=(p*s.inputSize)/s.size;\n"
+    "    const uint at=cell.y*s.inputSize.x+cell.x;\n"
+    "    if((keys[at]|keys[2u*s.inputSize.x*s.inputSize.y+4u+at])!=1u) return;\n"
+    "    if (current && (!wSeen(a,s,aw,iza) || !wSeen(b,s,bw,iz) || !wOpen(da,s,aw) || !wOpen(db,s,bw))) return;\n"
+    "    // Do not erase unmatched endpoints. Both frames must show the\n"
+    "    // strand at the depth and location predicted by the camera.\n"
+    "    if (oldA) {\n"
+    "        float2 qb=wBack(ab,s,asy,iz);\n"
+    "        if(!wInside(qb,s) || !wSeen(b,s,qb,iz)) return;\n"
+    "    }\n"
+    "    if(oldB) {\n"
+    "        float2 qa=wProject(ab,s,bs,iz,unused);\n"
+    "        if(!wInside(qa,s) || !wSeen(a,s,qa,iza)) return;\n"
+    "    }\n"
+    "    float3 skyA, skyB;\n"
+    "    if(!wBackground(a,s,asy,frameA,da,skyA) || !wBackground(b,s,bs,frameB,db,skyB)\n"
+    "       || any(abs(skyA-skyB)>.05f)) return;\n"
+    "    const float3 clear=.5f*(skyA+skyB);\n"
+    "    const float4 made=outImage.read(p);\n"
+    "    if(any(made.rgb>clear+.04f)) return;\n"
+    "    float3 result=clear;\n"
+    "    if(oldA || oldB) {\n"
+    "        const float3 origA=frameA.sample(wLinear,asy).rgb, origB=frameB.sample(wLinear,bs).rgb;\n"
+    "        if(any(made.rgb<min(origA,origB)-.055f) || any(max(origA,origB)>clear+.04f)) return;\n"
+    "        if(any(abs((oldA?origB:origA)-clear)>.04f)) return;\n"
+    "    } else if(any(abs(made.rgb-clear)>.045f)) return;\n"
+    "    if(current) {\n"
+    "        float3 bgA,bgB;\n"
+    "        if(!wBackground(a,s,aw,frameA,da,bgA) || !wBackground(b,s,bw,frameB,db,bgB)\n"
+    "           || any(abs(clear-bgA)>.05f) || any(abs(clear-bgB)>.05f)) return;\n"
+    "        const float3 lineA=frameA.sample(wLinear,aw).rgb, lineB=frameB.sample(wLinear,bw).rgb;\n"
+    "        if(any(lineA>bgA+.02f) || any(lineB>bgB+.02f)) return;\n"
+    "        float3 loss=.5f*(max(bgA-lineA,float3(0))+max(bgB-lineB,float3(0)));\n"
+    "        if(s.ranks) {\n"
+    "            for(int axis=1;axis>=0;--axis) {\n"
+    "                Span xa,xb;\n"
+    "                if(wSpan(a,s,axis,aw,iza,frameA,bgA,xa) && wSpan(b,s,axis,bw,iz,frameB,bgB,xb)\n"
+    "                   && wAlign(xa,xb,loss)) break;\n"
+    "            }\n"
+    "        }\n"
+    "        result=clear-loss;\n"
+    "    }\n"
+    "    edits[ix]=half4(float4(mix(made.rgb,saturate(result),smoothstep(1.1f,1.85f,gap)),made.a));\n"
+    "}\n"
+    "// Keep the read separate from the write so that all supported SDR swap\n"
+    "// formats are legal. Overflow abandons the entire pass, never random tiles.\n"
+    "kernel void wire_apply(constant WS& s [[buffer(0)]], device const uint *work [[buffer(4)]],\n"
+    "        device const half4 *edits [[buffer(5)]],texture2d<float,access::write> outImage [[texture(4)]],\n"
+    "        uint2 tg [[threadgroup_position_in_grid]], uint2 lane [[thread_position_in_threadgroup]]) {\n"
+    "    if(tg.x>=wTiles(s) || work[0]>s.limit) return;\n"
+    "    const half4 v=edits[tg.x*32u+lane.y*8u+lane.x];\n"
+    "    if(v.x<0.0h) return;\n"
+    "    const uint tile=work[8+wTiles(s)+tg.x];\n"
+    "    const uint2 p=uint2(tile%wTilesWide(s),tile/wTilesWide(s))*uint2(8,4)+lane;\n"
+    "    if(all(p<s.size)) outImage.write(float4(v),p);\n"
+    "}\n";
+
+// WIRE_TEMPORAL_BEGIN
+// A color-only cable over open sky has sky motion in the source grids.
+// VICTORY_FRAMEGEN_WIRES=1 keeps two captures and fixes only generated
+// SDR pixels with corroborating camera and cable observations. Compile
+// and allocate on the background worker. None of this can veto MVFG.
+enum { FW_WIDTH = 1920, FW_HEIGHT = 1080, FW_LIMIT = 8192, FW_TILES = (FW_WIDTH/8)*(FW_HEIGHT/4) };
+struct fw_params { uint32_t w, h, rw, rh; float nearp, farp; uint32_t cut, flags, ranks, limit; };
+_Static_assert(sizeof(struct fw_params) == 40, "wire params");
+struct fw_set {
+    id<MTLComputePipelineState> capture[2], clear, mark, finish, apply, start;
+    id<MTLBuffer> layer[2], work, edits, active;
+    uint32_t ranks;
+};
+static uint32_t fw_ranks(id<MTLDevice> dev)
+{
+    // Unknown MSAA patterns still permit the conservative reconstruction.
+    MTLSamplePosition pos[4];
+    [dev getDefaultSamplePositions:pos count:4];
+    unsigned ranks = 0, xset = 0, yset = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        unsigned x = (unsigned)(pos[i].x * 4), y = (unsigned)(pos[i].y * 4);
+        if (x > 3 || y > 3 || fabsf(pos[i].x - (x + .5f)*.25f) > .001f || fabsf(pos[i].y - (y + .5f)*.25f) > .001f) return 0;
+        ranks |= (x | (y << 8)) << (2*i);
+        xset |= 1u << x; yset |= 1u << y;
+    }
+    return xset == 15 && yset == 15 ? ranks : 0;
+}
+static BOOL fw_build(struct fw_set *set, id<MTLDevice> dev, const char *resolve, const char *temporal)
+{
+    MTLCompileOptions *opts = [MTLCompileOptions new];
+    opts.preprocessorMacros = @{@"WIRE_CAPTURE": @1};
+    NSError *e = nil;
+    id<MTLLibrary> cap = [dev newLibraryWithSource:@(resolve) options:opts error:&e];
+    id<MTLLibrary> lib = cap ? [dev newLibraryWithSource:@(temporal) options:nil error:&e] : nil;
+    NSString *names[] = { @"wire_resolve", @"wire_resolve_rgb9e5", @"wire_clear", @"wire_mark", @"wire_finish", @"wire_apply", @"wire_start" };
+    id<MTLComputePipelineState> ps[7];
+    for (int i = 0; i < 7; i++) {
+        id<MTLFunction> fn = [(i < 2 ? cap : lib) newFunctionWithName:names[i]];
+        ps[i] = fn ? [dev newComputePipelineStateWithFunction:fn error:&e] : nil;
+        if (!ps[i]) {
+            fprintf(stderr, "victory_metal: optional wire pass %s failed (%s)\n", names[i].UTF8String, e.localizedDescription.UTF8String ?: "?");
+            return NO;
+        }
+    }
+    // Upper bound 19,466,532 bytes. No allocation or CPU readback in a frame.
+    id<MTLBuffer> a = [dev newBufferWithLength:FW_WIDTH * FW_HEIGHT * 4 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> b = [dev newBufferWithLength:FW_WIDTH * FW_HEIGHT * 4 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> work = [dev newBufferWithLength:(2*FW_TILES + 8) * 4 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> edits = [dev newBufferWithLength:FW_LIMIT * 32 * 8 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> active = [dev newBufferWithLength:65537 * 4 options:MTLResourceStorageModePrivate];
+    if (!a || !b || !work || !edits || !active) return NO;
+    set->active = active; set->start = ps[6];
+    set->layer[0] = a; set->layer[1] = b; set->work = work; set->edits = edits;
+    set->capture[0] = ps[0]; set->capture[1] = ps[1];
+    set->clear = ps[2]; set->mark = ps[3]; set->finish = ps[4]; set->apply = ps[5];
+    set->ranks = fw_ranks(dev);
+    return YES;
+}
+static void fw_encode(id<MTLComputeCommandEncoder> c, const struct fw_set *set, struct fw_params s,
+                      id<MTLBuffer> keys, id<MTLBuffer> a, id<MTLBuffer> b, id<MTLTexture> pa, id<MTLTexture> pb,
+                      id<MTLTexture> da, id<MTLTexture> db, id<MTLTexture> made)
+{
+    const NSUInteger tiles = ((s.w+7)/8)*((s.h+3)/4);
+    const MTLBarrierScope all = MTLBarrierScopeBuffers | MTLBarrierScopeTextures;
+    [c memoryBarrierWithScope:all];
+    [c setBytes:&s length:sizeof s atIndex:0];
+    [c setBuffer:keys offset:0 atIndex:1];
+    [c setBuffer:a offset:0 atIndex:2]; [c setBuffer:b offset:0 atIndex:3];
+    [c setBuffer:set->work offset:0 atIndex:4]; [c setBuffer:set->edits offset:0 atIndex:5];
+    [c setBuffer:set->active offset:0 atIndex:6];
+    [c setTexture:pa atIndex:0]; [c setTexture:pb atIndex:1];
+    [c setTexture:da atIndex:2]; [c setTexture:db atIndex:3]; [c setTexture:made atIndex:4];
+    [c setComputePipelineState:set->clear];
+    [c dispatchThreadgroups:MTLSizeMake((tiles+8+127)/128,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    [c memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [c setComputePipelineState:set->mark];
+    [c dispatchThreadgroupsWithIndirectBuffer:set->work indirectBufferOffset:16 threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+    [c memoryBarrierWithScope:all];
+    [c setComputePipelineState:set->finish];
+    [c dispatchThreadgroupsWithIndirectBuffer:set->work indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(8,4,1)];
+    [c memoryBarrierWithScope:all];
+    [c setComputePipelineState:set->apply];
+    [c dispatchThreadgroupsWithIndirectBuffer:set->work indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(8,4,1)];
+}
+// WIRE_TEMPORAL_END
+
+static const char *WIRE_RESOLVE_SOURCE; // the normal compositor below, built again with an extra output
+static atomic_int fw_ready;
+static struct fw_set fw;
+static u64 fw_serial; // one increment per present with MVFG inputs, under submit_lock
+static u64 fw_output; // the last real picture with a compatible HUD and SDR surface
+static BOOL fw_sdr(MTLPixelFormat f)
+{
+    return f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatRGB10A2Unorm;
+}
+static void fw_apply(id<MTLComputeCommandEncoder> c, int a, int b, const struct fg_k *k)
+{
+    if (k->flags != (1u | FG_PLANE_BIT) || !fw_pair(&fg_in[a], &fg_in[b], fw_serial, k->osz[0], k->osz[1])) return;
+    const MTLPixelFormat f = fg_ring[b].pixelFormat;
+    // A previous, larger allocation alone is not proof the camera pass ran.
+    if (!fw_sdr(f) || !fg_camera() || fg_keys.length < (NSUInteger)k->rsz[0]*k->rsz[1]*16 + 16 + 256) return;
+    const struct fw_params s = { k->osz[0], k->osz[1], k->rsz[0], k->rsz[1], k->nearp, k->farp,
+                                FG_CUT_PCT, k->flags, fw.ranks, FW_LIMIT };
+    static int announced;
+    if (!announced) {
+        announced = 1;
+        fprintf(stderr, "victory_metal: wire motion with two captures at %ux%u, SDR format %lu, sample ranks %#x\n",
+                s.w, s.h, (unsigned long)f, s.ranks);
+    }
+    // Ordered on the title queue behind its capture. No display command
+    // reads the captures. Even a skipped pair rotates at the real present.
+    fw_encode(c, &fw, s, fg_keys, fw.layer[(fw_serial-1)&1], fw.layer[fw_serial&1],
+              fg_ring[a], fg_ring[b], fg_depth[a], fg_depth[b], fg_gen[b]);
+}
+
+// The visible color is the only measure of the strand's darkness. It
+// cannot be separated from a second copy drawn into the base scene.
+// Multi-draw coverage still has correct color and depth, but a single
+// 4-bit mask no longer describes the sample locations precisely.
+static int fw_overlay_mode(const char *once, const char *jitter, const char *samples, const char *gain)
+{
+    if (once && !strtof(once, NULL)) return 0;
+    if (jitter && !(strtof(jitter, NULL) >= 1.0f)) return 0;
+    if (gain && !(strtof(gain, NULL) > 0.0f)) return 0;
+    return samples && strtof(samples, NULL) >= 5.0f ? 1 : 2;
+}
+
 static id<MTLComputePipelineState> fg_pipe[22];
 static atomic_int fg_pipe_state; // 0 not asked for, 1 being built, 2 built, 3 not built
 // The passes are built on another thread, asked for at the first present with the generator on (the title is loading
@@ -8794,6 +9227,13 @@ static BOOL fg_pipelines(void)
     int none = 0;
     if (atomic_compare_exchange_strong(&fg_pipe_state, &none, 1)) {
         const int cut_log = fg_fill() && fg_cut_log();
+        const char *follow = getenv("VICTORY_FRAMEGEN_WIRES"), *overlay = getenv("VICTORY_WIRE_OVERLAY");
+        const char *off = getenv("VICTORY_FRAMEGEN_OFF");
+        const BOOL track = follow && !strcmp(follow, "1") && overlay && !strcmp(overlay, "1") &&
+                           fg_camera() && fg_plane() && (!off || !*off);
+        const int wireMode = track ? fw_overlay_mode(getenv("VICTORY_WIRE_OVERLAY_ONCE"),
+            getenv("VICTORY_WIRE_OVERLAY_JITTER"), getenv("VICTORY_WIRE_OVERLAY_SAMPLES"),
+            getenv("VICTORY_WIRE_OVERLAY_GAIN")) : 0;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *e = nil;
             u64 start = now_ns();
@@ -8844,6 +9284,12 @@ static BOOL fg_pipelines(void)
             else fprintf(stderr, "victory_metal: framegen: mvfg, its passes did not build (%s); the title's frames are shown as they are\n",
                          e.localizedDescription.UTF8String ?: "?");
             atomic_store(&fg_pipe_state, ok ? 2 : 3);
+            if (ok && wireMode) {
+                if (fw_build(&fw, device, WIRE_RESOLVE_SOURCE, WIRE_TEMPORAL_SOURCE)) {
+                    if (wireMode == 1) fw.ranks = 0;
+                    atomic_store(&fw_ready, 1);
+                } else fprintf(stderr, "victory_metal: wire motion unavailable, keeping the normal overlay\n");
+            }
         });
     }
     return atomic_load(&fg_pipe_state) == 2;
@@ -9441,6 +9887,7 @@ static BOOL fg_generate(int a, int b, int prev)
         [c setComputePipelineState:fg_pipe[flags == usual ? 10 : 11]];
         [c dispatchThreadgroups:MTLSizeMake((k.osz[0] + 7) / 8, (k.osz[1] - k.osz[1] / 2 + 7) / 8, 1) threadsPerThreadgroup:g8];
     }
+    if (ib->wire_serial) fw_apply(c, a, b, &k);
     if (blink_on() && ib->meter && blink_ready()) {
         const u64 number = ib->meter; struct bm_frame *f = &bm_frames[number % BM_FRAMES];
         if (f->number == number) {
@@ -9997,6 +10444,10 @@ static void fg_submit(struct present_args *a)
     }
     if (discontinuity) { l = -1; discontinuity = 0; }
     fg_ohas[w] = ov != nil;
+    // A plane or size transition resets the first new pair anyway. Avoid
+    // recording layers throughout unsupported modes and menus.
+    if (atomic_load(&fw_ready))
+        fw_output = cur && ov && fw_sdr(cur.pixelFormat) ? (u64)cur.width | ((u64)cur.height << 32) : 0;
     BOOL fresh = l >= 0 && !pair_planes(fg_ring[l], fg_ohas[l] ? fg_oring[l] : nil, cur, ov);
     int gen = 0;
     struct shot_item shots[5]; int nshots = 0;
@@ -10011,6 +10462,7 @@ static void fg_submit(struct present_args *a)
         // The frame's inputs: what its upscaling left since the present before (none: nothing is generated to it).
         id<MTLTexture> td = fg_depth[w], tm = fg_motion[w];
         fg_depth[w] = fg_pdepth; fg_motion[w] = fg_pmotion; fg_pdepth = td; fg_pmotion = tm;
+        fw_serial++;
         fg_in[w] = fg_pin;
         memset(&fg_pin, 0, sizeof fg_pin);
     }
@@ -12443,12 +12895,13 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    }\n"
     "    return scene;\n"
     "}\n"
-    "static inline float covered(texture2d_ms<half, access::read> cov, texture2d_ms<float, access::read> wire, constant P &a, uint2 p) {\n"
+    "static inline float covered(texture2d_ms<half, access::read> cov, texture2d_ms<float, access::read> wire, constant P &a, uint2 p, thread ushort2 &record) {\n"
     "    float2 q = float2(p) + a.shift, f = fract(q);\n"
     "    int2 b = int2(floor(q));\n"
     "    const uint n = cov.get_num_samples();\n"
     "    float c = 0.0f, scene = 0.0f;\n"
     "    bool sampled = false;\n"
+    "    float zlo = 1.0f, zhi = 0.0f; uint mask = 0u;\n"
     "    for (int i = 0; i < 4; i++) {\n"
     "        int2 o = int2(i & 1, i >> 1);\n"
     "        float w = (o.x ? f.x : 1.0f - f.x) * (o.y ? f.y : 1.0f - f.y);\n"
@@ -12464,10 +12917,16 @@ static const char *WIRE_RESOLVE_SOURCE =
     "                if (!sampled) { scene = wire_scene_depth(a, p); sampled = true; }\n"
     "                if (a.reversed ? wire_z * a.k < scene : 1.0f - wire_z > scene + a.k) continue;\n"
     "                c += w * v;\n"
+    "                zlo = min(zlo, wire_z); zhi = max(zhi, wire_z); mask |= 1u << s;\n"
     "            }\n"
     "        }\n"
     "    }\n"
-    "    return saturate(c / float(n) * a.gain);\n"
+    "    const float coverage = saturate(c / float(n) * a.gain);\n"
+    "    // Reject ambiguous crossings. Fractional mixing has no exact sample mask.\n"
+    "    uint value = uint(round(4095.0f * coverage));\n"
+    "    if (value && all(a.shift == 0.0f)) value |= mask << 12u;\n"
+    "    record = ushort2(as_type<ushort>(half(value && zlo >= .94f*zhi ? zhi : 0.0f)), ushort(value));\n"
+    "    return coverage;\n"
     "}\n"
     "static inline float3 blend_wire(float3 v, float3 target, float dark, float c) {\n"
     "    float3 vt = max(v, float3(0.0f));\n"
@@ -12493,12 +12952,27 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    uint b = min(511u, uint(floor(c.b / denom + 0.5f)));\n"
     "    return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u);\n"
     "}\n"
+    "#if WIRE_CAPTURE\n"
+    "static inline void wire_record(device ushort2 *layer, device atomic_uint *active, uint p, ushort2 rec) {\n"
+    "    layer[p] = rec;\n"
+    "    if (!rec.x || (rec.y & 4095u) < 12u) return;\n"
+    "    uint at = atomic_fetch_add_explicit(active, 1u, memory_order_relaxed);\n"
+    "    if (at < 65536u) atomic_store_explicit(active+1u+at, p, memory_order_relaxed);\n"
+    "}\n"
+    "#endif\n"
     "kernel void wire_resolve(texture2d_ms<half, access::read> cov [[texture(0)]],\n"
     "    texture2d<float, access::read_write> dst [[texture(1)]],\n"
     "    texture2d_ms<float, access::read> wire [[texture(2)]], constant P &a [[buffer(0)]],\n"
+    "#if WIRE_CAPTURE\n"
+    "    device ushort2 *layer [[buffer(1)]], device atomic_uint *active [[buffer(2)]],\n"
+    "#endif\n"
     "    uint2 p [[thread_position_in_grid]]) {\n"
     "    if (any(p >= a.size)) return;\n"
-    "    float c = covered(cov, wire, a, p);\n"
+    "    ushort2 rec;\n"
+    "    float c = covered(cov, wire, a, p, rec);\n"
+    "#if WIRE_CAPTURE\n"
+    "    wire_record(layer, active, p.y*a.size.x+p.x, rec);\n"
+    "#endif\n"
     "    if (c <= 0.0f) return;\n"
     "    float4 v = dst.read(p);\n"
     "    v.rgb = blend_wire(v.rgb, float3(a.color), a.dark, c);\n"
@@ -12507,9 +12981,16 @@ static const char *WIRE_RESOLVE_SOURCE =
     "kernel void wire_resolve_rgb9e5(texture2d_ms<half, access::read> cov [[texture(0)]],\n"
     "    texture2d<uint, access::read_write> dst [[texture(1)]],\n"
     "    texture2d_ms<float, access::read> wire [[texture(2)]], constant P &a [[buffer(0)]],\n"
+    "#if WIRE_CAPTURE\n"
+    "    device ushort2 *layer [[buffer(1)]], device atomic_uint *active [[buffer(2)]],\n"
+    "#endif\n"
     "    uint2 p [[thread_position_in_grid]]) {\n"
     "    if (any(p >= a.size)) return;\n"
-    "    float c = covered(cov, wire, a, p);\n"
+    "    ushort2 rec;\n"
+    "    float c = covered(cov, wire, a, p, rec);\n"
+    "#if WIRE_CAPTURE\n"
+    "    wire_record(layer, active, p.y*a.size.x+p.x, rec);\n"
+    "#endif\n"
     "    if (c <= 0.0f) return;\n"
     "    float3 v = unpack_rgb9e5(dst.read(p).r);\n"
     "    v = blend_wire(v, float3(a.color), a.dark, c);\n"
@@ -12555,11 +13036,15 @@ static id<MTLComputePipelineState> wire_resolve_pipeline(int packed)
     return wire_resolve_compile(packed, 0) ?: wire_resolve_compile(packed, 1);
 }
 
+struct wire_sink {
+    id<MTLComputePipelineState> start, resolve;
+    id<MTLBuffer> active, layer;
+};
 // Encodes K_WIRE_RESOLVE's operands `o` on `compute`; 1 when dispatched.
-static int wire_resolve(id<MTLComputeCommandEncoder> compute, id<MTLTexture> cov, id<MTLTexture> wire, id<MTLTexture> dst, const u64 *o)
+static int wire_resolve(id<MTLComputeCommandEncoder> compute, id<MTLTexture> cov, id<MTLTexture> wire, id<MTLTexture> dst, const u64 *o, const struct wire_sink *sink)
 {
     const uint32_t w = (uint32_t)o[3], h = (uint32_t)(o[3] >> 32);
-    if (!cov || !wire || !dst || !o[9] || !w || !h ||
+    if (!compute || !cov || !wire || !dst || !o[9] || !w || !h ||
         cov.textureType != MTLTextureType2DMultisample || cov.sampleCount != 4 ||
         wire.textureType != cov.textureType || wire.sampleCount != cov.sampleCount ||
         cov.pixelFormat != MTLPixelFormatR16Float || wire.pixelFormat != MTLPixelFormatR32Float ||
@@ -12568,7 +13053,7 @@ static int wire_resolve(id<MTLComputeCommandEncoder> compute, id<MTLTexture> cov
         cov.width != w || cov.height != h || wire.width != w || wire.height != h || dst.width != w || dst.height != h) return 0;
     // (The layer asks for it over R32Uint, RGBA16Float and RGBA32Float alone. Not RG11B10Float: the kernel opens the
     // output read_write, which that format has no tier of.)
-    id<MTLComputePipelineState> pipeline = wire_resolve_pipeline(dst.pixelFormat == MTLPixelFormatR32Uint);
+    id<MTLComputePipelineState> pipeline = sink ? sink->resolve : wire_resolve_pipeline(dst.pixelFormat == MTLPixelFormatR32Uint);
     if (!pipeline) return 0;
     struct wire_resolve_params wp = { .depth = o[9] };
     wp.size[0] = w;
@@ -12589,13 +13074,20 @@ static int wire_resolve(id<MTLComputeCommandEncoder> compute, id<MTLTexture> cov
     if (n == 1 || n % 600 == 0)
         fprintf(stderr, "victory_metal: VICTORY_WIRE_OVERLAY: wires over %llu pictures so far, from %llu passes: the jitter foretold in %llu, "
                 "shifted between pixels in %llu; passes moved unlike their frame's first %llu\n", n, wires_passes, wires_steady, wires_shifted, wires_mixed);
+    if (sink) {
+        [compute setBuffer:sink->active offset:0 atIndex:2];
+        [compute setComputePipelineState:sink->start];
+        [compute dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [compute setBuffer:sink->layer offset:0 atIndex:1];
+    }
     [compute setComputePipelineState:pipeline];
     [compute setTexture:cov atIndex:0];
     [compute setTexture:dst atIndex:1];
     [compute setTexture:wire atIndex:2];
     [compute setBytes:&wp length:sizeof(wp) atIndex:0];
     [compute dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-    [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+    [compute memoryBarrierWithScope:sink ? MTLBarrierScopeTextures | MTLBarrierScopeBuffers : MTLBarrierScopeTextures];
     return 1;
 }
 
@@ -15126,6 +15618,261 @@ static const char *UPSCALE_SOURCE =
     "    dst.write(uint4(pack9995(sane(enlarged(src, k, tid).rgb)), 0u, 0u, 0u), tid);\n"
     "}\n";
 
+static const char *UPSCALE_EDGE_SOURCE =
+    "\n"
+    "// Edge coverage from measured depth. History never contains color.\n"
+    "// Each marker describes the bottom row of one foreground, before jitter\n"
+    "// correction. This pass runs after the normal sharpen, using read-only\n"
+    "// scaler output and the current frame's input color for both donors.\n"
+    "struct Boundary {\n"
+    "    uint w,h,linked,taps;\n"
+    "    float2 jitter, previous, velocity;\n"
+    "    float exposure;\n"
+    "    uint pad;\n"
+    "};\n"
+    "// Positive half depth, six bits of background/foreground ratio, and\n"
+    "// two five-bit previous edge offsets. Code 31 means no earlier sample.\n"
+    "static uint edge_delta(float d) { return uint(clamp(round(15.0f*(d+1.0f)),0.0f,30.0f)); }\n"
+    "static uint edge_record(constant Boundary &b, uint2 p, depth2d<float,access::read> depth,\n"
+    "                        texture2d<float,access::read> motion, texture2d<uint,access::read> previous,\n"
+    "                        thread float2 &cover)\n"
+    "{\n"
+    "    cover=float2(0.0f,1.0f);\n"
+    "    if (p.x==0u || p.y<2u || p.x+1u>=b.w || p.y+2u>=b.h) return 0u;\n"
+    "    const uint2 dx=uint2(1,0),dy=uint2(0,1);\n"
+    "    const float f=depth.read(p),g=depth.read(p+dy);\n"
+    "    if (any(as_type<uint2>(float2(f,g))>as_type<uint>(1.0f)) || !(f>1.08f*g && g>0.0001f)) return 0u;\n"
+    "    // Three near rows prevent a second step two rows below from\n"
+    "    // sharing output pixels. An equal-depth row can have different motion.\n"
+    "    if (max(abs(depth.read(p-dx)-f),abs(depth.read(p+dx)-f))>0.01f*f ||\n"
+    "        max(abs(depth.read(p+dy-dx)-g),abs(depth.read(p+dy+dx)-g))>0.02f*g ||\n"
+    "        abs(depth.read(p-dy)-f)>0.01f*f || abs(depth.read(p-2u*dy)-f)>0.02f*f ||\n"
+    "        abs(depth.read(p+2u*dy)-g)>0.02f*g)\n"
+    "        return 0u;\n"
+    "    const float2 a=motion.read(p).xy,c=motion.read(p+dy).xy;\n"
+    "    if (any((as_type<uint4>(float4(a,c)) & 0x7fffffffu)>=as_type<uint>(5000.0f))) return 0u;\n"
+    "    const float2 flow=a*b.velocity,behind=c*b.velocity;\n"
+    "    if (abs(flow.x)>=24.0f || abs(flow.y)>=3.0f || abs(behind.y-flow.y)<=8.0f) return 0u;\n"
+    "    const float2 left=motion.read(p-dx).xy, right=motion.read(p+dx).xy;\n"
+    "    if (any((as_type<uint4>(float4(left,right)) & 0x7fffffffu)>=as_type<uint>(5000.0f)) ||\n"
+    "        any(max(abs((left-a)*b.velocity),abs((right-a)*b.velocity))>float2(1.0f,0.2f))) return 0u;\n"
+    "\n"
+    "    const uint raw=uint(as_type<ushort>(half(f))) | (uint(round(63.0f*g/f))<<16u);\n"
+    "    const uint fresh=raw | (1023u<<22u);\n"
+    "    if (!b.linked) return fresh;\n"
+    "    // Current center, minus current jitter, plus current-to-previous\n"
+    "    // motion and previous jitter. Only two rows can overlap our interval.\n"
+    "    const float2 delta=flow+b.previous-b.jitter;\n"
+    "    const int x=int(floor(float(p.x)+0.5f+delta.x));\n"
+    "    const int y=int(p.y)+int(floor(delta.y));\n"
+    "    if (x<0 || x>=int(b.w) || y<0 || y+1>=int(b.h)) return fresh;\n"
+    "    const uint u=previous.read(uint2(x,y)).x,v=previous.read(uint2(x,y+1)).x;\n"
+    "    if ((u==0u)==(v==0u)) return fresh;\n"
+    "    const uint old=u!=0u ? u : v;\n"
+    "    const float z=float(as_type<half>(ushort(old&65535u)));\n"
+    "    const float other=z*float((old>>16u)&63u)/63.0f;\n"
+    "    if (abs(f-z)>0.04f*f || abs(g-other)>0.08f*g) return fresh;\n"
+    "    const float d=float(y+(u==0u ? 1:0)-int(p.y))-delta.y;\n"
+    "    if (abs(d)>=1.0f) return fresh;\n"
+    "    float lo=max(0.0f,d),hi=min(1.0f,1.0f+d);\n"
+    "    uint second=31u;\n"
+    "    if (b.taps==4u) {\n"
+    "        for (uint i=0u;i<2u;++i) {\n"
+    "            const uint code=(old>>(22u+5u*i))&31u;\n"
+    "            if (code==31u) break;\n"
+    "            const float next=d+(float(code)-15.0f)/15.0f;\n"
+    "            const float slack=float(i+1u)/30.0f; // half a bin at each carry\n"
+    "            const float l=max(lo,next-slack),h=min(hi,1.0f+next+slack);\n"
+    "            if (l>=h || abs(next)>=1.0f) break;\n"
+    "            if (i==0u) second=edge_delta(next);\n"
+    "            lo=l; hi=h;\n"
+    "        }\n"
+    "    }\n"
+    "    cover=float2(lo,hi);\n"
+    "    return raw | (edge_delta(d)<<22u) | (second<<27u);\n"
+    "}\n"
+    "// Work in display-like levels so an edge allowance is independent of HDR\n"
+    "// pre-exposure. Negative, nonfinite and emissive values are never donors.\n"
+    "static float3 edge_color(texture2d<half,access::read> image,uint2 p,float exposure)\n"
+    "{\n"
+    "    const float3 c=float3(image.read(p).rgb);\n"
+    "    if (any(as_type<uint3>(c)>as_type<uint>(exposure))) return float3(-1.0f);\n"
+    "    return powr(c/exposure,float3(1.0f/2.2f));\n"
+    "}\n"
+    "static void edge_store(texture2d<float,access::write> out,uint2 p,float4 v) { out.write(v,p); }\n"
+    "static void edge_store(texture2d<uint,access::write> out,uint2 p,float4 v) { out.write(uint4(pack9995(sane(v.rgb)),0u,0u,0u),p); }\n"
+    "template<typename Format>\n"
+    "static inline void edge_apply(constant K &k,constant Boundary &b,uint2 p,\n"
+    "    texture2d<float,access::read> scaled,texture2d<Format,access::write> out,\n"
+    "    depth2d<float,access::read> depth,texture2d<float,access::read> motion,\n"
+    "    texture2d<half,access::read> image,texture2d<uint,access::read> previous,\n"
+    "    texture2d<uint,access::write> current)\n"
+    "{\n"
+    "    if (p.x>=b.w || p.y>=b.h) return;\n"
+    "    float2 cover;\n"
+    "    const uint mark=edge_record(b,p,depth,motion,previous,cover);\n"
+    "    current.write(uint4(mark),p);\n"
+    "    if (mark==0u || cover.y-cover.x>0.71f) return;\n"
+    "    const uint2 dx=uint2(1,0),dy=uint2(0,1);\n"
+    "    const float3 f=edge_color(image,p,b.exposure), g=edge_color(image,p+dy,b.exposure);\n"
+    "    if (any(min(f,g)<0.0f) || max3(abs(f-g))<72.0f/255.0f) return;\n"
+    "    // A painted seam, lane marker or letter in either donor is ambiguous.\n"
+    "    const float3 df=max(abs(edge_color(image,p-dy,b.exposure)-f),\n"
+    "                       max(abs(edge_color(image,p-dx,b.exposure)-f),abs(edge_color(image,p+dx,b.exposure)-f)));\n"
+    "    const float3 dg=max(abs(edge_color(image,p+2u*dy,b.exposure)-g),\n"
+    "                       max(abs(edge_color(image,p+dy-dx,b.exposure)-g),abs(edge_color(image,p+dy+dx,b.exposure)-g)));\n"
+    "    if (max3(df)>15.0f/255.0f || max3(dg)>19.0f/255.0f) return;\n"
+    "\n"
+    "    // Sole ownership: x belongs to one render column. Valid transitions\n"
+    "    // in that column are at least three rows apart by the support checks.\n"
+    "    // Half-open three-row windows cannot overlap, including at 5/3 scale.\n"
+    "    const float2 scale=float2(k.w,k.h)/float2(b.w,b.h);\n"
+    "    const float2 edge=(cover+float(p.y)+0.5f-b.jitter.y)*scale.y;\n"
+    "    const int first=int(floor((float(p.x)-b.jitter.x)*scale.x-0.5f));\n"
+    "    const int row=int(floor(0.5f*(edge.x+edge.y)));\n"
+    "    for (int y=row-2;y<=row+2;++y) {\n"
+    "        if (y<0 || y>=int(k.h)) continue;\n"
+    "        const int owner=int(floor((float(y)+0.5f)/scale.y+b.jitter.y+0.5f));\n"
+    "        if (owner<int(p.y) || owner>=int(p.y)+3 ||\n"
+    "            abs(float(y)+0.5f-0.5f*(edge.x+edge.y))>1.75f) continue;\n"
+    "        const float2 a=saturate(edge-float(y));\n"
+    "        const float3 l=mix(g,f,a.x),h=mix(g,f,a.y);\n"
+    "        const float3 lo=powr(saturate(min(l,h)-4.0f/255.0f),float3(2.2f))*b.exposure;\n"
+    "        const float3 hi=powr(saturate(max(l,h)+4.0f/255.0f),float3(2.2f))*b.exposure;\n"
+    "        for (int x=first;x<=first+2;++x) {\n"
+    "            if (x<0 || x>=int(k.w) || floor((float(x)+0.5f)/scale.x+b.jitter.x)!=float(p.x)) continue;\n"
+    "            const uint2 dest=uint2(x,y);\n"
+    "            const float4 base=sharpened(scaled,k,dest);\n"
+    "            if (any(as_type<uint3>(base.rgb)>as_type<uint>(b.exposure))) continue;\n"
+    "            const float3 result=clamp(base.rgb,lo,hi);\n"
+    "            if (any(result!=base.rgb)) edge_store(out,dest,float4(result,base.a));\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "kernel void upscale_edge(constant K &k [[buffer(0)]],constant Boundary &b [[buffer(1)]],\n"
+    "    texture2d<float,access::read> scaled [[texture(0)]], texture2d<float,access::write> out [[texture(1)]],\n"
+    "    depth2d<float,access::read> depth [[texture(2)]], texture2d<float,access::read> motion [[texture(3)]],\n"
+    "    texture2d<half,access::read> image [[texture(4)]], texture2d<uint,access::read> previous [[texture(5)]],\n"
+    "    texture2d<uint,access::write> current [[texture(6)]], uint2 p [[thread_position_in_grid]])\n"
+    "{\n"
+    "    edge_apply(k,b,p,scaled,out,depth,motion,image,previous,current);\n"
+    "}\n"
+    "kernel void upscale_edge_packed(constant K &k [[buffer(0)]],constant Boundary &b [[buffer(1)]],\n"
+    "    texture2d<float,access::read> scaled [[texture(0)]], texture2d<uint,access::write> out [[texture(1)]],\n"
+    "    depth2d<float,access::read> depth [[texture(2)]], texture2d<float,access::read> motion [[texture(3)]],\n"
+    "    texture2d<half,access::read> image [[texture(4)]], texture2d<uint,access::read> previous [[texture(5)]],\n"
+    "    texture2d<uint,access::write> current [[texture(6)]], uint2 p [[thread_position_in_grid]])\n"
+    "{\n"
+    "    edge_apply(k,b,p,scaled,out,depth,motion,image,previous,current);\n"
+    "}\n";
+
+// Experimental. Off unless explicitly requested. Compilation and allocation
+// failures preserve the already completed MetalFX and sharpening passes.
+static unsigned up_edge_taps;
+static id<MTLComputePipelineState> up_edge_program[2];
+static id<MTLTexture> up_edge_history[2];
+struct up_edge_params {
+    uint32_t width, height, linked, taps;
+    float jitter[2], previous[2], velocity[2], exposure;
+    uint32_t pad;
+};
+_Static_assert(sizeof(struct up_edge_params) == 48, "Boundary constants");
+
+// Published by the existing upscale_compile(0) once token. A separate
+// library keeps a failed experimental shader out of the normal pipelines.
+static void upscale_edge_prepare(MTLCompileOptions *options)
+{
+    const char *request = getenv("VICTORY_METALFX_EDGE_BOUNDS");
+    const unsigned taps = !request ? 0 : !strcmp(request, "2") ? 2 : !strcmp(request, "4") ? 4 : 0;
+    if (!taps) return;
+    @try {
+        NSError *error = nil;
+        NSString *joined = [[NSString stringWithUTF8String:UPSCALE_SOURCE]
+            stringByAppendingString:[NSString stringWithUTF8String:UPSCALE_EDGE_SOURCE]];
+        id<MTLLibrary> lib = rgb9_library(joined.UTF8String, "VICTORY_METALFX_FAST_PACK", options, &error);
+        for (int i = 0; i < 2; ++i) {
+            id<MTLFunction> fn = [lib newFunctionWithName:i ? @"upscale_edge_packed" : @"upscale_edge"];
+            id<MTLComputePipelineState> pipe = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            if (!pipe || pipe.maxTotalThreadsPerThreadgroup < 64) {
+                fprintf(stderr, "victory_metal: edge bounds unavailable, retaining scaler output (%s)\n",
+                        error.localizedDescription.UTF8String ?: "pipeline");
+                return;
+            }
+            up_edge_program[i] = pipe;
+        }
+        up_edge_taps = taps;
+    } @catch (NSException *x) {
+        fprintf(stderr, "victory_metal: edge bounds disabled (%s)\n", x.reason.UTF8String ?: "library");
+    }
+}
+
+// Called only under submit_lock on the title queue. Track successive
+// upscales, not presents or drawable slots. The same encoder's texture
+// barriers and the tracked, queue-ordered pair protect in-flight work.
+// A history cut writes fresh markers without reading either old frame.
+static BOOL upscale_edge_encode(id<MTLComputeCommandEncoder> enc, id<MTLTexture> image,
+    id<MTLTexture> depth, id<MTLTexture> motion, id<MTLTexture> scaled, id<MTLTexture> output,
+    const uint32_t *c, BOOL cut)
+{
+    static struct up_edge_params last;
+    static u64 sequence;
+    static int next, announced;
+    const uint32_t w = c[0], h = c[1];
+    const BOOL packed = output.pixelFormat == MTLPixelFormatR32Uint;
+    // Full-sized reversed depth and the bridge's private color copy.
+    // Unknown/external exposure or aliased inputs keep the stock result.
+    if (!enc || image != up_clean || !image || !scaled || !output || image == output || scaled == output ||
+        depth == output || motion == output || (c[8] & 23u) != 7u ||
+        (!packed && output.pixelFormat != MTLPixelFormatRGBA16Float) ||
+        scaled.pixelFormat != MTLPixelFormatRGBA16Float || scaled.width != c[2] || scaled.height != c[3] ||
+        output.width != c[2] || output.height != c[3] ||
+        !upscale_tidy_fits(image, depth, motion, c) || !w || !h ||
+        2u*c[2] < 3u*w || c[2] > 2u*w || 2u*c[3] < 3u*h || c[3] > 2u*h)
+        return NO;
+    struct up_edge_params b = { .width = w, .height = h, .taps = up_edge_taps };
+    memcpy(b.jitter, c+4, sizeof b.jitter);
+    memcpy(b.velocity, c+6, sizeof b.velocity);
+    memcpy(&b.exposure, c+9, sizeof b.exposure);
+    // The caller's temporal_inputs_fit already checked finiteness.
+    if (fabsf(b.jitter[0]) > 0.5f || fabsf(b.jitter[1]) > 0.5f ||
+        fabsf(b.velocity[0]) > 16384.0f || fabsf(b.velocity[1]) > 16384.0f ||
+        b.exposure < 0.015625f || b.exposure > 64.0f) return NO;
+    if (up_edge_history[0].width != w || up_edge_history[0].height != h) {
+        @try {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                width:w height:h mipmapped:NO];
+            d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            d.storageMode = MTLStorageModePrivate;
+            id<MTLTexture> a = [device newTextureWithDescriptor:d], other = [device newTextureWithDescriptor:d];
+            if (!a || !other) return NO;
+            retire(up_edge_history[0]); retire(up_edge_history[1]);
+            up_edge_history[0] = a; up_edge_history[1] = other;
+            next = 0; cut = YES;
+        } @catch (NSException *x) {
+            return NO;
+        }
+    }
+    b.linked = !cut && last.width == w && last.height == h && sequence == up_number &&
+        last.exposure == b.exposure && !memcmp(last.velocity, b.velocity, sizeof b.velocity);
+    if (b.linked) memcpy(b.previous, last.jitter, sizeof b.previous);
+    [enc setComputePipelineState:up_edge_program[packed ? 1 : 0]];
+    // The sharpening pass left the same K at buffer 0 and the scaler
+    // output and title destination at textures 0 and 1.
+    [enc setBytes:&b length:sizeof b atIndex:1];
+    [enc setTexture:depth atIndex:2];
+    [enc setTexture:motion atIndex:3];
+    [enc setTexture:image atIndex:4];
+    [enc setTexture:up_edge_history[next ^ 1] atIndex:5];
+    [enc setTexture:up_edge_history[next] atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake((w+7)/8,(h+7)/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+    last = b; next ^= 1; sequence = up_number + 1;
+    if (!announced) {
+        announced = 1;
+        fprintf(stderr, "victory_metal: measured edge bounds active, %u samples at %ux%u\n", up_edge_taps, w, h);
+    }
+    return YES;
+}
+
 struct upscale_programs {
     __strong id<MTLComputePipelineState> made[4];
 };
@@ -15158,6 +15905,7 @@ static const struct upscale_programs *upscale_compile(int attempt)
                            flags[@"SHARPEN_LIMIT"] != nil, flags[@"SHARPEN_TILE"] != nil);
             else {
                 fprintf(stderr, "victory_metal: sharpening fallback: %s\n", e.localizedDescription.UTF8String ?: "?");
+                co = nil;
                 l = rgb9_library(UPSCALE_SOURCE, "VICTORY_METALFX_FAST_PACK", nil, &e);
             }
         }
@@ -15167,6 +15915,7 @@ static const struct upscale_programs *upscale_compile(int attempt)
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!made[i]) fprintf(stderr, "victory_metal: the upscaler's pass %d did not build: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
+        if (!attempt && made[0] && made[1]) upscale_edge_prepare(co);
         if (trace_up_begin) {
             const u64 t = now_ns();
             const unsigned mask = (made[0] != nil) | ((made[1] != nil) << 1) | ((made[2] != nil) << 2) | ((made[3] != nil) << 3);
@@ -19906,6 +20655,8 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 break;
             }
             case K_WIRE_RESOLVE: {
+                const u64 upscaled = fg_pin.wire_target;
+                fg_pin.wire_target = fg_pin.wire_size = fg_pin.wire_serial = 0;
                 // VICTORY_WIRE_OVERLAY: the upscaled output darkened by the wires, if any were drawn since the last.
                 if (len != 12) { ok = 0; break; }
                 const int current = wire_current(o[0], o[1], atomic_load(&present_no));
@@ -19916,8 +20667,19 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 RESET_COMPUTE_CACHE();
-                if (wire_resolve(compute, TOBJ(o[0]), TOBJ(o[1]), TOBJ(o[2]), o)) compute_dirty = 0;
-                else {
+                id<MTLTexture> dst = TOBJ(o[2]);
+                const BOOL track = upscaled == o[2] && fw_output == o[3] && fg_pin.valid && !fg_pin.reset &&
+                                   fg_pin.inverted && (o[6] >> 32) &&
+                                   (uint32_t)o[3] <= FW_WIDTH && (o[3] >> 32) <= FW_HEIGHT && atomic_load(&fw_ready);
+                struct wire_sink sink = {0};
+                if (track) {
+                    sink.start = fw.start; sink.resolve = fw.capture[dst.pixelFormat == MTLPixelFormatR32Uint];
+                    sink.active = fw.active; sink.layer = fw.layer[(fw_serial+1)&1];
+                }
+                if (wire_resolve(compute, TOBJ(o[0]), TOBJ(o[1]), dst, o, track ? &sink : NULL)) {
+                    if (track) { fg_pin.wire_serial = fw_serial+1; fg_pin.wire_size = o[3]; }
+                    compute_dirty = 0;
+                } else {
                     static int warned;
                     if (!warned) { warned = 1; fprintf(stderr, "victory_metal: wire overlay target mismatch, kept base picture\n"); }
                 }
@@ -19927,6 +20689,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 // Multiple upscales can precede a single present. The last
                 // must supply its own inputs even if an earlier one succeeded.
                 int pending_cut = fg_pin.reset;
+                fg_pin.wire_target = fg_pin.wire_size = fg_pin.wire_serial = 0;
                 fg_pin.valid = 0;
                 fg_pin.reset = 1; // cleared by fg_capture_note after a successful copy
                 if (len != 8) { missing_picture_locked(); fg_pin.reset = 1; ok = 0; break; }
@@ -20107,6 +20870,11 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 [compute dispatchThreadgroups:MTLSizeMake((uc[2] + 7) / 8, (uc[3] + 7) / 8, 1)
                         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                if (up_edge_taps && us && !trace_up_copy && tidy_encoded &&
+                    upscale_edge_encode(compute, ucolor, udepth, umotion, uscratch, uout, uc, history_cut)) {
+                    [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                    RESET_COMPUTE_CACHE();
+                }
                 compute_dirty &= ~2; // (a buffer written before in this encoder still waits for its barrier)
                 up_number++;
                 if (trace_up_start) {
@@ -20193,6 +20961,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                         fg_capture_note(uc, udepth, umotion);
                     }
                     if ((history_cut || pending_cut) && fg_pin.valid) fg_pin.reset = 1;
+                    if (fg_pin.valid) fg_pin.wire_target = o[4];
                 }
                 break;
             }
