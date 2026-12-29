@@ -4,6 +4,8 @@
 # EDGE_TAPS="2 4" EDGE_PACKED=1 sh tools/macos/tests/upscale-edge.sh red arc halton
 # EDGE_CASES="cut exposure motion" sh tools/macos/tests/upscale-edge.sh cyan slide r2
 # EDGE_CASES="stairs lock turn lamp" sh tools/macos/tests/upscale-edge.sh cyan slide r2
+# EDGE_WIDTH=960 EDGE_TRUTH=16 EDGE_PACKED=1 sh tools/macos/tests/upscale-edge.sh cyan slide halton
+# Exercise the four 1080p presets using widths 1280, 1152, 1024 or 960.
 # EDGE_ROLL=-8 EDGE_PACKED=1 sh tools/macos/tests/upscale-edge.sh light arc halton
 # EDGE_TRUTH=16 EDGE_ROLL=-3 EDGE_PACKED=1 sh tools/macos/tests/upscale-edge.sh cyan slide r2
 # EDGE_TRUTH=16 additionally checks every changed pixel against a 16x16
@@ -89,28 +91,41 @@ if angle:
 s=(here/'upscale-trail.sh').read_text()
 s=s[s.index('# 1. The scene'):s.index('VICTORY_METAL_CACHE="$tmp" "$tmp/t" 0 seat selftest')]
 s=edit(s,'"$here/fg-seat.sh"','"$tmp/seat.sh"')
+# Keep the CPU ray grid and GPU resources identical. Both translation
+# units are generated in the fixture's existing temporary directory.
+width=int(os.environ.get('EDGE_WIDTH','1280'))
+if width not in (1280,1152,1024,960): raise ValueError('unsupported EDGE_WIDTH')
+height=width*9//16
+phases=int(8*(1920/width)**2) # FidelityFX phase_count, yielding 18, 22, 28, 32
+print(f'Render={width}x{height} output=1920x1080 scale={1920/width:.4f} Halton period={phases}')
+motion=edit((here/'fg-motion.sh').read_text(), 'DW = 1280, DH = 720, OW = 1920',
+            f'DW = {width}, DH = {height}, OW = 1920')
+(tmp/'motion.sh').write_text(motion)
+s=s.replace('"$here/fg-motion.sh"','"$tmp/motion.sh"')
+s=edit(s,'W = 1280, H = 720, OW = 1920',f'W = {width}, H = {height}, OW = 1920')
 if 'HIDDEN_LAST' not in s:
     s=edit(s,'                hidden = g.id >= OWN;', '''                if (k==1 && (g.id==CABIN || g.id==OWN)) b |= 1u<<14;
                 hidden = g.id >= OWN;''')
     s=edit(s,'        o[py*OW+px] = b;', '''        if (h.id==OWN || h.id==CABIN) b |= 1u<<15;
         o[py*OW+px] = b;''')
 if phase=='halton':
-    # Same 18 phase count and sign convention as FidelityFX HLE at 1.5x.
+    # Match the jitter period and sign to FidelityFX HLE at this scale.
     s=edit(s,'        pxs[n] = malloc(','''        for (int a=0;a<2;++a) {
             const int base=a+2; float v=-.5f, f=1;
-            for (int i=n%18+1;i>0;i/=base) { f/=base; v+=f*(i%base); }
+            for (int i=n%HALTON_PERIOD+1;i>0;i/=base) { f/=base; v+=f*(i%base); }
             js2[n][a]=v;
         }
-        pxs[n] = malloc(''')
+        pxs[n] = malloc('''.replace('HALTON_PERIOD',str(phases)))
 s=edit(s,'    assert(!restarted);', f'''    const int tx={0 if track=="steady" else 12}, ty={1 if track=="bob" else 0};
     assert(!restarted);''')
-s=edit(s,'    const int frames = trail_frames(d);','''    id<MTLBuffer> masks=[device newBufferWithLength:SCORED*W*H options:MTLResourceStorageModeShared];
+s=edit(s,'    const int frames = trail_frames(d);','''    const int maskPitch=(W+255)&~255;
+    id<MTLBuffer> masks=[device newBufferWithLength:SCORED*maskPitch*H options:MTLResourceStorageModeShared];
     assert(masks);
     const int frames = trail_frames(d);''')
 s=edit(s,'        [e copyFromTexture:picture sourceSlice:', '''        if (!up_react || up_react.width!=W || up_react.height!=H) return 2;
         [e copyFromTexture:up_react sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
-            sourceSize:MTLSizeMake(W,H,1) toBuffer:masks destinationOffset:(NSUInteger)(n-frames+SCORED)*W*H
-            destinationBytesPerRow:W destinationBytesPerImage:W*H];
+            sourceSize:MTLSizeMake(W,H,1) toBuffer:masks destinationOffset:(NSUInteger)(n-frames+SCORED)*maskPitch*H
+            destinationBytesPerRow:maskPitch destinationBytesPerImage:maskPitch*H];
         [e copyFromTexture:picture sourceSlice:''')
 s=edit(s,'    assert(!restarted);','''    assert(!restarted);
     struct stripe { long pixels,large,pairs; double mae,spill,jump,mask; } v5[3]={{0}};
@@ -120,7 +135,8 @@ s=edit(s,'    assert(!restarted);','''    assert(!restarted);
     struct stripe span5[2]={{0}};
     long worse5[2]={0},better5[2]={0},changed5[2]={0};
     long total5=0;
-    for (int i=0;i<W*H*SCORED;++i) total5+=((uint8_t*)masks.contents)[i];''')
+    for (int y=0;y<H*SCORED;++y) for(int x=0;x<W;++x)
+        total5+=((uint8_t*)masks.contents)[y*maskPitch+x];''')
 s=edit(s,'            const double f = abs(2 * got[4*i+1]',r'''            // Centered under the painted panels, clear of wheels and plate.
             // Use the true material IDs and preceding projection, independent
             // of either mask. First two pixels of revealed road, then 3–6.
@@ -143,7 +159,7 @@ s=edit(s,'            const double f = abs(2 * got[4*i+1]',r'''            // Ce
                     // Excess chroma toward the car on road and away on trim.
                     const int residual=(band==2?-1:1)*polarity*(2*dr-dg-db);
                     const int mx=(int)((x+.5f)*W/OW+js2[n][0]), my=(int)((y+.5f)*H/OH+js2[n][1]);
-                    r5->mask+=((uint8_t*)masks.contents)[(n-frames+SCORED)*W*H+my*W+mx];
+                    r5->mask+=((uint8_t*)masks.contents)[((n-frames+SCORED)*H+my)*maskPitch+mx];
                     r5->pixels++; r5->mae+=all/3.; r5->spill+=fmax(0,residual*.5); r5->large+=residual>48;
                     if (valid5[i]==(uint8_t)(band+1)) { r5->pairs++; r5->jump+=.5*abs(residual-prev5[i]); }
                     valid5[i]=(uint8_t)(band+1); prev5[i]=residual;
@@ -362,7 +378,7 @@ int trail_frames(int d); const char *trail_name''')
 PY
 . "$tmp/compile.sh"
 [ "$mode" = cyan ] && export PAINT_CYAN=1
-printf 'MetalFX edge test paint=%s path=%s jitter=%s scale=1.5 sharp=.60\n' "$mode" "$path" "$phases"
+printf 'MetalFX edge test paint=%s path=%s jitter=%s sharp=.60\n' "$mode" "$path" "$phases"
 for ticks in ${EDGE_TAPS:-4}; do
     case "$ticks" in 2|4) ;; *) exit 2 ;; esac
     for test in ${EDGE_CASES:-drive}; do
