@@ -527,10 +527,13 @@ fn pump(s: &mut State) {
     }
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
-    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
-        let mut batch_words: Vec<u64> = Vec::new();
+    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>, words: usize| {
+        // Already counted by submit_batch. Reserve before taking the mapping guard.
+        // The stream and at most one barrier per segment fit. A generated prelude
+        // can still grow the vector in the ordinary way.
+        let mut batch_words: Vec<u64> = Vec::with_capacity(words + items.len());
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
-        let mut o = Owed::default();
+        let mut o = Owed { segments: Vec::with_capacity(items.len()), ..Owed::default() };
         let mut any_commands = false;
         let mut pending_barrier = false;
         // Hold `BUILDING.read()` across `move_epoch` / address resolution AND
@@ -634,7 +637,7 @@ fn pump(s: &mut State) {
             let w = seg.stream.words().len();
             let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
-                submit_chunk(std::mem::take(&mut chunk));
+                submit_chunk(std::mem::take(&mut chunk), words);
                 non_empty = 0;
                 words = 0;
                 first = false;
@@ -646,7 +649,7 @@ fn pump(s: &mut State) {
             chunk.push((seg, barrier));
         }
         if !chunk.is_empty() {
-            submit_chunk(chunk);
+            submit_chunk(chunk, words);
         }
     };
     let mut run = |queue: usize, segments: Vec<Arc<Segment>>| {
