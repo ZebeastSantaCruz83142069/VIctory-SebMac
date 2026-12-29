@@ -3,7 +3,7 @@
 # Synthetic wire motion. Use the shipping generator, camera fit and sparse corrections.
 # Omit arguments for all scenes, or name one (stopped, forward4, forward12,
 # forward24, retreat24, pitch12, pitch24, turn18, counter6, pole24, sweep24, pale24, reverse24).
-# WIRE_SWEEP_STRICT=1 enables the hard foreground gate in sweep cases.
+# Fail if a ranked sweep edits the foreground or an invisible strand alters the sky.
 set -eu
 umask 077
 here=$(cd "$(dirname "$0")" && pwd)
@@ -357,7 +357,7 @@ static void sweep_score(struct Frame *f, const uint8_t *base, const uint8_t *off
            pass?"PASS":"REVIEW",touched,damage); fflush(stdout);
     // Keep the control informative even when a correction under review
     // still fails. Require the hard gate for an acceptance run.
-    if(ranked && getenv("WIRE_SWEEP_STRICT")) assert(pass);
+    if(ranked) assert(pass);
 }
 // Diagnostic consumer for the identical geometry/coverage oracle. The only
 // per-fragment inputs added to the interpolation are physical reversed wire
@@ -478,6 +478,41 @@ static void wire_formats(struct WM *wm,struct maker *m,struct Frame *f,
     wm->dst=saved;
     free(src); free(dst);
 }
+// A dark strand can have geometric coverage yet no visible color contrast
+// after fading or tone mapping. Do not use the mere presence of metadata
+// to flatten a generated sky. The two endpoints have slightly different
+// exposures. Both are spatially uniform where the wires were drawn.
+static void wire_invisible(struct WM *wm,struct maker *m,struct Frame *f) {
+    id<MTLTexture> first=f[A].shot[WIRED].picture, last=f[B].shot[WIRED].picture;
+    uint8_t *before=malloc(4*OW*OH),*after=malloc(4*OW*OH);
+    assert(before && after);
+    for(int side=A;side<=B;side+=2) {
+        const uint8_t y=side==A?26:32;
+        for(int i=0;i<4*OW*OH;i+=4) {
+            before[i]=y; before[i+1]=y+4; before[i+2]=y+8; before[i+3]=255;
+        }
+        f[side].shot[WIRED].picture=texture(m->dev,OW,OH,MTLPixelFormatRGBA8Unorm,before,4);
+    }
+    // A local choice of either endpoint is valid. Position and depth
+    // metadata, actual camera fit, and both real visibility grids remain.
+    for(int i=0;i<OW*OH;i++) {
+        const uint8_t y=((i%OW)/33+(i/OW)/17)&1 ? 26 : 32;
+        before[4*i]=y; before[4*i+1]=y+4; before[4*i+2]=y+8;
+    }
+    wire_run(wm,m,f,before,after,NO,YES);
+    uint32_t tiles=*(uint32_t *)wm->pipes.work.contents;
+    assert(tiles>0 && tiles<=FW_LIMIT);
+    unsigned changed=0,worst=0;
+    for(int i=0;i<4*OW*OH;i+=4) {
+        if(memcmp(before+i,after+i,4)) changed++;
+        for(int c=i;c<i+4;c++) worst=MAX(worst,(unsigned)abs(before[c]-after[c]));
+    }
+    printf("  zero-contrast probe: %u active tiles, %u unrelated changes, peak %u\n",tiles,changed,worst);
+    fflush(stdout);
+    assert(!changed);
+    f[A].shot[WIRED].picture=first; f[B].shot[WIRED].picture=last;
+    free(before); free(after);
+}
 static void measure_pair(struct maker *m,struct WM *wm,struct Scene cfg) {
     struct Frame f[4];
     const float times[]={-1.5f,-.5f,0,.5f};
@@ -522,6 +557,7 @@ static void measure_pair(struct maker *m,struct WM *wm,struct Scene cfg) {
         free(known); free(probe);
     } else score(cfg,f,result[0],adjusted,wm->pipes.ranks != 0);
     fflush(stdout);
+    if(!strcmp(cfg.name,"forward24")) wire_invisible(wm,m,f);
     free(adjusted);
     for (int n=0;n<2;++n) {
         free(result[n]);
