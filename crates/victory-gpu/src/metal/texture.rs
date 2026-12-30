@@ -3139,7 +3139,18 @@ fn whole_sum(at: usize, len: usize) -> u64 {
             bytes.resize(len, 0);
         }
         let slice = &mut bytes[..len];
-        if crate::host::read_into(at as *const u8, slice) { verified_hash(slice) } else { 1 }
+        if !crate::host::read_into(at as *const u8, slice) {
+            return 1;
+        }
+        // Only this whole-image checksum distinguishes a successful clear
+        // from a failed read. The latter keeps the previous GPU contents if
+        // memory is missing. A later all-zero image must still clear them.
+        // Sampled checksums are odd, and nonzero verified hashes have bit 2
+        // set. Leave the separate per-subresource blank value (1) intact.
+        match verified_hash(slice) {
+            1 => 2,
+            h => h,
+        }
     })
 }
 
@@ -4799,6 +4810,72 @@ mod tests {
         assert!(prefix_written(at, a.len()));
         assert!(!prefix_written(0, a.len()));
         assert!(!prefix_written(at, 0));
+    }
+
+    #[test]
+    fn whole_check_distinguishes_an_unreadable_image_from_a_clear() {
+        let blank = [0; 256];
+        let t = bare_texture();
+        let failed = whole_sum(0, blank.len());
+        assert_eq!(failed, 1);
+        // An uncommitted read remembered its failure but left old GPU colors.
+        t.sum.store(failed, Ordering::Relaxed);
+        let look = Look { memory: blank.as_ptr() as usize, len: blank.len(), tried: true, mip_needed: false, whole: true };
+        let (_, _, _, _, clear) = t.take_dirty_looked(&look).expect("a readable blank must clear the old colors");
+        assert_ne!(clear, 0);
+        assert_ne!(clear, failed);
+        assert_eq!(verified_hash(&blank), 1, "subresource sentinel is unchanged");
+        t.sum.store(clear, Ordering::Relaxed);
+        t.uploading.store(false, Ordering::Release);
+        assert!(t.take_dirty_looked(&look).is_none(), "clear only once");
+        assert_eq!(whole_sum(0, blank.len()), failed);
+    }
+
+    #[test]
+    fn whole_check_clears_old_strip_colors_after_recommit() {
+        use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED whole_check_clears_old_strip_colors_after_recommit: no Metal bridge");
+            return;
+        };
+        let (_, desc) = crate::resource::texture_memory(crate::resource::test_texture(13, 1, 28, 1)).unwrap();
+        const LEN: usize = 1 << 16;
+        // SAFETY: fresh, independent allocations for this test only.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let (mem, out) = (alloc(), alloc());
+        assert!(!mem.is_null() && !out.is_null());
+        // SAFETY: this test owns the allocation. No live GPU view of its CPU data.
+        unsafe { mem.cast::<u8>().write_bytes(0x7a, LEN) };
+        let mut t = make(mem as usize, &desc, 0, None).expect("a test texture");
+        t.small = true;
+        let w = m.wrap(out.cast::<u8>(), LEN).expect("download buffer");
+        let mut s = Stream::default();
+        let first = t.refresh(1, &mut s).expect("first upload");
+        assert_eq!(t.tracked_state.load(Ordering::Relaxed), 2);
+        s.download(t.handle, 0, 0, [0; 3], [13, 1, 1], w.handle, 0, 256, 256);
+        // SAFETY: only the staged copy is used by the GPU. Keep the reservation.
+        assert_ne!(unsafe { VirtualFree(mem, LEN, MEM_DECOMMIT) }, 0);
+        assert!(t.refresh(2, &mut s).is_none());
+        assert_eq!(t.sum.load(Ordering::Relaxed), 1);
+        // SAFETY: recommit within the test's retained reservation. New pages are zero.
+        assert_eq!(unsafe { VirtualAlloc(mem, LEN, MEM_COMMIT, PAGE_READWRITE) }, mem);
+        let clear = t.refresh(3, &mut s);
+        assert!(t.refresh(4, &mut s).is_none());
+        s.download(t.handle, 0, 0, [0; 3], [13, 1, 1], w.handle, 256, 256, 256);
+        let errors = m.errors();
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), errors);
+        // SAFETY: both downloads have completed within the output allocation.
+        let read = |row: usize| unsafe { out.cast::<u32>().add(64 * row).read() };
+        let colors = [read(0), read(1)];
+        drop((w, first, clear, t));
+        // SAFETY: the test is finished using both allocations.
+        unsafe {
+            VirtualFree(mem, 0, MEM_RELEASE);
+            VirtualFree(out, 0, MEM_RELEASE);
+        }
+        assert_eq!(colors, [0x7a7a_7a7a, 0], "old strip survived a successful clear");
     }
 
     #[test]
