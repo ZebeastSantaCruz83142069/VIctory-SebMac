@@ -1162,6 +1162,61 @@ fn the_growth_after_a_failed_one_shows_every_level() {
     assert_eq!(BUFFERS.load(Relaxed), 0);
 }
 
+/// A successful read from another shape of the same file entry cannot
+/// be used before the first exchange. Check live, cached and slot-only
+/// stand-ins, padding, and recovery by the real resource.
+#[test]
+fn a_pending_mip_does_not_borrow_another_shape() {
+    let name = "a_pending_mip_does_not_borrow_another_shape";
+    if !on() || std::env::var("VICTORY_METAL_MIP_KEEP").is_ok_and(|v| v.trim() == "0") {
+        println!("SKIPPED {name}: needs mip slot identities and stand-ins");
+        return;
+    }
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0xbf12_f01d);
+    let mut picture = Picture::new(m);
+    let first = Image::new(28, (256, 256), 1, 9, 0x109, random.next());
+    let next = Image::new(28, (512, 512), 1, 10, 0x109, random.next());
+    let content = Some(Content { path: 0xcef9_1301, index: 89 });
+    let h = hand_out(&next.range(Kind::InPlace, 3, content));
+    let reads = next.reads(h, 3, 10);
+    issued(h);
+    let sibling = hand_out(&first.range(Kind::Whole, 6, content));
+    let older = first.reads(sibling, 6, 9);
+    issued(sibling);
+    first.land(&older, &mut random);
+    submit(m, |_| {});
+    let srv = [28, 4, 0x1688, 0, 3, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let stood = |handle, res: &[u32; 14]| mipcard::shown_and_ident(handle, true, Some((res, &srv))).2;
+    let other = hand_out(&first.range(Kind::Whole, 6, content));
+    let mut padded = first.desc;
+    padded[1] = 0xfeed;
+    padded[13] = 1;
+    assert!(stood(other, &padded));
+    assert!(!stood(h, &next.desc), "live sibling has a different shape");
+    picture.view(&first, sibling, 6);
+    submit(m, |s| picture.draw(s, false, 0));
+    let before = picture.colours(0, name);
+    assert_ne!(before, [[0; 4]; 2]);
+    release(sibling);
+    assert!(!stood(other, &next.desc), "weak preview has a different shape");
+    release(other);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    picture.view(&next, h, 3);
+    submit(m, |s| picture.draw(s, true, 0));
+    let waiting = picture.colours(0, name);
+    next.land(&reads, &mut random);
+    submit(m, |s| picture.draw(s, false, 0));
+    let restored = picture.colours(0, name);
+    let texel = <[u8; 4]>::try_from(&next.level(3, 0)[..4]).unwrap();
+    release(h);
+    drop(picture);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    none_left(name);
+    assert_eq!(waiting, [[0; 4]; 2], "slot retained a different shape");
+    assert_eq!(restored, [texel; 2]);
+}
+
 /// A compatible stand-in can reach a slot after hand-out. Losing its
 /// original handle and store entry must not erase the slot's own hold.
 #[test]

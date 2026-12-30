@@ -3411,12 +3411,13 @@ impl MetalHeap {
                 self.slot_mip_idents.get(idx_u).map_or(0, |s| s.load(Ordering::Relaxed)),
                 self.late_bits[idx_u >> 6].load(Ordering::Acquire) & bit != 0,
             )
-            && match stripe.get(&index) {
-                Some(old) => {
+            && match (stripe.get(&index), view.as_deref()) {
+                (Some(old), Some(View::Placed(false, resource, _)))
+                    if crate::metal::mipcard::same_mip_shape(old, resource) => {
                     meta.texture = Some(old.clone());
                     true
                 }
-                None => false,
+                _ => false,
             };
         // Even adding zero makes all heap workers write the same counter
         // for every buffer slot, including hits in the made cache.

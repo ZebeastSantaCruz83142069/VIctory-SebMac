@@ -477,6 +477,19 @@ fn complete_stand_in(
         .then(|| t.clone())
 }
 
+/// A slot can outlive its original handle. Even an identical content
+/// name must not carry a texture of a different shape into the next view.
+/// The dimensions describe the original resource, before resident mip drops.
+#[cfg(windows)]
+pub(crate) fn same_mip_shape(t: &MetalTexture, resource: &[u32; 14]) -> bool {
+    let d = resource_desc(resource);
+    t.card && d.format == t.console_format && d.width == u64::from(t.width)
+        && d.height.max(1) == t.height && u32::from(d.mip_levels).max(1) == t.mips
+        && d.sample_count.max(1) == t.samples
+        && u32::from(d.depth_or_array_size).max(1) == t.depth_or_layers
+        && (d.dimension == 4) == (t.kind == super::texture::kind::THREE)
+}
+
 /// A normal, full SRV may still hold its last complete texture after
 /// the source handle and even its cache entry have been released. Use
 /// only a direct read-only binding with matching live dimensions. No
@@ -554,7 +567,13 @@ pub(crate) fn shown_in_slot<'a>(
             return (None, ident, false);
         }
         let other = with_by_ident(|b| b.get(&ident).copied());
-        let alternate = other.filter(|&o| o != handle).and_then(|o| r.get(&o)).filter(|o| o.ident == ident);
+        // Path and index alone do not imply layout compatibility. Match
+        // Store::find even before the first drain, including for a sibling
+        // which became visible after this handle was handed out.
+        let Some((resource, _)) = srv else { return (None, 0, false) };
+        let alternate = other.filter(|&o| o != handle).and_then(|o| r.get(&o))
+            .filter(|o| o.ident == ident && !o.partial)
+            .filter(|o| o.shown.as_ref().is_some_and(|h| h.key == desc_key(resource)));
         let t = alternate.and_then(visible);
         static FINER: OnceLock<bool> = OnceLock::new();
         if t.is_some()
@@ -588,6 +607,7 @@ pub(crate) fn shown_in_slot<'a>(
         }
         if t.is_none() && read_only
             && let Some(h) = e.preview.upgrade()
+            && h.key == desc_key(resource)
             && let Some(t) = h.texture()
         {
             PREVIEWS.fetch_add(1, Relaxed);
