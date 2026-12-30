@@ -2310,7 +2310,7 @@ impl MetalHeap {
 
     /// What slot `index` holds now, for a test with no thread writing it.
     #[cfg(test)]
-    pub(super) fn entry_at(&self, index: u32) -> Entry {
+    pub(crate) fn entry_at(&self, index: u32) -> Entry {
         assert!(index < self.count);
         // SAFETY: inside the entries.
         unsafe { self.entries.add(index as usize).read() }
@@ -3182,12 +3182,12 @@ impl MetalHeap {
         // entry is made, under the stripe's lock: an exchange of the handle's
         // texture that runs meanwhile finds the slot and writes it again when
         // this is done ([`remake_mip`]).
-        if let Some(View::Placed(_, resource, desc)) = view.as_deref()
+        if let Some(View::Placed(unordered, resource, desc)) = view.as_deref()
             && resource[0] != 1
             && crate::mips::is_handle(u64::from(desc[11]) << 32)
         {
             let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            crate::metal::mipcard::slot_made(handle, self as *const MetalHeap as usize, index, key, resource, desc);
+            crate::metal::mipcard::slot_made(handle, self as *const MetalHeap as usize, index, key, *unordered, resource, desc);
         }
         let entry = match view.as_deref() {
             Some(v) => entry(v, self.sampler, &mut meta),
@@ -3849,9 +3849,9 @@ fn forget_missed_heap(heap: usize) {
 /// again for the texture the handle shows now, late ([`MetalHeap::remake`]).
 /// False: the heap is gone or the slot was written since, and the handle
 /// forgets it.
-pub(crate) fn remake_mip(heap: usize, index: u32, key: u64, resource: &[u32; 14], desc: &[u32; 16]) -> bool {
+pub(crate) fn remake_mip(heap: usize, index: u32, key: u64, unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> bool {
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|l| l.get(&heap)?.upgrade());
-    live.is_some_and(|h| h.remake(index, key, &View::Placed(false, *resource, *desc)))
+    live.is_some_and(|h| h.remake(index, key, &View::Placed(unordered, *resource, *desc)))
 }
 
 /// An entry for the GPU to write ([`MetalHeap::set`]): its slot, its turn

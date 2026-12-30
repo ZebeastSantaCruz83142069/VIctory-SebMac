@@ -305,8 +305,9 @@ pub(crate) fn published(handle: u64, hosted: &Arc<Hosted>) -> bool {
 }
 
 /// A heap slot made at a handle: the record key it was made from and its
-/// view (resource description, view description with the handle).
-type Slot = (u64, [u32; 14], [u32; 16]);
+/// view (unordered, resource description, view description with the handle).
+/// An unordered view takes one mip from word 2, a shader view a range from word 4.
+type Slot = (u64, bool, [u32; 14], [u32; 16]);
 
 #[derive(Default)]
 struct Entry {
@@ -444,7 +445,8 @@ fn exact_srv(e: &Entry, h: &Hosted, resource: &[u32; 14], srv: &[u32; 16]) -> bo
 
 /// mac: the texture `handle` shows now (none before its first exchange) and its [`Entry::ident`]. With `stand_in`,
 /// a handle that shows none yet gets the texture another handle of the same texture of the title's shows (another
-/// level set of it), and says so (the third value).
+/// level set of it), and says so (the third value). Without an SRV only
+/// the handle's own texture is eligible and the returned identity is zero.
 #[cfg(windows)]
 pub(crate) fn shown_and_ident(
     handle: u64, stand_in: bool, srv: Option<(&[u32; 14], &[u32; 16])>,
@@ -453,6 +455,12 @@ pub(crate) fn shown_and_ident(
     let visible = |e: &Entry| Some(e.shown.as_ref()?.texture()?.clone());
     with_registry(|r| {
         let Some(e) = r.get(&handle) else { return (None, 0, false) };
+        // The same identity can also retain a previous heap entry. In
+        // particular never let a UAV borrow an SRV, or leave a writable
+        // view eligible for a subsequent SRV to keep.
+        if !read_only {
+            return (visible(e), 0, false);
+        }
         let ident = e.ident;
         if let Some(t) = visible(e) {
             return (Some(t), ident, false);
@@ -508,10 +516,10 @@ pub(crate) fn shown_and_ident(
 /// Slot `index` of the heap at `heap` was made from record `key` as the view
 /// `(resource, desc)` of `handle`: written again when the handle's texture
 /// changes.
-pub(crate) fn slot_made(handle: u64, heap: usize, index: u32, key: u64, resource: &[u32; 14], desc: &[u32; 16]) {
+pub(crate) fn slot_made(handle: u64, heap: usize, index: u32, key: u64, unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) {
     with_registry(|r| {
         if let Some(e) = r.get_mut(&handle) {
-            e.slots.insert((heap, index), (key, *resource, *desc));
+            e.slots.insert((heap, index), (key, unordered, *resource, *desc));
         }
     });
 }
@@ -640,8 +648,8 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                 // Outside the registry's lock: a making takes its heap's
                 // stripe lock, then the registry's ([`shown`], [`slot_made`]).
                 let mut stale = Vec::new();
-                for ((heap, index), (key, resource, desc)) in slots {
-                    if crate::descriptor::metal::remake_mip(heap, index, key, &resource, &desc) {
+                for ((heap, index), (key, unordered, resource, desc)) in slots {
+                    if crate::descriptor::metal::remake_mip(heap, index, key, unordered, &resource, &desc) {
                         remade += 1;
                     } else {
                         stale.push(((heap, index), key));
@@ -847,10 +855,10 @@ mod tests {
         let handle = 0x7_1000_0003_u64;
         handle_made(handle, 0, None);
         let (resource, desc) = ([0u32; 14], [0u32; 16]);
-        slot_made(handle, 1, 5, 11, &resource, &desc);
-        slot_made(handle, 1, 6, 12, &resource, &desc);
+        slot_made(handle, 1, 5, 11, false, &resource, &desc);
+        slot_made(handle, 1, 6, 12, false, &resource, &desc);
         let collected = [((1usize, 5u32), 11u64), ((1, 6), 12)];
-        slot_made(handle, 1, 5, 13, &resource, &desc);
+        slot_made(handle, 1, 5, 13, false, &resource, &desc);
         forget_slots(handle, &collected);
         let left = with_registry(|r| r[&handle].slots.iter().map(|(&at, slot)| (at, slot.0)).collect::<Vec<_>>());
         assert_eq!(left, [((1, 5), 13)]);

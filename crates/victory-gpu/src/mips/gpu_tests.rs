@@ -513,6 +513,66 @@ fn a_slot_changes_after_its_copies_and_before_the_passes_of_its_submission() {
     none_left(name);
 }
 
+/// A writable view cannot take another handle's texture, even temporarily.
+/// The late entry must use the UAV's level word and cover only that level.
+#[test]
+fn writable_mip_slots_never_borrow_and_keep_their_kind_at_the_exchange() {
+    let name = "writable_mip_slots_never_borrow_and_keep_their_kind_at_the_exchange";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x7628_ca05);
+    let image = Image::new(28, (256, 256), 1, 9, 0x109, random.next());
+    let content = Some(Content { path: 0xcea0_0201, index: 12 });
+    let old = hand_out(&image.range(Kind::Whole, 6, content));
+    let coarse = image.reads(old, 6, 9);
+    issued(old);
+    image.land(&coarse, &mut random);
+    submit(m, |_| {});
+    let new = hand_out(&image.range(Kind::Whole, 3, content));
+    let fine = image.reads(new, 3, 9);
+    issued(new);
+
+    let heap = MetalHeap::new(false, 8).unwrap();
+    let mut words = Box::new([[0u32; 4]; 8]);
+    let mut bind = |h: u64, writable: bool| {
+        let mut d = [0u32; 16];
+        d[..6].copy_from_slice(if writable { &[28, 4, 4, 0, 0, 0] } else { &[28, 4, 0x1688, 0, 0, 9] });
+        (d[10], d[11]) = (h as u32, (h >> 32) as u32);
+        let slot = words[SLOT as usize].as_mut_ptr() as u64;
+        if writable {
+            crate::descriptor::create_placed_uav(std::ptr::null(), &image.desc, &d, slot);
+        } else {
+            // SAFETY: the descriptions and slot belong to this test.
+            unsafe { super::view(&image.desc, &d, slot) };
+        }
+        heap.mirror(SLOT, slot);
+        submit(m, |_| {});
+        heap.entry_at(SLOT)
+    };
+    let null = bind(0, true);
+    let prior = bind(old, false);
+    assert_ne!(prior.view, null.view);
+    let (t, keep, stood) = mipcard::shown_and_ident(new, true, None);
+    assert!(t.is_none() && !stood && keep == 0, "neither a borrowed texture nor a prior-slot key");
+    assert_eq!(bind(new, true), null, "an old slot cannot supply writable storage");
+    image.land(&fine, &mut random);
+    submit(m, |_| {});
+    let own = mipcard::shown_and_ident(new, true, None);
+    assert!(!own.2 && own.1 == 0);
+    let t = own.0.expect("own level set");
+    let view = t.view((t.format, t.kind, 4, 1, 0, 1, 0)).unwrap().resource_id;
+    assert_ne!(view, t.resource_id);
+    assert_eq!(heap.entry_at(SLOT).view, view, "the exchange preserves the requested UAV level");
+    assert_eq!(bind(new, true).view, view);
+    drop(t);
+    check(m, old, &image, 6, name);
+    check(m, new, &image, 3, name);
+    release(new);
+    release(old);
+    drop(heap);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    none_left(name);
+}
+
 /// The title's order once its reads have landed: the exchange is recorded and
 /// submitted behind work that still reads the slot, and only then does the
 /// title write its view again in the same slot, when the handle shows the new
