@@ -15993,9 +15993,16 @@ static const char *UPSCALE_SOURCE =
     "    t = max(t, float3(0.0f));\n"
     "    float tm = max3(t);\n"
     "    if (tm <= 1e-6f) return float3(0.0f);\n"
+    "#if SHARPEN_LINEAR\n"
+    "    // The bounded lobe cannot exceed the largest tone-mapped tap.\n"
+    "    // Keep the full range of a half-float light above the old 4,999 cut.\n"
+    "    float u2 = tm * tm;\n"
+    "    float m = u2 / max(1.0f - u2, 1e-6f);\n"
+    "#else\n"
     "    float u = min(tm, 0.9999f);\n"
     "    float u2 = u * u;\n"
     "    float m = u2 / max(1.0f - u2, 1e-4f);\n"
+    "#endif\n"
     "    m = min(m, max_linear * 1.25f + 0.25f);\n"
     "    return t * (m / tm);\n"
     "}\n"
@@ -16019,14 +16026,51 @@ static const char *UPSCALE_SOURCE =
     "#ifdef SHARPEN_LIMIT\n"
     "    sharp = clamp(sharp, min(mn4, e), max(mx4, e));\n"
     "#endif\n"
+    "#if SHARPEN_LINEAR\n"
+    "    // Near white, inverting the compressed peak loses precision. The\n"
+    "    // exact linear maximum is still available for a preserved highlight.\n"
+    "    if (hdr && max_lin >= 4096.0f && max3(sharp) >= max3(max(mx4, e)))\n"
+    "        return sharp * (max_lin / max(max3(sharp), 1e-6f));\n"
+    "#endif\n"
     "    return from_work(sharp, max_lin, hdr);\n"
     "}\n"
+    "#if SHARPEN_LINEAR\n"
+    "// Hold the original light and the scale factor, in the same four floats\n"
+    "// as the ordinary tile. Reject nonfinite inputs before floating-point\n"
+    "// math so a single invalid component cannot illuminate a neighborhood.\n"
+    "static float4 linear_tap(float3 raw, bool hdr) {\n"
+    "    float3 c = select(float3(0.0f), raw, as_type<uint3>(raw) < uint3(0x7f800000u));\n"
+    "    if (!hdr) return float4(saturate(c), 1.0f);\n"
+    "    c = min(c, float3(65000.0f));\n"
+    "    float m = max3(c);\n"
+    "    return float4(c, m > 1e-6f ? sqrt(m / (1.0f + m)) / m : 0.0f);\n"
+    "}\n"
+    "static float3 linear_finish(float4 b, float4 d, float4 e, float4 f, float4 h, K k) {\n"
+    "    float3 high = max(e.xyz, max(max(b.xyz, d.xyz), max(f.xyz, h.xyz)));\n"
+    "    float3 v = finish_sharp(b.xyz*b.w, d.xyz*d.w, e.xyz*e.w, f.xyz*f.w, h.xyz*h.w, max3(high), k);\n"
+    "    if (k.hdr == 0u) return v;\n"
+    "    // A constant channel carries no high-frequency detail. A shared\n"
+    "    // HDR gain can make it pulse as a light moves in another channel.\n"
+    "    // Preserve true variations, including recoverable blurred edges.\n"
+    "    float3 low = min(e.xyz, min(min(b.xyz, d.xyz), min(f.xyz, h.xyz)));\n"
+    "    bool3 fixed = (high == low) & (abs(v - low) > 0x1p-20f);\n"
+    "    return select(v, low, fixed);\n"
+    "}\n"
+    "#endif\n"
     "static float4 sharpened(texture2d<float, access::read> src, K k, uint2 tid)\n"
     "{\n"
     "    float4 center = src.read(tid);\n"
     "    if (!(k.strength > 0.0f)) return center;\n"
     "    int2 p = int2(tid), hi = int2(int(k.w) - 1, int(k.h) - 1);\n"
     "    bool hdr = k.hdr != 0u;\n"
+    "#if SHARPEN_LINEAR\n"
+    "    float4 b = linear_tap(src.read(uint2(clamp(p + int2(0, -1), int2(0), hi))).rgb, hdr);\n"
+    "    float4 d = linear_tap(src.read(uint2(clamp(p + int2(-1, 0), int2(0), hi))).rgb, hdr);\n"
+    "    float4 e = linear_tap(center.rgb, hdr);\n"
+    "    float4 f = linear_tap(src.read(uint2(clamp(p + int2(1, 0), int2(0), hi))).rgb, hdr);\n"
+    "    float4 h = linear_tap(src.read(uint2(clamp(p + int2(0, 1), int2(0), hi))).rgb, hdr);\n"
+    "    return float4(linear_finish(b,d,e,f,h,k), center.a);\n"
+    "#else\n"
     "    float3 bl = sane(src.read(uint2(clamp(p + int2(0, -1), int2(0), hi))).rgb);\n"
     "    float3 dl = sane(src.read(uint2(clamp(p + int2(-1, 0), int2(0), hi))).rgb);\n"
     "    float3 el = sane(center.rgb);\n"
@@ -16035,6 +16079,7 @@ static const char *UPSCALE_SOURCE =
     "    float3 b = to_work(bl, hdr), d = to_work(dl, hdr), e = to_work(el, hdr), f = to_work(fl, hdr), h = to_work(hl, hdr);\n"
     "    float max_lin = max(max(max(max3(bl), max3(dl)), max(max3(fl), max3(hl))), max3(el));\n"
     "    return float4(finish_sharp(b,d,e,f,h,max_lin,k), center.a);\n"
+    "#endif\n"
     "}\n"
     "kernel void upscale_sharpen(texture2d<float, access::read> src [[texture(0)]],\n"
     "                            texture2d<float, access::write> dst [[texture(1)]],\n"
@@ -16046,8 +16091,12 @@ static const char *UPSCALE_SOURCE =
     "}\n"
     "#ifdef SHARPEN_TILE\n"
     "static float4 tap(texture2d<float, access::read> src, uint2 p, K k) {\n"
+    "#if SHARPEN_LINEAR\n"
+    "    return linear_tap(src.read(p).rgb, k.hdr != 0u);\n"
+    "#else\n"
     "    float3 c = sane(src.read(p).rgb);\n"
     "    return float4(to_work(c, k.hdr != 0u), max3(c));\n"
+    "#endif\n"
     "}\n"
     "#endif\n"
     "kernel void upscale_sharpen_packed(texture2d<float, access::read> src [[texture(0)]],\n"
@@ -16074,8 +16123,12 @@ static const char *UPSCALE_SOURCE =
     "        float4 d = tile[t.x ? i-1 : 72+t.y];\n"
     "        float4 f = tile[t.x < 7 ? i+1 : 80+t.y];\n"
     "        float4 h = tile[t.y < 7 ? i+8 : 88+t.x];\n"
+    "#if SHARPEN_LINEAR\n"
+    "        float3 out = linear_finish(b,d,e,f,h,k);\n"
+    "#else\n"
     "        float peak = max(e.w,max(max(b.w,d.w),max(f.w,h.w)));\n"
     "        float3 out = finish_sharp(b.xyz,d.xyz,e.xyz,f.xyz,h.xyz,peak,k);\n"
+    "#endif\n"
     "        dst.write(uint4(pack9995(sane(out)),0u,0u,0u),tid);\n"
     "        return;\n"
     "    }\n"
@@ -16384,26 +16437,38 @@ static const struct upscale_programs *upscale_compile(int attempt)
         NSMutableDictionary *flags = [NSMutableDictionary dictionary];
         if (limit && !strcmp(limit, "1")) flags[@"SHARPEN_LIMIT"] = @1;
         if (tile && !strcmp(tile, "1")) flags[@"SHARPEN_TILE"] = @1;
+        // Try the constant-channel guard only with the existing tone-space
+        // limit. A refusal retries all four original programs as a set.
+        const char *linear = getenv("VICTORY_METAL_SHARPEN_LINEAR");
+        if (flags[@"SHARPEN_LIMIT"] && linear && !strcmp(linear, "1")) flags[@"SHARPEN_LINEAR"] = @1;
         MTLCompileOptions *co = nil;
-        if (flags.count) {
-            co = [MTLCompileOptions new];
-            co.preprocessorMacros = flags;
-        }
-        id<MTLLibrary> l = rgb9_library(UPSCALE_SOURCE, "VICTORY_METALFX_FAST_PACK", co, &e);
-        if (co) {
-            if (l) fprintf(stderr, "victory_metal: sharpening limit=%d tile=%d\n",
-                           flags[@"SHARPEN_LIMIT"] != nil, flags[@"SHARPEN_TILE"] != nil);
-            else {
+        for (;;) {
+            co = nil;
+            e = nil;
+            if (flags.count) {
+                co = [MTLCompileOptions new];
+                co.preprocessorMacros = flags;
+            }
+            id<MTLLibrary> l = rgb9_library(UPSCALE_SOURCE, "VICTORY_METALFX_FAST_PACK", co, &e);
+            if (co && !l && !flags[@"SHARPEN_LINEAR"]) {
                 fprintf(stderr, "victory_metal: sharpening fallback: %s\n", e.localizedDescription.UTF8String ?: "?");
                 co = nil;
                 l = rgb9_library(UPSCALE_SOURCE, "VICTORY_METALFX_FAST_PACK", nil, &e);
             }
-        }
-        static NSString *names[4] = {@"upscale_sharpen", @"upscale_sharpen_packed", @"upscale_plain", @"upscale_plain_packed"};
-        for (int i = 0; i < 4; i++) {
-            id<MTLFunction> f = [l newFunctionWithName:names[i]];
-            made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-            if (!made[i]) fprintf(stderr, "victory_metal: the upscaler's pass %d did not build: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+            static NSString *names[4] = {@"upscale_sharpen", @"upscale_sharpen_packed", @"upscale_plain", @"upscale_plain_packed"};
+            for (int i = 0; i < 4; i++) {
+                id<MTLFunction> f = [l newFunctionWithName:names[i]];
+                made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+                if (!made[i]) fprintf(stderr, "victory_metal: the upscaler's pass %d did not build: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+            }
+            if (flags[@"SHARPEN_LINEAR"] && (!made[0] || !made[1] || !made[2] || !made[3])) {
+                fprintf(stderr, "victory_metal: linear HDR limit unavailable, retrying ordinary sharpening\n");
+                [flags removeObjectForKey:@"SHARPEN_LINEAR"];
+                continue;
+            }
+            if (co) fprintf(stderr, "victory_metal: sharpening limit=%d tile=%d linear=%d\n",
+                            flags[@"SHARPEN_LIMIT"] != nil, flags[@"SHARPEN_TILE"] != nil, flags[@"SHARPEN_LINEAR"] != nil);
+            break;
         }
         if (!attempt && made[0] && made[1]) upscale_edge_prepare(co);
         if (trace_up_begin) {
