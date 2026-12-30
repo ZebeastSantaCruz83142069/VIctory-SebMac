@@ -540,7 +540,7 @@ static unsigned regions(Pose a,Pose m,Pose b,float u,float v) {
     return mask;
 }
 typedef struct {
-    uint64_t n, bins[256], candidates, ghosts, leaks, linked;
+    uint64_t n, bins[256], candidates, ghosts, leaks, linked, sideN, sideGhosts;
     double am,bm,ab,blend,gm,ga,gb,temporal,peakMAE;
     int peakPair;
 } Stats;
@@ -583,6 +583,12 @@ static void score(Stats *stats,Previous *prev,int pair,Pose a,Pose m,Pose b,
             s->gm+=gm; s->ga+=ga; s->gb+=gb; s->bins[(gm+1)/3]++;
             if (am>=3*32) { ++s->candidates; s->ghosts+=2*ga<am; }
             if (bm>=3*32) { ++s->candidates; s->ghosts+=2*gb<bm; }
+            // Beyond the flat section the road passes the sloping flank.
+            // Count both endpoints independently, as in the whole strip.
+            if (k==OUTER && fabsf(u+0.5f)>174.0f) {
+                s->sideN+=(am>=96)+(bm>=96);
+                s->sideGhosts+=(am>=96 && 2*ga<am)+(bm>=96 && 2*gb<bm);
+            }
             if (k==INNER) s->leaks+=cyan(pg)<96;
             if (k==OUTER) s->leaks+=cyan(pg)>96;
             if (old->mask & BIT(k)) { ++s->linked; s->temporal+=change; }
@@ -666,6 +672,15 @@ static BOOL report(const char *config,int test,Stats *s,Edge *edge,BOOL quality)
             gm,r->ga/d,r->gb/d,p95(r),r->peakMAE,r->peakPair,temporal,(unsigned long long)r->linked,rate(r->ghosts,r->candidates),
             (unsigned long long)r->candidates,leak,!coverage?"EMPTY":!quality?"INFO":good?"ok":"FAIL");
         if (!coverage || (quality && !good)) ok=NO;
+        if (quality && REAR_LAMP==2 && test==TRACK && k==OUTER) {
+            const BOOL enough=r->sideN>=300 && r->candidates>=1000;
+            const BOOL clear=3*r->sideGhosts<r->sideN && 3*r->ghosts<r->candidates;
+            printf("bumper sides=%llu/%llu all=%llu/%llu status=%s\n",
+                (unsigned long long)r->sideGhosts,(unsigned long long)r->sideN,
+                (unsigned long long)r->ghosts,(unsigned long long)r->candidates,
+                !enough?"EMPTY":clear?"ok":"FAIL");
+            if (!enough || !clear) ok=NO;
+        }
     }
     // A well tracked plate and two lamps must beat simple screen substitution.
     // The static case intentionally has no such improvement available.
