@@ -315,6 +315,9 @@ struct Entry {
     preview: std::sync::Weak<Hosted>,
     /// The preview is the exact store hit for this handle's first change.
     exact: bool,
+    /// A first exchange can lack pieces. It still belongs to this handle
+    /// for gap repair but cannot supply another view's missing levels.
+    partial: bool,
     shown: Option<Arc<Hosted>>,
     /// mac: the frame (plus one) a slot was first made null at this handle while it showed nothing; 0: none.
     first_null: u64,
@@ -443,6 +446,30 @@ fn exact_srv(e: &Entry, h: &Hosted, resource: &[u32; 14], srv: &[u32; 16]) -> bo
         && srv[6] == 0 && srv[7] == 0
 }
 
+// A full, single-slice, read-only 2D view can keep a complete level
+// set through a failed first read. Never allocate a texture for this
+// fallback, or let it become the handle's source for a later card copy.
+#[cfg(windows)]
+fn complete_stand_in(
+    h: &Hosted, own: &Hosted, resource: &[u32; 14], srv: &[u32; 16],
+) -> Option<Arc<MetalTexture>> {
+    if h.key != own.key || h.key != desc_key(resource)
+        || !h.recorded.load(std::sync::atomic::Ordering::Acquire)
+        || h.unmade() || h.slices != 1 || h.depth != 1 || h.first >= h.mips
+        || srv[1] != 4 || !matches!(srv[2], 0 | 0x1688) || srv[4] >= h.mips
+        || (srv[5] != 0 && srv[5] < h.mips - srv[4]) || srv[6] != 0 || srv[7] != 0
+    {
+        return None;
+    }
+    let d = resource_desc(&h.key);
+    let t = h.texture.get()?.as_ref()?;
+    (d.dimension == 3 && d.depth_or_array_size == 1 && d.sample_count == 1
+        && u32::from(d.mip_levels) == h.mips && d.flags & 15 == 0
+        && t.card && !t.target && t.drop == h.first && t.mips == h.mips
+        && (srv[0] == 0 || super::format::pixel(crate::resource::pc_format(srv[0])) == t.format))
+        .then(|| t.clone())
+}
+
 /// mac: the texture `handle` shows now (none before its first exchange) and its [`Entry::ident`]. With `stand_in`,
 /// a handle that shows none yet gets the texture another handle of the same texture of the title's shows (another
 /// level set of it), and says so (the third value). Without an SRV only
@@ -463,6 +490,24 @@ pub(crate) fn shown_and_ident(
         }
         let ident = e.ident;
         if let Some(t) = visible(e) {
+            if e.partial {
+                // Leave the original completion and its retry bookkeeping
+                // intact. Reuse a complete view only until recovery.
+                if stand_in && ident != 0
+                    && let Some((resource, view)) = srv
+                    && let Some(own) = e.shown.as_deref()
+                {
+                    let valid = |h: &Hosted| complete_stand_in(h, own, resource, view);
+                    let prior = with_by_ident(|b| b.get(&ident).copied())
+                        .and_then(|other| r.get(&other))
+                        .filter(|o| !o.partial && o.ident == ident)
+                        .and_then(|o| o.shown.as_deref()).and_then(valid);
+                    if let Some(old) = prior.or_else(|| e.preview.upgrade().as_deref().and_then(valid)) {
+                        return (Some(old), ident, true);
+                    }
+                }
+                return (Some(t), 0, false);
+            }
             return (Some(t), ident, false);
         }
         if !stand_in || ident == 0 {
@@ -618,7 +663,7 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                     }
                 }
             }
-            Op::Shows { handle, hosted, asked } => {
+            Op::Shows { handle, hosted, whole, asked } => {
                 // If a late allocation or copy failed, leave the preceding
                 // texture and its slots alone. The store and gap repair see
                 // the failed chain as unmade. A later valid exchange can
@@ -637,10 +682,19 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                         if e.shown.is_none() && e.first_null != 0 {
                             note_null_wait(crate::frame::current().saturating_sub(e.first_null - 1));
                         }
-                        if e.ident != 0 {
-                            with_by_ident(|b| b.insert(e.ident, handle));
+                        if whole {
+                            if e.ident != 0 {
+                                with_by_ident(|b| b.insert(e.ident, handle));
+                            }
+                            e.preview = std::sync::Weak::new();
+                        } else if e.ident != 0 {
+                            with_by_ident(|b| {
+                                if b.get(&e.ident) == Some(&handle) {
+                                    b.remove(&e.ident);
+                                }
+                            });
                         }
-                        e.preview = std::sync::Weak::new();
+                        e.partial = !whole;
                         e.shown = Some(hosted);
                         e.slots.iter().map(|(&at, &slot)| (at, slot)).collect()
                     }

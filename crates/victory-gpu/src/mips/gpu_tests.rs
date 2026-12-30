@@ -921,6 +921,77 @@ fn the_growth_after_a_failed_one_shows_every_level() {
     assert_eq!(BUFFERS.load(Relaxed), 0);
 }
 
+/// When a named texture already has a complete level set on another
+/// handle, a missing first read must not displace it with unfilled levels.
+/// The failed change stays visible to the retry logic on its own handle.
+#[test]
+fn a_missing_first_chain_cannot_replace_a_compatible_complete_view() {
+    let name = "a_missing_first_chain_cannot_replace_a_compatible_complete_view";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x7105_6acf);
+    let mut picture = Picture::new(m);
+    let image = Image::new(28, (256, 256), 1, 9, 0x109, random.next());
+    let texel = |level| <[u8; 4]>::try_from(&image.level(level, 0)[..4]).unwrap();
+    let content = Some(Content { path: 0xcea0_0202, index: 21 });
+    let old = hand_out(&image.range(Kind::Whole, 6, content));
+    let coarse = image.reads(old, 6, 9);
+    issued(old);
+    image.land(&coarse, &mut random);
+    submit(m, |_| {});
+    let new = hand_out(&image.range(Kind::InPlace, 3, content));
+    with_mips(|m| mip_record(m, new).unwrap().gap.on = true);
+    let missing = image.reads(new, 3, 9);
+    issued(new);
+    picture.view(&image, new, 3);
+    submit(m, |s| picture.draw(s, false, 0));
+    assert_eq!(picture.colours(0, name), [texel(6); 2], "complete stand-in before the failure");
+    for &(to, _, len) in &missing {
+        landed(destination(to, len), false);
+    }
+    submit(m, |s| picture.draw(s, true, 0));
+    assert_eq!(picture.colours(0, name), [texel(6); 2], "no hole at the exchange");
+    let srv = [28, 4, 0x1688, 0, 3, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let pick = |h: u64, res: &[u32; 14], view: &[u32; 16]| mipcard::shown_and_ident(h, true, Some((res, view)));
+    assert!(pick(new, &image.desc, &srv).2);
+    assert!(!mipcard::shown_and_ident(new, false, Some((&image.desc, &srv))).2);
+    assert!(!mipcard::shown_and_ident(new, true, None).2);
+    let mut different = image.desc;
+    different[4] *= 2;
+    assert!(!pick(new, &different, &srv).2);
+    for (word, value) in [(0, 71), (1, 5), (2, 0x1924), (4, u32::MAX), (5, 1), (6, 1), (7, 1)] {
+        let mut bad = srv;
+        bad[word] = value;
+        assert!(!pick(new, &image.desc, &bad).2);
+    }
+    // A third handle must still find the first one rather than the partial one.
+    let third = hand_out(&image.range(Kind::Whole, 2, content));
+    let other = pick(third, &image.desc, &srv).0.unwrap();
+    assert_eq!(other.drop, 6);
+    drop(other);
+    release(third);
+    with_mips(|m| {
+        let r = mip_record(m, new).unwrap();
+        assert!(!r.shown_whole && r.gap.short && r.shown_name.is_none());
+    });
+    assert_eq!(set_levels(new, 1), Some(9), "the full span still needs to be read");
+    let retry = image.reads(new, 1, 9);
+    issued(new);
+    picture.view(&image, new, 1);
+    submit(m, |s| picture.draw(s, false, 0));
+    assert_eq!(picture.colours(0, name), [texel(6); 2], "stand-in until retry completes");
+    image.land(&retry, &mut random);
+    submit(m, |s| picture.draw(s, true, 0));
+    assert_eq!(picture.colours(0, name), [texel(1); 2], "recovered fine levels");
+    assert!(!pick(new, &image.desc, &srv).2);
+    check(m, new, &image, 1, name);
+    check(m, old, &image, 6, name);
+    release(new);
+    release(old);
+    drop(picture);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    none_left(name);
+}
+
 /// A drop allocates at the drain. By then the next change may already
 /// have staged its own new levels and queued a copy from the drop.
 #[test]

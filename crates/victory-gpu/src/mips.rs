@@ -458,6 +458,9 @@ pub(crate) enum Op {
     Shows {
         handle: u64,
         hosted: Arc<Hosted>,
+        /// Every (level, slice) was supplied. Only these textures can
+        /// stand in for another handle on the card.
+        whole: bool,
         /// When the title asked for the change, if it read.
         asked: Option<std::time::Instant>,
     },
@@ -1505,8 +1508,8 @@ fn advance_with(store: &mut Store, handle: u64, r: &mut Record, show: &mut impl 
 }
 
 /// What makes a texture a handle's: [`exchange`], or a test's.
-trait Show: FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Option<std::time::Instant>, Option<Op>) {}
-impl<F: FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Option<std::time::Instant>, Option<Op>)> Show for F {}
+trait Show: FnMut(u64, &Record, u32, Arc<Shape>, (Arc<Hosted>, bool), Option<std::time::Instant>, Option<Op>) {}
+impl<F: FnMut(u64, &Record, u32, Arc<Shape>, (Arc<Hosted>, bool), Option<std::time::Instant>, Option<Op>)> Show for F {}
 
 /// The change `c` of `handle` is complete: the levels it keeps are copied on
 /// the card from the texture the handle shows into its own, which the
@@ -1532,7 +1535,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
             store.release(name, &hosted);
             return;
         }
-        show(handle, r, c.first, shape.clone(), hosted.clone(), None, None);
+        show(handle, r, c.first, shape.clone(), (hosted.clone(), true), None, None);
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
             store.release(old_name, old);
         }
@@ -1653,7 +1656,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
     if gap::stays(r, c.first, false, whole, &hosted) {
         return;
     }
-    show(handle, r, c.first, shape.clone(), hosted.clone(), (c.new.0 < c.new.1 && !from_tail).then_some(c.asked), copy);
+    show(handle, r, c.first, shape.clone(), (hosted.clone(), whole), (c.new.0 < c.new.1 && !from_tail).then_some(c.asked), copy);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
@@ -1678,11 +1681,11 @@ fn exchange(
     r: &Record,
     first: u32,
     shape: Arc<Shape>,
-    hosted: Arc<Hosted>,
+    (hosted, whole): (Arc<Hosted>, bool),
     asked: Option<std::time::Instant>,
     copy: Option<Op>,
 ) {
-    let shows = Op::Shows { handle, hosted: hosted.clone(), asked };
+    let shows = Op::Shows { handle, hosted: hosted.clone(), whole, asked };
     add(EXCHANGED, 1);
     let mut waiting = OPS.lock().unwrap_or_else(|e| e.into_inner());
     mipcard::handle_shows(handle, r.key, first, shape, hosted);
@@ -2934,7 +2937,7 @@ mod tests {
         issued(handle);
         landed(destination(at, layout.size as usize), true);
         let initial = take();
-        let Some(Op::Shows { handle: h, hosted: base, asked: Some(_) }) = initial.last() else {
+        let Some(Op::Shows { handle: h, hosted: base, whole: true, asked: Some(_) }) = initial.last() else {
             panic!("expected the initial exchange after any upload");
         };
         assert_eq!(*h, handle);
@@ -2948,9 +2951,9 @@ mod tests {
         let ops = take();
         let [
             Op::Copy { from, into, pieces },
-            Op::Shows { handle: a, hosted: middle, asked: None },
+            Op::Shows { handle: a, hosted: middle, whole: true, asked: None },
             Op::Copy { from: next, into: end, pieces: rest },
-            Op::Shows { handle: b, hosted: last, asked: None },
+            Op::Shows { handle: b, hosted: last, whole: true, asked: None },
         ] = ops.as_slice() else {
             panic!("expected two copy/exchange pairs");
         };
