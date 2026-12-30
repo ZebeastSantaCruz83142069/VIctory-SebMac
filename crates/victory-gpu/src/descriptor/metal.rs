@@ -3979,6 +3979,38 @@ fn forget_late(heap: usize) {
     LATE_PENDING.fetch_sub(gone.len() as u64, Ordering::Release);
 }
 
+// A submission can rewrite many entries of the same heap. While LIVE
+// is locked, take one strong hold per heap. A failed Weak upgrade cannot
+// begin succeeding again while the map cannot replace that weak pointer.
+fn late_heaps(late: &[Late], live: Option<&HashMap<usize, Weak<MetalHeap>>>) -> HashMap<usize, Arc<MetalHeap>> {
+    let mut heaps = HashMap::new();
+    let Some(live) = live else { return heaps };
+    let mut previous = None;
+    for l in late {
+        if previous == Some(l.heap) {
+            continue;
+        }
+        previous = Some(l.heap);
+        if let std::collections::hash_map::Entry::Vacant(v) = heaps.entry(l.heap)
+            && let Some(h) = live.get(&l.heap).and_then(Weak::upgrade)
+        {
+            v.insert(h);
+        }
+    }
+    heaps
+}
+
+// One sorted traversal is enough. A stable sort in reverse queue order
+// keeps the newest entry of each slot first, even if a turn wrapped.
+// The original list still holds every reference through completion.
+fn latest_late_slots(late: &[Late], live: impl Fn(usize) -> bool) -> Vec<&Late> {
+    let mut last = Vec::with_capacity(late.len());
+    last.extend(late.iter().rev().filter(|l| live(l.heap)));
+    last.sort_by_key(|l| (l.heap, l.index));
+    last.dedup_by_key(|l| (l.heap, l.index));
+    last
+}
+
 /// Records into `stream`, after the uploads it holds, the GPU's writes of
 /// the late entries: each slot's last. The staging memory to keep until the
 /// GPU ran it, and what to hand to [`late_queued`] once the stream is
@@ -3990,8 +4022,7 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> (Option<crate::met
     let (late, heaps) = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         let late = std::mem::take(&mut *LATE.lock().unwrap_or_else(|e| e.into_inner()));
-        let heaps: HashMap<usize, Arc<MetalHeap>> =
-            late.iter().filter_map(|l| Some((l.heap, live.as_ref()?.get(&l.heap)?.upgrade()?))).collect();
+        let heaps = late_heaps(&late, live.as_ref());
         (late, heaps)
     };
     let taken = Taken(late.len() as u64);
@@ -3999,14 +4030,16 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> (Option<crate::met
         return (None, taken);
     }
     // Each slot's last, in slot order.
-    let last: std::collections::BTreeMap<(usize, u32), u64> =
-        late.iter().filter(|l| heaps.contains_key(&l.heap)).map(|l| ((l.heap, l.index), l.turn)).collect();
+    let only = if heaps.len() == 1 { heaps.keys().next().copied() } else { None };
+    let last = latest_late_slots(&late, |heap| only.map_or_else(|| heaps.contains_key(&heap), |h| h == heap));
     let size = size_of::<Entry>();
     let staged = (!last.is_empty()).then(|| crate::metal::texture::stage(last.len() * size)).flatten();
     let mut runs: Vec<(usize, u32, usize, u32)> = Vec::new();
+    let mut kept = Vec::with_capacity(late.len());
     let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, at, _)) = &staged {
-        for (k, (&(heap, index), &turn)) in last.iter().enumerate() {
+        for (k, l) in last.iter().enumerate() {
+            let (heap, index, turn) = (l.heap, l.index, l.turn);
             let waiting = slots.as_mut().and_then(|m| m.get_mut(&(heap, index))).and_then(|w| w.waiting.iter_mut().find(|w| w.turn == turn));
             let Some(w) = waiting else { unreachable!("a late entry without its slot's record") };
             // SAFETY: inside the staging memory, page-aligned.
@@ -4020,7 +4053,6 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> (Option<crate::met
             }
         }
     }
-    let mut kept = Vec::with_capacity(late.len());
     for l in late {
         match heaps.get(&l.heap) {
             Some(h) => kept.push((h.clone(), l)),
@@ -5665,6 +5697,30 @@ mod tests {
 
     fn numbered(v: u64) -> Entry {
         Entry { gpu: v, view: v + 1, metadata: v + 2 }
+    }
+
+    #[test]
+    fn latest_late_slots_follow_queue_order_including_wrapped_turns() {
+        for (n, heaps, stride, period) in [
+            (0, 1, 1, 1), (1, 1, 1, 1), (144, 1, 1, 48),
+            (1000, 7, 47, 513), (4096, 5, 31, 3), (32768, 23, 257, 2039),
+        ] {
+            let mut entries = Vec::new();
+            let mut expected = std::collections::BTreeMap::new();
+            for i in 0..n {
+                let heap = i % heaps;
+                let index = (i * stride % period) as u32;
+                let turn = (i as u64).wrapping_sub((n / 2) as u64);
+                entries.push(Late { heap, index, turn, _old: None });
+                if heap % 3 != 2 {
+                    expected.insert((heap, index), turn);
+                }
+            }
+            let actual = latest_late_slots(&entries, |h| h % 3 != 2);
+            assert!(actual.iter().map(|l| ((l.heap, l.index), l.turn)).eq(expected));
+            assert!(latest_late_slots(&entries, |_| false).is_empty());
+            assert_eq!(entries.len(), n);
+        }
     }
 
     /// From the WinMac port (GPL-3.0).
