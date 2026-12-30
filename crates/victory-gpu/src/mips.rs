@@ -617,6 +617,14 @@ pub fn hand_out(range: &Range) -> u64 {
     })
 }
 
+/// The descriptor cache reserves zero for unknown content. Keep all
+/// path bits even when the resident preview is disabled. The one pair
+/// that cannot be encoded must miss rather than alias another asset.
+fn texture_identity(content: Content) -> u64 {
+    let id = u64::from(content.path) << 32 | u64::from(content.index);
+    id.checked_add(1).unwrap_or(0)
+}
+
 /// `record` under a handle of its own: [`HANDLE`] (no record's) when every
 /// index is in use.
 fn insert(m: &mut Mips, record: Record) -> u64 {
@@ -635,18 +643,24 @@ fn insert(m: &mut Mips, record: Record) -> u64 {
     // mac: which texture the levels are, for a slot that showed another level set of it (`mipcard`, `ident`).
     static PREVIEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let preview = *PREVIEW.get_or_init(|| crate::switch::on("VICTORY_MIP_PREVIEW"));
-    let ident = record.range.content.map_or(0, |c| {
-        let id = u64::from(c.path) << 32 | u64::from(c.index);
-        // Keep all 32 path bits. Zero denotes an unknown texture.
-        if preview { id.checked_add(1).unwrap_or(0) } else { id | 1 << 63 }
-    });
+    let ident = record.range.content.map_or(0, texture_identity);
     let ready = if preview && ident != 0 {
         record.changes.front().and_then(|c| {
-            let h = m.store.preview(c.name?, &record.key, c.shape.as_ref()?.layout().desc.mips)?;
-            // Store::preview can also return a neighbouring level set. Only
-            // the exact Store::find hit is the first exchange's own texture.
-            let exact = c.found && c.hosted.as_ref().is_some_and(|t| Arc::ptr_eq(t, &h));
-            Some((h, exact))
+            let name = c.name?;
+            let levels = c.shape.as_ref()?.layout().desc.mips;
+            // The hand-out called Store::find under this very lock. On
+            // a ready exact hit, no second lookup or strong hold is needed.
+            if c.found && name.first < levels
+                && let Some(h) = c.hosted.as_ref()
+                && h.recorded.load(Ordering::Acquire) && !h.unmade()
+            {
+                return Some((Arc::downgrade(h), true));
+            }
+            // The drain can publish the exact hit in the meantime.
+            // Otherwise a neighbour may be the only complete chain.
+            let h = m.store.preview(name, &record.key, levels)?;
+            let exact = c.found && c.hosted.as_ref().is_some_and(|t| Arc::ptr_eq(t, h));
+            Some((Arc::downgrade(h), exact))
         })
     } else {
         None
@@ -1789,13 +1803,13 @@ impl Store {
     /// Only whole textures are indexed. A cache hit alone is insufficient:
     /// its upload may still be waiting for the first ordered drain.
     /// Prefer the requested chain, then a finer one, then a coarser one.
-    fn preview(&self, name: Name, key: &[u32; 14], levels: u32) -> Option<Arc<Hosted>> {
+    fn preview(&self, name: Name, key: &[u32; 14], levels: u32) -> Option<&Arc<Hosted>> {
         if name.first >= levels {
             return None;
         }
         (0..=name.first).rev().chain(name.first + 1..levels).find_map(|first| {
             let s = self.by_name.get(&Name { first, ..name })?;
-            (s.key == *key && s.hosted.recorded.load(Ordering::Acquire) && !s.hosted.unmade()).then(|| s.hosted.clone())
+            (s.key == *key && s.hosted.recorded.load(Ordering::Acquire) && !s.hosted.unmade()).then_some(&s.hosted)
         })
     }
 
@@ -2470,6 +2484,19 @@ pub fn on() -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn descriptor_identity_keeps_the_top_path_bit_and_reserves_zero() {
+        let id = |path, index| texture_identity(Content { path, index });
+        for index in [0, 1, 0x8000_0001, u32::MAX] {
+            let low = id(7, index);
+            let high = id(0x8000_0007, index);
+            assert_ne!(low, high);
+            assert!(low != 0 && high != 0);
+        }
+        assert_ne!(id(0, u32::MAX), id(1, 0));
+        assert_eq!(id(u32::MAX, u32::MAX), 0);
+    }
+
     /// A handle is bit 62, a generation and an index; a view's record
     /// carries its 40 low bits and gives the handle back; generation 0 and
     /// other shapes name no record.
@@ -2521,16 +2548,16 @@ mod tests {
         assert!(store.enter(Name { first: 3, ..name }, key, &coarse, None));
         assert!(store.preview(name, &key, 9).is_none());
         coarse.recorded.store(true, Ordering::Release);
-        assert!(Arc::ptr_eq(&store.preview(name, &key, 9).unwrap(), &coarse));
+        assert!(Arc::ptr_eq(store.preview(name, &key, 9).unwrap(), &coarse));
         assert!(store.preview(Name { path: 0x8000_0005, ..name }, &key, 9).is_none());
         assert!(store.preview(Name { index: 9, ..name }, &key, 9).is_none());
         assert!(store.preview(name, &[0; 14], 9).is_none());
         assert!(store.preview(name, &key, 1).is_none());
         let exact = make(1);
         assert!(store.enter(name, key, &exact, None));
-        assert!(Arc::ptr_eq(&store.preview(name, &key, 9).unwrap(), &coarse));
+        assert!(Arc::ptr_eq(store.preview(name, &key, 9).unwrap(), &coarse));
         exact.recorded.store(true, Ordering::Release);
-        assert!(Arc::ptr_eq(&store.preview(name, &key, 9).unwrap(), &exact));
+        assert!(Arc::ptr_eq(store.preview(name, &key, 9).unwrap(), &exact));
     }
 
     #[test]

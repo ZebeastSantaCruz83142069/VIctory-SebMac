@@ -344,12 +344,11 @@ fn with_registry<R>(f: impl FnOnce(&mut HashMap<u64, Entry>) -> R) -> R {
 
 /// `handle` is handed out: known from here on, showing nothing, so that a
 /// slot made at it before its first exchange is noted and written then.
-pub(crate) fn handle_made(handle: u64, ident: u64, ready: Option<(Arc<Hosted>, bool)>) {
+pub(crate) fn handle_made(handle: u64, ident: u64, ready: Option<(std::sync::Weak<Hosted>, bool)>) {
     with_registry(|r| {
         let e = r.entry(handle).or_default();
         e.ident = ident;
-        e.exact = ready.as_ref().is_some_and(|(_, exact)| *exact);
-        e.preview = ready.as_ref().map(|(h, _)| Arc::downgrade(h)).unwrap_or_default();
+        (e.preview, e.exact) = ready.unwrap_or_default();
     });
 }
 
@@ -637,6 +636,11 @@ pub(crate) fn pending() -> bool {
 fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging> {
     let mut staging = Vec::new();
     let mut remade = 0u64;
+    // Drain-local scratch. Snapshot each handle under the registry
+    // lock, then rebuild outside it. No texture or heap reference is
+    // retained by either list, only descriptor words and keys.
+    let mut slots: Vec<((usize, u32), Slot)> = Vec::new();
+    let mut stale = Vec::new();
     for op in ops {
         match op {
             Op::Upload { into, buffer, staging: memory, pieces } => {
@@ -675,9 +679,10 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                 if let Some(asked) = asked {
                     note_delivery(asked.elapsed());
                 }
-                let slots: Vec<((usize, u32), Slot)> = with_registry(|r| match r.get_mut(&handle) {
+                slots.clear();
+                with_registry(|r| match r.get_mut(&handle) {
                     // Released since: nothing shows it.
-                    None => Vec::new(),
+                    None => (),
                     Some(e) => {
                         if e.shown.is_none() && e.first_null != 0 {
                             note_null_wait(crate::frame::current().saturating_sub(e.first_null - 1));
@@ -696,17 +701,17 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                         }
                         e.partial = !whole;
                         e.shown = Some(hosted);
-                        e.slots.iter().map(|(&at, &slot)| (at, slot)).collect()
+                        slots.extend(e.slots.iter().map(|(&at, &slot)| (at, slot)));
                     }
                 });
                 // Outside the registry's lock: a making takes its heap's
                 // stripe lock, then the registry's ([`shown`], [`slot_made`]).
-                let mut stale = Vec::new();
-                for ((heap, index), (key, unordered, resource, desc)) in slots {
-                    if crate::descriptor::metal::remake_mip(heap, index, key, unordered, &resource, &desc) {
+                stale.clear();
+                for ((heap, index), (key, unordered, resource, desc)) in &slots {
+                    if crate::descriptor::metal::remake_mip(*heap, *index, *key, *unordered, resource, desc) {
                         remade += 1;
                     } else {
-                        stale.push(((heap, index), key));
+                        stale.push(((*heap, *index), *key));
                     }
                 }
                 forget_slots(handle, &stale);
