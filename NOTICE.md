@@ -334,3 +334,7 @@ The batched update in the same files adapts the idea of sharing heap and lock
 lookups from Florida’s [descriptor updates](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/crates/fds-gpu/src/descriptor/metal.rs).
 SebMac preserves exchange order, retains the displaced texture until the GPU
 has finished and checks the ownership of every slot before updating it.
+
+The Metal ambient pass adapts the [sky sample validation](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/crates/fds-gpu/src/metal/ambient.rs)
+from that revision. SebMac uses a bit test under Metal fast math. The
+single-source limit and color continuity for reflections are local.
