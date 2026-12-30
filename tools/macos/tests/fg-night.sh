@@ -42,7 +42,8 @@ OBJC
 static const char *PROBE =
 "\nkernel void hold_probe(uint i [[thread_position_in_grid]], constant K &k [[buffer(0)]], constant uint *none [[buffer(2)]],\n"
 "    device uint *held [[buffer(4)]], constant float4 *at [[buffer(5)]], T frame [[texture(0)]], T depthA [[texture(4)]], T mvA [[texture(5)]])\n"
-"{ float3 o; const float2 c = at[i].xy + 0.5f; held[i] = hold_at(k, int2(at[i].xy), none, none, frame, frame, depthA, mvA, true, c, c + float2(0.0f, at[i].w), at[i].z, at[i].w, float2(0.0f), o) ? 1u : 0u; }\n"
+"{ float3 o; const float2 c = at[i].xy + 0.5f, own = plain_at(none, c, float2(k.osz));\n"
+"    held[i] = hold_at(k, int2(at[i].xy), none, none, frame, frame, depthA, mvA, true, c, c + float2(0.0f, at[i].w), at[i].z, at[i].w, float2(0.0f), own, own, o) ? 1u : 0u; }\n"
 "kernel void turn_probe(constant K &k [[buffer(0)]], const device uint *keys [[buffer(1)]], constant uint *now [[buffer(2)]],\n"
 "    device float4 *result [[buffer(3)]], T a [[texture(0)]], T b [[texture(1)]], T depth [[texture(2)]], T dil [[texture(3)]]) {\n"
 "    const float3 x(0,2,8); const float2 u = x.xy / x.z;\n"

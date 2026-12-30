@@ -190,6 +190,27 @@ int main(void) {
     assert(ambient_ready(0,0) && ambient_ready(4,1) && !ambient_ready(6,0));
     ambient_gather_done(0);
     assert(ambient_ready(5,0) && ambient_ready(6,0) && !light_last.depth);
+    // Age at title presents, never at recording or display cadence.
+    ambient_presented();
+    assert(ambient_ready(5,0) && ambient_ready(6,0));
+    assert(ambient_ready(0,0) && ambient_ready(1,0));
+    ambient_presented();
+    assert(!ambient_ready(5,0) && !ambient_ready(6,0));
+    ambient_gather_done(1);
+    ambient_presented();
+    ambient_gather_done(1);
+    ambient_presented();
+    assert(ambient_ready(6,0) && light_last.depth);
+    // VICTORY_METAL_LIGHT_EVERY can hold the immediately preceding
+    // estimate on purpose. A further empty picture still expires it.
+    light_last.now = 1;
+    assert(ambient_ready(4,1));
+    light_last.now = 0;
+    ambient_presented();
+    assert(ambient_ready(6,0) && light_last.depth);
+    ambient_presented();
+    assert(!ambient_ready(6,0) && !light_last.depth);
+    ambient_gather_done(1);
     missing_picture_locked();
     assert(!ambient_ready(5,0) && !ambient_ready(6,0));
     assert(!wires_drawn && !wires_depth);

@@ -8301,14 +8301,15 @@ static const char *MVFG_SOURCE =
     "static inline Apart apart_at(constant uint *m, float3 shown, float2 p, float2 size)\n"
     "{\n"
     "    const float2 at = cell_at(p, size);\n"
-    "    const int2 i = int2(floor(at));\n"
+    "    // cell_at clamps both components to [0, size of grid - 1.001].\n"
+    "    const uint2 i = uint2(at);\n"
+    "    const uint base = LEVELS_AT + 2u * (i.y * LIT_W + i.x);\n"
     "    const float2 f = at - float2(i);\n"
     "    const float3 l = log(shown + 3.0f);\n"
     "    float4 sum = float4(0.0f);\n"
     "    float2 amid = float2(0.0f);\n"
     "    for (int j = 0; j < 4; ++j) {\n"
-    "        const int2 c = clamp(i + int2(j & 1, j >> 1), int2(0), int2(LIT_W, LIT_H) - 1);\n"
-    "        const uint a = LEVELS_AT + 2u * (uint(c.y) * LIT_W + uint(c.x)), q = m[a];\n"
+    "        const uint a = base + 2u * (uint(j & 1) + uint(j >> 1) * LIT_W), q = m[a];\n"
     "        if (q == 0u)\n"
     "            continue;\n"
     "        const float3 x = unpacked_log(q), y = unpacked_log(m[a + 1u]);\n"
@@ -15918,19 +15919,31 @@ static struct upscale_history up_previous;
 // The last gathering's near plane, field of view, width and height (words 3, 4, 7 and 8 of its constants), the present
 // it was in, whether its depth was kept (else there is nothing to shade a later frame with), and whether the one being
 // encoded is left out.
-static struct { uint32_t of[4]; u64 in; int depth, now, valid; } light_last;
+static struct { uint32_t of[4]; u64 in; int depth, now, valid, previous; } light_last;
 // Submission order matters here. A recording thread can be ahead of
 // the image on screen, or its list can be replayed. Never apply old
 // points to fog or reflections after depth was refused.
 static int ambient_ready(u64 pass, int depth)
 {
     if (pass == 4 && !depth) memset(&light_last, 0, sizeof light_last);
+    // An explicitly held light estimate counts as a use in this picture.
+    if (pass == 4 && light_last.now) light_last.previous = 0;
     return (pass != 5 && pass != 6) || light_last.valid;
 }
 static void ambient_gather_done(int cached)
 {
+    light_last.previous = 0;
     light_last.valid = 1;
     light_last.depth = cached;
+}
+// A reflection or fog dispatch can precede its frame's gather. The
+// immediately preceding estimate is useful then. A complete title
+// picture with no gather or intentional hold breaks that continuity.
+static void ambient_presented(void)
+{
+    if (!light_last.valid) return;
+    if (light_last.previous) memset(&light_last, 0, sizeof light_last);
+    else light_last.previous = 1;
 }
 // LIGHT_HISTORY_END
 // Bad motion alone still leaves a spatial picture. Preserve the
@@ -18841,6 +18854,7 @@ static void present_half(void)
     // All present paths hold submit_lock here. Never change the frame
     // number during capture, upscale or resolve in the same submission.
     atomic_fetch_add(&present_no, 1);
+    ambient_presented();
     if (ab_by_frames()) {
         static u64 presents;
         const int b = atomic_load(&ab_b);
