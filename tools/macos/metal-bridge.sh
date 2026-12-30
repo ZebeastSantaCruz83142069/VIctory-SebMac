@@ -14648,15 +14648,49 @@ static const char *AMBIENT_SOURCE =
     "    if (!(bend > 0.3f * (most - least))) return mid;\n"
     "    return ((at.x + at.y) & 1u) != 0u ? high : low;\n"
     "}\n"
+    "#if AMBIENT_LIGHT_GRID\n"
+    "static inline float3 grid_color(device const float4 *points, uint x, uint y) {\n"
+    "#if AMBIENT_ROWS\n"
+    "    return points[3u * PX * PY + y * PX + x].xyz;\n"
+    "#else\n"
+    "    uint j = (y * PX + x) * 3u;\n"
+    "    return float3(points[j].w, points[j + 1u].w, points[j + 2u].w);\n"
+    "#endif\n"
+    "}\n"
+    "#endif\n"
     "static inline float3 light_near(device const float4 *points, float2 part) {\n"
+    "#if AMBIENT_LIGHT_GRID\n"
+    "    // Interpolate the adjacent two-point means between tile boundaries.\n"
+    "    // Each mean samples one of each checker color, even along a border.\n"
+    "    float2 p = part * float2(PX, PY);\n"
+    "    int2 c = int2(floor(p));\n"
+    "    float2 f = p - float2(c);\n"
+    "    uint lx = uint(abs(c.x - 1)), rx = uint(min(c.x + 1, 2 * int(PX) - 3 - c.x));\n"
+    "    uint3 rows = uint3(abs(c.y - 1), c.y, min(c.y + 1, 2 * int(PY) - 3 - c.y));\n"
+    "    float3 weights = float3(0.5f * (1.0f - f.y), 0.5f, 0.5f * f.y);\n"
+    "    const int count = 3;\n"
+    "    float3 sum = float3(0.0f);\n"
+    "#pragma clang loop unroll(full)\n"
+    "    for (int k = 0; k < count; ++k) {\n"
+    "        float3 center = grid_color(points, uint(c.x), rows[k]);\n"
+    "        float3 side = mix(grid_color(points, lx, rows[k]), grid_color(points, rx, rows[k]), f.x);\n"
+    "        sum += (0.5f * weights[k]) * (center + side);\n"
+    "    }\n"
+    "    return sum;\n"
+    "#else\n"
     "    int2 g0 = int2(floor(part * float2(PX, PY) - 0.5f));\n"
     "    float3 sum = float3(0.0f);\n"
     "    for (int k = 0; k < 4; k++) {\n"
     "        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));\n"
+    "#if AMBIENT_ROWS\n"
+    "        sum += points[3u * PX * PY + uint(q.y * int(PX) + q.x)].xyz;\n"
+    "#else\n"
     "        uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
     "        sum += float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w);\n"
+    "#endif\n"
     "    }\n"
     "    return sum / 4.0f;\n"
+    "#endif\n"
     "}\n"
     "#endif\n"
     // VICTORY_METAL_AMBIENT_OPT (macros; none without it: the code as before): AMBIENT_DEPTH_CACHE, the gather keeps
@@ -14682,7 +14716,9 @@ static const char *AMBIENT_SOURCE =
     "    float r2 = 0.25f + 0.0025f * p.z * p.z;\n"
     "    float whole = 0.0f;\n"
     "    float3 toward = float3(0.0f), light = float3(0.0f), red = float3(0.0f), green = float3(0.0f), blue = float3(0.0f);\n"
-    "#if AMBIENT_UNROLL\n"
+    "#if AMBIENT_UNROLL == 4\n"
+    "#pragma clang loop unroll_count(4)\n"
+    "#elif AMBIENT_UNROLL\n"
     "#pragma clang loop unroll_count(6)\n"
     "#endif\n"
     "#if AMBIENT_LAYERS\n"
@@ -14742,6 +14778,11 @@ static const char *AMBIENT_SOURCE =
     "    points[at0]      = float4(red / whole - light.x * toward, light.x);\n"
     "    points[at0 + 1u] = float4(green / whole - light.y * toward, light.y);\n"
     "    points[at0 + 2u] = float4(blue / whole - light.z * toward, light.z);\n"
+    "#if AMBIENT_ROWS\n"
+    "    // A contiguous row of light values for the reflection and air\n"
+    "    // passes, leaving the existing directional layout intact.\n"
+    "    points[3u * PX * PY + at.y * PX + at.x] = float4(light, 0.0f);\n"
+    "#endif\n"
     "}\n"
     "kernel void ambient_raise(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
     "#if AMBIENT_DEPTH_CACHE\n"
@@ -15085,14 +15126,18 @@ struct ambient_programs {
     int layers;
     int separate;
     int posts;
+    int grid;
+    int unroll4;
     NSUInteger area_width;
     unsigned opt;
     int large_groups;
 };
 static const struct ambient_programs *ambient_compile_set(unsigned options, int attempt)
 {
-    static struct ambient_programs sets[2];
-    static dispatch_once_t once[2];
+    // Two normal attempts. The third immutable set is only used if
+    // allocation of the extra light row failed at first real use.
+    static struct ambient_programs sets[3];
+    static dispatch_once_t once[3];
     struct ambient_programs *result = &sets[attempt];
     dispatch_once(&once[attempt], ^{
         __strong id<MTLComputePipelineState> *made = result->made;
@@ -15178,12 +15223,21 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
             // up edge lighting if the extended sampler cannot be linked.
             const char *posts = getenv("VICTORY_AMBIENT_POSTS");
             int mode = use_edges && posts && !strcmp(posts, "1") ? 2 : use_edges;
-            for (int edges = mode; edges >= 0; edges--) {
+            const char *grid = getenv("VICTORY_AMBIENT_GRID");
+            int blend = attempt < 2 && use_edges && grid && !strcmp(grid, "1");
+            const char *four = getenv("VICTORY_AMBIENT_GATHER4");
+            int unroll4 = use_edges && !(opt & AO_UNROLL) && four && !strcmp(four, "1");
+            for (int edges = mode; edges >= 0;) {
                 MTLCompileOptions *cc = [MTLCompileOptions new];
                 NSMutableDictionary *macros = co ? [co.preprocessorMacros mutableCopy] : [NSMutableDictionary dictionary];
                 macros[@"AMBIENT_DEPTH_CACHE"] = @1;
                 if (edges) macros[@"AMBIENT_POINTS"] = @1;
                 if (edges == 2) macros[@"AMBIENT_POSTS"] = @1;
+                if (blend) {
+                    macros[@"AMBIENT_LIGHT_GRID"] = @1;
+                    macros[@"AMBIENT_ROWS"] = @1;
+                }
+                if (unroll4) macros[@"AMBIENT_UNROLL"] = @4;
                 cc.preprocessorMacros = macros;
                 id<MTLLibrary> cached = rgb9_library(AMBIENT_SOURCE, "VICTORY_AMBIENT_FAST_PACK", cc, &e);
                 id<MTLComputePipelineState> family[4] = {nil};
@@ -15195,12 +15249,25 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
                 }
                 if (i == count && (!result->large_groups || family[1].maxTotalThreadsPerThreadgroup >= 1024)) {
                     result->posts = edges == 2;
+                    result->grid = blend;
+                    result->unroll4 = unroll4;
                     result->gather = family[0]; result->raise = family[1];
                     result->air = family[2]; result->hold = family[3];
                     break;
                 }
+                if (unroll4) {
+                    fprintf(stderr, "victory_metal: four-cell gather unavailable, retrying ordinary gather\n");
+                    unroll4 = 0;
+                    continue;
+                }
+                if (blend) {
+                    fprintf(stderr, "victory_metal: continuous light grid unavailable, retrying adjacent mean\n");
+                    blend = 0;
+                    continue;
+                }
                 if (edges == 2) fprintf(stderr, "victory_metal: thin-post sampling unavailable, retrying ordinary edge points\n");
                 else if (edges) fprintf(stderr, "victory_metal: ambient edge points unavailable, retrying regular points\n");
+                --edges;
             }
         }
         result->opt = opt;
@@ -15231,9 +15298,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         const NSUInteger layered = (8 * 2304 + 5 + 576) * 16 + 2304 * 576;
         const NSUInteger bytes = ambient_layers() ? layered : (2 * 2304 + 2) * 16;
         ambient_cells = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-        ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
-        if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
         const unsigned options = ambient_opt();
         programs = ambient_compile(options);
         // A transient failure on the preparation worker must not poison
@@ -15250,6 +15315,17 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             }
             programs = retry;
         }
+        const MTLResourceOptions storage = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+        if (programs->grid) {
+            ambient_points = [device newBufferWithLength:160 * 90 * 64 options:storage];
+            if (!ambient_points) {
+                fprintf(stderr, "victory_metal: no room for light rows, retrying ordinary lighting grid\n");
+                programs = ambient_compile_set(options, 2);
+                if (!ambient_complete(programs)) { programs = NULL; return; }
+            }
+        }
+        if (!programs->grid) ambient_points = [device newBufferWithLength:160 * 90 * 48 options:storage];
+        if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
         const unsigned opt = programs->opt;
         ambient_area_width = programs->area_width;
         ambient_layers_active = programs->layers;
@@ -15267,6 +15343,8 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                 ambient_cached_hold = programs->hold;
                 fprintf(stderr, "victory_metal: VICTORY_AMBIENT_POINTS: near and far edge samples active\n");
                 if (programs->posts) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_POSTS: thin-post samples active\n");
+                if (programs->grid) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_GRID: continuous light grid active\n");
+                if (programs->unroll4) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_GATHER4: four-cell gather active\n");
             }
         }
         if (opt)
