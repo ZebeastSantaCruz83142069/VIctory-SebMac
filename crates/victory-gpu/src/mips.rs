@@ -675,6 +675,23 @@ fn free(m: &mut Mips, handle: u64) {
     mipcard::handle_released(handle);
 }
 
+/// Whether a swap from a coarser set may already show its finer base.
+/// For a single, read-only 2D block-compressed texture, require both the
+/// complete record and that exact allocation published at the drain. The
+/// swap caller owns the new handle until it releases the previous one.
+/// Contention or any uncertainty keeps the usual delayed update.
+pub fn ready_for_finer_view(handle: u64, texinfo: usize, first: u32, previous: u32) -> bool {
+    let Ok(mut state) = MIPS.try_lock() else { return false };
+    let Some(m) = state.as_mut() else { return false };
+    let Ok(r) = mip_record(m, handle) else { return false };
+    let Some((level, _, hosted)) = r.shown.as_ref() else { return false };
+    r.range.texinfo == texinfo && r.range.content.is_some() && !r.range.shifted && !r.range.cpu_read
+        && r.range.first == first && *level == first && r.target == first
+        && r.changes.is_empty() && r.shown_whole
+        && hosted.can_copy_tail(&r.key, first, previous)
+        && mipcard::published(handle, hosted)
+}
+
 /// The in-place handle's level set becomes the levels from `first` on
 /// (fewer than it holds: a growth, whose new levels' reads follow; more: a
 /// drop, with no read). The change is open until [`issued`]; the handle

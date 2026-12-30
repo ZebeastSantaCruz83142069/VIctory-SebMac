@@ -4,9 +4,10 @@
 //!
 //! - asked -> in: from the residency update that starts the job (its reads
 //!   are issued there) to the swap that puts the levels in the slot;
-//! - in -> shown: from there to the release of the job's old memory, which is
-//!   where a texture whose memory changed gets its finer view base (one that
-//!   keeps its memory has it at the swap and is not counted here).
+//! - in -> shown: from there to the finer view update of a texture whose
+//!   memory changed. This normally occurs on release of the old memory.
+//!   Earlier rewrites are timed at the swap and counted separately. An
+//!   in-place update keeps its memory and is not counted here.
 //!
 //! Also the ticks and the entries of their jobs (the title takes so many a
 //! job at most), and what is still on its way for over a second: a request
@@ -32,6 +33,7 @@ struct Times {
     open: HashMap<usize, Open>,
     came_in_ms: Vec<f32>,
     shown_ms: Vec<f32>,
+    early: u32,
     jobs: u32,
     grows: u32,
     drops: u32,
@@ -63,6 +65,14 @@ impl Times {
         }
     }
 
+    fn early(&mut self, texinfo: usize, now: Instant) {
+        let before = self.shown_ms.len();
+        self.shown(texinfo, now);
+        if self.shown_ms.len() != before {
+            self.early += 1;
+        }
+    }
+
     fn job(&mut self, entries: u32, drops: u32) {
         self.jobs += 1;
         self.drops += drops;
@@ -77,7 +87,7 @@ impl Times {
         }
         let late = self.open.values().filter(|o| now - o.asked >= Duration::from_secs(1)).count();
         let oldest = self.open.values().map(|o| (now - o.asked).as_secs_f32()).fold(0.0, f32::max);
-        let line = format!(
+        let mut line = format!(
             "mip times ({:.1} s): jobs {}, the most entries in one {}, grows {}, drops {}; asked -> in ms {}; in -> shown ms {}; \
              on their way {}, over 1 s {late}, the oldest {oldest:.1} s",
             (now - since).as_secs_f32(),
@@ -89,6 +99,9 @@ impl Times {
             spread(&mut self.shown_ms),
             self.open.len(),
         );
+        if self.early != 0 {
+            line.push_str(&format!("; {} finer views at swap", self.early));
+        }
         // A texture freed on its way ends in no swap.
         self.open.retain(|_, o| now - o.asked < Duration::from_secs(60));
         *self = Times { open: std::mem::take(&mut self.open), since: Some(now), ..Times::default() };
@@ -133,6 +146,10 @@ pub(super) fn came_in(texinfo: usize, ends: bool) {
     with(|t| t.came_in(texinfo, ends, Instant::now()));
 }
 
+pub(super) fn early(texinfo: usize) {
+    with(|t| t.early(texinfo, Instant::now()));
+}
+
 pub(super) fn shown(texinfo: usize) {
     with(|t| t.shown(texinfo, Instant::now()));
 }
@@ -150,6 +167,22 @@ pub(super) fn job(entries: u32, drops: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_early_rewrite_is_counted_once_even_after_release() {
+        let mut t = Times::default();
+        let start = Instant::now();
+        assert_eq!(t.line(start), None);
+        t.asked(1, start);
+        t.came_in(1, false, start + Duration::from_millis(60));
+        t.early(1, start + Duration::from_millis(62));
+        t.shown(1, start + Duration::from_millis(198));
+        t.early(2, start + Duration::from_millis(211));
+        assert_eq!(t.shown_ms, [2.0]);
+        let line = t.line(start + EVERY).unwrap();
+        assert!(line.ends_with("; 1 finer views at swap"));
+        assert!(t.line(start + EVERY * 2).is_some_and(|l| !l.contains("finer views at swap")));
+    }
 
     #[test]
     fn a_change_is_timed_to_its_swap_and_to_its_release() {

@@ -293,6 +293,17 @@ impl Drop for Hosted {
     }
 }
 
+/// Can a new view use exactly this backing now? Never wait for a
+/// pending transfer or accept a preview from another handle.
+pub(crate) fn published(handle: u64, hosted: &Arc<Hosted>) -> bool {
+    REGISTRY.try_lock().ok().is_some_and(|r| {
+        r.as_ref()
+            .and_then(|all| all.get(&handle))
+            .and_then(|e| e.shown.as_ref())
+            .is_some_and(|shown| Arc::ptr_eq(shown, hosted))
+    })
+}
+
 /// A heap slot made at a handle: the record key it was made from and its
 /// view (resource description, view description with the handle).
 type Slot = (u64, [u32; 14], [u32; 16]);

@@ -579,6 +579,59 @@ fn a_view_written_again_after_the_exchange_waits_for_the_work_before() {
     none_left(name);
 }
 
+/// Eligibility follows actual publication, including when another handle
+/// has already published the same content. Unavailable means wait as before.
+#[test]
+fn a_finer_view_requires_its_own_recorded_complete_exchange() {
+    let name = "a_finer_view_requires_its_own_recorded_complete_exchange";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x62a3_11c6);
+    for (i, kind) in [Kind::Whole, Kind::InPlace].into_iter().enumerate() {
+        let image = Image::new(71, (256, 128), 1, 9, 0x109, random.next());
+        let id = Some(Content { path: 0xcca0_0200, index: i as u32 });
+        let range = image.range(kind, 2, id);
+        let ready = |h| ready_for_finer_view(h, range.texinfo, 2, 4);
+        let h = hand_out(&range);
+        let reads = image.reads(h, 2, 9);
+        issued(h);
+        assert!(!ready(h));
+        let held = hold();
+        image.land(&reads, &mut random);
+        assert!(!ready(h));
+        submit_held(m, held, |_| {});
+        assert!(ready(h));
+        assert!(!ready_for_finer_view(h, range.texinfo + 1, 2, 4));
+        assert!(!ready_for_finer_view(h, range.texinfo, 1, 4));
+        assert!(!ready_for_finer_view(h, range.texinfo, 2, 2));
+        assert!(!ready_for_finer_view(h, range.texinfo, 2, 9));
+        with_mips(|_| assert!(!ready(h), "lookup must never wait"));
+        check(m, h, &image, 2, name);
+
+        let both = hand_out(&range);
+        assert!(!wants_reads(both));
+        let held = hold();
+        issued(both);
+        assert!(!ready(both), "other handle is not permission");
+        submit_held(m, held, |_| {});
+        assert!(ready(both));
+        if kind == Kind::InPlace {
+            set_levels(h, 1);
+            assert!(!ready(h), "another change pending");
+            let more = image.reads(h, 1, 2);
+            issued(h);
+            image.land(&more, &mut random);
+            submit(m, |_| {});
+            assert!(!ready(h), "old target has changed");
+        }
+        release(both);
+        release(h);
+        assert!(!ready(h) && !ready(both));
+        submit(m, |_| {});
+    }
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    none_left(name);
+}
+
 /// Reuse a complete chain without changing the number, base or contents
 /// of levels seen through the new handle. Verify bytes on the card, including
 /// the last sub-block levels. Also exercise eviction before the copy records.

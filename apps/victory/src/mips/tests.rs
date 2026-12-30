@@ -857,3 +857,16 @@ fn an_overflowing_debt_does_not_disappear() {
     assert_eq!(settle(&owed, 3), 0);
     assert_eq!(owed.load(Ordering::Relaxed), u64::MAX - 3);
 }
+
+#[test]
+fn a_single_growth_can_name_its_finer_base_without_releasing_the_old_range() {
+    assert_eq!(finer_base(7, 1, 3, 1, 1, 1), Some(4));
+    assert_eq!(finer_base(7, 3, 7, 1, 3, 3), Some(0));
+    for (cur, wanted, pending, requested, resident) in [
+        (0, 2, 1, 0, 0), (2, 2, 1, 2, 2), (3, 1, 1, 3, 3), (3, 8, 1, 3, 3),
+        (2, 3, 2, 2, 2), (2, 3, 0, 2, 2), (2, 3, 1, 1, 2), (2, 3, 1, 2, 1),
+        (2, 3, 1, 3, 3),
+    ] {
+        assert_eq!(finer_base(7, cur, wanted, pending, requested, resident), None);
+    }
+}
