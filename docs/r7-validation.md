@@ -7,8 +7,9 @@ The [1.0.0 milestone](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac
 On a Mac with a Metal device, Xcode command line tools and Rosetta on Apple silicon, run
 `sh tools/macos/tests/visual-stability.sh` from the repository root.
 Allow it exclusive use of the GPU. It tests camera motion, thin edges, colored highlights,
-streetlamp coverage and distant foliage in sequence, using synthetic inputs only. Source
-checks run the syntax pass on every platform.
+colored posts against a lined wall at four render sizes, streetlamp coverage and distant
+foliage in sequence, using synthetic inputs only. Source checks run the syntax pass on
+every platform.
 
 Also run `sh tools/macos/tests/fg-motion.sh` on the same Mac. It compares the split
 and full resolvers on the same synthetic frames, including a cut and a reset. For

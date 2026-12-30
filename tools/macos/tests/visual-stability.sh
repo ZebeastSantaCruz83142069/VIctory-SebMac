@@ -7,7 +7,7 @@ case "$#:${1-}" in
     0:|1:--syntax-only) ;;
     *) echo "usage: $0 [--syntax-only]" >&2; exit 2 ;;
 esac
-for test in fg-camera-support fg-fringe-turn fg-edge-colors fg-lamp-halo \
+for test in fg-camera-support fg-fringe-turn fg-edge-colors fg-wall-edge fg-lamp-halo \
             lamp-coverage lamp-corners upscale-foliage upscale-foliage-motion
 do
     sh -n "./$test.sh"
