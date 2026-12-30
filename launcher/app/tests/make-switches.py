@@ -136,6 +136,8 @@ AMBIENT | estimate;1;0 | Replaces the game’s indirect lighting with a scene es
 AMBIENT_FLOOR | 0 to 1 | The least soft light a dark place gets. Higher makes shadows and rooms brighter. |
 AMBIENT_LAYERS | 1;48;0 | Keep separate lighting estimates for nearby and distant surfaces. | Use 1 for a 64×36 grid or 48 for a 48×27 grid.
 AMBIENT_POINTS | 1;0 | Sample both near and far surfaces along thin edges so they pick up less light from the background. | Uses the depth cache for estimated lighting.
+AMBIENT_POSTS | 1;0 | Keep light on narrow posts and gaps steady as the camera moves. | Uses the estimated lighting depth cache and edge samples.
+AMBIENT_COVERAGE | 1;0 | Separate light from surfaces that share a sample at the edges of poles and windows. | Requires lighting layers and area sampling.
 AMBIENT_SKY | gain,least,power;off | How strongly the soft light follows the sky: its gain, the least of it at night, and its curve. |
 AMBIENT_LEVEL | number | The strength of the soft light while it does not follow the sky (0.6). |
 AMBIENT_TINT | red,green,blue | The colour of the constant soft light (1,0.98,0.94). |

@@ -14198,6 +14198,80 @@ static const char *AMBIENT_SOURCE =
     "#endif\n"
     "        if (near_edge) { front = recovered.xyz; front_n = recovered.w; }\n"
     "        else { back = recovered.xyz; back_n = recovered.w; }\n"
+    "#if AMBIENT_AREA && AMBIENT_COVERAGE\n"
+    "        // A narrow lit strip can straddle two half-size pixels and\n"
+    "        // vanish from all pure samples. Only try to separate its light\n"
+    "        // if no clean continuation was found and multiple footprints\n"
+    "        // support it. Require both layers to explain every measured\n"
+    "        // value, including the samples of the background alone.\n"
+    "        float pure = near_edge ? back_n : front_n;\n"
+    "        if (recovered.w == 0.0f && pure >= 0.5f * float(samples) && pure + 3.0f <= float(samples)) {\n"
+    "            float3 known = (near_edge ? back : front) / pure;\n"
+    "            float area = near_edge ? near_n : float(samples) - near_n;\n"
+    "            float3 inferred = known + (all - known) * (float(samples) / area);\n"
+    "            bool evidence = any(abs(inferred - known) > 0.15f * max(max(inferred, known), float3(0.01f)));\n"
+    "            // A narrow opening can run through a shaded patch where\n"
+    "            // both layers have the same color. Dropping its geometry\n"
+    "            // there changes the reach of neighboring lights. Follow a\n"
+    "            // straight mixed edge only through matching depths. Keep\n"
+    "            // the *local* color only if a nearby segment has contrast.\n"
+    "            if (!evidence && metal::all(abs(inferred - known) <= 0.001f * max(known, float3(0.01f)))) {\n"
+    "                uint confirmed = 0u;\n"
+    "                for (uint side = 0u; side < 4u; ++side) {\n"
+    "                    uint axis = side & 1u, across = 1u - axis;\n"
+    "                    if (lane >= a.count[across]) continue;\n"
+    "                    int step = side < 2u ? -1 : 1;\n"
+    "                    uint2 p = uint2(0);\n"
+    "                    p[axis] = step < 0 ? 0u : a.count[axis] - 1u;\n"
+    "                    p[across] = lane;\n"
+    "                    uint mixed = uint(mask[p.y * a.count.x + p.x]);\n"
+    "                    if (mixed == 0u || mixed >= 4u) continue;\n"
+    "                    int2 there = int2(at);\n"
+    "                    for (int n = 0; n < 4; ++n) {\n"
+    "                        there[axis] += step;\n"
+    "                        if (there[axis] < 0 || there[axis] >= int(axis == 0u ? GX : GY)) break;\n"
+    "                        uint q = uint(there.y) * GX + uint(there.x), tag = NEXT_AT + q * 4u;\n"
+    "                        Area b = cell_area(uint2(there), uint2(s.width, s.height));\n"
+    "                        if (any(b.span != b.count) || b.count[across] != a.count[across]) break;\n"
+    "                        float4 f = cells[tag], g = cells[tag + 1u];\n"
+    "                        if (!(f.w > 0.0f && g.w > 0.0f &&\n"
+    "                            abs(f.z - cells[next].z) < 0.05f * f.z && abs(g.z - cells[next+1u].z) < 0.05f * g.z)) break;\n"
+    "                        p[axis] = step < 0 ? b.count[axis] - 1u : 0u;\n"
+    "                        device const uchar *m = (device const uchar *)(cells + MASK_AT) + q * 576u;\n"
+    "                        if (uint(m[p.y * b.count.x + p.x]) != mixed) break;\n"
+    "                        uint2 other = p;\n"
+    "                        other[across] = lane < b.count[across] / 2u ? b.count[across]-1u : 0u;\n"
+    "                        if (uint(m[other.y * b.count.x + other.x]) != (near_edge ? 0u : 4u)) break;\n"
+    "                        float3 r = radiance.read(b.origin + p).xyz;\n"
+    "                        float3 t = radiance.read(b.origin + other).xyz;\n"
+    "                        if (metal::all(min(r, t) >= 0.0f) && luma(max(r, t)) < 20.0f &&\n"
+    "                            any(abs(r - t) > 0.15f * max(max(r, t), float3(0.01f)))) {\n"
+    "                            confirmed = 1u;\n"
+    "                            break;\n"
+    "                        }\n"
+    "                        p[axis] = step < 0 ? 0u : b.count[axis]-1u;\n"
+    "                        if (uint(m[p.y * b.count.x + p.x]) != mixed) break;\n"
+    "                    }\n"
+    "                }\n"
+    "                evidence = simd_max(confirmed) != 0u;\n"
+    "            }\n"
+    "            if (evidence && metal::all(inferred >= -0.001f) && luma(inferred) < 20.0f) {\n"
+    "                float3 other = max(inferred, float3(0.0f));\n"
+    "                uint wrong = 0u;\n"
+    "                for (uint k = lane; k < samples; k += size.x) {\n"
+    "                    float part = float(mask[k]) * 0.25f;\n"
+    "                    float3 expected = mix(known, other, near_edge ? part : 1.0f - part);\n"
+    "                    float3 value = radiance.read(area_pos(a, k)).xyz;\n"
+    "                    float3 limit = max(0.0625f * expected, float3(0.0005f));\n"
+    "                    if (!(metal::all(value >= 0.0f) && metal::all(abs(value - expected) <= limit) && luma(value) < 20.0f)) wrong = 1u;\n"
+    "                }\n"
+    "                if (simd_max(wrong) == 0u) {\n"
+    "                    if (near_edge) { front = other; front_n = 1.0f; }\n"
+    "                    else { back = other; back_n = 1.0f; }\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "#endif\n"
     "    }\n"
     "    if (lane != 0) return;\n"
     // A point of the title's half-size light is the mean of four texels: at an edge it is of neither layer. So a layer's
@@ -14434,7 +14508,9 @@ static const char *AMBIENT_SOURCE =
     "        if (d < least) { least = d; low = q; }\n"
     "        if (d > most) { most = d; high = q; }\n"
     "    }\n"
+    "#if !AMBIENT_POSTS\n"
     "    if (!(most > 1.1f * least)) return mid;\n"
+    "#endif\n"
     "    float bend = 0.0f;\n"
     "    for (uint j = 0; j < 4u; j++)\n"
     "        for (uint i = 0; i < 2u; i++) {\n"
@@ -14442,6 +14518,31 @@ static const char *AMBIENT_SOURCE =
     "            bend = max(bend, off_line(v[row], v[row + 1u], v[row + 2u], x[i], x[i + 1u], x[i + 2u]));\n"
     "            bend = max(bend, off_line(v[column], v[column + 4u], v[column + 8u], y[i], y[i + 1u], y[i + 2u]));\n"
     "        }\n"
+    "#if AMBIENT_POSTS\n"
+    "    // At 720p the sixteen taps see only odd rows and columns. A post\n"
+    "    // on an even column can miss every probe, including the rescue\n"
+    "    // ring. Complete one row and one column when the grid found no\n"
+    "    // edge. Compare at the actual texel to retain a sloping plane.\n"
+    "    if (!(most > 1.1f * least && bend > 0.3f * (most - least))) {\n"
+    "        for (uint k = 0; k < 4u; ++k) {\n"
+    "            int2 q = min(int2((float2(at) + float(k) * 0.25f) * tile), int2(size) - 1);\n"
+    "            int2 a = int2(q.x, y[1]), b = int2(x[1], q.y);\n"
+    "            float da = depth.read(uint2(a)).x, db = depth.read(uint2(b)).x;\n"
+    "            if (da < least) { least = da; low = a; }\n"
+    "            if (db < least) { least = db; low = b; }\n"
+    "            if (da > most) { most = da; high = a; }\n"
+    "            if (db > most) { most = db; high = b; }\n"
+    "            if (k == 0u) {\n"
+    "                bend = max(bend, off_line(da, v[4], v[5], q.x, x[0], x[1]));\n"
+    "                bend = max(bend, off_line(db, v[1], v[5], q.y, y[0], y[1]));\n"
+    "            } else {\n"
+    "                bend = max(bend, off_line(v[3u+k], da, v[4u+k], x[k-1u], q.x, x[k]));\n"
+    "                bend = max(bend, off_line(v[4u*k-3u], db, v[4u*k+1u], y[k-1u], q.y, y[k]));\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    if (!(most > 1.1f * least)) return mid;\n"
+    "#endif\n"
     "    if (!(bend > 0.3f * (most - least))) return mid;\n"
     "    return ((at.x + at.y) & 1u) != 0u ? high : low;\n"
     "}\n"
@@ -14576,7 +14677,29 @@ static const char *AMBIENT_SOURCE =
     // (AMBIENT_POINTS: what is a texel thin, nearer than both its neighbours along one way, has no slope of its own to read,
     // only that of what stands behind it, which changes with every step: it is taken to face the eye.)
     "#if AMBIENT_POINTS\n"
-    "        if (1.1f * c.z < min(l.z, r.z) || 1.1f * c.z < min(u.z, d.z)) n = -normalize(c);\n"
+    "        bool thin_x = 1.1f * c.z < min(l.z, r.z), thin_y = 1.1f * c.z < min(u.z, d.z);\n"
+    "#if AMBIENT_POSTS\n"
+    "        // A lamp seen through a gap one pixel wide has the same\n"
+    "        // missing slope as a foreground post. A vector to the front\n"
+    "        // layer would tip its normal sideways and overlight the slit.\n"
+    "        thin_x = thin_x || c.z > 1.1f * max(l.z, r.z);\n"
+    "        thin_y = thin_y || c.z > 1.1f * max(u.z, d.z);\n"
+    "#endif\n"
+    "        if (thin_x || thin_y) {\n"
+    "            n = -normalize(c);\n"
+    "#if AMBIENT_POSTS\n"
+    "            // A one-pixel post has no depth slope across it. Its\n"
+    "            // tangent along the post is still known. Keep the normal\n"
+    "            // perpendicular to it so a flat strip cannot occlude itself.\n"
+    "            if (thin_x != thin_y) {\n"
+    "                float3 axis = thin_x ? dy : dx;\n"
+    "                if (abs(axis.z) < 0.1f * c.z) {\n"
+    "                    float3 perpendicular = n * dot(axis, axis) - axis * dot(n, axis);\n"
+    "                    if (dot(perpendicular, perpendicular) > 1e-22f) n = normalize(perpendicular);\n"
+    "                }\n"
+    "            }\n"
+    "#endif\n"
+    "        }\n"
     "#endif\n"
     "        float px = min(s.radius * size.y / (2.0f * s.tan_y * c.z), 128.0f);\n"
     "        float noise = fract(52.9829189f * fract(dot(float2(p), float2(0.06711056f, 0.00583715f))));\n"
@@ -14629,7 +14752,13 @@ static const char *AMBIENT_SOURCE =
     "            floor_open = mix(stable, open, base.w);\n"
     "        }\n"
     "#endif\n"
-    "        float2 g = (float2(p) + 0.5f) / size * float2(PX, PY) - 0.5f + (noise - 0.5f) * 0.5f;\n"
+    "        float jitter = (noise - 0.5f) * 0.5f;\n"
+    "#if AMBIENT_POSTS\n"
+    "        // Keep the light probe centered at a silhouette. The noise\n"
+    "        // shift can move a sample two pixels onto another surface.\n"
+    "        if (any(abs(float4(l.z, r.z, u.z, d.z) - c.z) > 0.1f * c.z)) jitter = 0.0f;\n"
+    "#endif\n"
+    "        float2 g = (float2(p) + 0.5f) / size * float2(PX, PY) - 0.5f + jitter;\n"
     "        int2 g0 = int2(floor(g));\n"
     "        float2 f = g - float2(g0);\n"
     "        float4 sr = float4(0.0f), sg = float4(0.0f), sb = float4(0.0f);\n"
@@ -14675,7 +14804,12 @@ static const char *AMBIENT_SOURCE =
     "            float rescue = 1.0f - smoothstep(0.03f, 0.38f, support);\n"
     "            for (int k = 0; k < 16; k++) {\n"
     "                int2 o = int2(k & 3, k >> 2) - 1;\n"
+    "                // A single correct-depth corner can have nearly zero\n"
+    "                // bilinear weight and no other support. Keep it in the\n"
+    "                // rescue footprint with its actual distance.\n"
+    "#if !AMBIENT_POSTS\n"
     "                if (o.x >= 0 && o.x < 2 && o.y >= 0 && o.y < 2) continue;\n"
+    "#endif\n"
     "                int2 q = clamp(g0 + o, int2(0, 0), int2(PX - 1, PY - 1));\n"
     "                float z = sample_z[uint(q.y) * PX + uint(q.x)];\n"
     "                if (abs(z - c.z) > 0.1f * c.z) continue;\n"
@@ -14847,6 +14981,8 @@ static void ambient_mean_grid(id<MTLComputePipelineState> ps, MTLSize groups, MT
 struct ambient_programs {
     __strong id<MTLComputePipelineState> made[7], gather, raise, air, hold;
     int layers;
+    int separate;
+    int posts;
     NSUInteger area_width;
     unsigned opt;
     int large_groups;
@@ -14865,9 +15001,11 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
         const int requested = contact && !strcmp(contact, "1");
         int useContact = requested;
         int layers = ambient_layers();
+        const char *coverage = getenv("VICTORY_AMBIENT_COVERAGE");
+        int separate = layers && (opt & AO_AREA) && coverage && !strcmp(coverage, "1");
         static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
-        // At most two attempts per sampler. Keep the floor writer, reader
-        // and cached reader on the same variant after a compile or link failure.
+        // Keep the floor writer, reader and cached reader on the same
+        // variant after a compile or link failure.
         for (;;) {
             e = nil;
             co = nil;
@@ -14875,7 +15013,8 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
                 co = [MTLCompileOptions new];
                 co.preprocessorMacros = @{@"AMBIENT_RECIP": @((opt & AO_RECIP) ? 1 : 0), @"AMBIENT_SHADE": @((opt & AO_SHADE) ? 1 : 0),
                                           @"AMBIENT_UNROLL": @((opt & AO_UNROLL) ? 1 : 0), @"AMBIENT_AREA": @((opt & AO_AREA) ? 1 : 0),
-                                          @"SEB_LAMP_CONTACT": @(useContact), @"AMBIENT_LAYERS": @(layers)};
+                                          @"SEB_LAMP_CONTACT": @(useContact), @"AMBIENT_LAYERS": @(layers),
+                                          @"AMBIENT_COVERAGE": @(separate)};
             }
             id<MTLLibrary> l = rgb9_library(AMBIENT_SOURCE, "VICTORY_AMBIENT_FAST_PACK", co, &e);
             if (!l) fprintf(stderr, "victory_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -14890,6 +15029,11 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
                            ((opt & AO_AREA) && (!made[2].threadExecutionWidth ||
                             made[2].threadExecutionWidth != made[0].threadExecutionWidth ||
                             made[2].maxTotalThreadsPerThreadgroup < made[2].threadExecutionWidth)))) {
+                if (separate) {
+                    fprintf(stderr, "victory_metal: ambient coverage unavailable, retrying ordinary layers\n");
+                    separate = 0;
+                    continue;
+                }
                 fprintf(stderr, "victory_metal: ambient layers unavailable, retrying with a single layer\n");
                 layers = 0;
                 continue;
@@ -14912,6 +15056,7 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
             break;
         }
         result->layers = layers;
+        result->separate = separate && layers && (opt & AO_AREA);
         if ((opt & AO_LARGE) && made[4] && !useContact) result->large_groups = made[4].maxTotalThreadsPerThreadgroup >= 1024;
         if ((opt & AO_DEPTH) && made[3] && made[4]) {
             // A shifted point must be sampled using its own depth, including
@@ -14926,11 +15071,17 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
                 use_edges = 0;
                 fprintf(stderr, "victory_metal: centered lighting probes for the contact ray mesh\n");
             }
-            for (int edges = use_edges; edges >= 0; edges--) {
+            // The optional thin-post samples need the same depth-aware
+            // readers as ordinary edge points. Retry those before giving
+            // up edge lighting if the extended sampler cannot be linked.
+            const char *posts = getenv("VICTORY_AMBIENT_POSTS");
+            int mode = use_edges && posts && !strcmp(posts, "1") ? 2 : use_edges;
+            for (int edges = mode; edges >= 0; edges--) {
                 MTLCompileOptions *cc = [MTLCompileOptions new];
                 NSMutableDictionary *macros = co ? [co.preprocessorMacros mutableCopy] : [NSMutableDictionary dictionary];
                 macros[@"AMBIENT_DEPTH_CACHE"] = @1;
                 if (edges) macros[@"AMBIENT_POINTS"] = @1;
+                if (edges == 2) macros[@"AMBIENT_POSTS"] = @1;
                 cc.preprocessorMacros = macros;
                 id<MTLLibrary> cached = rgb9_library(AMBIENT_SOURCE, "VICTORY_AMBIENT_FAST_PACK", cc, &e);
                 id<MTLComputePipelineState> family[4] = {nil};
@@ -14941,11 +15092,13 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
                     if (!f || !(family[i] = [device newComputePipelineStateWithFunction:f error:&e])) break;
                 }
                 if (i == count && (!result->large_groups || family[1].maxTotalThreadsPerThreadgroup >= 1024)) {
+                    result->posts = edges == 2;
                     result->gather = family[0]; result->raise = family[1];
                     result->air = family[2]; result->hold = family[3];
                     break;
                 }
-                if (edges) fprintf(stderr, "victory_metal: ambient edge points unavailable, retrying regular points\n");
+                if (edges == 2) fprintf(stderr, "victory_metal: thin-post sampling unavailable, retrying ordinary edge points\n");
+                else if (edges) fprintf(stderr, "victory_metal: ambient edge points unavailable, retrying regular points\n");
             }
         }
         result->opt = opt;
@@ -14998,6 +15151,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         const unsigned opt = programs->opt;
         ambient_area_width = programs->area_width;
         ambient_layers_active = programs->layers;
+        if (programs->separate) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_COVERAGE: mixed layer samples active\n");
         ambient_large_groups = programs->large_groups;
         if ((opt & AO_DEPTH) && programs->made[3] && programs->made[4]) {
             ambient_cached_gather = programs->gather;
@@ -15010,6 +15164,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                 ambient_cached_air = programs->air;
                 ambient_cached_hold = programs->hold;
                 fprintf(stderr, "victory_metal: VICTORY_AMBIENT_POINTS: near and far edge samples active\n");
+                if (programs->posts) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_POSTS: thin-post samples active\n");
             }
         }
         if (opt)

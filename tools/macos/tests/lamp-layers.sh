@@ -22,6 +22,35 @@ OBJC
     # Use the real library, selection, cached variant and dispatch layout.
     sed -n '/^static id<MTLBuffer> ambient_cells/,/^static NSUInteger ambient_area_width/p
             /^#define PACK_RGB9E5 /,/^enum { AO_RECIP/p' "$src"
+    cat <<'OBJC'
+// Refuse only the new probe library. The retry must keep edge points
+// and the depth cache, without the failed macro.
+static int postsRequested, retried;
+static id<MTLLibrary> intercept(const char *src, const char *flag, MTLCompileOptions *opt, NSError **e) {
+    if (getenv("REFUSE_COVERAGE") && !opt.preprocessorMacros[@"AMBIENT_DEPTH_CACHE"]) {
+        assert([(NSNumber *)opt.preprocessorMacros[@"AMBIENT_LAYERS"] intValue]==1);
+        if (!postsRequested) {
+            assert([(NSNumber *)opt.preprocessorMacros[@"AMBIENT_COVERAGE"] intValue]==1);
+            postsRequested++;
+            return nil;
+        }
+        assert([(NSNumber *)opt.preprocessorMacros[@"AMBIENT_COVERAGE"] intValue]==0);
+        retried++;
+    }
+    if (getenv("REFUSE_POSTS") && [(NSNumber *)opt.preprocessorMacros[@"AMBIENT_DEPTH_CACHE"] intValue]) {
+        assert([(NSNumber *)opt.preprocessorMacros[@"AMBIENT_POINTS"] intValue]==1);
+        if (!postsRequested) {
+            assert([(NSNumber *)opt.preprocessorMacros[@"AMBIENT_POSTS"] intValue]==1);
+            postsRequested++;
+            return nil;
+        }
+        assert(!opt.preprocessorMacros[@"AMBIENT_POSTS"]);
+        retried++;
+    }
+    return rgb9_library(src,flag,opt,e);
+}
+#define rgb9_library intercept
+OBJC
     # Simulate refusal of just the gather in one or both compiled sets.
     sed -n '/^static int light_every(void);$/,/^    return pass < 7 ? made/p' "$src" |
         sed 's/result->opt = opt;/result->opt = opt; if (getenv("REFUSE_GATHER") \&\& attempt < atoi(getenv("REFUSE_GATHER"))) made[3] = nil;/'
@@ -157,6 +186,19 @@ int main(void) {
             return 0;
         }
         for(int p=0;p<7;p++) assert(ambient_pipeline(p));
+        if (getenv("REFUSE_COVERAGE")) {
+            assert(postsRequested==1 && retried==1 && ambient_depth && ambient_layers_active==1);
+            assert(!ambient_compile(ambient_opt())->separate);
+            puts("Refused mixed samples recovered with both depth layers.");
+            return 0;
+        }
+        if (getenv("REFUSE_POSTS")) {
+            assert(!ambient_compile(ambient_opt())->posts);
+            assert(postsRequested==1 && retried==1 && ambient_depth);
+            assert(ambient_cached_gather && ambient_cached_raise && ambient_cached_air && ambient_cached_hold);
+            puts("Refused thin-post sampler recovered with all four ordinary edge readers.");
+            return 0;
+        }
         const int scalar = getenv("TEST_SCALAR") != NULL;
         assert(ambient_layers_active==ambient_layers() && ambient_layers_active);
         assert(scalar ? !ambient_area_width : !!ambient_area_width);
@@ -182,6 +224,8 @@ VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
 VICTORY_AMBIENT_LAYERS=48 "$tmp/test"
 REFUSE_GATHER=1 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
 REFUSE_GATHER=2 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
+REFUSE_POSTS=1 VICTORY_AMBIENT_POSTS=1 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
+REFUSE_COVERAGE=1 VICTORY_AMBIENT_COVERAGE=1 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
 export VICTORY_METAL_AMBIENT_OPT=depth,g84 TEST_SCALAR=1
 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
 VICTORY_AMBIENT_LAYERS=48 "$tmp/test"
