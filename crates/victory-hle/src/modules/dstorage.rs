@@ -2129,7 +2129,7 @@ fn into_destination_with(
     };
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(&list(), offset, len) {
+    if let Some(mut window) = super::xmem::page_window(list(), offset, len) {
         return fill(window.bytes()).map(drop);
     }
     match scratch {

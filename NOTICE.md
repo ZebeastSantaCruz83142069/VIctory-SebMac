@@ -345,3 +345,8 @@ has finished and checks the ownership of every slot before updating it.
 The Metal ambient pass adapts the [sky sample validation](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/crates/fds-gpu/src/metal/ambient.rs)
 from that revision. SebMac uses a bit test under Metal fast math. The
 single-source limit and color continuity for reflections are local.
+
+The page-list retry in SebMac also addresses the hazard described by the
+[Florida physical-page code](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/crates/fds-hle/src/modules/xmem.rs).
+Our implementation keeps SebMac’s table lock, validates the entire list,
+waits outside the lock and rechecks outstanding work before retiring it.
