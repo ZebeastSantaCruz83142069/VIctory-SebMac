@@ -11,6 +11,8 @@ export VICTORY_FAULT_TRACKING=0
 export VICTORY_METAL_VERIFY_UNTRACKED=2048x2048@1
 # Recheck the first CPU write to a blank atlas during scene startup.
 export VICTORY_METAL_VERIFY_FIRST_SCENE=1
+# Compare up to 32 small CPU pictures in full each frame, plus reused slots.
+export VICTORY_METAL_SMALL_LOOKS=32
 export VICTORY_OUTPUT=1920x1080
 export VICTORY_UI_SIZE=1920x1080
 export VICTORY_MIPS_ON_CARD=1
@@ -181,6 +183,8 @@ export VICTORY_METALFX_DITHER=1  # the dots at the edges of shadows are evened o
 export VICTORY_METAL_UPSCALER_SHARPEN=0.6  # drawn drives keep 2 to 5 % more of the detail than with 0.4 and edges stay clean; the launcher's slider wins
 export VICTORY_METALFX_REACTIVE=1  # limit stale color on newly uncovered road
 export VICTORY_METALFX_FOLIAGE=1
+# Replace nonfinite color samples before they enter the temporal history.
+export VICTORY_METALFX_REPAIR=1
 # Keep measured depth bounds optional until generated edges also improve.
 export VICTORY_METALFX_EDGE_BOUNDS=0
 export VICTORY_FRAMEGEN_QUEUE=1

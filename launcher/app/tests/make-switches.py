@@ -47,6 +47,8 @@ METALFX_WIRES | 1;0 | Wires and thin masts are drawn as lines before MetalFX tak
 METALFX_DITHER | 1;0 | The dots at the edges of shadows are evened out before MetalFX takes the picture. |
 METALFX_EDGE_BOUNDS | 4;2;0 | Reduce color trails under hard moving edges with up to four depth samples. | Uses MetalFX sharpening with wire or shadow preparation at 1.5× to 2× scaling. Use 0 for the previous behavior.
 METALFX_REACTIVE | 1;0 | Reduce trails left by passing cars and shadows on newly uncovered road. |
+METALFX_REPAIR | 1;0 | Repair invalid color samples before upscaling when both sides agree on the surface. | Requires wire or shadow cleanup. An explicit input clamp takes priority.
+IMPOSTER_MIP_BIAS | 1;0 | Try a sharper distant tree atlas in Standard at 1080p. | Experimental. Can increase shimmer and texture traffic.
 METALFX_FOLIAGE | 1;0 | Keep distant foliage steady during fast pans when both depth layers move together. | Requires the reactive mask and a supported camera projection.
 METALFX_CLEAN_INPUT | 1;0 | Broken pixels (negative or endless brightness) are cleaned before MetalFX takes the picture, so that they do not spread. | Shares the wire or dither pass when available. Otherwise it adds one pass per frame.
 METAL_SHARPEN_LIMIT | 1;0 | Keeps the sharpening from drawing bright or dark rims at hard edges. |
