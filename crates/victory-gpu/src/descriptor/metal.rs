@@ -4055,13 +4055,29 @@ pub(crate) fn late_queued(taken: Taken) {
 
 /// Entries a submission writes: their slots take entries at once again
 /// when it is dropped, once the GPU ran it.
-pub(crate) struct Published(Vec<(Arc<MetalHeap>, Late)>);
+pub(crate) struct Published(HeldEntries);
+
+// One live heap can cover the whole submission. Keep the original queue
+// with all its turns and displaced textures, and one strong heap hold.
+enum HeldEntries {
+    One(Vec<Late>, Arc<MetalHeap>),
+    Mixed(Vec<(Arc<MetalHeap>, Late)>),
+}
 
 impl Drop for Published {
     fn drop(&mut self) {
         let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-        for (h, late) in &self.0 {
-            written(&mut slots, late, Some(h));
+        match &self.0 {
+            HeldEntries::One(entries, h) => {
+                for late in entries {
+                    written(&mut slots, late, Some(h));
+                }
+            }
+            HeldEntries::Mixed(entries) => {
+                for (h, late) in entries {
+                    written(&mut slots, late, Some(h));
+                }
+            }
         }
         // (The heaps and textures go after the lock: a heap's end takes it.)
         drop(slots);
@@ -4135,12 +4151,15 @@ fn late_heaps(late: &[Late], live: Option<&HashMap<usize, Weak<MetalHeap>>>) -> 
 // One sorted traversal is enough. A stable sort in reverse queue order
 // keeps the newest entry of each slot first, even if a turn wrapped.
 // The original list still holds every reference through completion.
-fn latest_late_slots(late: &[Late], live: impl Fn(usize) -> bool) -> Vec<&Late> {
+fn latest_late_slots(late: &[Late], live: impl Fn(usize) -> bool) -> (Vec<&Late>, bool) {
     let mut last = Vec::with_capacity(late.len());
     last.extend(late.iter().rev().filter(|l| live(l.heap)));
+    // Measure before deduplication. Several writes to one live slot
+    // are fine, but a dead heap alongside one live heap is not.
+    let all_live = last.len() == late.len();
     last.sort_by_key(|l| (l.heap, l.index));
     last.dedup_by_key(|l| (l.heap, l.index));
-    last
+    (last, all_live)
 }
 
 /// Records into `stream`, after the uploads it holds, the GPU's writes of
@@ -4170,7 +4189,7 @@ fn take_late_with(
     }
     // Each slot's last, in slot order.
     let only = if heaps.len() == 1 { heaps.keys().next().copied() } else { None };
-    let last = latest_late_slots(&late, |heap| only.map_or_else(|| heaps.contains_key(&heap), |h| h == heap));
+    let (last, all_live) = latest_late_slots(&late, |heap| only.map_or_else(|| heaps.contains_key(&heap), |h| h == heap));
     let size = size_of::<Entry>();
     let staged = if last.is_empty() {
         None
@@ -4179,7 +4198,8 @@ fn take_late_with(
         stage(bytes).or_else(|| crate::metal::texture::spare_for_late(bytes))
     };
     let mut runs: Vec<(usize, u32, usize, u32)> = Vec::new();
-    let mut kept = Vec::with_capacity(late.len());
+    let shared = only.filter(|_| all_live).map(|id| Arc::clone(&heaps[&id]));
+    let mut kept = Vec::with_capacity(if shared.is_some() { 0 } else { late.len() });
     let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, at, _)) = &staged {
         for (k, l) in last.iter().enumerate() {
@@ -4197,15 +4217,20 @@ fn take_late_with(
             }
         }
     }
-    for l in late {
-        match heaps.get(&l.heap) {
-            Some(h) => kept.push((h.clone(), l)),
-            None => written(&mut slots, &l, None),
+    let records = if let Some(h) = shared {
+        HeldEntries::One(late, h)
+    } else {
+        for l in late {
+            match heaps.get(&l.heap) {
+                Some(h) => kept.push((h.clone(), l)),
+                None => written(&mut slots, &l, None),
+            }
         }
-    }
+        HeldEntries::Mixed(kept)
+    };
     drop(slots);
     // Without staging memory the CPU writes them, as this goes ([`written`]).
-    let published = Published(kept);
+    let published = Published(records);
     let Some((buffer, _, mut staging)) = staged else { return (None, taken) };
     for (heap, first, k, n) in runs {
         let to = u64::from(first) * size as u64;
@@ -5915,11 +5940,27 @@ mod tests {
                     expected.insert((heap, index), turn);
                 }
             }
-            let actual = latest_late_slots(&entries, |h| h % 3 != 2);
+            let (actual, all_live) = latest_late_slots(&entries, |h| h % 3 != 2);
             assert!(actual.iter().map(|l| ((l.heap, l.index), l.turn)).eq(expected));
-            assert!(latest_late_slots(&entries, |_| false).is_empty());
+            assert_eq!(all_live, entries.iter().all(|l| l.heap % 3 != 2));
+            let (gone, all_live) = latest_late_slots(&entries, |_| false);
+            assert!(gone.is_empty());
+            assert_eq!(all_live, entries.is_empty());
             assert_eq!(entries.len(), n);
         }
+    }
+
+    #[test]
+    fn sharing_a_late_heap_requires_every_original_record_to_be_live() {
+        let make = |heap, turn| Late { heap, index: 2, turn, _old: None };
+        let mut entries = vec![make(1, u64::MAX), make(1, 0), make(1, 1)];
+        let (latest, live) = latest_late_slots(&entries, |h| h == 1);
+        assert!(live && latest.len() == 1 && latest[0].turn == 1);
+        entries.insert(1, make(2, 9));
+        let (latest, live) = latest_late_slots(&entries, |h| h == 1);
+        assert!(!live && latest.len() == 1 && latest[0].turn == 1);
+        let (latest, live) = latest_late_slots(&entries, |_| true);
+        assert!(live && latest.len() == 2);
     }
 
     /// From the WinMac port (GPL-3.0).
