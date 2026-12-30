@@ -15673,12 +15673,35 @@ static void upscale_tidy(id<MTLComputeCommandEncoder> enc, id<MTLTexture> color,
 // pixel's width round it, keeps all of it. FROM,TO,MOST instead of 1: other limits, for trying. VICTORY_METAL_AB=reactive: in every other 64 frames only.
 static id<MTLTexture> up_react;
 static float up_react_set[3] = { 2, 8, 0.8f };
+// VICTORY_METALFX_FOLIAGE=1 with the reactive mask. A distant cutout
+// scrolling with its background can use more of its subpixel samples.
+// Project distances into the title's reversed depth. No camera block, an
+// unknown projection or an unsupported range keep the regular response.
+static int up_react_foliage;
+struct up_react_params {
+    uint32_t w, h;
+    float sx, sy, from, to, most;
+    uint32_t inverted;
+    float full, start;
+};
+_Static_assert(sizeof(struct up_react_params) == 40, "Metal reactive constants");
+static void up_react_band(struct up_react_params *k, const uint32_t *c, u64 bytes)
+{
+    uint32_t planes[2];
+    if (!k->inverted || bytes < 80 || !fg_camera_planes(c, planes)) return;
+    float z[2];
+    memcpy(z, planes, sizeof z);
+    const float a = fminf(z[0], z[1]), b = fmaxf(z[0], z[1]);
+    if (!(a >= .001f && a <= 1.0f && b > 56.0f)) return;
+    k->full  = (a / 56.0f) * ((b - 56.0f) / (b - a));
+    k->start = (a / 28.0f) * ((b - 28.0f) / (b - a));
+}
 static const char *UPSCALE_REACT_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
-    "struct ReactSet { uint w, h; float2 scale; float from, to, most; uint inverted; };\n"
+    "struct ReactSet { uint w, h; float2 scale; float from, to, most; uint inverted; float full, start; };\n"
     "kernel void upscale_react(texture2d<float, access::read> motion [[texture(0)]], depth2d<float, access::sample> depth [[texture(1)]],\n"
-    "                          texture2d<half, access::write> out [[texture(2)]], constant ReactSet &k [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "                          texture2d<half, access::write> out [[texture(2)]], constant ReactSet &k [[buffer(0)]], uint width [[threads_per_simdgroup]], uint2 p [[thread_position_in_grid]]) {\n"
     "    if (p.x >= k.w || p.y >= k.h) return;\n"
     "    // The nearest of the pixels round this one says whose edge it is, as in the upscaler itself.\n"
     "    constexpr sampler near(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
@@ -15698,7 +15721,34 @@ static const char *UPSCALE_REACT_SOURCE =
     "    // Retain them along the road. Keep the full response at depth edges.\n"
     "    const float center = b.w, bend = max(abs(a.x+b.z-2.0f*center),abs(a.z+b.x-2.0f*center));\n"
     "    const float plane = k.inverted && center > 0.0f ? smoothstep(.001f*center,.004f*center,b.x-a.z) * (1.0f-smoothstep(.002f*center,.01f*center,bend)) : 0.0f;\n"
-    "    out.write(half4(half(known ? k.most * (1.0f - 0.1875f*plane) * smoothstep(k.from, k.to, length(m * k.scale)) : 0.0f)), p);\n"
+    "    float response = k.most;\n"
+    "    if (k.start > 0.0f && width == 32u) {\n"
+    "        float confidence = 0.0f;\n"
+    "        bool layers = false;\n"
+    "        const float2 rate = m * k.scale;\n"
+    "        if (best > 0.00001f && best < k.start && known && dot(rate,rate) > k.from*k.from) {\n"
+    "            // During a pan, samples of a distant cutout and its background\n"
+    "            // often travel together. Keep ordinary rejection for parallax.\n"
+    "            float far = center;\n"
+    "            int2 at = int2(0);\n"
+    "            for (int i = 0; i < 8; ++i) if (z[i] < far) { far = z[i]; at = o[i]; }\n"
+    "            layers = far < 0.7f*best;\n"
+    "            if (layers) {\n"
+    "                const float2 gap = motion.read(uint2(clamp(int2(p)+at,int2(0),int2(k.w,k.h)-1))).xy;\n"
+    "                const bool ok = all((as_type<uint2>(gap) & 0x7fffffffu) < as_type<uint>(5000.0f));\n"
+    "                const float2 rel = (gap-m)*k.scale;\n"
+    "                const bool sky = far == 0.0f && all(abs(gap) == 65504.0f);\n"
+    "                const float trust = ok ? 1.0f - smoothstep(.16f, .25f, dot(rel,rel)) :\n"
+    "                                    (sky ? .85f * smoothstep(20.0f, 40.0f, length(rate)) : 0.0f);\n"
+    "                confidence = (1.0f - smoothstep(k.full, k.start, best)) * trust;\n"
+    "            }\n"
+    "        }\n"
+    "        // Favor subpixel history only in a field of small gaps. An isolated\n"
+    "        // light or the edge of a vehicle should keep its normal response.\n"
+    "        const uint neighbors = simd_sum(uint(confidence > 0.0f));\n"
+    "        response *= (1.0f - 0.45f * smoothstep(20.0f,30.0f,float(neighbors)) * confidence);\n"
+    "    }\n"
+    "    out.write(half4(half(known ? response * (1.0f - 0.1875f*plane) * smoothstep(k.from, k.to, length(m * k.scale)) : 0.0f)), p);\n"
     "}\n";
 static int upscale_react_on(void)
 {
@@ -15722,12 +15772,15 @@ static id<MTLComputePipelineState> upscale_react_pipeline(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
+        const char *v = getenv("VICTORY_METALFX_FOLIAGE");
+        up_react_foliage = v && !strcmp(v, "1");
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:UPSCALE_REACT_SOURCE] options:nil error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"upscale_react"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (made) fprintf(stderr, "victory_metal: the upscaler takes less of its history where things move by %.1f pixels a frame or more, %.0f%% less from %.1f on (VICTORY_METALFX_REACTIVE)\n",
                           up_react_set[0], 100 * up_react_set[2], up_react_set[1]);
         else fprintf(stderr, "victory_metal: VICTORY_METALFX_REACTIVE did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+        if (made && up_react_foliage) fprintf(stderr, "victory_metal: distant cutouts with matching motion (VICTORY_METALFX_FOLIAGE)\n");
     });
     return made;
 }
@@ -21090,8 +21143,11 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                         up_react = t;
                     }
                     if (up_react) {
-                        const struct { uint32_t w, h; float sx, sy, from, to, most; uint32_t inverted; } ur = {
-                            uc[0], uc[1], uf[6].f, uf[7].f, up_react_set[0], up_react_set[1], AB_ON("reactive") && !tour_word(tour_now, "reactive") ? up_react_set[2] : 0, (uc[8] & 2) != 0 };
+                        struct up_react_params ur = {
+                            uc[0], uc[1], uf[6].f, uf[7].f, up_react_set[0], up_react_set[1], AB_ON("reactive") && !tour_word(tour_now, "reactive") ? up_react_set[2] : 0, (uc[8] & 2) != 0, 0, 0 };
+                        if (up_react_foliage && umotion.width == udepth.width && umotion.height == udepth.height &&
+                            uc[0] <= udepth.width && uc[1] <= udepth.height)
+                            up_react_band(&ur, uc, o[6]);
                         want_conc = 0;
                         compute_cause = ENC_CLEAR_UAV;
                         COMPUTE
