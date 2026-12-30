@@ -521,6 +521,10 @@ private func switchChecks(_ t: Checks) throws {
         "VICTORY_FRAMEGEN": "mvfg", "VICTORY_FRAMEGEN_PACE": "seen", "VICTORY_FRAMEGEN_HITCH": "1",
         "VICTORY_D16S8_BIAS": "1", "VICTORY_AMBIENT_POINTS": "1", "VICTORY_AMBIENT_LAYERS": "1",
         "VICTORY_AMBIENT_POSTS": "1", "VICTORY_AMBIENT_COVERAGE": "1",
+        "VICTORY_METALFX_FOLIAGE": "1", "VICTORY_METAL_SHARPEN_LINEAR": "1",
+        "VICTORY_METAL_LOD_HISTORY": "1", "VICTORY_MIP_REUSE_TAIL": "1",
+        "VICTORY_MIP_EARLY_VIEW": "1", "VICTORY_AMBIENT_GRID": "1",
+        "VICTORY_AMBIENT_BULBS": "1",
         "VICTORY_WIRE_OVERLAY": "1", "VICTORY_METAL_UPSCALE_WAIT": "1", "VICTORY_METAL_SHADOW_PAIRS": "1",
         "VICTORY_METAL_TILE_KINDS": "1", "VICTORY_METAL_SMALL_PASSES": "1", "VICTORY_METAL_UNORM_CLEARS": "1",
         "VICTORY_SAMPLER_SECOND_BIAS": "1", "VICTORY_METAL_MSC_FLAGS": "0x48f", "VICTORY_MSC_COMPUTE_UNORM": "1",
@@ -538,7 +542,10 @@ private func switchChecks(_ t: Checks) throws {
         t.expect(all.contains { $0.name == name && $0.state == .used && $0.installed == value && !$0.isKept },
                  "\(name) matches the packaged Standard profile")
     }
-    for name in ["VICTORY_FRAMEGEN_TRAIL", "VICTORY_FRAMEGEN_WIRES", "VICTORY_METALFX_EDGE_BOUNDS", "VICTORY_METAL_COPY_OVERLAP"] {
+    for name in ["VICTORY_FRAMEGEN_TRAIL", "VICTORY_FRAMEGEN_WIRES", "VICTORY_METALFX_EDGE_BOUNDS", "VICTORY_METAL_COPY_OVERLAP",
+                 "VICTORY_METALFX_FOLIAGE", "VICTORY_METAL_SHARPEN_LINEAR", "VICTORY_METAL_LOD_HISTORY",
+                 "VICTORY_MIP_REUSE_TAIL", "VICTORY_MIP_EARLY_VIEW", "VICTORY_AMBIENT_GRID",
+                 "VICTORY_AMBIENT_BULBS"] {
         let item = all.first { $0.name == name }
         let alternate = item?.installed == "0" ? (name == "VICTORY_METALFX_EDGE_BOUNDS" ? "4" : "1") : "0"
         t.expect(item?.choices?.contains(alternate) == true, "\(name) has an independent alternate value")

@@ -47,8 +47,10 @@ METALFX_WIRES | 1;0 | Wires and thin masts are drawn as lines before MetalFX tak
 METALFX_DITHER | 1;0 | The dots at the edges of shadows are evened out before MetalFX takes the picture. |
 METALFX_EDGE_BOUNDS | 4;2;0 | Reduce color trails under hard moving edges with up to four depth samples. | Uses MetalFX sharpening with wire or shadow preparation at 1.5× to 2× scaling. Use 0 for the previous behavior.
 METALFX_REACTIVE | 1;0 | Reduce trails left by passing cars and shadows on newly uncovered road. |
+METALFX_FOLIAGE | 1;0 | Keep distant foliage steady during fast pans when both depth layers move together. | Requires the reactive mask and a supported camera projection.
 METALFX_CLEAN_INPUT | 1;0 | Broken pixels (negative or endless brightness) are cleaned before MetalFX takes the picture, so that they do not spread. | Shares the wire or dither pass when available. Otherwise it adds one pass per frame.
 METAL_SHARPEN_LIMIT | 1;0 | Keeps the sharpening from drawing bright or dark rims at hard edges. |
+METAL_SHARPEN_LINEAR | 1;0 | Protect bright HDR highlights and uniform color channels on either side of a light. | Requires the sharpening limit and MetalFX.
 METAL_SHARPEN_TILE | 1;0 | The sharpening reads each pixel once for a whole tile. The same picture, faster. |
 METAL_UPSCALE_QHD | 0;1 | Requests a bounded cubic filter on the 1080p scene before the HUD. | Experimental. Needs Smooth scaling and a fitted picture of at least 2560 × 1440. Pixel Art bypasses the filter. Frame Blend filters both matching inputs.
 METAL_CONTACT_RAYS | 0;1 | Requests short Metal rays against visible surfaces only. | Experimental. Requires Apple GPU family 9 support, Metal ray tracing and fresh depth data from the R7 lighting estimate.
@@ -115,6 +117,8 @@ KEPT_MIPS_MB | megabytes | How much texture detail is kept for when you come bac
 MIPS_ON_CARD | 1;0 | Texture detail is loaded straight into the GPU's own textures. |
 MIP_PREVIEW | 1;0 | Shows a coarser texture until the fine one is there, not an empty one. |
 MIP_FINE_PREVIEW | 1;0 | While a texture loads, its finest step that is already there is shown. |
+MIP_REUSE_TAIL | 1;0 | Reuse matching coarser texture levels already in graphics memory. | Only applies to compatible textures.
+MIP_EARLY_VIEW | 1;0 | Show the final detail level of a complete texture as soon as its view changes. | Leaves overlapping updates and incomplete textures on their usual schedule.
 MIP_GAP_REPAIR | 1;0 | Keep a complete lower-resolution texture visible and retry missing detail levels on the next update. |
 MIP_NO_VIEW | 1;0 | Skip a texture detail update if the texture has no view to change. |
 MIP_POOL_OWED | 1;0 | Carry a shortfall in the texture streaming budget forward until more memory is returned. |
@@ -125,6 +129,7 @@ MAPDATA_BUDGET | 2 to 200 | How much time of a frame the game may use to put new
 MAPDATA_EVICT | 1;0 | Removes pieces of the map that are no longer needed, in place of the game. |
 HAIR_TABLES | 1;0 | Hair keeps its own colour while people come and go. |
 LOD_MASK_ALL | 1;0 | Every draw follows the game's dither mask, so that models change over softly. |
+METAL_LOD_HISTORY | 1;0 | Prepare previously used model transitions when the graphics pipeline queue is idle. | Requires an explicit cache folder and sample masks for all draws.
 LOD_MASK_PS | list of programs | The draws of these programs follow the game's dither mask, so that models change over softly. | VICTORY_LOD_MASK_ALL covers it.
 SCREEN_PASS_WAIT | seconds, up to 25 | How long programs that draw the whole screen may keep a frame waiting while they are translated. 0 is not at all. |
 POSTFX_VIGNETTE | 0 | 0 leaves out the darker corners of the picture. | The next start translates some programs again.
@@ -138,6 +143,9 @@ AMBIENT_LAYERS | 1;48;0 | Keep separate lighting estimates for nearby and distan
 AMBIENT_POINTS | 1;0 | Sample both near and far surfaces along thin edges so they pick up less light from the background. | Uses the depth cache for estimated lighting.
 AMBIENT_POSTS | 1;0 | Keep light on narrow posts and gaps steady as the camera moves. | Uses the estimated lighting depth cache and edge samples.
 AMBIENT_COVERAGE | 1;0 | Separate light from surfaces that share a sample at the edges of poles and windows. | Requires lighting layers and area sampling.
+AMBIENT_GRID | 1;0 | Smooth changes in reflected light as narrow objects cross lighting tiles. | Requires estimated lighting and cached depth.
+AMBIENT_BULBS | 1;0 | Sample tiny isolated surfaces that share a lighting tile with a wall or the sky. | Uses the Standard 1280 × 720 lighting path.
+AMBIENT_GATHER4 | 1;0 | Process four lighting cells per loop iteration. | Optional. The full unroll setting takes precedence.
 AMBIENT_SKY | gain,least,power;off | How strongly the soft light follows the sky: its gain, the least of it at night, and its curve. |
 AMBIENT_LEVEL | number | The strength of the soft light while it does not follow the sky (0.6). |
 AMBIENT_TINT | red,green,blue | The colour of the constant soft light (1,0.98,0.94). |
