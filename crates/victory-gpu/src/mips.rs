@@ -107,6 +107,10 @@
 //! what the card's budget asks; this line has no such figure for its
 //! heaps, so only the ceiling is implemented. A change whose name is found takes
 //! that texture with no buffer, read, detiling or upload ([`wants_reads`]).
+//! With `VICTORY_MIP_REUSE_TAIL=1`, a miss can also be filled by copying
+//! the requested levels from a matching, already recorded finer texture.
+//! This uses the same destination shape as a read and the same queue as a
+//! drop. Only a source recorded by a previous drain can serve another request.
 //!
 //! Optional bounded rereads of missing texture levels are described in [`gap`].
 //!
@@ -272,6 +276,9 @@ struct Change {
     /// the texture's hashes.
     found: bool,
     found_hashes: Option<Arc<Hashes>>,
+    /// A ready, finer texture supplying all requested levels. Held only
+    /// through recording the copy, never substituted for the destination.
+    tail: Option<Arc<Hosted>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
     /// mac ([`gap`]): one of its reads failed or brought none of its levels:
@@ -280,6 +287,13 @@ struct Change {
     /// mac ([`gap`]): it was asked to bring levels again that the title
     /// counts as held.
     again: bool,
+}
+
+impl Change {
+    /// Exact store hit, or the entire level set will be copied on the card.
+    fn answered(&self) -> bool {
+        self.found || self.tail.is_some()
+    }
 }
 
 /// A handle's record.
@@ -531,6 +545,15 @@ fn open_change_with(
             )
         });
     }
+    // A cold miss, an unresolved earlier change or a drop still follows
+    // its ordinary path. The check build must get the original file bytes.
+    let tail = if !found && new.0 < new.1 && first > 0 && hosted.is_some() && !r.range.shifted
+        && r.changes.is_empty() && !kept_check() && reuse_tail()
+    {
+        name.and_then(|name| store.finer_source(name, &r.key))
+    } else {
+        None
+    };
     let id = r.next_change;
     r.next_change += 1;
     r.target = first;
@@ -548,6 +571,7 @@ fn open_change_with(
         name,
         found,
         found_hashes,
+        tail,
         hashes: Hashes::new(),
         lost: false,
         again: false,
@@ -688,7 +712,7 @@ fn set_levels_in(
     open_change_with(store, r, first, (first, end), describe);
     let c = r.changes.back_mut()?;
     // (A change answered from the store reads nothing.)
-    c.again = end > before.max(first) && !c.found;
+    c.again = end > before.max(first) && !c.answered();
     c.again.then_some(end)
 }
 
@@ -698,7 +722,7 @@ fn set_levels_in(
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
     with_mips(|m| match mip_record(m, handle) {
-        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
+        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.answered()),
         Err(_) => true,
     })
 }
@@ -744,7 +768,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 match r.changes.back_mut().filter(|c| !c.issued) {
                     // A change answered from the store: read only for the
                     // check, which the change does not wait for.
-                    Some(c) if c.found => {
+                    Some(c) if c.answered() => {
                         if let (true, Some(name), Some(shape), Some(hosted)) =
                             (kept_check(), c.name, c.shape.clone(), c.hosted.clone())
                         {
@@ -1495,7 +1519,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
     }
     let layout = shape.layout();
     let slices = if layout.desc.dimension == victory_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = gap::missing(layout, c.new, &c.done);
+    let from_tail = c.tail.is_some();
+    let missing = if from_tail { 0 } else { gap::missing(layout, c.new, &c.done) };
     if missing > 0 {
         premise(PLACE, || {
             format!(
@@ -1512,6 +1537,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
     if r.shown_whole
         && let Some((first, _, old)) = &r.shown
         && c.first < *first
+        && !from_tail
         && (missing != 0 || c.new.1 < *first)
         && !old.unmade()
     {
@@ -1541,7 +1567,21 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
     let mut whole = missing == 0;
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
-    let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
+    // A resident source supplies every level, including any levels an
+    // earlier growth failed to deliver. Queue the same whole-subresource
+    // blits as a normal drop. The new texture keeps its original base.
+    let kept: Vec<u32> = if let Some(from) = c.tail {
+        let bytes = hosted.bytes().unwrap_or(0);
+        let pieces: Vec<_> = (c.first..layout.desc.mips).map(|level| (level, 0)).collect();
+        add(CARD_COPIES, pieces.len() as u64);
+        add(CARD_BYTES, bytes);
+        add(TAIL_HITS, 1);
+        add(TAIL_BYTES, bytes);
+        ops.push(Op::Copy { from, into: hosted.clone(), pieces });
+        Vec::new()
+    } else {
+        (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect()
+    };
     if !kept.is_empty() {
         match &r.shown {
             Some((_, _, old)) => {
@@ -1588,7 +1628,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
     if gap::stays(r, c.first, false, whole, &hosted) {
         return;
     }
-    show(handle, r, c.first, shape.clone(), hosted.clone(), (c.new.0 < c.new.1).then_some(c.asked), ops);
+    show(handle, r, c.first, shape.clone(), hosted.clone(), (c.new.0 < c.new.1 && !from_tail).then_some(c.asked), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
@@ -1684,7 +1724,34 @@ struct Store {
     limit: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_REUSE_TAIL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn reuse_tail() -> bool {
+    #[cfg(test)]
+    if let Some(use_tail) = TEST_REUSE_TAIL.get() {
+        return use_tail;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MIP_REUSE_TAIL").is_ok_and(|v| v.trim() == "1"))
+}
+
 impl Store {
+    /// `find` had no exact hit. Only consider a strict superset. Prefer
+    /// the smallest matching texture and leave the store's ownership and
+    /// eviction order alone. The queue holds it just as for a normal drop.
+    fn finer_source(&self, name: Name, key: &[u32; 14]) -> Option<Arc<Hosted>> {
+        if name.first == 0 || name.first >= 16 || self.by_name.contains_key(&name) {
+            return None;
+        }
+        (0..name.first).rev().find_map(|first| {
+            let s = self.by_name.get(&Name { first, ..name })?;
+            (s.key == *key && s.hosted.can_copy_tail(key, first, name.first)).then(|| s.hosted.clone())
+        })
+    }
+
     /// Only whole textures are indexed. A cache hit alone is insufficient:
     /// its upload may still be waiting for the first ordered drain.
     /// Prefer the requested chain, then a finer one, then a coarser one.
@@ -2130,7 +2197,9 @@ const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
 const BANDED_BYTES: usize = 44;
-const COUNTS: usize = 45;
+const TAIL_HITS: usize = 45;
+const TAIL_BYTES: usize = 46;
+const COUNTS: usize = 47;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2226,6 +2295,12 @@ pub(crate) fn line(frames: u64) {
             w[2],
             w[3],
             w[4],
+        );
+    }
+    if reuse_tail() {
+        tracing::info!(
+            "mip tail reuse, {frames} frames: {} exact misses filled on the card, {:.3} MiB copied",
+            c[TAIL_HITS], mb(TAIL_BYTES),
         );
     }
     if c[CHECK_COMPARED] + c[CHECK_UNCOMPARED] > 0 {
@@ -2422,6 +2497,45 @@ mod tests {
         assert!(Arc::ptr_eq(&store.preview(name, &key, 9).unwrap(), &coarse));
         exact.recorded.store(true, Ordering::Release);
         assert!(Arc::ptr_eq(&store.preview(name, &key, 9).unwrap(), &exact));
+    }
+
+    #[test]
+    fn tail_reuse_requires_a_recorded_matching_read_only_chain() {
+        let mut store = Store::default();
+        let key = mipcard::desc_key(&desc());
+        let source = Name { path: 0x8080_3142, index: 10, first: 1 };
+        let request = Name { first: 3, ..source };
+        let make = |key: &[u32; 14], first| Hosted::for_handle(&mipcard::handle_shape(key, first).unwrap()).unwrap();
+        let resident = make(&key, 1);
+        // No hit before the ordered drain, even with every piece in the store.
+        assert!(store.enter(source, key, &resident, None));
+        assert!(store.finer_source(request, &key).is_none());
+        resident.recorded.store(true, Ordering::Release);
+        assert!(Arc::ptr_eq(&store.finer_source(request, &key).unwrap(), &resident));
+        assert_eq!(store.by_name[&source].users, 1);
+        assert!(store.finer_source(Name { path: 0x0080_3142, ..request }, &key).is_none());
+        assert!(store.finer_source(Name { index: 11, ..request }, &key).is_none());
+        assert!(store.finer_source(request, &[0; 14]).is_none());
+        for first in [0, 1, 9, u32::MAX] {
+            assert!(store.finer_source(Name { first, ..request }, &key).is_none());
+        }
+        let nearer = make(&key, 2);
+        nearer.recorded.store(true, Ordering::Release);
+        assert!(store.enter(Name { first: 2, ..source }, key, &nearer, None));
+        assert!(Arc::ptr_eq(&store.finer_source(request, &key).unwrap(), &nearer));
+        let exact = make(&key, 3);
+        assert!(store.enter(request, key, &exact, None));
+        assert!(store.finer_source(request, &key).is_none(), "an exact hit stays on the normal path");
+        for (index, value) in [(7, 2 | 9 << 16), (8, 28), (12, 1), (12, 2), (12, 4), (12, 8)] {
+            let mut other = key;
+            other[11] = 0x109;
+            other[index] = value;
+            let mut rejected = Store::default();
+            let candidate = make(&other, 1);
+            candidate.recorded.store(true, Ordering::Release);
+            assert!(rejected.enter(source, other, &candidate, None));
+            assert!(rejected.finer_source(request, &other).is_none(), "unsupported {index}:{value}");
+        }
     }
 
     /// The op queue is one for the process: the tests that take from it run

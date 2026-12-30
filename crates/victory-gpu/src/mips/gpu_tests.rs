@@ -579,6 +579,90 @@ fn a_view_written_again_after_the_exchange_waits_for_the_work_before() {
     none_left(name);
 }
 
+/// Reuse a complete chain without changing the number, base or contents
+/// of levels seen through the new handle. Verify bytes on the card, including
+/// the last sub-block levels. Also exercise eviction before the copy records.
+#[test]
+fn resident_tail_skips_reads_and_matches_every_requested_level() {
+    let name = "resident_tail_skips_reads_and_matches_every_requested_level";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x521A_6154);
+    let mut total = 0;
+    for dxgi in [71, 83, 95, 98] {
+        for mode in [0, 0x109] {
+            let content = Content { path: 0xdcee_0200 + dxgi, index: mode };
+            let image = Image::new(dxgi, (256, 128), 1, 9, mode, random.next());
+            let request = |kind, first| image.range(kind, first, Some(content));
+            let forget = |first| with_mips(|m| {
+                let name = Name { path: content.path, index: content.index, first };
+                if let Some(s) = m.store.by_name.remove(&name) {
+                    assert_eq!(s.users, 0);
+                    assert_eq!(m.store.kept.remove(&s.since), Some(name));
+                    m.store.kept_bytes -= s.bytes;
+                }
+            });
+            TEST_REUSE_TAIL.set(Some(true));
+            let src = hand_out(&request(Kind::InPlace, 1));
+            assert!(wants_reads(src));
+            let reads = image.reads(src, 1, 9);
+            issued(src);
+            let held = hold();
+            image.land(&reads, &mut random);
+            let waiting = hand_out(&request(Kind::Whole, 4));
+            assert!(wants_reads(waiting), "an unrecorded source is not usable");
+            release(waiting);
+            submit_held(m, held, |_| {});
+            check(m, src, &image, 1, "finer source");
+
+            TEST_REUSE_TAIL.set(Some(false));
+            let off = hand_out(&request(Kind::Whole, 4));
+            assert!(wants_reads(off), "the ordinary path still requests a read");
+            release(off);
+            TEST_REUSE_TAIL.set(Some(true));
+            for (cpu_read, shifted) in [(true, false), (false, true)] {
+                let item = hand_out(&Range { cpu_read, shifted, ..request(Kind::Whole, 4) });
+                assert!(wants_reads(item));
+                release(item);
+            }
+
+            let uploaded = mipcard::uploaded();
+            let held = hold();
+            let handle = hand_out(&request(Kind::InPlace, 5));
+            assert!(!wants_reads(handle), "recorded source holds the requested levels");
+            issued(handle);
+            assert!(!reads_pending(handle));
+            assert!(mipcard::shown_and_ident(handle, false, None).0.is_none());
+            submit_held(m, held, |_| {});
+            check(m, handle, &image, 5, "first request");
+
+            let held = hold();
+            assert_eq!(set_levels(handle, 3), None);
+            assert!(!wants_reads(handle), "growth can copy all six levels");
+            issued(handle);
+            release(src);
+            forget(1);
+            submit_held(m, held, |_| {});
+            check(m, handle, &image, 3, "source evicted before drain");
+            // A further exact hit can use the copy immediately.
+            let exact = hand_out(&request(Kind::Whole, 3));
+            assert!(!wants_reads(exact));
+            issued(exact);
+            submit(m, |_| {});
+            check(m, exact, &image, 3, "exact hit on copied tail");
+            assert_eq!(mipcard::uploaded(), uploaded, "no staging uploads");
+            release(exact);
+            release(handle);
+            forget(3);
+            forget(5);
+            none_left(name);
+            total += 1;
+        }
+    }
+    TEST_REUSE_TAIL.set(None);
+    assert_eq!(total, 8);
+    assert_eq!(BUFFERS.load(Relaxed), 0);
+}
+
 /// A retry issued while growth is pending can supply every missing level
 /// in either completion order. Read back the actual Metal subresources.
 #[test]
@@ -718,6 +802,62 @@ fn the_growth_after_a_failed_one_shows_every_level() {
         submit(m, |_| {});
         check(m, handle, &image, 0, "nothing missing any more");
         release(handle);
+        submit(m, |_| {});
+    }
+    none_left(name);
+    assert_eq!(BUFFERS.load(Relaxed), 0);
+}
+
+/// A drop allocates at the drain. By then the next change may already
+/// have staged its own new levels and queued a copy from the drop.
+#[test]
+fn late_mip_allocation_failure_keeps_the_last_good_chain() {
+    let name = "late_mip_allocation_failure_keeps_the_last_good_chain";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x20ac_5b31);
+    for dependent_changes in 0..=2 {
+        let image = Image::new(71, (256, 128), 1, 9, 0x109, random.next());
+        let h = hand_out(&image.range(Kind::InPlace, 3, None));
+        with_mips(|all| mip_record(all, h).unwrap().gap.on = true);
+        let pending = || with_mips(|all| mip_record(all, h).unwrap().shown.as_ref().unwrap().2.clone());
+        let reads = image.reads(h, 3, 9);
+        issued(h);
+        image.land(&reads, &mut random);
+        submit(m, |_| {});
+        check(m, h, &image, 3, "initial complete chain");
+
+        let held = hold();
+        assert_eq!(set_levels(h, 5), None);
+        issued(h);
+        let mut chain = vec![pending()];
+        if dependent_changes >= 1 {
+            assert_eq!(set_levels(h, 2), None);
+            let reads = image.reads(h, 2, 5);
+            issued(h);
+            image.land(&reads, &mut random);
+            chain.push(pending());
+        }
+        if dependent_changes == 2 {
+            assert_eq!(set_levels(h, 4), None);
+            issued(h);
+            chain.push(pending());
+        }
+        // Simulate a refusal after every virtual exchange was accepted.
+        chain[0].refuse_for_test();
+        submit_held(m, held, |_| {});
+        for failed in chain {
+            assert!(failed.unmade());
+            assert!(!failed.recorded.load(Ordering::Acquire));
+        }
+        check(m, h, &image, 3, "failed drop and all dependents stay out of the registry");
+
+        assert_eq!(set_levels(h, 1), Some(9), "no failed chain supplies retained levels");
+        let reads = image.reads(h, 1, 9);
+        issued(h);
+        image.land(&reads, &mut random);
+        submit(m, |_| {});
+        check(m, h, &image, 1, "first valid exchange after the failure");
+        release(h);
         submit(m, |_| {});
     }
     none_left(name);

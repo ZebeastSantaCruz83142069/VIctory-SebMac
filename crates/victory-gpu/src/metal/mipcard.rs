@@ -112,6 +112,11 @@ pub(crate) fn handle_shape(key: &[u32; 14], first: u32) -> Option<Arc<Shape>> {
 pub(crate) struct Hosted {
     /// All uploads and copies precede this texture in the ordered stream.
     pub(crate) recorded: std::sync::atomic::AtomicBool,
+    /// The source of a copy failed at the drain, after the change was
+    /// accepted. Even a destination allocated for its own new levels
+    /// cannot be published or supply another change in that case.
+    #[cfg(windows)]
+    lost_copy: std::sync::atomic::AtomicBool,
     key: [u32; 14],
     first: u32,
     mips: u32,
@@ -158,6 +163,8 @@ impl Hosted {
             .sum();
         Some(Arc::new(Hosted {
             recorded: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(windows)]
+            lost_copy: std::sync::atomic::AtomicBool::new(false),
             key: shape.key,
             first: shape.first,
             mips: l.desc.mips,
@@ -176,6 +183,23 @@ impl Hosted {
     /// Whether it holds title level `level` of slice `slice`.
     pub(crate) fn holds(&self, level: u32, slice: u32) -> bool {
         level >= self.first && level < self.mips && slice < self.slices
+    }
+
+    /// A source for a smaller immutable level set. The destination will
+    /// have a new allocation at its requested base, exactly as for an upload.
+    pub(crate) fn can_copy_tail(&self, key: &[u32; 14], source: u32, first: u32) -> bool {
+        let d = resource_desc(key);
+        self.key == *key
+            && self.first == source && source < first && first < self.mips
+            && self.mips == u32::from(d.mip_levels)
+            && self.slices == 1 && self.depth == 1
+            && d.dimension == 3 && d.depth_or_array_size == 1 && d.sample_count == 1
+            && d.flags & 15 == 0
+            && (1..=16384).contains(&d.width) && (1..=16384).contains(&d.height)
+            && self.bytes <= 8 << 20
+            && super::format::compressed(super::format::pixel(crate::resource::pc_format(d.format)))
+            && self.recorded.load(std::sync::atomic::Ordering::Acquire)
+            && !self.unmade()
     }
 
     /// The texels of title level `level`, `depth` slices deep.
@@ -238,10 +262,17 @@ impl Hosted {
         assert!(self.texture.set(None).is_ok(), "it was asked for already");
     }
 
-    /// Whether Metal was asked for it and made none.
+    /// The drain cannot use a texture with a missing input, even when its
+    /// own allocation succeeded. A failed allocation stays in the OnceLock.
+    #[cfg(windows)]
+    fn for_drain(&self) -> Option<&Arc<MetalTexture>> {
+        if self.lost_copy.load(std::sync::atomic::Ordering::Acquire) { None } else { self.texture() }
+    }
+
+    /// Whether an allocation or a required copy has already failed.
     pub(crate) fn unmade(&self) -> bool {
         #[cfg(windows)]
-        { matches!(self.texture.get(), Some(None)) }
+        { self.lost_copy.load(std::sync::atomic::Ordering::Acquire) || matches!(self.texture.get(), Some(None)) }
         #[cfg(not(windows))]
         { false }
     }
@@ -555,7 +586,13 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                 staging.push(memory);
             }
             Op::Copy { from, into, pieces } => {
-                if let (Some(a), Some(b)) = (from.texture(), into.texture()) {
+                // A dependency may have failed in this very drain. Propagate
+                // that state through queued growths, drops and cache hits.
+                let Some(a) = from.for_drain() else {
+                    into.lost_copy.store(true, std::sync::atomic::Ordering::Release);
+                    continue;
+                };
+                if let Some(b) = into.for_drain() {
                     for (level, slice) in pieces {
                         let size = into.texels(level, into.depth >> level);
                         stream.copy_texture((a.handle, level - from.first, slice), [0; 3], size, (b.handle, level - into.first, slice), [0; 3]);
@@ -563,13 +600,16 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                 }
             }
             Op::Shows { handle, hosted, asked } => {
+                // If a late allocation or copy failed, leave the preceding
+                // texture and its slots alone. The store and gap repair see
+                // the failed chain as unmade. A later valid exchange can
+                // still update every slot through the ordinary path.
+                if hosted.for_drain().is_none() {
+                    continue;
+                }
+                hosted.recorded.store(true, std::sync::atomic::Ordering::Release);
                 if let Some(asked) = asked {
                     note_delivery(asked.elapsed());
-                }
-                // Made here if no read needed it (a change of kept levels
-                // alone), so that the slots find it.
-                if hosted.texture().is_some() {
-                    hosted.recorded.store(true, std::sync::atomic::Ordering::Release);
                 }
                 let slots: Vec<((usize, u32), Slot)> = with_registry(|r| match r.get_mut(&handle) {
                     // Released since: nothing shows it.
@@ -697,6 +737,8 @@ mod tests {
     #[test]
     fn only_recorded_compatible_read_only_supersets_replace_a_coarse_stand_in() {
         let make = |first| Hosted {
+            #[cfg(windows)]
+            lost_copy: std::sync::atomic::AtomicBool::new(false),
             key: [0; 14],
             first,
             mips: 10,
