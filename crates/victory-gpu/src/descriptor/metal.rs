@@ -3873,11 +3873,67 @@ struct Waiting {
     staged: usize,
 }
 
+// Keep the first pending descriptor in the slot. The common single
+// write then needs no vector allocation under LATE_SLOTS. Only
+// overlapping writes grow a list, still in the order they were made.
+#[derive(Default, Debug)]
+enum WaitingEntries {
+    #[default]
+    Empty,
+    One(Waiting),
+    Many(Vec<Waiting>),
+}
+
+impl WaitingEntries {
+    fn push(&mut self, next: Waiting) {
+        match self {
+            Self::Empty => *self = Self::One(next),
+            Self::One(previous) => {
+                let mut entries = Vec::with_capacity(4);
+                entries.push(*previous);
+                entries.push(next);
+                *self = Self::Many(entries);
+            }
+            Self::Many(entries) => entries.push(next),
+        }
+    }
+
+    fn remove_turn(&mut self, turn: u64) {
+        match self {
+            Self::One(w) if w.turn == turn => *self = Self::Empty,
+            Self::Many(entries) => entries.retain(|w| w.turn != turn),
+            _ => {}
+        }
+    }
+}
+
+impl std::ops::Deref for WaitingEntries {
+    type Target = [Waiting];
+
+    fn deref(&self) -> &[Waiting] {
+        match self {
+            Self::Empty => &[],
+            Self::One(w) => std::slice::from_ref(w),
+            Self::Many(entries) => entries,
+        }
+    }
+}
+
+impl std::ops::DerefMut for WaitingEntries {
+    fn deref_mut(&mut self) -> &mut [Waiting] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(w) => std::slice::from_mut(w),
+            Self::Many(entries) => entries,
+        }
+    }
+}
+
 /// What a slot waits for.
 #[derive(Default, Debug)]
 struct SlotWaits {
     /// The entries the GPU has yet to write, oldest first.
-    waiting: Vec<Waiting>,
+    waiting: WaitingEntries,
     /// The last one made (its turn), also once it is no longer among those:
     /// submissions are not settled in their order, and one may fail.
     last: (u64, Entry),
@@ -3944,7 +4000,7 @@ fn written(slots: &mut Option<HashMap<(usize, u32), SlotWaits>>, late: &Late, h:
     let Some(map) = slots.as_mut() else { return };
     let key = (late.heap, late.index);
     let Some(waits) = map.get_mut(&key) else { return };
-    waits.waiting.retain(|w| w.turn != late.turn);
+    waits.waiting.remove_turn(late.turn);
     if !waits.waiting.is_empty() {
         return;
     }
@@ -5747,6 +5803,42 @@ mod tests {
         h.set(5, numbered(50), false, None);
         assert_eq!(read(5), numbered(50));
         assert_eq!(h.late_missed.load(Ordering::Relaxed), 0, "none the GPU left out");
+    }
+
+    #[test]
+    fn late_slot_waiters_keep_staged_updates_and_settle_out_of_order() {
+        let mut slots = WaitingEntries::default();
+        let wait = |i| Waiting { turn: i, entry: numbered(i), staged: i as usize + 1 };
+        slots.push(wait(0));
+        assert!(matches!(&slots, WaitingEntries::One(_)));
+        slots.remove_turn(8);
+        slots[0].staged = 256;
+        slots[0].entry.view = 640;
+        for i in 1..130 {
+            slots.push(wait(i));
+        }
+        assert_eq!(slots.len(), 130);
+        assert_eq!((slots[0].staged, slots[0].entry.view), (256, 640));
+        // Stage words are allowed to change after an entry takes its turn.
+        for w in slots.iter_mut() {
+            w.staged += 1024;
+        }
+        for i in (1usize..130).step_by(2).rev() {
+            slots.remove_turn(i as u64);
+        }
+        assert!(slots.iter().map(|w| w.turn).eq((0..130).step_by(2)));
+        assert_eq!(slots[0].staged, 1280);
+        for w in &slots[1..] {
+            assert_eq!((w.entry, w.staged), (numbered(w.turn), w.turn as usize + 1025));
+        }
+        for i in (0..130).step_by(2) {
+            slots.remove_turn(i);
+        }
+        assert!(slots.is_empty());
+        let mut only = WaitingEntries::default();
+        only.push(wait(3));
+        only.remove_turn(3);
+        assert!(matches!(only, WaitingEntries::Empty));
     }
 
     /// From the WinMac port (GPL-3.0).
