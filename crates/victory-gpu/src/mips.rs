@@ -514,22 +514,17 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
     slot.record.as_mut().ok_or(STALE)
 }
 
-/// Opens a change of `r` to the levels from `first` on, bringing `new`:
-/// with the store's texture of its name if it has one (no read), else a
-/// texture of its own.
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
-    open_change_with(store, r, first, new, Hosted::for_handle);
-}
-
-/// [`open_change`], a texture of its own described by `describe`.
+/// Opens a change to the levels from `new.0` on, bringing `new`:
+/// use the store's matching texture when possible, else describe one
+/// from the shape already looked up for this level.
 fn open_change_with(
     store: &mut Store,
     r: &mut Record,
-    first: u32,
     new: (u32, u32),
+    shape: Option<Arc<Shape>>,
     describe: impl FnOnce(&Shape) -> Option<Arc<Hosted>>,
 ) {
-    let shape = mipcard::handle_shape(&r.key, first);
+    let first = new.0;
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
         (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
@@ -581,9 +576,14 @@ fn open_change_with(
     });
 }
 
-/// The levels of `r`'s description.
-fn levels_of(r: &Record) -> u32 {
-    mipcard::handle_shape(&r.key, 0).map_or(0, |s| s.layout().desc.mips)
+/// A shape already includes the original mip count. Look it up once,
+/// before locking MIPS, even for a warm hand-out at a coarser base.
+/// A missing or out-of-range shape still opens an empty interval.
+fn first_shape(r: &Record) -> ((u32, u32), Option<Arc<Shape>>) {
+    let first = r.range.first;
+    let shape = mipcard::handle_shape(&r.key, first);
+    let end = shape.as_ref().map_or(first, |s| s.layout().desc.mips);
+    ((first, end), shape)
 }
 
 /// A handle for `range`, with a host texture of its levels being filled: the
@@ -610,9 +610,9 @@ pub fn hand_out(range: &Range) -> u64 {
         cpu_image: None,
         loaded: None,
     };
-    let mips = levels_of(&record);
+    let (new, shape) = first_shape(&record);
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        open_change_with(&mut m.store, &mut record, new, shape, Hosted::for_handle);
         insert(m, record)
     })
 }
@@ -743,7 +743,8 @@ fn set_levels_in(
     let before = if r.gap.on { r.gap.requested } else { r.target };
     add(if first < before { GROWN } else { SHRUNK }, 1);
     let end = if r.gap.on { gap::brought_to(r, first) } else { before.max(first) };
-    open_change_with(store, r, first, (first, end), describe);
+    let shape = mipcard::handle_shape(&r.key, first);
+    open_change_with(store, r, (first, end), shape, describe);
     let c = r.changes.back_mut()?;
     // (A change answered from the store reads nothing.)
     c.again = end > before.max(first) && !c.answered();
@@ -1791,7 +1792,9 @@ impl Store {
     /// the smallest matching texture and leave the store's ownership and
     /// eviction order alone. The queue holds it just as for a normal drop.
     fn finer_source(&self, name: Name, key: &[u32; 14]) -> Option<Arc<Hosted>> {
-        if name.first == 0 || name.first >= 16 || self.by_name.contains_key(&name) {
+        if name.first == 0 || name.first >= 16
+            || self.by_name.get(&name).is_some_and(|s| s.key != *key || !s.hosted.unmade())
+        {
             return None;
         }
         (0..name.first).rev().find_map(|first| {
@@ -1847,16 +1850,21 @@ impl Store {
     /// `hosted`, a complete texture of `name` that a handle shows from now
     /// on, made by a change that was not found: the store's, with that
     /// handle its user, unless a texture of the name has users already (it
-    /// was read again while another was on its way: shown, not indexed). A
-    /// kept one of the name is dropped for it.
+    /// was read again while another was on its way: shown, not indexed).
+    /// A held allocation that permanently failed at the drain may be
+    /// replaced by a retry of the same shape. Outstanding handles own their
+    /// Arcs, and release checks the pointer before changing user counts.
     fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, hashes: Option<Arc<Hashes>>) -> bool {
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
-                add(NOT_INDEXED, 1);
-                return false;
+                if s.key != key || !s.hosted.unmade() || hosted.unmade() {
+                    add(NOT_INDEXED, 1);
+                    return false;
+                }
+            } else {
+                self.kept.remove(&s.since);
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             }
-            self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
@@ -2636,6 +2644,25 @@ mod tests {
         assert_eq!(d.done, [(0, 0)]);
         assert_eq!(d.cpu, [(0, vec![0x5a; 64 * 64 * 8])]);
         assert!(d.upload.is_none());
+    }
+
+    #[test]
+    fn hand_out_uses_the_requested_shape_and_the_full_level_count() {
+        let _alone = alone();
+        for first in [0, 1, 3, 8, 9, 10] {
+            let handle = hand_out(&range(Kind::Whole, first, 1 << 20));
+            let expected = mipcard::handle_shape(&mipcard::desc_key(&desc()), first);
+            with_mips(|m| {
+                let c = mip_record(m, handle).unwrap().changes.front().unwrap();
+                assert_eq!(c.new, (first, first.max(9)));
+                match (&c.shape, &expected) {
+                    (Some(a), Some(b)) => assert!(Arc::ptr_eq(a, b)),
+                    (None, None) => assert!(c.hosted.is_none()),
+                    _ => panic!("wrong shape for first level {first}"),
+                }
+            });
+            release(handle);
+        }
     }
 
     /// A change is complete only when it was issued and every byte of its
