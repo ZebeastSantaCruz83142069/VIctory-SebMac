@@ -81,6 +81,8 @@ static void init(void){
     }
 }
 static double yof(const double *v){return .2126*v[0]+.7152*v[1]+.0722*v[2];}
+static const float spectrum[][3]={{8,8,8},{8,3,0.28f},{0.28f,1,8},{8,0,0},{0,8,0},{0,0,8}};
+static int spectral;
 static double dawn=.027;
 static void scene(int test,int phase){
     s.sky_least=test==SK_CUSTOM?.015f:.05f;
@@ -100,6 +102,7 @@ static void scene(int test,int phase){
                 if(test==SK_NEGATIVE)v=-INFINITY;
                 if(test==SK_NANONE&&k==2)v=NAN;
                 if(test==SK_HOT||test==SK_CUSTOM||test==SK_DAWN||test==SK_OVERCAST||test==SK_MISSING)v=100;
+                if(test==SK_DAWN)v=spectrum[spectral][k];
             }
             texels[4*j+k]=v;
         }
@@ -144,7 +147,9 @@ static void reference(double dest[4],int trim){
     if(trim&&stock&&best>0){
         double avg=(yof(total)-best)/63,limit=fmax(.05,sorted[62]*4);
         double day=smooth((avg-.0125)/.0375);
-        double effective=1.0/((1-day)/fmin(limit,best)+day/best);
+        double high=fmax(maxvalue[0],fmax(maxvalue[1],maxvalue[2]));
+        double cap=best/(1.0+high/best*(best/fmin(limit,best)-1.0));
+        double effective=1.0/((1-day)/cap+day/best);
         double cut=1-effective/best;
         for(int k=0;k<3;k++)total[k]-=cut*maxvalue[k];
     }
@@ -153,7 +158,9 @@ static void reference(double dest[4],int trim){
         double hue=(1-t)*night[k]+t*.5*(1+total[k]/(64*fmax(mean,1e-6)));
         dest[k]=hue*(s.sky_least+s.sky_gain*pow(mean,s.sky_power));
     }
-    dest[3]=stock?smooth(mean/.05):1;
+    // The gate is initialized to daytime (1) and written only when
+    // SEB_LAMP_CONTACT and the stock profile are both active.
+    dest[3]=trim&&stock?smooth(mean/.05):1;
 }
 static int check(int test){
     float prev[4]={0};
@@ -220,10 +227,37 @@ static int sweep(void){
         flip,change,jump,drift,peak,fail?" FAIL":"");
     return fail;
 }
+static int colors(void){
+    const double levels[]={.0008,.0125,.027,.038,.049,.080};
+    int bad=0;
+    for(spectral=0;spectral<6;spectral++)for(int env=0;env<6;env++){
+        dawn=levels[env];
+        float out[2][2][4];
+        for(int phase=0;phase<2;phase++){
+            scene(SK_DAWN,3+phase);
+            for(int mode=0;mode<2;mode++){
+                run(mode,1,32,out[mode][phase]);
+                double ref[4];reference(ref,mode);
+                for(int k=0;k<4;k++)if(!isfinite(out[mode][phase][k]) || fabs(out[mode][phase][k]-ref[k])>.0001) {
+                    if(bad<6)printf("mismatch spectrum %d env %d phase %d guard %d component %d expected %.7f got %.7f\n",spectral,env,phase,mode,k,ref[k],out[mode][phase][k]);
+                    ++bad;
+                }
+            }
+        }
+        double mx[2]={0};
+        for(int mode=0;mode<2;mode++)for(int k=0;k<3;k++)
+            mx[mode]=fmax(mx[mode],fabs(out[mode][1][k]-out[mode][0][k]));
+        if(env<=1 && mx[1]>.004) ++bad;
+        if(env==5 && fabs(mx[1]-mx[0])>.0001) ++bad;
+        printf("spectral %d environment %.4f plain %.6f guarded %.6f gate %.6f\n",spectral,dawn,mx[0],mx[1],fabs(out[1][1][3]-out[1][0][3]));
+    }
+    return bad;
+}
 int main(void){@autoreleasepool{
     init();int failed=0;
     for(int i=0;i<SK_TOTAL;i++)failed+=check(i);
     failed+=sweep();
+    failed+=colors();
     printf("Sky sweep failures %d\n",failed);
     return failed?1:0;
 }}

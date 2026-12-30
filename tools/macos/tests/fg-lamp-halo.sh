@@ -38,6 +38,12 @@ static const char *names[]={"corona","opaque","same","light-only","off","on","in
 static const float xx[2][4]={{300.37f,748.07f,1123.68f,1627.18f},{355.19f,766.83f,1154.51f,1565.73f}};
 static const float yy[2][4]={{143.12f,265.51f,197.77f,314.36f},{151.11f,394.23f,364.67f,225.39f}};
 static const float *X=xx[0],*Y=yy[0];
+// A marking on the distant wall can share the bulb's color. Distances
+// are measured along its unit normal in output pixels.
+static struct { float nx, ny, offset, halfwidth, rise; } stripe={1,0,12,2,96};
+static float stripeGap(float x,float y){
+    return fabsf(stripe.nx*x+stripe.ny*y-stripe.offset)-stripe.halfwidth;
+}
 static float power(S s, float t) {
     if(s.kind==SC_OFF)return .5f-t;
     if(s.kind==SC_ON)return .5f+t;
@@ -57,13 +63,13 @@ static uint32_t sample(S s,int i,float x,float y,float t) {
     const float b=x-project(s,X[i],t,96,0);
     const float a=y-project(s,Y[i],t,96,1);
     const int patterned=s.kind>=SC_WHITEBAR && s.kind<=SC_FENCE;
-    const int bar=(s.kind==SC_TEXTURE || s.kind==SC_WALL || s.kind==SC_WHITEBAR || s.kind==SC_WARMBAR) && fabsf(b-12)<2;
+    const int bar=(s.kind==SC_TEXTURE || s.kind==SC_WALL || s.kind==SC_WHITEBAR || s.kind==SC_WARMBAR) && stripeGap(b,a)<0;
     float color[3]={bar?112:13,bar?130:16,bar?156:23};
     const float lamp[3]={s.kind==SC_WHITEBAR||s.kind==SC_GRAIN||s.kind==SC_FENCE?219:248,219,s.kind==SC_WHITEBAR||s.kind==SC_GRAIN||s.kind==SC_FENCE?219:157};
     if(patterned){
         // Same-color background makes a color-only veto insufficient.
         const float signal=s.kind==SC_GRAIN||s.kind==SC_WARMGRAIN?16+7*sinf(.75f*b+.26f*a)+8*cosf(.4f*b-.27f*a):
-            s.kind==SC_FENCE? (fabsf(remainderf(b-.25f*a,19))<1.4f?62:0):bar?96:0;
+            s.kind==SC_FENCE? (fabsf(remainderf(b-.25f*a,19))<1.4f?62:0):bar?stripe.rise:0;
         for(int k=0;k<3;k++)color[k]=16+signal*(lamp[k]/219);
     }
     const float pole=fmaxf(0,fminf(1,1.5f*s.scale+.5f-fabsf(u)));
@@ -147,7 +153,7 @@ static void clearRoad(struct maker *m){
         m->prior[i]=nil;m->latest[i]=nil;
     }
 }
-enum Goal { CHANGE, IDENTICAL, CLEAN, RESET, FOLLOW };
+enum Goal { CHANGE, IDENTICAL, CLEAN, RESET, FOLLOW, MARKING, BARE };
 static int component(uint32_t v,int k){return (v>>(8*k))&255;}
 static int compare(struct maker *on,struct maker *off,S s,float time,struct shot a,struct shot b,enum Goal goal){
     uint32_t flags=goal==RESET?1537:513;
@@ -156,14 +162,28 @@ static int compare(struct maker *on,struct maker *off,S s,float time,struct shot
     if(!got||!old){free(got);free(old);return 1;}
     uint32_t *truth=picture(s,time);
     int changed=0,alpha=0,where=0,newbad[3]={0},saved[3]={0},worst[3]={0};
-    long long cost[3]={0};
+    long long cost[3]={0},edgeCost=0;
+    int touched=0,edgeWorst=0;
     for(int j=0;j<OW*OH;j++)if(got[j]!=old[j]){
         changed++;
         alpha+=component(got[j],3)!=component(old[j],3);
         where+=j>=OW*OH/2;
+        int nearEdge=0;
+        if(goal==MARKING)for(int i=0;i<4;i++){
+            float dx=j%OW+.5f-X[i],dy=j/OW+.5f-Y[i];
+            if(fabsf(dx)>=162 || fabsf(dy)>=110)continue;
+            float gap=stripeGap(dx,dy);
+            touched+=gap<0;
+            nearEdge=gap<=1.5f;
+            break;
+        }
         for(int k=0;k<3;k++){
             int target=component(truth[j],k);
             int before=abs(component(old[j],k)-target),after=abs(component(got[j],k)-target);
+            if(nearEdge){
+                if(after-before>edgeWorst)edgeWorst=after-before;
+                edgeCost+=after-before;
+            }
             if(after-before>worst[k])worst[k]=after-before;
             cost[k]+=after-before;
             saved[k]+=before>24&&after<=24;
@@ -174,10 +194,15 @@ static int compare(struct maker *on,struct maker *off,S s,float time,struct shot
     if(goal==CLEAN||goal==IDENTICAL||goal==RESET)fail|=changed!=0;
     if(goal==CLEAN)fail|=marked!=0;
     if(goal==CHANGE)fail|=marked==0||changed<100||saved[1]<50;
+    if(goal==BARE)fail|=!marked||!changed||!saved[1]||cost[0]+cost[1]+cost[2]>=0;
+    if(goal==MARKING)fail|=touched||edgeWorst>2||edgeCost>0;
     for(int k=0;k<3;k++)fail|=newbad[k]>0||worst[k]>5||cost[k]>0;
     printf("%-11s t%+.1f x%+.0f z%+.2f marked %d pixels %d, saved RGB %d/%d/%d new %d/%d/%d worst %d/%d/%d sum %lld/%lld/%lld%s\n",
             names[s.kind],time,s.vx,s.speed,marked,changed,saved[0],saved[1],saved[2],
             newbad[0],newbad[1],newbad[2],worst[0],worst[1],worst[2],cost[0],cost[1],cost[2],fail?" FAIL":"");
+    if(goal==MARKING&&fail)
+        printf("  edge vy %.1f normal %.3f,%.3f offset %.2f width %.2f rise %.1f touched %d worst %d net %lld\n",
+               s.vy,stripe.nx,stripe.ny,stripe.offset,2*stripe.halfwidth,stripe.rise,touched,edgeWorst,edgeCost);
     free(got);free(old);free(truth);return fail;
 }
 static int one(struct maker *on,struct maker *off,S scene,enum Goal goal){
@@ -186,6 +211,45 @@ static int one(struct maker *on,struct maker *off,S scene,enum Goal goal){
         struct shot a=snap(on->dev,scene,-.5f),b=snap(on->dev,scene,.5f);
         return compare(on,off,scene,0,a,b,goal);
     }
+}
+// Run each motion on a clean wall first. A disabled filter cannot pass
+// by ignoring every marking. Then vary both width and intensity, and
+// rotate the marking to cross different parts of the projected glow.
+static int stripeChecks(struct maker *on,struct maker *off){
+    const S moves[]={
+        {-426,8,1.24f,24,SC_HALO,1.9f},{-370,8,1.24f,24,SC_HALO,1.9f},{-314,8,1.24f,24,SC_HALO,1.9f},
+        {528,0,1,22,SC_HALO,0},{792,0,1,22,SC_HALO,0},{-1144,0,1,22,SC_HALO,0},
+        {0,528,1,22,SC_HALO,0},{684,264,1,22,SC_HALO,0}};
+    const float normals[][2]={{0,1},{.70710678f,.70710678f},{.70710678f,-.70710678f},{-.70710678f,-.70710678f}};
+    X=xx[1];Y=yy[1];
+    int fails=0,checked=0,positive=0;
+    for(unsigned i=0;i<sizeof(moves)/sizeof(*moves);++i){
+        S s=moves[i];
+        fails+=one(on,off,s,BARE);
+        ++positive;
+        s.kind=SC_WARMBAR;
+        for(int j=0;j<3;++j){
+            stripe.offset=8.25f+3.75f*j;
+            stripe.nx=1;stripe.ny=0;
+            for(int k=0;k<3;++k){
+                stripe.halfwidth=k?.66f:2.f;
+                stripe.rise=k==0?96.f:k==1?48.f:20.f;
+                fails+=one(on,off,s,MARKING);
+                ++checked;
+            }
+            if(i==1 || i==2 || i==3){
+                stripe.halfwidth=.66f;
+                stripe.rise=48.f;
+                for(unsigned k=0;k<sizeof(normals)/sizeof(*normals);++k){
+                    stripe.nx=normals[k][0];stripe.ny=normals[k][1];
+                    fails+=one(on,off,s,MARKING);
+                    ++checked;
+                }
+            }
+        }
+    }
+    printf("Lamp wall controls %d markings %d failed %d\n",positive,checked,fails);
+    return fails+(positive!=8||checked!=108);
 }
 // Exercise registration directly so invalid depth reaches only mvfg_cut.
 // Mark both halves as depth edges. No rejected tile can mask a bad test.
@@ -372,6 +436,7 @@ int main(void){@autoreleasepool{
         s.kind=SC_WIRE;fail+=one(&on,&off,s,FOLLOW);
         s.kind=SC_INTERRUPTED;fail+=one(&on,&off,s,FOLLOW);
     }
+    fail+=stripeChecks(&on,&off);
     printf("Generated halo failures %d\n",fail);
     return fail?1:0;
 }}
