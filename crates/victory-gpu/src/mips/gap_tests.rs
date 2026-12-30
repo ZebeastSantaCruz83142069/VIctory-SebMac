@@ -122,7 +122,7 @@ impl Texture {
 
     fn advance(&mut self) {
         let shown = &mut self.shown;
-        let mut show = |_: u64, _: &Record, first: u32, _: Arc<Shape>, _: Arc<Hosted>, _: Option<std::time::Instant>, ops: Vec<Op>| {
+        let mut show = |_: u64, _: &Record, first: u32, _: Arc<Shape>, _: Arc<Hosted>, _: Option<std::time::Instant>, ops: Option<Op>| {
             let copied = ops.iter().map(|op| if let Op::Copy { pieces, .. } = op { pieces.len() } else { 0 }).sum();
             shown.push((first, copied));
         };

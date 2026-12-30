@@ -1058,7 +1058,13 @@ pub fn landed(into: Destination, ok: bool) {
             });
             return None;
         }
-        let (added, twice) = cover(&mut b.landed, from, from + len);
+        // A single full request completes this buffer now. There is no
+        // prior range to overlap and no later use for a one-node tree.
+        let (added, twice) = if from == 0 && len == size && b.landed.is_empty() {
+            (size, false)
+        } else {
+            cover(&mut b.landed, from, from + len)
+        };
         b.covered += added;
         b.failed |= !ok;
         if twice {
@@ -1499,8 +1505,8 @@ fn advance_with(store: &mut Store, handle: u64, r: &mut Record, show: &mut impl 
 }
 
 /// What makes a texture a handle's: [`exchange`], or a test's.
-trait Show: FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Option<std::time::Instant>, Vec<Op>) {}
-impl<F: FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Option<std::time::Instant>, Vec<Op>)> Show for F {}
+trait Show: FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Option<std::time::Instant>, Option<Op>) {}
+impl<F: FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Option<std::time::Instant>, Option<Op>)> Show for F {}
 
 /// The change `c` of `handle` is complete: the levels it keeps are copied on
 /// the card from the texture the handle shows into its own, which the
@@ -1526,7 +1532,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
             store.release(name, &hosted);
             return;
         }
-        show(handle, r, c.first, shape.clone(), hosted.clone(), None, Vec::new());
+        show(handle, r, c.first, shape.clone(), hosted.clone(), None, None);
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
             store.release(old_name, old);
         }
@@ -1583,23 +1589,24 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
     // Whether it will hold every piece of its levels, and their hashes.
     let mut whole = missing == 0;
     let mut hashes = c.hashes;
-    let mut ops = Vec::new();
+    let mut copy = None;
     // A resident source supplies every level, including any levels an
     // earlier growth failed to deliver. Queue the same whole-subresource
     // blits as a normal drop. The new texture keeps its original base.
-    let kept: Vec<u32> = if let Some(from) = c.tail {
+    if let Some(from) = c.tail {
         let bytes = hosted.bytes().unwrap_or(0);
         let pieces: Vec<_> = (c.first..layout.desc.mips).map(|level| (level, 0)).collect();
         add(CARD_COPIES, pieces.len() as u64);
         add(CARD_BYTES, bytes);
         add(TAIL_HITS, 1);
         add(TAIL_BYTES, bytes);
-        ops.push(Op::Copy { from, into: hosted.clone(), pieces });
-        Vec::new()
-    } else {
-        (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect()
-    };
-    if !kept.is_empty() {
+        copy = Some(Op::Copy { from, into: hosted.clone(), pieces });
+    }
+    // The copy needs its pieces, but no separate list of their levels.
+    let mut kept = (c.first..layout.desc.mips)
+        .filter(|l| !(c.new.0..c.new.1).contains(l))
+        .peekable();
+    if !from_tail && kept.peek().is_some() {
         match &r.shown {
             Some((_, _, old)) => {
                 // (mac: with the switch of [`gap`], one Metal did not make has no level to copy.)
@@ -1607,7 +1614,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
                 let mut pieces = Vec::new();
                 let mut lacking = 0;
                 let mut bytes = 0;
-                for &level in &kept {
+                for level in kept {
                     for slice in 0..slices {
                         if old.holds(level, slice) && hosted.holds(level, slice) {
                             pieces.push((level, slice));
@@ -1628,12 +1635,13 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
                 add(CARD_COPIES, pieces.len() as u64);
                 add(CARD_BYTES, bytes);
                 if !pieces.is_empty() {
-                    ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), pieces });
+                    copy = Some(Op::Copy { from: old.clone(), into: hosted.clone(), pieces });
                 }
             }
             None => {
                 whole = false;
                 premise(PLACE, || {
+                    let kept: Vec<_> = kept.collect();
                     format!("handle {handle:#x} keeps levels {kept:?} it never held (its first change brought none): not uploaded")
                 });
             }
@@ -1645,7 +1653,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
     if gap::stays(r, c.first, false, whole, &hosted) {
         return;
     }
-    show(handle, r, c.first, shape.clone(), hosted.clone(), (c.new.0 < c.new.1 && !from_tail).then_some(c.asked), ops);
+    show(handle, r, c.first, shape.clone(), hosted.clone(), (c.new.0 < c.new.1 && !from_tail).then_some(c.asked), copy);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
@@ -1659,7 +1667,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
 }
 
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture
-/// from now on, after `ops`: the registry's entry and the ops under the
+/// from now on, after its optional copy: the registry entry and both ops under the
 /// queue's lock, so a drain takes both or neither (its making of the
 /// handle's slots finds the new entry). A texture no drain has sent waits
 /// behind the handle's entry until the drain that takes these ops has
@@ -1672,13 +1680,19 @@ fn exchange(
     shape: Arc<Shape>,
     hosted: Arc<Hosted>,
     asked: Option<std::time::Instant>,
-    mut ops: Vec<Op>,
+    copy: Option<Op>,
 ) {
-    ops.push(Op::Shows { handle, hosted: hosted.clone(), asked });
+    let shows = Op::Shows { handle, hosted: hosted.clone(), asked };
     add(EXCHANGED, 1);
     let mut waiting = OPS.lock().unwrap_or_else(|e| e.into_inner());
     mipcard::handle_shows(handle, r.key, first, shape, hosted);
-    push(&mut waiting, ops);
+    // A change copies either a resident tail or the previous texture,
+    // never both. Append the entire exchange under the same lock and
+    // advertise the resulting count once, with no temporary heap buffer.
+    match copy {
+        Some(copy) => push(&mut waiting, [copy, shows]),
+        None => push(&mut waiting, [shows]),
+    }
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2908,6 +2922,44 @@ mod tests {
             [Op::Copy { from, into, .. }, Op::Shows { hosted, .. }]
                 if Arc::ptr_eq(from, old) && Arc::ptr_eq(into, hosted)
                     && hosted.holds(4, 0) && !hosted.holds(3, 0)));
+        release(handle);
+    }
+
+    #[test]
+    fn two_drops_queue_each_copy_immediately_before_its_exchange() {
+        let _alone = alone();
+        let layout = mipcard::placed_layout(&desc()).unwrap();
+        let handle = hand_out(&range(Kind::InPlace, 0, layout.size));
+        let at = read_into(handle, 0, layout.size) as usize;
+        issued(handle);
+        landed(destination(at, layout.size as usize), true);
+        let initial = take();
+        let Some(Op::Shows { handle: h, hosted: base, asked: Some(_) }) = initial.last() else {
+            panic!("expected the initial exchange after any upload");
+        };
+        assert_eq!(*h, handle);
+
+        // Both changes are ready before the next drain. The second must
+        // read from the first destination, and never from the original.
+        for first in [1, 3] {
+            set_levels(handle, first);
+            issued(handle);
+        }
+        let ops = take();
+        let [
+            Op::Copy { from, into, pieces },
+            Op::Shows { handle: a, hosted: middle, asked: None },
+            Op::Copy { from: next, into: end, pieces: rest },
+            Op::Shows { handle: b, hosted: last, asked: None },
+        ] = ops.as_slice() else {
+            panic!("expected two copy/exchange pairs");
+        };
+        assert_eq!((*a, *b), (handle, handle));
+        assert!(Arc::ptr_eq(from, base) && Arc::ptr_eq(into, middle));
+        assert!(Arc::ptr_eq(next, middle) && Arc::ptr_eq(end, last));
+        assert!(!Arc::ptr_eq(base, middle) && !Arc::ptr_eq(middle, last));
+        assert!(pieces.iter().copied().eq((1..layout.desc.mips).map(|l| (l, 0))));
+        assert!(rest.iter().copied().eq((3..layout.desc.mips).map(|l| (l, 0))));
         release(handle);
     }
 
