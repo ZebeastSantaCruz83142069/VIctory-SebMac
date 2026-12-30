@@ -541,6 +541,7 @@ static unsigned regions(Pose a,Pose m,Pose b,float u,float v) {
 }
 typedef struct {
     uint64_t n, bins[256], candidates, ghosts, leaks, linked, sideN, sideGhosts;
+    uint64_t paintN, paintMiss, bandN, bandMiss;
     double am,bm,ab,blend,gm,ga,gb,temporal,peakMAE;
     int peakPair;
 } Stats;
@@ -588,6 +589,21 @@ static void score(Stats *stats,Previous *prev,int pair,Pose a,Pose m,Pose b,
             if (k==OUTER && fabsf(u+0.5f)>174.0f) {
                 s->sideN+=(am>=96)+(bm>=96);
                 s->sideGhosts+=(am>=96 && 2*ga<am)+(bm>=96 && 2*gb<bm);
+            }
+            // Label challenging center pixels from geometry and the three
+            // independent renders. A dash remains bright in the middle
+            // then disappears. A dark band can pass between two samples
+            // of equally bright lane paint. An endpoint hold fails at
+            // least one class, including a hold chosen by screen contrast.
+            if (k==OUTER && fabsf(u+0.5f)<=174.0f) {
+                if (am<=18 && bm>=96 && pm[1]>=pb[1]+32) {
+                    ++s->paintN;
+                    s->paintMiss+=gm>36;
+                }
+                if (ab<=12 && am>=96 && bm>=96 && pa[1]>=pm[1]+32 && pb[1]>=pm[1]+32) {
+                    ++s->bandN;
+                    s->bandMiss+=gm>36;
+                }
             }
             if (k==INNER) s->leaks+=cyan(pg)<96;
             if (k==OUTER) s->leaks+=cyan(pg)>96;
@@ -680,6 +696,18 @@ static BOOL report(const char *config,int test,Stats *s,Edge *edge,BOOL quality)
                 (unsigned long long)r->ghosts,(unsigned long long)r->candidates,
                 !enough?"EMPTY":clear?"ok":"FAIL");
             if (!enough || !clear) ok=NO;
+            const uint64_t count=r->candidates-r->sideN, misses=r->ghosts-r->sideGhosts;
+            const BOOL coverage=count>=1000 && r->paintN>=64 && r->bandN>=64;
+            // Keep each grid below one fifth. Standard also has enough
+            // fully covered pixels for a separate check on each feature.
+            const BOOL stable=5*misses<count && (DW!=1280 ||
+                (20*misses<count && 5*r->paintMiss<r->paintN && 5*r->bandMiss<r->bandN));
+            printf("bumper center=%llu/%llu paint_error12=%llu/%llu band_error12=%llu/%llu status=%s\n",
+                (unsigned long long)misses,(unsigned long long)count,
+                (unsigned long long)r->paintMiss,(unsigned long long)r->paintN,
+                (unsigned long long)r->bandMiss,(unsigned long long)r->bandN,
+                !coverage?"EMPTY":stable?"ok":"FAIL");
+            if (!coverage || !stable) ok=NO;
         }
     }
     // A well tracked plate and two lamps must beat simple screen substitution.
