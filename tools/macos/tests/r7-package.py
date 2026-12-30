@@ -26,7 +26,7 @@ known = re.search(
     r"grep -Fqx ((?:-e 'Runtime release [^']+'\s+)+)\"\$rt/PROVENANCE\.txt\"; then\s+track_segments=1 archive_tag_required=1",
     start_sh,
 )
-driver_releases = ("v0.1.7", "v0.1.8", pack["RELEASE"])
+driver_releases = ("v0.1.7", "v0.1.8", "v0.1.9", pack["RELEASE"])
 assert known and set(driver_releases) <= set(re.findall(r"-e 'Runtime release ([^']+)'", known.group(1))), known
 
 
@@ -312,7 +312,7 @@ with tempfile.TemporaryDirectory(prefix="sebmac checks ") as base:
                                          env=dict(supplied, FORJAVI_DRY_RUN="1"), text=True)
         for label in ("CPU", "GPU"):
             assert (f"VICTORY_METAL_{label}_TIMES=" in output) == (value == "1"), value
-    # Keep checking the controller driver when rolling back to either prior release.
+    # Keep checking the controller driver when rolling back to any prior release that requires it.
     # Even a consistent list of all other hashes must fail on the missing entry.
     listing = runtime / "RELEASE.sha256"
     metadata = runtime / "PROVENANCE.txt"

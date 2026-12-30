@@ -6,7 +6,7 @@ import SwiftUI
 /// Use the guide at this release tag even when main moves on.
 struct RuntimeSetupButton: View {
     @Environment(\.openURL) private var open
-    private static let guide = ProjectLink.github.url.appending(path: "blob/v0.1.9/docs/sebmac-setup.md")
+    private static let guide = ProjectLink.github.url.appending(path: "blob/\(Builds.releases[0])/docs/sebmac-setup.md")
 
     var body: some View {
         Button { open(Self.guide) } label: {
@@ -15,7 +15,7 @@ struct RuntimeSetupButton: View {
         .buttonStyle(QuietButton())
         .help(Self.guide.absoluteString)
         .accessibilityLabel("Setup guide")
-        .accessibilityHint("Opens the v0.1.9 runtime instructions on GitHub in your browser")
+        .accessibilityHint("Opens the \(Builds.releases[0]) runtime instructions on GitHub in your browser")
     }
 }
 
@@ -129,7 +129,7 @@ struct BuildsPage: View {
                         row(build)
                     }
                 }
-                Text("Builds share your saves. \(Builds.releases.joined(separator: " and ")) prepare Metal pipelines before play. You can choose an older build here at any time.")
+                Text("Builds share your saves. \(Builds.releases.formatted(.list(type: .and))) prepare Metal pipelines before play. You can choose an older build here at any time.")
                     .font(.system(size: 13)).foregroundStyle(Theme.dim)
             }
         }

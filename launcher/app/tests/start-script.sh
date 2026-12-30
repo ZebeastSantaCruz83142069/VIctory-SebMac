@@ -157,7 +157,7 @@ X
     cp "$b/RELEASE.sha256" "$top/complete"
     grep -v 'zver-r7.sh' "$top/complete" > "$b/RELEASE.sha256"
     t=$(run "$h" -- "$b" "$o" "$g"); has 'an incomplete manifest' "$t" 'PROBLEM The build is incomplete'
-    for x in v0.1.7 v0.1.8 v0.1.9; do
+    for x in v0.1.7 v0.1.8 v0.1.9 v0.2.0; do
         echo "Runtime release $x" > "$b/PROVENANCE.txt"
         grep -v '/winebus.so$' "$top/complete" > "$b/RELEASE.sha256"
         (cd "$b" && shasum -a 256 PROVENANCE.txt >> RELEASE.sha256)
@@ -593,7 +593,7 @@ PYTIME
     # A current bridge that could not initialize its archive must never
     # use the pre-release fallback, even when older archives survive.
     local list release n=0; list=$(cat "$b/RELEASE.sha256")
-    for release in v0.1.4 V1.05 v0.1.6 v1.0.6 v0.1.7 v0.1.8 v0.1.9; do
+    for release in v0.1.4 V1.05 v0.1.6 v1.0.6 v0.1.7 v0.1.8 v0.1.9 v0.2.0; do
         n=$((n + 1)); echo "Runtime release $release" > "$b/PROVENANCE.txt"
         (echo "$list"; cd "$b" && shasum -a 256 PROVENANCE.txt) > "$b/RELEASE.sha256"
         echo "VICTORY_POSTFX_BLOOM=$n" > "$o"
