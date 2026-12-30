@@ -17,7 +17,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <string.h>
 typedef uint64_t u64;
 static id<MTLDevice> device;
-static int light_every(void) { return 0; }
+static int light_every(void) { return getenv("TEST_STAGGERED") != NULL; }
 OBJC
     # Use the real library, selection, cached variant and dispatch layout.
     sed -n '/^static id<MTLBuffer> ambient_cells/,/^static NSUInteger ambient_area_width/p
@@ -35,6 +35,18 @@ static id<MTLLibrary> intercept(const char *src, const char *flag, MTLCompileOpt
             return nil;
         }
         assert([(NSNumber *)opt.preprocessorMacros[@"AMBIENT_COVERAGE"] intValue]==0);
+        retried++;
+    }
+    if (getenv("REFUSE_BULBS") && [(NSNumber *)opt.preprocessorMacros[@"AMBIENT_DEPTH_CACHE"] intValue]) {
+        assert([(NSNumber *)opt.preprocessorMacros[@"AMBIENT_POSTS"] intValue]==1);
+        assert([(NSNumber *)opt.preprocessorMacros[@"AMBIENT_LIGHT_GRID"] intValue]==1);
+        assert([(NSNumber *)opt.preprocessorMacros[@"AMBIENT_ROWS"] intValue]==1);
+        if (!postsRequested) {
+            assert([(NSNumber *)opt.preprocessorMacros[@"AMBIENT_BULBS"] intValue]==1);
+            postsRequested++;
+            return nil;
+        }
+        assert(!opt.preprocessorMacros[@"AMBIENT_BULBS"]);
         retried++;
     }
     if (getenv("REFUSE_FOUR") && [(NSNumber *)opt.preprocessorMacros[@"AMBIENT_DEPTH_CACHE"] intValue]) {
@@ -76,6 +88,7 @@ static id<MTLLibrary> intercept(const char *src, const char *flag, MTLCompileOpt
 OBJC
     # Simulate refusal of just the gather in one or both compiled sets.
     sed -n '/^static int light_every(void);$/,/^    return pass < 7 ? made/p' "$src" |
+        sed 's/ambient_points = \[device newBufferWithLength:160 \* 90 \* 112/ambient_points = getenv("REFUSE_EXTRA") ? nil : [device newBufferWithLength:160 * 90 * 112/' |
         sed 's/ambient_points = \[device newBufferWithLength:160 \* 90 \* 64/ambient_points = getenv("REFUSE_ROWS") ? nil : [device newBufferWithLength:160 * 90 * 64/; s/result->opt = opt;/result->opt = opt; if (getenv("REFUSE_GATHER") \&\& attempt < atoi(getenv("REFUSE_GATHER"))) made[3] = nil;/'
     cat <<'OBJC'
 }
@@ -215,6 +228,22 @@ int main(void) {
             puts("Refused mixed samples recovered with both depth layers.");
             return 0;
         }
+        if (getenv("TEST_BULBS")) {
+            const struct ambient_programs *first=ambient_compile(ambient_opt()), *actual=first;
+            const int compile=getenv("REFUSE_BULBS")!=NULL, memory=getenv("REFUSE_EXTRA")!=NULL;
+            const int rows=getenv("REFUSE_ROWS")!=NULL, alternate=getenv("TEST_OTHER")!=NULL;
+            assert(first->bulbs==(!compile&&!alternate));
+            if(compile) assert(postsRequested==1 && retried==1);
+            if(memory) actual=ambient_compile_set(ambient_opt(),rows?2:3);
+            assert(actual->bulbs==(!memory&&!compile&&!alternate));
+            assert(actual->grid==!rows && actual->posts && ambient_depth);
+            assert(ambient_points.length==160*90*(actual->bulbs?112:rows?48:64));
+            assert(ambient_cached_gather==actual->gather && ambient_cached_raise==actual->raise);
+            assert(ambient_cached_air==actual->air && ambient_cached_hold==actual->hold);
+            printf("Secondary probes compile=%d allocation=%d rows=%d alternative=%d bytes=%lu\n",
+                    compile,memory,rows,alternate,(unsigned long)ambient_points.length);
+            return 0;
+        }
         if (getenv("REFUSE_FOUR")) {
             assert(postsRequested==1 && retried==1 && ambient_depth);
             assert(!ambient_compile(ambient_opt())->unroll4 && ambient_compile(ambient_opt())->grid);
@@ -272,10 +301,22 @@ VICTORY_AMBIENT_LAYERS=48 "$tmp/test"
 REFUSE_GATHER=1 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
 REFUSE_GATHER=2 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
 REFUSE_POSTS=1 VICTORY_AMBIENT_GATHER4=0 VICTORY_AMBIENT_GRID=0 VICTORY_AMBIENT_POSTS=1 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
-REFUSE_FOUR=1 VICTORY_AMBIENT_GATHER4=1 VICTORY_AMBIENT_GRID=1 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
-REFUSE_ROWS=1 VICTORY_AMBIENT_GRID=1 VICTORY_AMBIENT_POSTS=1 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
-REFUSE_GRID=1 VICTORY_AMBIENT_GATHER4=0 VICTORY_AMBIENT_GRID=1 VICTORY_AMBIENT_POSTS=1 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
+REFUSE_FOUR=1 VICTORY_AMBIENT_BULBS=0 VICTORY_AMBIENT_GATHER4=1 VICTORY_AMBIENT_GRID=1 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
+REFUSE_ROWS=1 VICTORY_AMBIENT_BULBS=0 VICTORY_AMBIENT_GRID=1 VICTORY_AMBIENT_POSTS=1 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
+REFUSE_GRID=1 VICTORY_AMBIENT_BULBS=0 VICTORY_AMBIENT_GATHER4=0 VICTORY_AMBIENT_GRID=1 VICTORY_AMBIENT_POSTS=1 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
 REFUSE_COVERAGE=1 VICTORY_AMBIENT_COVERAGE=1 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
 export VICTORY_METAL_AMBIENT_OPT=depth,g84 TEST_SCALAR=1
 VICTORY_AMBIENT_LAYERS=1 "$tmp/test"
 VICTORY_AMBIENT_LAYERS=48 "$tmp/test"
+
+# Exercise each fallback with the active Standard selectors.
+export TEST_BULBS=1 VICTORY_AMBIENT_BULBS=1 VICTORY_AMBIENT_GRID=1 VICTORY_AMBIENT_POSTS=1
+export VICTORY_METAL_AMBIENT_OPT=depth,g84,area VICTORY_AMBIENT_LAYERS=1 VICTORY_AMBIENT_COVERAGE=1
+"$tmp/test"
+REFUSE_BULBS=1 "$tmp/test"
+REFUSE_EXTRA=1 "$tmp/test"
+REFUSE_EXTRA=1 REFUSE_ROWS=1 "$tmp/test"
+TEST_OTHER=1 VICTORY_AMBIENT_LAYERS=48 "$tmp/test"
+TEST_OTHER=1 VICTORY_AMBIENT_COVERAGE=0 "$tmp/test"
+TEST_OTHER=1 VICTORY_METAL_AMBIENT_OPT=depth,area "$tmp/test"
+TEST_OTHER=1 TEST_STAGGERED=1 "$tmp/test"

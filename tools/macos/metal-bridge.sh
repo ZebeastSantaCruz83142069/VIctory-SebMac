@@ -14593,7 +14593,11 @@ static const char *AMBIENT_SOURCE =
     "static inline float off_line(float a, float b, float c, int from, int at, int to) {\n"
     "    return to > from ? abs(b - mix(a, c, float(at - from) / float(to - from))) : 0.0f;\n"
     "}\n"
+    "#if AMBIENT_POSTS && AMBIENT_BULBS\n"
+    "static inline int2 point_texel(texture2d<float, access::read> depth, uint2 at, float2 size, thread int2 &extra) {\n"
+    "#else\n"
     "static inline int2 point_texel(texture2d<float, access::read> depth, uint2 at, float2 size) {\n"
+    "#endif\n"
     "    float2 tile = size / float2(PX, PY);\n"
     "    int2 mid = int2((float2(at) + 0.5f) * tile), low = mid, high = mid;\n"
     "    float here = depth.read(uint2(mid)).x, least = here, most = here;\n"
@@ -14643,10 +14647,81 @@ static const char *AMBIENT_SOURCE =
     "            }\n"
     "        }\n"
     "    }\n"
+    "#if !AMBIENT_BULBS\n"
     "    if (!(most > 1.1f * least)) return mid;\n"
     "#endif\n"
+    "#endif\n"
+    "#if AMBIENT_POSTS && AMBIENT_BULBS\n"
+    "    bool edgePoint = most > 1.1f * least && bend > 0.3f * (most - least);\n"
+    "    bool odd = ((at.x + at.y) & 1u) != 0u;\n"
+    "    int2 primary = edgePoint ? (odd ? high : low) : mid;\n"
+    "    if (all(tile == 8.0f)) {\n"
+    "        bool chooseHigh = edgePoint ? odd : here > 0.5f * (least + most);\n"
+    "        int2 missing = chooseHigh ? low : high;\n"
+    "        float wanted = chooseHigh ? least : most;\n"
+    "        float other = chooseHigh ? most : least;\n"
+    "        bool candidate = false;\n"
+    "        if (most > 1.5f * least) {\n"
+    "            uint support = 0u;\n"
+    "            for (uint k = 0; k < 16u; ++k)\n"
+    "                support += abs(v[k] - other) <= 0.05f * other ? 1u :\n"
+    "                           abs(v[k] - wanted) <= 0.05f * wanted ? 0u : 32u;\n"
+    "            candidate = support >= 12u && support <= 16u;\n"
+    "        } else if (most <= 1.05f * least) {\n"
+    "            // A short piece can fall between both rows or columns of\n"
+    "            // the original cross. Preserve the primary and find the\n"
+    "            // missing surface with one bit per remaining depth tap.\n"
+    "            const int2 start = int2(at) * 8;\n"
+    "            const float below = least * (1.0f / 1.5f), above = most * 1.5f;\n"
+    "            uint hits = 0u;\n"
+    "#pragma clang loop unroll(full)\n"
+    "            for (uint k = 0; k < 16u; ++k) {\n"
+    "                int2 pos = int2(2u * (k & 3u), (0x7510u >> (k & 12u)) & 7u);\n"
+    "                float a = depth.read(uint2(start + pos)).x;\n"
+    "                float b = depth.read(uint2(start + pos.yx)).x;\n"
+    "                uint both = uint(a < below || a > above) | (uint(b < below || b > above) << 1u);\n"
+    "                hits |= both << (2u * k);\n"
+    "            }\n"
+    "            if (hits) {\n"
+    "                uint bit = ctz(hits), k = bit >> 1u;\n"
+    "                int2 pos = int2(2u * (k & 3u), (0x7510u >> (k & 12u)) & 7u);\n"
+    "                missing = start + ((bit & 1u) == 0u ? pos : pos.yx);\n"
+    "                wanted = depth.read(uint2(missing)).x;\n"
+    "                other = here;\n"
+    "                candidate = true;\n"
+    "            }\n"
+    "        }\n"
+    "        if (candidate) {\n"
+    "            const int2 offset[] = {int2(8,0), int2(-8,0), int2(0,8), int2(0,-8)};\n"
+    "            // A depth clear, invalid value or lone noisy pixel does\n"
+    "            // not establish a physical surface.\n"
+    "            bool alone = as_type<uint>(wanted) <= as_type<uint>(1.0f) && wanted > 1e-7f;\n"
+    "            bool connected = false;\n"
+    "            for (uint k = 0; k < 4u; ++k) {\n"
+    "                int2 q = clamp(missing + offset[k], int2(0), int2(size) - 1);\n"
+    "                float z = depth.read(uint2(q)).x;\n"
+    "                alone = alone && abs(z - other) <= 0.05f * other;\n"
+    "                int2 edge = clamp(missing + offset[k] / 8, int2(0), int2(size) - 1);\n"
+    "                float same = depth.read(uint2(edge)).x;\n"
+    "                connected = connected || (any(edge != missing) && abs(same - wanted) <= 0.04f * wanted);\n"
+    "            }\n"
+    "            // An inclined one-pixel arm can touch only at corners.\n"
+    "            if (alone && !connected) {\n"
+    "                for (uint k = 0; k < 4u; ++k) {\n"
+    "                    int2 step = int2(k & 1u, k >> 1u) * 2 - 1;\n"
+    "                    int2 q = clamp(missing + step, int2(0), int2(size) - 1);\n"
+    "                    float z = depth.read(uint2(q)).x;\n"
+    "                    connected = connected || (any(q != missing) && abs(z - wanted) <= 0.04f * wanted);\n"
+    "                }\n"
+    "            }\n"
+    "            if (alone && connected) extra = missing;\n"
+    "        }\n"
+    "    }\n"
+    "    return primary;\n"
+    "#else\n"
     "    if (!(bend > 0.3f * (most - least))) return mid;\n"
     "    return ((at.x + at.y) & 1u) != 0u ? high : low;\n"
+    "#endif\n"
     "}\n"
     "#if AMBIENT_LIGHT_GRID\n"
     "static inline float3 grid_color(device const float4 *points, uint x, uint y) {\n"
@@ -14702,10 +14777,17 @@ static const char *AMBIENT_SOURCE =
     "                           device float *sample_z [[buffer(3)]],\n"
     "#endif\n"
     "                           constant AmbientSet &s [[buffer(2)]], texture2d<float, access::read> depth [[texture(1)]],\n"
+    "#if AMBIENT_POSTS && AMBIENT_BULBS\n"
+    "                           uint lane [[thread_index_in_simdgroup]],\n"
+    "#endif\n"
     "                           uint2 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= PX || at.y >= PY) return;\n"
     "    float2 size = float2(s.width, s.height);\n"
-    "#if AMBIENT_POINTS\n"
+    "#if AMBIENT_POSTS && AMBIENT_BULBS\n"
+    "    int2 extra = int2(-1);\n"
+    "    int2 texel = point_texel(depth, at, size, extra);\n"
+    "    float3 p = seen(depth, texel, size, s.near_z, s.tan_y);\n"
+    "#elif AMBIENT_POINTS\n"
     "    float3 p = seen(depth, point_texel(depth, at, size), size, s.near_z, s.tan_y);\n"
     "#else\n"
     "    float3 p = seen(depth, int2((float2(at) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y);\n"
@@ -14778,7 +14860,71 @@ static const char *AMBIENT_SOURCE =
     "    points[at0]      = float4(red / whole - light.x * toward, light.x);\n"
     "    points[at0 + 1u] = float4(green / whole - light.y * toward, light.y);\n"
     "    points[at0 + 2u] = float4(blue / whole - light.z * toward, light.z);\n"
-    "#if AMBIENT_ROWS\n"
+    "#if AMBIENT_POSTS && AMBIENT_BULBS\n"
+    "    // Share each sparse secondary evaluation across active lanes. Use\n"
+    "    // lane ranks to cover every cell even at a partial tile row.\n"
+    "    uint target = at.y * PX + at.x;\n"
+    "    float3 additional = extra.x < 0 ? float3(0.0f) : seen(depth, extra, size, s.near_z, s.tan_y);\n"
+    "    // In an 8x4 group, XOR 1, 8 and 9 identify the other three\n"
+    "    // adjacent probes in a 2x2 block. All are inside the rescue radius,\n"
+    "    // including the last two rows. A 4% match covers the entire 5%\n"
+    "    // secondary interval within the ordinary 10% rescue threshold.\n"
+    "    if (simd_sum(uint(extra.x >= 0)) != 0u) {\n"
+    "        float3 adjacent = float3(simd_shuffle(p.z, ushort(lane ^ 1u)),\n"
+    "                                 simd_shuffle(p.z, ushort(lane ^ 8u)),\n"
+    "                                 simd_shuffle(p.z, ushort(lane ^ 9u)));\n"
+    "        if (any(abs(adjacent - additional.z) < 0.04f * additional.z))\n"
+    "            additional.z = 0.0f;\n"
+    "    }\n"
+    "    points[3u * PX * PY + target] = float4(light, additional.z);\n"
+    "    if (simd_max(additional.z) <= 0.0f) return;\n"
+    "    uint owner = additional.z > 0.0f ? lane : 1024u;\n"
+    "    uint rank = simd_prefix_inclusive_sum(1u) - 1u;\n"
+    "    uint step = simd_sum(1u);\n"
+    "    for (;;) {\n"
+    "        uint which = simd_min(owner);\n"
+    "        if (which == 1024u) break;\n"
+    "        float3 center = simd_shuffle(additional, ushort(which));\n"
+    "        float radius = 0.25f + 0.0025f * center.z * center.z;\n"
+    "        float4 rr = float4(0.0f), gg = float4(0.0f), bb = float4(0.0f), total = float4(0.0f);\n"
+    "#if AMBIENT_LAYERS\n"
+    "        const uint frontCount = GX * GY;\n"
+    "        const uint limit = frontCount + behind;\n"
+    "#else\n"
+    "        const uint limit = CELLS;\n"
+    "#endif\n"
+    "        for (uint j = rank; j < limit; j += step) {\n"
+    "            uint i = j;\n"
+    "            uint index = CELLS + 1u + i;\n"
+    "#if AMBIENT_LAYERS\n"
+    "            if (j >= frontCount) {\n"
+    "                uint k = j - frontCount;\n"
+    "                i = FAR_AT + uint(cells[COUNT_AT + 1u + k / 4u][k & 3u]);\n"
+    "                index = CELLS + i;\n"
+    "            }\n"
+    "#endif\n"
+    "            float4 c = cells[index];\n"
+    "            float3 d = c.xyz - center;\n"
+    "            float dd = dot(d, d);\n"
+    "            float w = c.w / (dd + radius);\n"
+    "            float4 ray = float4(d / sqrt(dd + 0.25f * radius), 1.0f);\n"
+    "            float3 tint = cells[i].xyz * w;\n"
+    "            total += w * ray;\n"
+    "            rr += tint.x * ray; gg += tint.y * ray; bb += tint.z * ray;\n"
+    "        }\n"
+    "        total = simd_sum(total);\n"
+    "        float norm = 1.0f / max(total.w, 1e-6f);\n"
+    "        rr = simd_sum(rr) * norm; gg = simd_sum(gg) * norm; bb = simd_sum(bb) * norm;\n"
+    "        if (lane == which) {\n"
+    "            uint q = 4u * PX * PY + 3u * target;\n"
+    "            float3 view = total.xyz * norm;\n"
+    "            points[q] = float4(rr.xyz - rr.w * view, rr.w);\n"
+    "            points[q + 1u] = float4(gg.xyz - gg.w * view, gg.w);\n"
+    "            points[q + 2u] = float4(bb.xyz - bb.w * view, bb.w);\n"
+    "            owner = 1024u;\n"
+    "        }\n"
+    "    }\n"
+    "#elif AMBIENT_ROWS\n"
     "    // A contiguous row of light values for the reflection and air\n"
     "    // passes, leaving the existing directional layout intact.\n"
     "    points[3u * PX * PY + at.y * PX + at.x] = float4(light, 0.0f);\n"
@@ -14945,6 +15091,9 @@ static const char *AMBIENT_SOURCE =
     "#if AMBIENT_POINTS\n"
     "        if (support < 0.38f) {\n"
     "            float rescue = 1.0f - smoothstep(0.03f, 0.38f, support);\n"
+    "#if AMBIENT_POSTS && AMBIENT_BULBS\n"
+    "            float before = sum;\n"
+    "#endif\n"
     "            for (int k = 0; k < 16; k++) {\n"
     "                int2 o = int2(k & 3, k >> 2) - 1;\n"
     "                // A single correct-depth corner can have nearly zero\n"
@@ -14963,6 +15112,18 @@ static const char *AMBIENT_SOURCE =
     "                uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
     "                sr += w * points[at0]; sg += w * points[at0 + 1u]; sb += w * points[at0 + 2u]; sum += w;\n"
     "            }\n"
+    "#if AMBIENT_POSTS && AMBIENT_BULBS\n"
+    "            // A valid primary or rescue sample keeps its exact lighting.\n"
+    "            if (support == 0.0f && before == sum) {\n"
+    "                uint t = (at.y >> 3u) * PX + (at.x >> 3u);\n"
+    "                if (all(size == float2(PX * 8u, PY * 8u)) &&\n"
+    "                    abs(points[3u * PX * PY + t].w - c.z) < 0.05f * c.z) {\n"
+    "                    uint q = 4u * PX * PY + 3u * t;\n"
+    "                    sr = points[q]; sg = points[q + 1u]; sb = points[q + 2u];\n"
+    "                    sum = 1.0f;\n"
+    "                }\n"
+    "            }\n"
+    "#endif\n"
     "        }\n"
     "#endif\n"
     "#if AMBIENT_SHADE\n"
@@ -15127,6 +15288,7 @@ struct ambient_programs {
     int separate;
     int posts;
     int grid;
+    int bulbs;
     int unroll4;
     NSUInteger area_width;
     unsigned opt;
@@ -15134,10 +15296,11 @@ struct ambient_programs {
 };
 static const struct ambient_programs *ambient_compile_set(unsigned options, int attempt)
 {
-    // Two normal attempts. The third immutable set is only used if
-    // allocation of the extra light row failed at first real use.
-    static struct ambient_programs sets[3];
-    static dispatch_once_t once[3];
+    // Sets 0 and 1 serve the initial preparation and first-use retry.
+    // A failed allocation may need an immutable fallback family with
+    // ordinary points (2) or light rows without secondary probes (3).
+    static struct ambient_programs sets[4];
+    static dispatch_once_t once[4];
     struct ambient_programs *result = &sets[attempt];
     dispatch_once(&once[attempt], ^{
         __strong id<MTLComputePipelineState> *made = result->made;
@@ -15224,7 +15387,12 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
             const char *posts = getenv("VICTORY_AMBIENT_POSTS");
             int mode = use_edges && posts && !strcmp(posts, "1") ? 2 : use_edges;
             const char *grid = getenv("VICTORY_AMBIENT_GRID");
-            int blend = attempt < 2 && use_edges && grid && !strcmp(grid, "1");
+            int blend = attempt != 2 && use_edges && grid && !strcmp(grid, "1");
+            const char *bulbs = getenv("VICTORY_AMBIENT_BULBS");
+            // A staggered gather can expose last frame's secondary
+            // surfaces to the current camera instead of measured geometry.
+            int isolated = attempt < 2 && mode == 2 && blend && result->separate && layers == 1 && !light_every() &&
+                           opt == (AO_DEPTH | AO_G84 | AO_AREA) && bulbs && !strcmp(bulbs, "1");
             const char *four = getenv("VICTORY_AMBIENT_GATHER4");
             int unroll4 = use_edges && !(opt & AO_UNROLL) && four && !strcmp(four, "1");
             for (int edges = mode; edges >= 0;) {
@@ -15237,6 +15405,7 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
                     macros[@"AMBIENT_LIGHT_GRID"] = @1;
                     macros[@"AMBIENT_ROWS"] = @1;
                 }
+                if (isolated) macros[@"AMBIENT_BULBS"] = @1;
                 if (unroll4) macros[@"AMBIENT_UNROLL"] = @4;
                 cc.preprocessorMacros = macros;
                 id<MTLLibrary> cached = rgb9_library(AMBIENT_SOURCE, "VICTORY_AMBIENT_FAST_PACK", cc, &e);
@@ -15247,13 +15416,20 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
                     id<MTLFunction> f = [cached newFunctionWithName:names[i + 3]];
                     if (!f || !(family[i] = [device newComputePipelineStateWithFunction:f error:&e])) break;
                 }
-                if (i == count && (!result->large_groups || family[1].maxTotalThreadsPerThreadgroup >= 1024)) {
+                if (i == count && (!result->large_groups || family[1].maxTotalThreadsPerThreadgroup >= 1024) &&
+                    (!isolated || (family[0].threadExecutionWidth == 32 && family[0].maxTotalThreadsPerThreadgroup >= 32))) {
+                    result->bulbs = isolated;
                     result->posts = edges == 2;
                     result->grid = blend;
                     result->unroll4 = unroll4;
                     result->gather = family[0]; result->raise = family[1];
                     result->air = family[2]; result->hold = family[3];
                     break;
+                }
+                if (isolated) {
+                    fprintf(stderr, "victory_metal: secondary probes unavailable, retaining continuous light grid\n");
+                    isolated = 0;
+                    continue;
                 }
                 if (unroll4) {
                     fprintf(stderr, "victory_metal: four-cell gather unavailable, retrying ordinary gather\n");
@@ -15316,7 +15492,15 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             programs = retry;
         }
         const MTLResourceOptions storage = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
-        if (programs->grid) {
+        if (programs->bulbs) {
+            ambient_points = [device newBufferWithLength:160 * 90 * 112 options:storage];
+            if (!ambient_points) {
+                fprintf(stderr, "victory_metal: no room for secondary probes, retaining continuous light grid\n");
+                programs = ambient_compile_set(options, 3);
+                if (!ambient_complete(programs)) { programs = NULL; return; }
+            }
+        }
+        if (programs->grid && !programs->bulbs) {
             ambient_points = [device newBufferWithLength:160 * 90 * 64 options:storage];
             if (!ambient_points) {
                 fprintf(stderr, "victory_metal: no room for light rows, retrying ordinary lighting grid\n");
@@ -15344,6 +15528,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                 fprintf(stderr, "victory_metal: VICTORY_AMBIENT_POINTS: near and far edge samples active\n");
                 if (programs->posts) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_POSTS: thin-post samples active\n");
                 if (programs->grid) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_GRID: continuous light grid active\n");
+                if (programs->bulbs) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_BULBS: isolated-surface probes active at 1280x720\n");
                 if (programs->unroll4) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_GATHER4: four-cell gather active\n");
             }
         }
