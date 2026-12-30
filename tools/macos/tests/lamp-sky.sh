@@ -81,11 +81,12 @@ static void init(void){
     }
 }
 static double yof(const double *v){return .2126*v[0]+.7152*v[1]+.0722*v[2];}
+static double dawn=.027;
 static void scene(int test,int phase){
     s.sky_least=test==SK_CUSTOM?.015f:.05f;
     s.sky_width=test==SK_MISSING?0:64;
     for(int j=0;j<64*64;j++){
-        double level=test==SK_SUN?.21:test==SK_DAWN?.027:test==SK_OVERCAST?.10:test==SK_FLASH?3:.0008;
+        double level=test==SK_SUN?.21:test==SK_DAWN?dawn:test==SK_OVERCAST?.10:test==SK_FLASH?3:.0008;
         int hot=(j/64==4 && j%64==phase);
         if(test==SK_STEADY&&j%8==4&&j/64==4)level=2;
         // Two moderate lights keep the sky dark enough that the isolated
@@ -142,7 +143,9 @@ static void reference(double dest[4],int trim){
     int stock=s.sky_least==.05f;
     if(trim&&stock&&best>0){
         double avg=(yof(total)-best)/63,limit=fmax(.05,sorted[62]*4);
-        double cut=fmax(0,1-limit/best)*(1-smooth((avg-.0125)/.0375));
+        double day=smooth((avg-.0125)/.0375);
+        double effective=1.0/((1-day)/fmin(limit,best)+day/best);
+        double cut=1-effective/best;
         for(int k=0;k<3;k++)total[k]-=cut*maxvalue[k];
     }
     double mean=yof(total)/64,t=fmin(1,mean/.05);
@@ -176,6 +179,7 @@ static int check(int test){
         memcpy(prev,guard,sizeof prev);
     }
     int fail=bad||baseline>.0001||worst>.0001||scalar>.0001;
+    if(test==SK_DAWN)fail|=flip>.08||jump>.005;
     if(test==SK_HOT)fail|=flip>.01||jump>.004||untrimmed<.04;
     if(test==SK_BADGREEN||test==SK_BADALL||test==SK_NEGATIVE||test==SK_NANONE)fail|=flip>.001||jump>.001;
     if(test!=SK_HOT&&test!=SK_DAWN)fail|=untrimmed>.0001;
@@ -184,9 +188,42 @@ static int check(int test){
            names[test],jump,flip,untrimmed,worst,scalar,fail?" FAIL":"");
     return fail;
 }
+// Cross dusk with a steady point, and also blink the point as it
+// crosses the 8x8 grid. Distinguish clipping flicker from a fast change
+// in exposure caused by the ambient sky itself.
+static int sweep(void){
+    int bad=0;
+    double flip=0,jump=0,drift=0,peak=0,change=0;
+    float last[4]={0};
+    for(int i=0;i<=60;i++){
+        dawn=i*.001;
+        float v[2][4];
+        for(int j=0;j<2;j++){
+            scene(SK_DAWN,3+j);
+            run(SK_GUARDED,1,32,v[j]);
+            double ref[4];reference(ref,1);
+            for(int k=0;k<4;k++){
+                bad+=!isfinite(v[j][k]);
+                peak=fmax(peak,fabs(ref[k]-v[j][k]));
+            }
+        }
+        double step=fabs(v[1][3]-v[0][3]);
+        if(step>flip){flip=step;change=dawn;}
+        for(int k=0;k<3;k++){
+            jump=fmax(jump,fabs(v[1][k]-v[0][k]));
+            if(i)drift=fmax(drift,fabs(v[1][k]-last[k]));
+        }
+        memcpy(last,v[1],sizeof last);
+    }
+    int fail=bad||peak>.0001||flip>.16||drift>.005;
+    printf("dusk range gate %.6f at %.3f RGB pulse %.6f brightness step %.6f CPU error %.6f%s\n",
+        flip,change,jump,drift,peak,fail?" FAIL":"");
+    return fail;
+}
 int main(void){@autoreleasepool{
     init();int failed=0;
     for(int i=0;i<SK_TOTAL;i++)failed+=check(i);
+    failed+=sweep();
     printf("Sky sweep failures %d\n",failed);
     return failed?1:0;
 }}

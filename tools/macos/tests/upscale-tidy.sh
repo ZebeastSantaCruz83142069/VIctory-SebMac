@@ -172,7 +172,7 @@ static int tidy_edges(void) {
 }
 int main(int argc, char **argv) {
     @autoreleasepool {
-        const int wires = getenv("VICTORY_METALFX_WIRES") != NULL, dither = getenv("VICTORY_METALFX_DITHER") != NULL, gen = getenv("VICTORY_FRAMEGEN") != NULL;
+        const int wires = getenv("VICTORY_METALFX_WIRES") != NULL, dither = getenv("VICTORY_METALFX_DITHER") != NULL, gen = fg_on();
         struct init_args setup = { .abi = ABI, .completion = (u64)&done, .errors = (u64)&errors, .gpu_ns = (u64)&ns };
         init(&setup);
         if (!setup.ok) { fprintf(stderr, "%s\n", setup.err); return 1; }
@@ -265,6 +265,7 @@ sdk=$(sed -n '/| \/usr\/bin\/clang -arch x86_64 -mmacosx-version-min=15.0/,$p' "
 run() { name=$1; shift; env VICTORY_METALFX_CLEAN_INPUT=0 VICTORY_METAL_CACHE="$tmp" VICTORY_METAL_UPSCALER=metalfx "$@" "$tmp/t" 2>"$tmp/$name.err" || { tail -5 "$tmp/$name.err"; exit 1; }; }
 run edges VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1 VICTORY_FRAMEGEN=mvfg TIDY_EDGE_ONLY=1
 run off
+run explicit-off VICTORY_FRAMEGEN=off VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1
 run both VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1
 run wires VICTORY_METALFX_WIRES=1
 run dither VICTORY_METALFX_DITHER=1
