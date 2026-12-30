@@ -15989,6 +15989,61 @@ static const char *UPSCALE_TIDY_SOURCE =
     "// The title's noise at a pixel, in one of the 8 places of its cycle: a wire's pixel is drawn where its opacity is above it.\n"
     "static float clean_noise(int2 p, uint place) { const float2 q = float2(p)+0.5f+5.588238f*float(place+9u); return fract(52.9829189f*fract(0.06711056f*q.x+0.00583715f*q.y)); }\n"
     "constexpr sampler CLEAN_AT(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
+    "// Repair only a corrupt half-float sample. Standalone cleanup and an\n"
+    "// explicit input clamp retain their old behavior. A complete opposing\n"
+    "// pair must see this same surface. An isolated foreground edge cannot\n"
+    "// borrow a bright background, or a neighbor from another frame.\n"
+    "static inline half4 tidy_read(texture2d<half,access::read> color,\n"
+    "                              depth2d<float,access::sample> depth, uint2 at, int2 top) {\n"
+    "    half4 center = color.read(at);\n"
+    "#if REPAIR_INPUT\n"
+    "    ushort3 bits = as_type<ushort3>(center.rgb);\n"
+    "    bool3 invalid = (bits & ushort3(0x7c00)) == ushort3(0x7c00);\n"
+    "    if (any(invalid)) {\n"
+    "        invalid = invalid || bits >= ushort3(0x8001);\n"
+    "        const float3 validCenter = float3(select(center.rgb,half3(0),invalid));\n"
+    "        const float2 inv = 1.0f / float2(top+1);\n"
+    "        const float z = depth.sample(CLEAN_AT, (float2(at)+0.5f)*inv, level(0.0f));\n"
+    "        if (as_type<uint>(z) > as_type<uint>(1.0f)) return select(center,half4(0),bool4(invalid,false));\n"
+    "        const float tolerance = z * 0.025f;\n"
+    "        float3 answer = float3(0);\n"
+    "        float best = 0.20f;\n"
+    "        for (int i=0; i<2; ++i) {\n"
+    "            int2 d = (i == 0) ? int2(1,0) : int2(0,1);\n"
+    "            int2 a = int2(at)-d, b = int2(at)+d;\n"
+    "            if (any(a<0) || any(b>top)) continue;\n"
+    "            float za = depth.sample(CLEAN_AT, (float2(a)+0.5f)*inv, level(0.0f));\n"
+    "            float zb = depth.sample(CLEAN_AT, (float2(b)+0.5f)*inv, level(0.0f));\n"
+    "            if (max(as_type<uint>(za),as_type<uint>(zb)) > as_type<uint>(1.0f)) continue;\n"
+    "            if (!(abs(z-za) <= tolerance && abs(z-zb) <= tolerance)) continue;\n"
+    "            half3 x = color.read(uint2(a)).rgb, y = color.read(uint2(b)).rgb;\n"
+    "            if (any(as_type<ushort3>(x) >= ushort3(0x7c00)) ||\n"
+    "                any(as_type<ushort3>(y) >= ushort3(0x7c00))) continue;\n"
+    "            float3 lo = float3(x), hi = float3(y);\n"
+    "            float3 mid = (lo+hi)*0.5f;\n"
+    "            // A valid dark component at the center can rule out a\n"
+    "            // bright pair on a different material at the same depth.\n"
+    "            if (any((!invalid) && mid > validCenter*2.0f+0.05f)) continue;\n"
+    "            float3 diff = abs(lo-hi)/(mid+0.015625f);\n"
+    "            float error = max(diff.r,max(diff.g,diff.b));\n"
+    "            // Both directions agree internally. At a color boundary,\n"
+    "            // prefer the dimmer estimate for a disputed channel so a\n"
+    "            // saturated stripe cannot spill across a missing sample.\n"
+    "            if (best < 0.20f && error < 0.20f) {\n"
+    "                const float3 low = min(mid,answer);\n"
+    "                const bool3 split = max(mid,answer) > 2.0f*low+0.05f;\n"
+    "                float3 chosen = error < best ? mid : answer;\n"
+    "                if (error == best) chosen = 0.5f*(mid+answer);\n"
+    "                answer = select(chosen, low, split);\n"
+    "                break;\n"
+    "            }\n"
+    "            if (error < best) { answer=mid; best=error; }\n"
+    "        }\n"
+    "        center.rgb = select(center.rgb,half3(answer),invalid);\n"
+    "    }\n"
+    "#endif\n"
+    "    return tidy_color(center);\n"
+    "}\n"
     "#define CLEAN_LOG(c) log(max(dot((c), half3(0.2126h, 0.7152h, 0.0722h)), 1e-4h))\n"
     "// 1. Every pixel. Light, dark, light, dark, light over five pixels of one surface, up or across, gives back half of its step, unless the pixels to both sides go up and down\n"
     "// with it: that is a groove, a slat or a line. On the way the frame's depth and motion are copied for the frame generator (not with NO_COPIES), and the tiles that hold a few\n"
@@ -16004,11 +16059,11 @@ static const char *UPSCALE_TIDY_SOURCE =
     "    if (li == 0u) atomic_store_explicit(&points, 0u, memory_order_relaxed);\n"
     "    const int2 at = int2(group)*8, top = int2(k.w, k.h)-1;\n"
     "    { const int2 o = int2(lane)*2; const float4 g = depth.gather(CLEAN_AT, (float2(at-4+o)+1.0f)/float2(k.w, k.h)); const int b = o.y*16+o.x; z[b] = g.w; z[b+1] = g.z; z[b+16] = g.x; z[b+17] = g.y; }\n"
-    "    half4 whole = tidy_color(color.read(uint2(min(int2(id), top))));\n"
+    "    half4 whole = tidy_read(color, depth, uint2(min(int2(id), top)), top);\n"
     "    l[(int(lane.y)+2)*12+int(lane.x)+2] = CLEAN_LOG(whole.rgb);\n"
     "    for (int i = int(li); i < 80; i += 64) {\n"
     "        const int2 o = i < 48 ? int2(i % 12, i < 24 ? i/12 : 8+i/12) : int2(((i-48) & 3)+(((i-48) & 2) != 0 ? 8 : 0), 2+(i-48)/4);\n"
-    "        l[o.y*12+o.x] = CLEAN_LOG(tidy_color(color.read(uint2(clamp(at-2+o, int2(0), top)))).rgb);\n"
+    "        l[o.y*12+o.x] = CLEAN_LOG(tidy_read(color, depth, uint2(clamp(at-2+o, int2(0), top)), top).rgb);\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    const int c = (int(lane.y)+4)*16+int(lane.x)+4, e = (int(lane.y)+2)*12+int(lane.x)+2; const float zc = z[c];\n"
@@ -16025,7 +16080,18 @@ static const char *UPSCALE_TIDY_SOURCE =
     "            const half most = max(abs(t0), max(abs(tp), abs(tm))), sure = smoothstep(0.16h, 0.32h, least)*smoothstep(0.45h, 0.70h, least/most);\n"
     "            if (sure*least > best) { best = sure*least; give = sure*t0; }\n"
     "        }\n"
-    "        if (give != 0.0h) whole.rgb *= exp(-0.5h*give);\n"
+    "        if (give != 0.0h) {\n"
+    "#if REPAIR_INPUT\n"
+    "            // Raising very saturated colors can overflow even with\n"
+    "            // finite input. Limit the gain before conversion to half.\n"
+    "            float scale = float(exp(-0.5h*give));\n"
+    "            float3 rgb = float3(whole.rgb);\n"
+    "            float peak = max(abs(rgb.r), max(abs(rgb.g),abs(rgb.b)));\n"
+    "            whole.rgb = half3(rgb * min(scale, 65504.0f / max(peak,1.0f)));\n"
+    "#else\n"
+    "            whole.rgb *= exp(-0.5h*give);\n"
+    "#endif\n"
+    "        }\n"
     "    }\n"
     "    // Partial tiles still need every lane at the barriers below.\n"
     "    if (all(id < uint2(k.w, k.h))) {\n"
@@ -16079,7 +16145,7 @@ static const char *UPSCALE_TIDY_SOURCE =
     "    if (np < 5u || np > 80u || loud*16u > np) return;\n"
     "    for (uint i = 0u; i < mine; ++i) { pts[at+i] = own[i]; zp[at+i] = half(ZAT(int2(own[i]))); used[at+i] = false; }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    half4 mixed = tidy_color(color.read(uint2(min(p, top)))); const half alpha = mixed.a; float3 now = float3(mixed.rgb); bool changed = false, cleared = false;\n"
+    "    half4 mixed = tidy_read(color, depth, uint2(min(p, top)), top); const half alpha = mixed.a; float3 now = float3(mixed.rgb); bool changed = false, cleared = false;\n"
     "#ifndef NO_COPIES\n"
     "    float fillz = 0.0f; half2 fillm = 0.0h;\n"
     "#endif\n"
@@ -16121,7 +16187,7 @@ static const char *UPSCALE_TIDY_SOURCE =
     "            const float2 o = float2(pts[s]); const float off = abs(dot(o-mm, v));\n"
     "            if (off < band) {\n"
     "                used[s] = true; const float t = dot(o-mm, u); first = min(first, t); last = max(last, t);\n"
-    "                const int2 q = tile+int2(pts[s]); const uint2 uq = uint2(clamp(q, int2(0), top)); sum += float4(float3(tidy_color(color.read(uq)).rgb), 1.0f); for (uint f = fa; f < fb; ++f) kept[f] = max(kept[f], clean_noise(q, f));\n"
+    "                const int2 q = tile+int2(pts[s]); const uint2 uq = uint2(clamp(q, int2(0), top)); sum += float4(float3(tidy_read(color, depth, uq, top).rgb), 1.0f); for (uint f = fa; f < fb; ++f) kept[f] = max(kept[f], clean_noise(q, f));\n"
     "#ifndef NO_COPIES\n"
     "                // An invalid vector averaged into the line can fall below the sentinel threshold.\n"
     "                const float2 raw = float2(motion.read(uq).rg);\n"
@@ -16158,7 +16224,7 @@ static const char *UPSCALE_TIDY_SOURCE =
     "        if (!here && (a <= 0.004f || zc > zl*(1.0f+CLEAN_NEAR))) continue; // (off the line, or something nearer covers it)\n"
     "        if (here && !cleared) { // one of its own points: what lies behind it, from both sides\n"
     "            float3 s = 0.0f; float ws = 0.0f; const int2 d = abs(v.x) > abs(v.y) ? int2(1, 0) : int2(0, 1);\n"
-    "            for (int side = -1; side <= 1; side += 2) for (int j = 1; j <= 5; ++j) { const int2 q = lane+d*side*j; if (ZAT(q) < 0.93f*zl) { const float g = 1.0f/float(j); s += g*float3(tidy_color(color.read(uint2(clamp(tile+q, int2(0), top)))).rgb); ws += g; break; } }\n"
+    "            for (int side = -1; side <= 1; side += 2) for (int j = 1; j <= 5; ++j) { const int2 q = lane+d*side*j; if (ZAT(q) < 0.93f*zl) { const float g = 1.0f/float(j); s += g*float3(tidy_read(color, depth, uint2(clamp(tile+q, int2(0), top)), top).rgb); ws += g; break; } }\n"
     "            if (ws == 0.0f) continue;\n"
     "            now = s/ws; cleared = true;\n"
     "        }\n"
@@ -16170,6 +16236,9 @@ static const char *UPSCALE_TIDY_SOURCE =
     "#endif\n"
     "    }\n"
     "    if (!changed || any(p > top)) return;\n"
+    "#if REPAIR_INPUT\n"
+    "    now = clamp(now, -65504.0f, 65504.0f);\n"
+    "#endif\n"
     "    out.write(tidy_color(half4(half3(now), alpha)), uint2(p));\n"
     "#ifndef NO_COPIES\n"
     "    if (fillz > 0.0f) { depth2.write(float4(fillz/CLEAN_Z), uint2(p)); motion2.write(half4(fillm, 0.0h, 0.0h), uint2(p)); }\n"
@@ -16188,32 +16257,50 @@ static int upscale_tidy_on(void) // 1 the wires, 2 the shadows' edges
     }
     return on;
 }
+static BOOL make_tidy_pipelines(BOOL clean, BOOL recover, NSError **error)
+{
+    int ok = 1;
+    for (int bare = 0; bare < 2 && ok; bare++) {
+        MTLCompileOptions *co = [MTLCompileOptions new];
+        if (clean) co.preprocessorMacros = bare ? @{@"NO_COPIES": @1, @"CLAMP_INPUT": @1} : @{@"CLAMP_INPUT": @1};
+        else if (recover) co.preprocessorMacros = bare ? @{@"NO_COPIES": @1, @"REPAIR_INPUT": @1} : @{@"REPAIR_INPUT": @1};
+        else if (bare) co.preprocessorMacros = @{@"NO_COPIES": @1};
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:UPSCALE_TIDY_SOURCE] options:co error:error];
+        NSString *names[3] = {@"clean_all", @"clean_seats", @"clean_lines"};
+        const int seat[3] = { bare, 2, 3 + bare };
+        for (int i = 0; i < 3 && ok; i++) {
+            if (bare && i == 1) continue;
+            id<MTLFunction> f = [l newFunctionWithName:names[i]];
+            up_tidy_pipe[seat[i]] = f ? [device newComputePipelineStateWithFunction:f error:error] : nil;
+            ok = up_tidy_pipe[seat[i]] != nil && (i == 1 || up_tidy_pipe[seat[i]].maxTotalThreadsPerThreadgroup >= 64);
+        }
+    }
+    return ok;
+}
 static int upscale_tidy_ready(void)
 {
     int none = 0;
     if (atomic_compare_exchange_strong(&up_tidy_state, &none, 1)) {
         const int clean = upscale_clean_on();
+        const char *repair = getenv("VICTORY_METALFX_REPAIR");
+        const BOOL recover = !clean && repair && !strcmp(repair, "1");
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *e = nil;
-            int ok = 1;
-            for (int bare = 0; bare < 2 && ok; bare++) {
-                MTLCompileOptions *co = [MTLCompileOptions new];
-                if (clean) co.preprocessorMacros = bare ? @{@"NO_COPIES": @1, @"CLAMP_INPUT": @1} : @{@"CLAMP_INPUT": @1};
-                else if (bare) co.preprocessorMacros = @{@"NO_COPIES": @1};
-                id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:UPSCALE_TIDY_SOURCE] options:co error:&e];
-                NSString *names[3] = {@"clean_all", @"clean_seats", @"clean_lines"};
-                const int seat[3] = { bare, 2, 3 + bare };
-                for (int i = 0; i < 3 && ok; i++) {
-                    if (bare && i == 1) continue;
-                    id<MTLFunction> f = [l newFunctionWithName:names[i]];
-                    up_tidy_pipe[seat[i]] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-                    ok = up_tidy_pipe[seat[i]] != nil && (i == 1 || up_tidy_pipe[seat[i]].maxTotalThreadsPerThreadgroup >= 64);
-                }
+            BOOL repaired = recover;
+            BOOL ok = make_tidy_pipelines(clean, recover, &e);
+            if (!ok && recover) {
+                // None of the pipelines is visible before the ready flag.
+                // Retry the entire set so both copy paths use the same filter.
+                repaired = NO;
+                fprintf(stderr, "victory_metal: repair unavailable, retrying the original wire and dither passes\n");
+                e = nil;
+                ok = make_tidy_pipelines(NO, NO, &e);
             }
             up_tidy_args = [device newBufferWithLength:64 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
             up_tidy_tiles = [device newBufferWithLength:UP_TIDY_SEATS * 4 options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
             ok = ok && up_tidy_args && up_tidy_tiles;
             if (ok) memset(up_tidy_args.contents, 0, 64);
+            if (ok && repaired) fprintf(stderr, "victory_metal: VICTORY_METALFX_REPAIR=1: same-surface repair before MetalFX\n");
             if (ok) fprintf(stderr, "victory_metal: before the upscaler:%s%s\n", upscale_tidy_on() & 1 ? " wires are drawn as lines (VICTORY_METALFX_WIRES=1)" : "",
                             upscale_tidy_on() & 2 ? " the dots of the shadows' edges are averaged (VICTORY_METALFX_DITHER=1)" : "");
             else fprintf(stderr, "victory_metal: before the upscaler: the passes of VICTORY_METALFX_WIRES and _DITHER did not build (%s); the title's picture goes in as it is\n",

@@ -73,6 +73,16 @@ static void frame(int n, int inverted) {
         px[8][8][0] = -0.25f; px[8][8][1] = NAN; px[8][8][2] = INFINITY;
         px[8][9][0] = -INFINITY; px[8][9][1] = -0.0f;
     }
+    if (inverted && n >= 40 && getenv("TIDY_REPAIR_CASE")) {
+        // Uniform sky gives an exact expected value for an isolated failure.
+        // On a wire, corrupt a channel outside the red-channel geometry
+        // score. The projected line and its background must both stay finite.
+        px[8][8][1] = NAN;
+        px[10][12][2] = INFINITY;
+        for (int y = 10; y < 180; ++y) for (int x = 40; x < 446; ++x)
+            if (kind[y][x] == 1 && (x + y*3 + n)%7 == 0)
+                px[y][x][2] = dz[y][x] == 0.004f ? NAN : -INFINITY;
+    }
     [color replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px bytesPerRow:W * 8];
     [motion replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:mv bytesPerRow:W * 4];
     static id<MTLCommandQueue> q; if (!q) q = [device newCommandQueue];
@@ -212,6 +222,12 @@ int main(int argc, char **argv) {
                 memset(px[8][8], 0, 3 * sizeof(__fp16));
                 memset(px[8][9], 0, 2 * sizeof(__fp16));
             }
+            if (getenv("TIDY_REPAIR_CASE")) {
+                px[8][8][1] = 0.62f;
+                px[10][12][2] = 0.90f;
+                for (int y = 0; y < H; y++) for (int x = 0; x < W; x++)
+                    for (int j = 0; j < 3; ++j) assert(isfinite((float)got[y][x][j]));
+            }
             if (gen) { fetch(fg_pdepth, gz, W * 4); fetch(fg_pmotion, gm, W * 4); }
             for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
                 const int same = !memcmp(got[y][x], px[y][x], 8);
@@ -255,3 +271,6 @@ run dither VICTORY_METALFX_DITHER=1
 run gen VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1 VICTORY_FRAMEGEN=mvfg
 run clean VICTORY_METALFX_CLEAN_INPUT=1 VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1
 run clean-gen VICTORY_METALFX_CLEAN_INPUT=1 VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1 VICTORY_FRAMEGEN=mvfg
+run repair-edges VICTORY_METALFX_REPAIR=1 VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1 VICTORY_FRAMEGEN=mvfg TIDY_EDGE_ONLY=1
+run repair VICTORY_METALFX_REPAIR=1 VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1 TIDY_REPAIR_CASE=1
+run repair-gen VICTORY_METALFX_REPAIR=1 VICTORY_METALFX_WIRES=1 VICTORY_METALFX_DITHER=1 VICTORY_FRAMEGEN=mvfg TIDY_REPAIR_CASE=1
