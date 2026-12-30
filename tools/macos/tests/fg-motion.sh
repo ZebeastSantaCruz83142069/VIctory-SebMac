@@ -995,7 +995,11 @@ static struct shot take(id<MTLDevice> dev, const struct scene *s, float at) {
     o.picture = texture(dev, OW, OH, MTLPixelFormatRGBA8Unorm, p, 4); o.depth = texture(dev, DW, DH, MTLPixelFormatR32Float, d, 4); o.move = texture(dev, DW, DH, MTLPixelFormatRG32Float, m, 8);
     free(p); free(d); free(m); return o;
 }
-struct maker { id<MTLDevice> dev; id<MTLTexture> prior[2], latest[2]; id<MTLCommandQueue> queue; id<MTLLibrary> lib; id<MTLBuffer> keys, held[2]; int now; BOOL road; __strong id<MTLComputePipelineState> pipe[22]; };
+struct maker { id<MTLDevice> dev; id<MTLTexture> prior[2], latest[2]; id<MTLCommandQueue> queue; id<MTLLibrary> lib; id<MTLBuffer> keys, held[2]; int now; BOOL road; __strong id<MTLComputePipelineState> pipe[22];
+    BOOL basicOnly;
+    id<MTLBuffer> coverage;
+    __strong id<MTLComputePipelineState> parts[3];
+};
 static int lamp = 2; // (fg-night.sh runs the drive without it as well)
 static BOOL cabin = YES; // (and fg-seat.sh without this one and with the values v0.1.7 had for these)
 static int shade = 2, traffic = 2;
@@ -1007,6 +1011,11 @@ static BOOL ready(struct maker *m, id<MTLDevice> dev, id<MTLCommandQueue> queue,
     NSError *err = nil; MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.preprocessorMacros = @{@"STABLE_FG": @1, @"FILL_FG": @1, @"CUT_PCT": @(FG_CUT_PCT), @"CUT_LOG_FG": @0, @"RIM_FG": @1, @"EDGE_FG": @1, @"CAMERA_FG": @1, @"PLANE_FG": @1, @"LIGHT_FG": @1,
                                 @"SLOPE_FG": @(road), @"ROAD_FG": @(road), @"LEFT_FG": @(road), @"HALO_FG": @(road), @"DETAIL_FG": @(road), @"SHADE_FG": @(road ? shade : 0), @"LAMP_FG": @(road ? lamp : 0), @"GLASS_FG": @(glass_enabled < 0 ? cabin : glass_enabled), @"MIRROR_FG": @(mirror_enabled), @"CABIN_FG": @(cabin), @"TRAFFIC_FG": @(traffic)};
+    if (m->basicOnly) {
+        NSMutableDictionary *defs = [opts.preprocessorMacros mutableCopy];
+        defs[@"MVFG_BASIC_ONLY"] = @1;
+        opts.preprocessorMacros = defs;
+    }
     for (int h=0; h<2; ++h) { m->prior[h]=nil; m->latest[h]=nil; }
     m->dev = dev; m->queue = queue; m->road = road; m->now = 0; m->lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE] options:opts error:&err];
     if (!m->lib) { NSLog(@"%@", err); return NO; }
@@ -1049,6 +1058,16 @@ static uint8_t *make(struct maker *m, struct shot a, struct shot b, uint32_t fla
             if (pass < 0 || (pass == 10 && !(flags & 512))) continue;
             // As in fg_generate, both specialized SDR kernels overwrite flags.
             if (pass == 10 && flags != 513) pass = 11;
+            // Two upper passes use the same rows, separated by the existing
+            // barrier. The lower pass starts at the exact midpoint, row 540.
+            if (pass == 4 && m->coverage && flags == 513) {
+                const uint32_t from = s == 12 ? OH/2 : 0;
+                [c setBytes:&from length:sizeof from atIndex:4];
+                if (s != 12) [c setBuffer:m->coverage offset:0 atIndex:5];
+                [c setComputePipelineState:m->parts[s == 5 ? 0 : s == 6 ? 1 : 2]];
+                [c dispatchThreadgroups:MTLSizeMake((OW+7)/8, (OH/2+7)/8, 1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+                continue;
+            }
             int rows = GROUPS[pass][1];
             if (pass == 4) {
                 const uint32_t from = m->road ? PART[s][0]*8 : 0; [c setBytes:&from length:4 atIndex:4];
@@ -1199,8 +1218,65 @@ static BOOL drive(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
     if (!(post[0] > 9 && post[1] < 8 && open_[1] < 1 && words[1] < 0.5)) { NSLog(@"posts, what they uncover or text are off"); ok = NO; }
     return ok;
 }
+// Exercise the compiler fallback and the optimized dispatch on identical
+// pictures and history. A reset and missing HUD must leave the mask alone.
+static BOOL quick_resolve(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
+    struct maker base = {0}, split = {0};
+    base.basicOnly = YES;
+    if (!ready(&base, dev, queue, YES) || !ready(&split, dev, queue, YES)) return NO;
+    NSString *names[] = {@"mvfg_resolve_quick", @"mvfg_resolve_above", @"mvfg_resolve_below"};
+    for (int i=0; i<3; ++i) {
+        id<MTLFunction> f = [split.lib newFunctionWithName:names[i]];
+        NSError *err = nil;
+        if (!f || [base.lib newFunctionWithName:names[i]] ||
+            !(split.parts[i] = [dev newComputePipelineStateWithFunction:f error:&err])) {
+            NSLog(@"unexpected resolve pipeline %@: %@", names[i], err); return NO;
+        }
+    }
+    // Poison each byte and the four excess rows of the last threadgroup.
+    enum { ACTIVE = OW*(OH/2), BYTES = OW*((OH/2+7)/8)*8 };
+    split.coverage = [dev newBufferWithLength:BYTES options:MTLResourceStorageModeShared];
+    if (!split.coverage) return NO;
+    uint8_t *mask = split.coverage.contents;
+    const struct scene road = {{0.42f,0.40f,0.37f}, 100,1,2.1f,6,0,0};
+    struct shot a = take(dev, &road, 0);
+    int quick = 0, full = 0;
+    for (int n=0; n<22; ++n) @autoreleasepool {
+        struct shot b = take(dev, n < 18 ? &road : &cut_scene, (n+1)*STEP);
+        const uint32_t flags = n == 19 ? 513u|1024u : n == 20 ? 1u : 513u;
+        const int prevQuick = quick, prevFull = full;
+        memset(mask, 0xcd, BYTES);
+        uint8_t *p = make(&base,a,b,flags), *q = make(&split,a,b,flags);
+        if (!p || !q) { free(p); free(q); return NO; }
+        for (int i=0; i<BYTES; ++i) {
+            if (flags == 513 && i < ACTIVE) {
+                if (mask[i] == 1) { ++quick; continue; }
+                if (mask[i] == 0) { ++full; continue; }
+            } else if (mask[i] == 0xcd) continue;
+            NSLog(@"resolve pair %d mask byte %d = %u", n,i,mask[i]); free(p); free(q); return NO;
+        }
+        // Every ordinary moving pair must exercise both paths. A cut
+        // can be wholly handled by the quick pass.
+        if (n < 18 && (prevQuick == quick || prevFull == full)) {
+            NSLog(@"resolve pair %d missed one upper path", n);
+            free(p); free(q); return NO;
+        }
+        if (memcmp(p,q,OW*OH*4)) {
+            int i=0; while (p[i] == q[i]) ++i;
+            NSLog(@"resolve pair %d RGBA byte %d differs (%u, %u)", n,i,p[i],q[i]);
+            free(p); free(q); return NO;
+        }
+        free(p); free(q); a=b;
+    }
+    printf("Resolve matched 22 pairs, upper pixels %d quick and %d full\n",quick,full);
+    return quick > 0 && full > 0;
+}
 int main(void) {
-    @autoreleasepool { id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); return dev && drive(dev, [dev newCommandQueue]) ? 0 : 1; }
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        return queue && drive(dev,queue) && quick_resolve(dev,queue) ? 0 : 1;
+    }
 }
 OBJC
 } | xcrun clang -O2 -fobjc-arc -framework Foundation -framework Metal -x objective-c - -o "$tmp/fg-drive"

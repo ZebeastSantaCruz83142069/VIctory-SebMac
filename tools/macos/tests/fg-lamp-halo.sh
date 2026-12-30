@@ -30,18 +30,30 @@ OBJC
     fi
     sed -n '/^static id<MTLTexture> texture(/,/^}/p; /^enum { DW = /,/^enum { GX = /p; /^static const float NEARP =/p; /^struct shot {/p; /^struct maker {/ ,/^\/\/ Mean difference to the picture/p' "$helper"
     cat <<'OBJC'
-enum { SC_HALO, SC_OPAQUE, SC_SAME, SC_LIGHT, SC_OFF, SC_ON, SC_INTERRUPTED, SC_TEXTURE, SC_OVERLAP, SC_WALL, SC_WHITEBAR, SC_WARMBAR, SC_GRAIN, SC_WARMGRAIN, SC_FENCE, SC_WIRE };
+enum { SC_HALO, SC_OPAQUE, SC_SAME, SC_LIGHT, SC_OFF, SC_ON, SC_INTERRUPTED, SC_TEXTURE, SC_OVERLAP, SC_WALL, SC_WHITEBAR, SC_WARMBAR, SC_GRAIN, SC_WARMGRAIN, SC_FENCE, SC_WIRE, SC_PAIR };
 struct Scene { float vx,vy,scale,depth; int kind; float speed; };
 typedef struct Scene S;
-static const char *names[]={"corona","opaque","same","light-only","off","on","interrupted","texture","overlap","wall","whitebar","warmbar","grain","warmgrain","fence","filament"};
+static const char *names[]={"corona","opaque","same","light-only","off","on","interrupted","texture","overlap","wall","whitebar","warmbar","grain","warmgrain","fence","filament","pair"};
 // Four pairs of positions avoid a lucky sample phase. Positive y points down.
 static const float xx[2][4]={{300.37f,748.07f,1123.68f,1627.18f},{355.19f,766.83f,1154.51f,1565.73f}};
 static const float yy[2][4]={{143.12f,265.51f,197.77f,314.36f},{151.11f,394.23f,364.67f,225.39f}};
 static const float *X=xx[0],*Y=yy[0];
+static float radius = 3.1f;
 // A marking on the distant wall can share the bulb's color. Distances
 // are measured along its unit normal in output pixels.
 static struct { float nx, ny, offset, halfwidth, rise; } stripe={1,0,12,2,96};
+static int grid;
 static float stripeGap(float x,float y){
+    if(grid){
+        // A 24 m source moves (48,20) pixels and a 96 m facade
+        // moves (12,5). Orient a 39-pixel cell along the difference.
+        const float u=(12*x+5*y)/13, v=(12*y-5*x)/13;
+        const float a=fabsf(remainderf(u,39)), b=fabsf(remainderf(v-19.5f,39));
+        if(grid==1)return fminf(a,b)-3.1f; // joined bars
+        if(grid==2)return fmaxf(a,b)-3.1f; // isolated intersections
+        // Cross the diagonal of a smaller cell in exactly one step.
+        return .70710678f*fmaxf(fabsf(remainderf(u+v,39)),fabsf(remainderf(v-u,39)))-2.7f;
+    }
     return fabsf(stripe.nx*x+stripe.ny*y-stripe.offset)-stripe.halfwidth;
 }
 static float power(S s, float t) {
@@ -75,7 +87,8 @@ static uint32_t sample(S s,int i,float x,float y,float t) {
     const float pole=fmaxf(0,fminf(1,1.5f*s.scale+.5f-fabsf(u)));
     if(s.kind!=SC_LIGHT && v>0) for(int k=0;k<3;k++)color[k]=color[k]*(1-pole)+pole*(9+3*k);
     float turn=power(s,t);
-    const float core=fminf(1,fmaxf(0,(3.1f-r)*s.scale+.5f));
+    if(s.kind==SC_PAIR && !(i&1))turn*=.90f;
+    const float core=fminf(1,fmaxf(0,(radius-r)*s.scale+.5f));
     float aura=(s.kind==SC_OPAQUE?0:turn)*expf(-.5f*r*r/(9*9));
     for(int k=0;k<3;k++){
         if(s.kind!=SC_LIGHT)color[k] = color[k]*(1-core) + core*(15+5*k+turn*(lamp[k]-(15+5*k)));
@@ -91,9 +104,14 @@ static uint32_t sample(S s,int i,float x,float y,float t) {
 static uint32_t *picture(S s,float t) {
     uint32_t *rgb=malloc(4*OW*OH); assert(rgb);
     for(int i=0;i<OW*OH;i++)rgb[i]=0xff17100du;
-    for(int i=0;i<4;i++)for(int y=32;y<480;y++)
-        for(int x=(int)X[i]-162;x<(int)X[i]+162;x++)
+    for(int i=0;i<4;i++){
+        int left=(int)X[i]-162;
+        // Keep the closer emitter where the two drawing regions overlap.
+        if(s.kind==SC_PAIR && (i&1))
+            left=(int)ceilf(project(s,.5f*(X[i-1]+X[i]),t,s.depth,0)-.5f);
+        for(int y=32;y<480;y++)for(int x=left;x<(int)X[i]+162;x++)
             rgb[y*OW+x]=sample(s,i,x+.5f,y+.5f,t);
+    }
     return rgb;
 }
 static struct shot snap(id<MTLDevice> dev,S s,float t) {
@@ -106,7 +124,7 @@ static struct shot snap(id<MTLDevice> dev,S s,float t) {
             const float u=px-project(s,X[i],t,s.depth,0),v=py-project(s,Y[i],t,s.depth,1);
             const float extent=s.scale*s.depth/(s.depth-s.speed*t);
             if(py<32 || py>=480 || fabsf(u)>145)continue;
-            if(s.kind!=SC_LIGHT && (u*u+v*v<3.1f*3.1f*extent*extent || (v>0 && fabsf(u)<1.5f*extent) ||
+            if(s.kind!=SC_LIGHT && (u*u+v*v<radius*radius*extent*extent || (v>0 && fabsf(u)<1.5f*extent) ||
                 (s.kind==SC_OVERLAP && fabsf(u-14)<2.5f*extent && fabsf(v)<3*extent))) {z=s.depth;}
             if(s.kind==SC_WIRE && fabsf(py-project(s,Y[i]-6,t,s.depth*.65f,1))<.95f){z=s.depth*.65f;}
             if(s.kind==SC_INTERRUPTED && fabsf(px-project(s,X[i]-14,t,s.depth*.65f,0))<4){z=s.depth*.65f;}
@@ -116,6 +134,15 @@ static struct shot snap(id<MTLDevice> dev,S s,float t) {
         d[j]=NEARP*(FARP-z)/(z*(FARP-NEARP));
         m[2*j]=((960-px)*s.speed-s.vx)/(z+s.speed)*DW/OW;
         m[2*j+1]=((540-py)*s.speed-s.vy)/(z+s.speed)*DH/OH;
+    }
+    if(grid==4 && t>0){
+        // The last horizontal depth probe may carry a stale zero
+        // motion even when its surface and brightness look plausible.
+        for(int i=0;i<4;i++){
+            int x=(int)(project(s,X[i],t,s.depth,0)*DW/OW)+5;
+            int y=(int)(project(s,Y[i],t,s.depth,1)*DH/OH);
+            m[2*(y*DW+x)]=m[2*(y*DW+x)+1]=0;
+        }
     }
     uint32_t *p=picture(s,t);
     struct shot a={texture(dev,OW,OH,MTLPixelFormatRGBA8Unorm,p,4),texture(dev,DW,DH,MTLPixelFormatR32Float,d,4),texture(dev,DW,DH,MTLPixelFormatRG32Float,m,8)};
@@ -369,6 +396,75 @@ static int depthResolve(id<MTLDevice> dev,id<MTLCommandQueue> queue,const char *
     printf("halo resolve %s n=%d false_accepts=%d false_rejects=%d\n",primary?"current":"baseline",N,extra,miss);
     return miss||(primary&&extra);
 }
+// Keep the broad optical falloff and motion fixed and shrink only the
+// emitter. Its depth occupies a single render pixel. The B center moves
+// by eight render pixels from the midpoint, so each four-lamp picture
+// covers all four parities at a different location in an 8x8 tile.
+// Check the real prep and cut passes, not the synthetic full-edge mask.
+static int lampPhases(struct maker *on,struct maker *off){
+    const float *savedX=X,*savedY=Y;
+    const float savedRadius=radius;
+    float x[4],y[4];
+    X=x;Y=y;radius=.90f;
+    int found=0,failed=0;
+    for(int p=0;p<16;++p){
+        int qx[4],qy[4];
+        for(int i=0;i<4;++i){
+            qx[i]=208+280*i+2*(p%4)+(i&1);
+            qy[i]=96+48*i+2*(p/4)+(i>>1);
+            x[i]=(qx[i]+.5f)*1.5f-12.f;
+            y[i]=(qy[i]+.5f)*1.5f;
+        }
+        S s={528,0,1,22,SC_HALO,0};
+        failed+=one(on,off,s,BARE);
+        const uint32_t *tile=staging.contents;
+        for(int i=0;i<4;++i){
+            uint32_t code=tile[8*((qy[i]/8)*GX+qx[i]/8)+3];
+            uint32_t expected=((uint32_t)qy[i]<<11)|(uint32_t)qx[i];
+            found+=(code&0x1fffffu)==expected;
+        }
+        if(p%5==0){
+            const int negative[]={SC_OPAQUE,SC_OFF,SC_ON,SC_SAME,SC_LIGHT};
+            for(unsigned i=0;i<sizeof negative/sizeof *negative;++i){
+                s.kind=negative[i];
+                failed+=one(on,off,s,CLEAN);
+            }
+        }
+    }
+    // Each pair has a dimmer ordinary anchor (odd/odd) and a
+    // brighter off-grid one. Require the first in a shared tile
+    // and the second in its own tile, independent of arrival order.
+    const int px[]={209,248,777,816},py[]={97,97,223,223};
+    for(int i=0;i<4;i++){
+        x[i]=(px[i]+.5f)*1.5f-12;
+        y[i]=(py[i]+.5f)*1.5f;
+    }
+    failed+=one(on,off,(S){528,0,1,22,SC_PAIR,0},BARE);
+    const uint32_t *tile=staging.contents;
+    for(int i=0;i<4;i++){
+        const int check=px[i]+((i&1)?0:12);
+        const uint32_t code=tile[8*((py[i]/8)*GX+check/8)+3];
+        failed+=(code&0x1fffffu)!=(((uint32_t)py[i]<<11)|(uint32_t)px[i]);
+    }
+    // A periodic surface can match both endpoint images and all four
+    // quarter turns while its true midpoint differs. All four emitters
+    // miss the ordinary scan. First prove the plain wall is corrected.
+    for(int i=0;i<4;i++){
+        x[i]=(208+282*i+(i==1)+.5f)*1.5f-24;
+        y[i]=(96+50*i+(i>>1)+.5f)*1.5f-10;
+    }
+    S facade={1152,480,1,24,SC_HALO,0};
+    failed+=one(on,off,facade,BARE);
+    const float rise=stripe.rise;
+    stripe.rise=35;
+    facade.kind=SC_WHITEBAR;
+    for(grid=1;grid<=4;grid++)failed+=one(on,off,facade,CLEAN);
+    grid=0;
+    stripe.rise=rise;
+    X=savedX;Y=savedY;radius=savedRadius;
+    printf("Small lamp positions %d/64, image failures %d\n",found,failed);
+    return failed+(found!=64);
+}
 static int sequence(struct maker *on,struct maker *off){
     // Five consecutive equal-time pairs, sharing the actual endpoint
     // object and the road history rather than remaking two stills.
@@ -411,6 +507,7 @@ int main(void){@autoreleasepool{
     int fail=depthCases(&on,BEFORE_DEPTH?&before:NULL);
     if(BEFORE_DEPTH)fail+=depthResolve(dev,q,BEFORE_DEPTH,NO);
     fail+=depthResolve(dev,q,source,YES);
+    fail+=lampPhases(&on,&off);
     fail+=sequence(&on,&off);
     const S positive[]={
         {528,0,1,22,SC_HALO,0},{792,0,1,22,SC_HALO,0},{-1144,0,1,22,SC_HALO,0},

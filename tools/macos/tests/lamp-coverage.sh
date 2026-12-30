@@ -53,7 +53,8 @@ static void init(void) {
     depth=image(MTLPixelFormatR32Float,2*W,2*H);
     light=image(MTLPixelFormatRG11B10Float,W,H);
 }
-enum Scene { STRIPE, CONTRAST, SINGLE, SPIKE, CLIPPED, EQUAL, STALE, RESIZED, CHECKER, SCENES };
+enum Scene { STRIPE, CONTRAST, SINGLE, SPIKE, CLIPPED, EQUAL, STALE, RESIZED, CHECKER,
+             BULB, BULB_GRID, PAIR_GAP, PAIR_FRACTIONS, PAIR_SPIKE, PAIR_EQUAL, PAIR_SHALLOW, JOIN, JOIN_SOLO, JOIN_SPIKE, SCENES };
 // Positive, normal powers and their sums, packed as R11G11B10.
 static uint32_t part(float c,int bits) {
     if (c==0) return 0;
@@ -61,6 +62,18 @@ static uint32_t part(float c,int bits) {
     float m=frexpf(c,&e);
     assert(e>-14 && e<17);
     return ((e+14)<<bits)+(uint32_t)lroundf((2*m-1)*(1<<bits));
+}
+// Keep the actual R11G11B10 texels for a second, format-aware oracle.
+// A 25% dark emitter over blue 1.0 mixes to 0.7578125, exactly between
+// adjacent B10 values. The shader can only reconstruct the stored light.
+// BULB_GRID separately checks exact ideal colors at every alignment.
+static uint32_t bulbInput[W*H];
+static float stored(uint32_t value,int k) {
+    uint32_t mantissa=k==2?5u:6u;
+    uint32_t component=(value>>(11*k))&((1u<<(mantissa+5u))-1u);
+    assert(component>0u && (component>>mantissa)<31u);
+    return ldexpf(1.0f+(float)(component&((1u<<mantissa)-1u))/(1u<<mantissa),
+                  (int)(component>>mantissa)-15);
 }
 static void setup(int axis,int invert,int lit,int width,int mode,int density) {
     float *z=calloc(4*W*H,sizeof(float)); uint32_t *l=calloc(W*H,sizeof(uint32_t)); assert(l&&z);
@@ -72,19 +85,38 @@ static void setup(int axis,int invert,int lit,int width,int mode,int density) {
             int mark=(p%20+20-phase)%20<width;
             if (mode==SINGLE) mark=xx%20==7 && yy%20==7;
             if (mode==CHECKER) mark=(xx+yy)&1;
+            if (mode>=BULB) {
+                // Keep the entire emitter in a cell. Exercise all four
+                // alignments of the 2x2 source against the radiance grid.
+                int u=xx%20,v=yy%20;
+                int ox=8+(xx/20%2),oy=8+(yy/20%2);
+                mark=u>=ox&&u<ox+2&&v>=oy&&v<oy+2;
+                if(mode!=BULB&&mode!=BULB_GRID)mark=(u==7||u==8)&&(v==8||v==9);
+                if(mode==PAIR_GAP)mark=(u==6||u==12)&&(v==8||v==9);
+                if(mode==PAIR_FRACTIONS)
+                    mark=(u==7&&v==8)||((u==8||u==9)&&(v==8||v==9)&&!(u==9&&v==9));
+            }
             if (density>1 && (p/20)%density!=1) mark=0;
+            if(mode>=JOIN) {
+                // One column of the source on either side of the boundary.
+                int q=axis?xx:yy, along=8+(q/20%2);
+                mark=(p%40==19||(mode!=JOIN_SOLO&&p%40==20))&&(q%20==along||q%20==along+1);
+            }
             int near=mark!=invert;
-            z[yy*W*2+xx]=near?.1f/5:.1f/40;
+            z[yy*W*2+xx]=near?.1f/(mode==PAIR_SHALLOW?36:5):.1f/40;
             n+=near;
         }
         float a=(lit?n:4-n)*.25f;
-        float r=a*4+(1-a)*.125f;
-        if (mode==EQUAL) r=.25f;
+        float r=a*4+(1-a)*(mode==BULB_GRID||mode>=JOIN?.25f:.125f);
+        if(mode==JOIN_SPIKE && n>0 && n<4 && (axis?y:x)%20==10)r*=1.5f;
+        if (mode==EQUAL||mode==PAIR_EQUAL) r=.25f;
+        if (mode==PAIR_SPIKE && n==2 && x%10==4) r*=1.5f;
         if (mode==CONTRAST) r*=x%2==0 ? 2 : 1;
         if (mode==SPIKE && n>0 && n<4 && (axis?x:y)%10==2) r*=3;
         if (mode==CLIPPED && n>0 && n<4) r=128;
         l[y*W+x]=part(r,6)|(part(r*.5f,6)<<11)|(part(r*.25f,5)<<22);
     }
+    if(mode==BULB)memcpy(bulbInput,l,sizeof bulbInput);
     [depth replaceRegion:MTLRegionMake2D(0,0,2*W,2*H) mipmapLevel:0 withBytes:z bytesPerRow:2*W*4];
     [light replaceRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0 withBytes:l bytesPerRow:W*4];
     free(l); free(z);
@@ -116,7 +148,8 @@ static int check(int axis,int invert,int lit,int width,int mode) {
     setup(axis,invert,lit,width,mode,1);
     render(0,mode,1); render(1,mode,1);
     const float (*old)[4]=cells[0].contents,(*now)[4]=cells[1].contents;
-    if (mode!=STRIPE || width==4) {
+    int tiny=mode==BULB||mode==BULB_GRID||mode==JOIN;
+    if ((mode!=STRIPE && !tiny) || width==4) {
         int bad=memcmp(old,now,BYTES)!=0;
         if (bad) fprintf(stderr,"control mismatch, axis %d invert %d lit %d width %d mode %d\n",axis,invert,lit,width,mode);
         return bad;
@@ -124,19 +157,44 @@ static int check(int axis,int invert,int lit,int width,int mode) {
     int missed[2]={0}; double energy[2]={0},maximum=0;
     for(int m=0;m<2;m++) for(int i=0;i<C;i++) {
         const float (*v)[4]=m?now:old;
-        float near=invert?1-width*.05f:width*.05f;
+        float area=mode==JOIN?.005f:tiny?.01f:width*.05f;
+        float near=invert?1-area:area;
         int lost=fabsf(v[i][3]-near)>.0001f || fabsf(v[FAR_AT+i][3]-(1-near))>.0001f;
         for(int k=0;k<3;k++) {
-            float a=(lit?4:.125f)/(1<<k),b=(lit?.125f:4)/(1<<k);
+            float dark=mode==BULB_GRID||mode==JOIN?.25f:.125f;
+            float a=(lit?4:dark)/(1<<k),b=(lit?dark:4)/(1<<k);
+            double expected=near*a+(1-near)*b;
+            if(mode==BULB) {
+                const int x=i%64,y=i/64;
+                const uint32_t *base=bulbInput+10*y*W+10*x;
+                // The spot starts at (8+phaseX, 8+phaseY) in its 20x20 cell.
+                // Thus (4,4) has weight 1, 1/2 or 1/4 for that spot.
+                const float known=stored(base[0],k);
+                const float mix=stored(base[4*W+4],k);
+                const float spot=known+ldexpf(mix-known,(x&1)+(y&1));
+                float ideal=invert?b:a;
+                if(spot!=ideal){
+                    assert(k==2&&(x&1)&&(y&1)&&ideal==.03125f);
+                    assert(spot==.0625f);
+                }
+                if(invert)b=spot;else a=spot;
+                // Sum all 100 actual input samples independently of the
+                // geometry, the layer reconstruction and the shader.
+                expected=0;
+                for(int row=0;row<10;row++)for(int col=0;col<10;col++)
+                    expected+=stored(base[row*W+col],k);
+                expected/=100.0;
+            }
             lost|=fabsf(v[i][k]-a)>.0005f || fabsf(v[FAR_AT+i][k]-b)>.0005f;
-            double diff=fabs(v[i][k]*v[i][3]+v[FAR_AT+i][k]*v[FAR_AT+i][3]-(near*a+(1-near)*b));
+            double diff=fabs(v[i][k]*v[i][3]+v[FAR_AT+i][k]*v[FAR_AT+i][3]-expected);
+            if (!isfinite(diff)) return 1;
             energy[m]+=diff;
             if (m) maximum=fmax(maximum,diff);
         }
         missed[m]+=lost;
     }
-    printf("axis=%d gap=%d bright-near=%d width=%d wrong cells %d/%d of %d, mean absolute energy error %.6f/%.6f peak %.6f\n",
-       axis,invert,lit,width,missed[0],missed[1],C,energy[0]/(3*C),energy[1]/(3*C),maximum);
+    printf("%s axis=%d gap=%d bright-near=%d width=%d wrong cells %d/%d of %d, mean absolute energy error %.6f/%.6f peak %.6f\n",
+       mode==BULB?"bulb-stored":mode==BULB_GRID?"bulb-exact":mode==JOIN?"bulb-join":"stripe",axis,invert,lit,width,missed[0],missed[1],C,energy[0]/(3*C),energy[1]/(3*C),maximum);
     return missed[0]<C/4 || missed[1] || now[COUNT_AT][0]!=C || maximum>.0001;
 }
 static int cmp(const void *a,const void *b) {

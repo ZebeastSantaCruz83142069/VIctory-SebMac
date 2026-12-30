@@ -18,6 +18,8 @@ for script in tools/macos/{forjavi-play,play-main-mac,victory,metal-bridge,zver-
     sh -n "$script"
 done
 bash -n launcher/build.sh
+sh -n tools/macos/tests/visual-stability.sh
+sh tools/macos/tests/visual-stability.sh --syntax-only
 python3 -B - <<'PY'
 import ast
 from pathlib import Path
