@@ -307,7 +307,15 @@ pub(crate) fn published(handle: u64, hosted: &Arc<Hosted>) -> bool {
 /// A heap slot made at a handle: the record key it was made from and its
 /// view (unordered, resource description, view description with the handle).
 /// An unordered view takes one mip from word 2, a shader view a range from word 4.
-type Slot = (u64, bool, [u32; 14], [u32; 16]);
+#[derive(Clone, Copy)]
+struct Slot {
+    key: u64,
+    unordered: bool,
+    // True only after writing an exact preview to this particular slot.
+    bound: bool,
+    resource: [u32; 14],
+    desc: [u32; 16],
+}
 
 #[derive(Default)]
 struct Entry {
@@ -557,15 +565,38 @@ pub(crate) fn shown_and_ident(
     })
 }
 
-/// Slot `index` of the heap at `heap` was made from record `key` as the view
-/// `(resource, desc)` of `handle`: written again when the handle's texture
-/// changes.
-pub(crate) fn slot_made(handle: u64, heap: usize, index: u32, key: u64, unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) {
+/// Register before resolving the view, even if the exchange is concurrent.
+/// Return whether the resolved entry could be this handle's exact preview.
+pub(crate) fn slot_made(handle: u64, heap: usize, index: u32, key: u64, unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> bool {
     with_registry(|r| {
-        if let Some(e) = r.get_mut(&handle) {
-            e.slots.insert((heap, index), (key, unordered, *resource, *desc));
-        }
-    });
+        let Some(e) = r.get_mut(&handle) else { return false };
+        e.slots.insert((heap, index), Slot { key, unordered, bound: false, resource: *resource, desc: *desc });
+        !unordered && e.exact && e.shown.is_none()
+    })
+}
+
+/// Called after a successful full SRV write while still under the slot's
+/// stripe. A busy registry or a concurrent exchange takes the normal path.
+/// The identity alone cannot prove this: a different handle can have the
+/// same identity and be preferred over the exact preview.
+#[cfg(windows)]
+pub(crate) fn preview_bound(handle: u64, heap: usize, index: u32, key: u64, used: &Arc<MetalTexture>) {
+    let Ok(mut guard) = REGISTRY.try_lock() else { return };
+    let Some(e) = guard.as_mut().and_then(|r| r.get_mut(&handle)) else { return };
+    if e.shown.is_some() || !e.exact {
+        return;
+    }
+    let Some(slot) = e.slots.get(&(heap, index)) else { return };
+    if slot.key != key || slot.unordered {
+        return;
+    }
+    let Some(h) = e.preview.upgrade() else { return };
+    if h.texture.get().and_then(Option::as_ref).is_some_and(|t| Arc::ptr_eq(t, used))
+        && exact_srv(e, &h, &slot.resource, &slot.desc)
+        && let Some(slot) = e.slots.get_mut(&(heap, index))
+    {
+        slot.bound = true;
+    }
 }
 
 /// The slots of `stale`, each as it was when noted from that record, show
@@ -579,7 +610,7 @@ fn forget_slots(handle: u64, stale: &[((usize, u32), u64)]) {
     with_registry(|r| {
         let Some(e) = r.get_mut(&handle) else { return };
         for (at, key) in stale {
-            if e.slots.get(at).is_some_and(|slot| slot.0 == *key) {
+            if e.slots.get(at).is_some_and(|slot| slot.key == *key) {
                 e.slots.remove(at);
             }
         }
@@ -687,6 +718,14 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                         if e.shown.is_none() && e.first_null != 0 {
                             note_null_wait(crate::frame::current().saturating_sub(e.first_null - 1));
                         }
+                        // Inspired by Florida Driving Sim v1.5.0, mipcard::drain
+                        // (NOTICE.md). Prove the binding per slot, since another
+                        // handle can win resolution here.
+                        // The weak reference keeps this allocation's identity
+                        // unique. Only the first whole exchange can elide a
+                        // write. Keep the slot registered for later changes.
+                        let exact = whole && e.shown.is_none() && e.exact
+                            && e.preview.as_ptr() == Arc::as_ptr(&hosted);
                         if whole {
                             if e.ident != 0 {
                                 with_by_ident(|b| b.insert(e.ident, handle));
@@ -701,17 +740,17 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                         }
                         e.partial = !whole;
                         e.shown = Some(hosted);
-                        slots.extend(e.slots.iter().map(|(&at, &slot)| (at, slot)));
+                        slots.extend(e.slots.iter().filter(|(_, s)| !exact || !s.bound).map(|(&at, &slot)| (at, slot)));
                     }
                 });
                 // Outside the registry's lock: a making takes its heap's
                 // stripe lock, then the registry's ([`shown`], [`slot_made`]).
                 stale.clear();
-                for ((heap, index), (key, unordered, resource, desc)) in &slots {
-                    if crate::descriptor::metal::remake_mip(*heap, *index, *key, *unordered, resource, desc) {
+                for ((heap, index), slot) in &slots {
+                    if crate::descriptor::metal::remake_mip(*heap, *index, slot.key, slot.unordered, &slot.resource, &slot.desc) {
                         remade += 1;
                     } else {
-                        stale.push(((*heap, *index), *key));
+                        stale.push(((*heap, *index), slot.key));
                     }
                 }
                 forget_slots(handle, &stale);
@@ -919,7 +958,7 @@ mod tests {
         let collected = [((1usize, 5u32), 11u64), ((1, 6), 12)];
         slot_made(handle, 1, 5, 13, false, &resource, &desc);
         forget_slots(handle, &collected);
-        let left = with_registry(|r| r[&handle].slots.iter().map(|(&at, slot)| (at, slot.0)).collect::<Vec<_>>());
+        let left = with_registry(|r| r[&handle].slots.iter().map(|(&at, slot)| (at, slot.key)).collect::<Vec<_>>());
         assert_eq!(left, [((1, 5), 13)]);
         handle_released(handle);
     }

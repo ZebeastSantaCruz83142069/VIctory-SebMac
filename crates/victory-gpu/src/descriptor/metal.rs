@@ -3182,13 +3182,16 @@ impl MetalHeap {
         // entry is made, under the stripe's lock: an exchange of the handle's
         // texture that runs meanwhile finds the slot and writes it again when
         // this is done ([`remake_mip`]).
-        if let Some(View::Placed(unordered, resource, desc)) = view.as_deref()
+        let heap = self as *const MetalHeap as usize;
+        let preview = if let Some(View::Placed(unordered, resource, desc)) = view.as_deref()
             && resource[0] != 1
             && crate::mips::is_handle(u64::from(desc[11]) << 32)
         {
             let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            crate::metal::mipcard::slot_made(handle, self as *const MetalHeap as usize, index, key, *unordered, resource, desc);
-        }
+            crate::metal::mipcard::slot_made(handle, heap, index, key, *unordered, resource, desc).then_some(handle)
+        } else {
+            None
+        };
         let entry = match view.as_deref() {
             Some(v) => entry(v, self.sampler, &mut meta),
             None => unwritten(self.sampler),
@@ -3261,12 +3264,19 @@ impl MetalHeap {
             made::typed_made(meta.typed, kept_now);
         }
         let kind = meta.kind;
+        let preview = preview.filter(|_| meta.mip && !meta.mip_null && meta.texture.is_some());
         let slot = MadeSlot { entry, meta, words, stride, has_view, epoch_before };
         // mac (`VICTORY_SLOT_NULLS=check`; one load without it): against what was kept of the record.
         if nulls::mode() == nulls::Mode::Check {
             nulls::check(key, &slot);
         }
         let written = self.write_made_in_stripe(stripe, index, key, view, slot, kinds);
+        if let Some(handle) = preview
+            && let Some(t) = stripe.get(&index)
+            && t.card && !t.target && entry.view == t.resource_id
+        {
+            crate::metal::mipcard::preview_bound(handle, heap, index, key, t);
+        }
         if let (Some(started), Some(entry_made), Some(words_made)) = (timer, entry_made, words_made) {
             crate::metal::upload_stats::kind_timed(started, kind);
             crate::metal::upload_stats::parts_timed(entry_made - started, words_made - entry_made, words_made.elapsed());

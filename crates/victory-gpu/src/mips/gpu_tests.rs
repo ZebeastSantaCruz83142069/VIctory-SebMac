@@ -513,6 +513,66 @@ fn a_slot_changes_after_its_copies_and_before_the_passes_of_its_submission() {
     none_left(name);
 }
 
+/// An exact preview already wrote the first level set. Skip only that
+/// duplicate write, even when an alternate is available for the next handle.
+#[test]
+fn an_exact_preview_skips_only_its_own_first_exchange_write() {
+    let name = "an_exact_preview_skips_only_its_own_first_exchange_write";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x50a3_e5c7);
+    let mut picture = Picture::new(m);
+    let image = Image::new(28, (256, 256), 1, 9, 0x109, random.next());
+    let content = Some(Content { path: 0xcea0_0203, index: 29 });
+    let texel = |level| <[u8; 4]>::try_from(&image.level(level, 0)[..4]).unwrap();
+    assert_ne!(texel(3), texel(6));
+    let warm = hand_out(&image.range(Kind::Whole, 3, content));
+    let reads = image.reads(warm, 3, 9);
+    issued(warm);
+    image.land(&reads, &mut random);
+    submit(m, |_| {});
+    release(warm);
+
+    let next = hand_out(&image.range(Kind::InPlace, 3, content));
+    assert!(!wants_reads(next));
+    let writes = || crate::descriptor::metal::late_writes().0;
+    let before = writes();
+    picture.view(&image, next, 3);
+    assert_eq!(writes(), before + 1);
+    let preview = crate::switch::on("VICTORY_MIP_PREVIEW")
+        && !std::env::var("VICTORY_METAL_MIP_KEEP").is_ok_and(|s| s.trim() == "0");
+    issued(next);
+    submit(m, |s| picture.draw(s, false, 0));
+    assert_eq!(picture.colours(0, name), [texel(3); 2]);
+    assert_eq!(writes(), before + if preview { 1 } else { 2 }, "only a matching preview saves a write");
+
+    let before = writes();
+    set_levels(next, 6);
+    issued(next);
+    submit(m, |s| picture.draw(s, true, 0));
+    assert_eq!(writes(), before + 1, "a later exchange must update the same slot");
+    assert_eq!(picture.colours(0, name), [texel(6); 2]);
+
+    // RGBA8 takes the live alternate instead of the cached BC-only
+    // fine preview. The exact cache hit must still replace that alternate.
+    let last = hand_out(&image.range(Kind::Whole, 3, content));
+    assert!(!wants_reads(last));
+    picture.view(&image, last, 3);
+    submit(m, |s| picture.draw(s, false, 0));
+    if !std::env::var("VICTORY_METAL_MIP_KEEP").is_ok_and(|s| s.trim() == "0") {
+        assert_eq!(picture.colours(0, name), [texel(6); 2]);
+    }
+    let before = writes();
+    issued(last);
+    submit(m, |s| picture.draw(s, true, 0));
+    assert_eq!(writes(), before + 1, "the slot held another backing");
+    assert_eq!(picture.colours(0, name), [texel(3); 2]);
+    release(next);
+    release(last);
+    drop(picture);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    none_left(name);
+}
+
 /// A writable view cannot take another handle's texture, even temporarily.
 /// The late entry must use the UAV's level word and cover only that level.
 #[test]
@@ -569,6 +629,92 @@ fn writable_mip_slots_never_borrow_and_keep_their_kind_at_the_exchange() {
     release(new);
     release(old);
     drop(heap);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    none_left(name);
+}
+
+/// Rewriting a slot before the first exchange must discard any earlier
+/// proof. Different handles can name the same image and the same backing.
+#[test]
+fn a_preview_proof_does_not_follow_a_rewritten_slot() {
+    let name = "a_preview_proof_does_not_follow_a_rewritten_slot";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x37c1_61a2);
+    let mut picture = Picture::new(m);
+    let image = Image::new(28, (256, 256), 1, 9, 0x109, random.next());
+    let content = Some(Content { path: 0xcea0_0204, index: 31 });
+    let texel = |l| <[u8; 4]>::try_from(&image.level(l, 0)[..4]).unwrap();
+    let keep = !std::env::var("VICTORY_METAL_MIP_KEEP").is_ok_and(|s| s.trim() == "0");
+    let preview = keep && crate::switch::on("VICTORY_MIP_PREVIEW");
+    let warm = hand_out(&image.range(Kind::Whole, 3, content));
+    let reads = image.reads(warm, 3, 9);
+    issued(warm);
+    image.land(&reads, &mut random);
+    submit(m, |_| {});
+    release(warm);
+
+    // Mark a successful full view, then rewrite the very same handle's
+    // slot when another handle shows a different level set of the image.
+    let fine = hand_out(&image.range(Kind::InPlace, 3, content));
+    assert!(!wants_reads(fine));
+    picture.view(&image, fine, 3);
+    submit(m, |s| picture.draw(s, true, 0));
+    if preview {
+        assert_eq!(picture.colours(0, name), [texel(3); 2]);
+    }
+    let coarse = hand_out(&image.range(Kind::Whole, 6, content));
+    let reads = image.reads(coarse, 6, 9);
+    issued(coarse);
+    image.land(&reads, &mut random);
+    submit(m, |_| {});
+    picture.view(&image, fine, 0);
+    submit(m, |s| picture.draw(s, false, 0));
+    if keep {
+        assert_eq!(picture.colours(0, name), [texel(6); 2], "the prior handle is preferred for RGBA8");
+    }
+    issued(fine);
+    submit(m, |s| picture.draw(s, true, 0));
+    assert_eq!(picture.colours(0, name), [texel(3); 2], "replace the alternate");
+
+    // Now rewrite a successful preview on the same handle as a UAV.
+    // Before its exchange it cannot borrow, even from an identical backing.
+    let writable = hand_out(&image.range(Kind::Whole, 3, content));
+    assert!(!wants_reads(writable));
+    picture.view(&image, writable, 3);
+    submit(m, |_| {});
+    let mut d = [0u32; 16];
+    d[..6].copy_from_slice(&[28, 4, 4, 0, 0, 0]);
+    (d[10], d[11]) = (writable as u32, (writable >> 32) as u32);
+    let slot = picture.records[SLOT as usize].as_mut_ptr() as u64;
+    crate::descriptor::create_placed_uav(std::ptr::null(), &image.desc, &d, slot);
+    picture.heap.mirror(SLOT, slot);
+    submit(m, |_| {});
+    let before = picture.heap.entry_at(SLOT).view;
+    issued(writable);
+    submit(m, |_| {});
+    let own = mipcard::shown_and_ident(writable, true, None).0.expect("the UAV owns this level set");
+    let uav = own.view((own.format, own.kind, 4, 1, 0, 1, 0)).unwrap().resource_id;
+    assert_ne!(before, uav);
+    assert_eq!(picture.heap.entry_at(SLOT).view, uav, "the previous SRV proof cannot cover a UAV");
+    drop(own);
+
+    // A stale registration left behind by a skipped first exchange must
+    // never touch another handle's slot on a later drop.
+    let stale = hand_out(&image.range(Kind::InPlace, 3, content));
+    assert!(!wants_reads(stale));
+    picture.view(&image, stale, 3);
+    picture.view(&image, fine, 4);
+    issued(stale);
+    submit(m, |s| picture.draw(s, false, 0));
+    assert_eq!(picture.colours(0, name), [texel(4); 2]);
+    set_levels(stale, 6);
+    issued(stale);
+    submit(m, |s| picture.draw(s, true, 0));
+    assert_eq!(picture.colours(0, name), [texel(4); 2], "another record owns the slot");
+    for handle in [fine, coarse, writable, stale] {
+        release(handle);
+    }
+    drop(picture);
     with_mips(|m| while m.store.drop_oldest(0).is_some() {});
     none_left(name);
 }

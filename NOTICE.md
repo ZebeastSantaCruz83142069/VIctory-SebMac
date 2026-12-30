@@ -320,3 +320,13 @@ patches for Wine, which are under Wine's licence.
   The complete [BSD-3-Clause license and inherited notices](crates/victory-hle/src/opus/LICENSE)
   stay with the source. The R7 packager copies this text into
   `PROVENANCE.txt` for runtime distribution.
+
+## Florida Driving Sim v1.5.0, December 30, 2026
+
+The exact-preview optimization in the Metal mip registry draws on
+[Florida Driving Sim v1.5.0](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/commit/5f5cf64acde501fed8fd8dfc01c3b38c8c5fe572/crates/fds-gpu/src/metal/mipcard.rs)
+by RobinWithoutBatman and contributors, GPL-3.0-or-later. See their
+[credits](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/NOTICE)
+and [source history](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/docs/provenance.md).
+SebMac verifies the binding of each read-only slot separately. Writable,
+partial, replaced and alternate views still take the ordinary update path.
