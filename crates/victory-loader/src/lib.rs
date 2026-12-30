@@ -43,6 +43,8 @@ pub mod range_allocator;
 pub mod speed_detail;
 pub mod srl_slice;
 pub mod time_step;
+#[cfg(any(windows, test))]
+pub mod tree_detail;
 pub mod turn_limit;
 pub mod wide;
 #[cfg(windows)]

@@ -253,6 +253,8 @@ pub fn run(
         // `VICTORY_VEHICLE_LOD_BIAS`; each off without it), ported (credits: `victory_loader::detail`).
         // SAFETY: as above.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+        // SAFETY: the same idle main image and its original identity.
+        unsafe { victory_loader::tree_detail::apply_asked(&image, &hash, matches!(console, Console::SeriesS)) };
         // macOS port: a DualSense read over HID (`VICTORY_DUALSENSE=1`) gets
         // the title's trigger effects and light bar (`VICTORY_DS_TRIGGERS=1`)
         // and its rumble, split as on the PS5, with the R2 notch

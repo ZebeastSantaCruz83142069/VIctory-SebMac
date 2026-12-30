@@ -323,6 +323,13 @@ patches for Wine, which are under Wine's licence.
 
 ## Florida Driving Sim v1.5.0, December 30, 2026
 
+The optional tree atlas correction follows Florida’s
+[imposter mip calculation](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/apps/fds-run/src/imposters.rs)
+and [build metadata](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/apps/fds-run/src/builds.rs)
+by RobinWithoutBatman and contributors, GPL-3.0-or-later. Florida credits
+PengVIn for the idea. SebMac supplies a private read-only quality table for
+the standard Series S profile and leaves the original setter in charge.
+
 The exact-preview optimization in the Metal mip registry draws on
 [Florida Driving Sim v1.5.0](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/commit/5f5cf64acde501fed8fd8dfc01c3b38c8c5fe572/crates/fds-gpu/src/metal/mipcard.rs)
 by RobinWithoutBatman and contributors, GPL-3.0-or-later. See their
