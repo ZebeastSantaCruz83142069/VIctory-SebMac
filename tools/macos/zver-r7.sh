@@ -11,8 +11,8 @@ export VICTORY_FAULT_TRACKING=0
 export VICTORY_METAL_VERIFY_UNTRACKED=2048x2048@1
 # Recheck the first CPU write to a blank atlas during scene startup.
 export VICTORY_METAL_VERIFY_FIRST_SCENE=1
-# Compare up to 32 small CPU pictures in full each frame, plus reused slots.
-export VICTORY_METAL_SMALL_LOOKS=32
+# Keep 64 total rotating checks. Compare small pictures in full and again on reuse.
+export VICTORY_METAL_SMALL_LOOKS=shared
 export VICTORY_OUTPUT=1920x1080
 export VICTORY_UI_SIZE=1920x1080
 export VICTORY_MIPS_ON_CARD=1

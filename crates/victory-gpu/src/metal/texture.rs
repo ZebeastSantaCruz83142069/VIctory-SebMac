@@ -25,6 +25,7 @@ use rayon::prelude::*;
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 use super::format::{self, mtl};
+use super::small_looks::Mode as SmallMode;
 use super::upload_stats::C as Stat;
 use super::{Handle, Object, Stream, TextureArgs, ViewArgs};
 use crate::object::This;
@@ -706,9 +707,47 @@ struct DirtyWork {
     sum: u64,
 }
 
+/// Both walks build the same list in viewed order. Keeping small pictures
+/// in it preserves the ordinary 64 turns, including the atlas priority
+/// window. Removing them can make every turn inspect a large texture,
+/// which requires reading the entire backing even for a sampled checksum.
+struct Rotation {
+    ordinary: Vec<usize>,
+    separate: Vec<usize>,
+    shared_small: usize,
+    mode: SmallMode,
+}
+
+impl Rotation {
+    fn new() -> Self {
+        Self { ordinary: Vec::new(), separate: Vec::new(), shared_small: 0, mode: super::small_looks::mode() }
+    }
+
+    #[inline]
+    fn push(&mut self, index: usize, small: bool) {
+        if small {
+            if self.mode != SmallMode::Shared {
+                self.separate.push(index);
+                return;
+            }
+            self.shared_small += 1;
+        }
+        self.ordinary.push(index);
+    }
+
+    fn check(self, viewed: &[ViewedEntry], out: &mut Vec<Arc<MetalTexture>>) {
+        check_untracked(viewed, &self.ordinary, out);
+        match self.mode {
+            SmallMode::Shared => super::small_looks::viewed(self.shared_small, self.ordinary.len()),
+            SmallMode::Separate(0) => {}
+            SmallMode::Separate(n) => check_small(viewed, &self.separate, n, out),
+        }
+    }
+}
+
 /// Viewed textures of untracked memory whose checksum is taken in one
 /// frame, in turn.
-const CHECKS_PER_FRAME: usize = 64;
+pub(super) const CHECKS_PER_FRAME: usize = 64;
 static NEXT_CHECK: AtomicU64 = AtomicU64::new(0);
 
 /// What a look at a texture's memory begins with
@@ -999,8 +1038,7 @@ fn upload_budget() -> u64 {
 /// only this list still holds it; and each entry's bit is kept or forgotten
 /// as the texture is found ([`ViewedEntry::keep`]).
 fn scan_all(viewed: &mut Vec<ViewedEntry>, frame: u64, fast: bool, out: &mut Vec<Arc<MetalTexture>>, detach: &mut Vec<Arc<MetalTexture>>) {
-    let mut untracked_indices = Vec::new();
-    let mut small_indices = Vec::new();
+    let mut rotation = Rotation::new();
     let mut i = 0usize;
     while i < viewed.len() {
         let t = &viewed[i].tex;
@@ -1047,17 +1085,14 @@ fn scan_all(viewed: &mut Vec<ViewedEntry>, frame: u64, fast: bool, out: &mut Vec
                 e.keep(false, u32::MAX);
                 if !tried {
                     out.push(t.clone());
-                } else if t.small {
-                    small_indices.push(i);
                 } else {
-                    untracked_indices.push(i);
+                    rotation.push(i, t.small);
                 }
             }
         }
         i += 1;
     }
-    check_untracked(viewed, &untracked_indices, out);
-    check_small(viewed, &small_indices, out);
+    rotation.check(viewed, out);
 }
 
 /// mac (`VICTORY_METAL_VIEWED_FAST=1`, from macbox-gdk 9344fd0): the walk
@@ -1067,8 +1102,7 @@ fn scan_all(viewed: &mut Vec<ViewedEntry>, frame: u64, fast: bool, out: &mut Vec
 /// them, but that none is taken out: a texture no slot views or the GPU
 /// writes is left where it is, not looked at.
 fn scan_kept(viewed: &[ViewedEntry], out: &mut Vec<Arc<MetalTexture>>) {
-    let mut untracked_indices = Vec::new();
-    let mut small_indices = Vec::new();
+    let mut rotation = Rotation::new();
     let mut passed = 0u64;
     for (i, e) in viewed.iter().enumerate() {
         if e.kept_clean(|bit| crate::watch::clean_bit(Some(bit))) == Some(true) {
@@ -1097,17 +1131,14 @@ fn scan_kept(viewed: &[ViewedEntry], out: &mut Vec<Arc<MetalTexture>>) {
                 e.keep(false, u32::MAX);
                 if !tried {
                     out.push(t.clone());
-                } else if t.small {
-                    small_indices.push(i);
                 } else {
-                    untracked_indices.push(i);
+                    rotation.push(i, t.small);
                 }
             }
         }
     }
     super::streaming::add(super::streaming::C::ViewedPassed, passed);
-    check_untracked(viewed, &untracked_indices, out);
-    check_small(viewed, &small_indices, out);
+    rotation.check(viewed, out);
 }
 
 /// The viewed textures with no write watch at the last look, and the most
@@ -1315,13 +1346,9 @@ fn check_untracked(viewed: &[ViewedEntry], untracked: &[usize], out: &mut Vec<Ar
 /// mac (`VICTORY_METAL_SMALL_LOOKS`, [`super::small_looks`]): of the viewed
 /// small pictures with no write watch (`small`, their places in `viewed`),
 /// the ones whose turn it is join `out`.
-fn check_small(viewed: &[ViewedEntry], small: &[usize], out: &mut Vec<Arc<MetalTexture>>) {
+fn check_small(viewed: &[ViewedEntry], small: &[usize], n: usize, out: &mut Vec<Arc<MetalTexture>>) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let n = super::small_looks::a_frame();
-    if n == 0 {
-        return;
-    }
-    super::small_looks::viewed(small.len());
+    super::small_looks::viewed(small.len(), 0);
     let (start, frame) = (NEXT.fetch_add(n, Ordering::Relaxed), crate::frame::current());
     for at in super::small_looks::turn(start, n, small.len()) {
         let t = &viewed[small[at]].tex;
@@ -1389,7 +1416,7 @@ fn refresh_viewed_as(frame: u64, stream: &mut Stream, background: bool) -> Vec<S
     // mac (`VICTORY_METAL_VIEWED_FAST=1`, `super::streaming`).
     let fast = super::streaming::on(super::streaming::Switch::ViewedFast);
     // mac (`VICTORY_METAL_SMALL_LOOKS`): small pictures that came back into use are in the queue too.
-    let small = super::small_looks::a_frame() > 0;
+    let small = super::small_looks::enabled();
     // mac (`VICTORY_METAL_VIEWED_FAST=1`): the textures of the queue given up
     // below that a walk by the kept bits may pass over.
     let mut waiting: Vec<Arc<MetalTexture>> = Vec::new();
@@ -4695,6 +4722,57 @@ mod tests {
     }
 
     #[test]
+    fn shared_rotation_preserves_the_original_order_and_priority_candidates() {
+        use crate::metal::small_looks::TEST_MODE;
+        let before = TEST_MODE.replace(Some(SmallMode::Shared));
+        let mut rotation = Rotation::new();
+        let mut numeric = Rotation::new();
+        numeric.mode = SmallMode::Separate(32);
+        for i in 0..14_800 {
+            let small = i % 50 != 0;
+            rotation.push(i, small);
+            numeric.push(i, small);
+        }
+        TEST_MODE.set(before);
+        assert!(rotation.ordinary.iter().copied().eq(0..14_800));
+        assert_eq!(rotation.shared_small, 14_504);
+        assert_eq!(rotation.separate.capacity(), 0);
+        assert_eq!(rotation.ordinary.len().div_ceil(CHECKS_PER_FRAME), 232);
+        assert!(numeric.ordinary.iter().copied().eq((0..14_800).step_by(50)));
+        assert_eq!(numeric.separate.len(), 14_504);
+        assert!(numeric.separate.iter().copied().eq((0..14_800).filter(|i| i % 50 != 0)));
+    }
+
+    #[test]
+    fn shared_rotation_both_walks_take_one_contiguous_window() {
+        use crate::metal::small_looks::TEST_MODE;
+        let _alone = PENDING_DETACH_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries: Vec<_> = (0..2 * CHECKS_PER_FRAME).map(|i| {
+            let mut t = bare_texture();
+            Arc::get_mut(&mut t).unwrap().small = i % 5 != 0;
+            t.live_slots.store(1, Ordering::Relaxed);
+            t.tried.store(true, Ordering::Relaxed);
+            ViewedEntry::new(t)
+        }).collect();
+        let before = TEST_MODE.replace(Some(SmallMode::Shared));
+        let mut todo = Vec::new();
+        let mut detached = Vec::new();
+        scan_all(&mut entries, 1, true, &mut todo, &mut detached);
+        assert_eq!(todo.len(), CHECKS_PER_FRAME);
+        scan_kept(&entries, &mut todo);
+        TEST_MODE.set(before);
+        assert!(detached.is_empty());
+        assert_eq!(todo.len(), entries.len());
+        // Other test threads can advance NEXT_CHECK between the walks.
+        for window in todo.chunks_exact(CHECKS_PER_FRAME) {
+            let first = entries.iter().position(|e| Arc::ptr_eq(&e.tex, &window[0])).unwrap();
+            for (i, t) in window.iter().enumerate() {
+                assert!(Arc::ptr_eq(t, &entries[(first + i) % entries.len()].tex));
+            }
+        }
+    }
+
+    #[test]
     fn priority_scan_skips_the_ordinary_window_and_wraps() {
         let t = atlas_candidate_for_test();
         let mut viewed: Vec<_> = (0..70).map(|_| ViewedEntry::new(bare_texture())).collect();
@@ -5003,7 +5081,7 @@ mod tests {
 
     #[test]
     fn paired_alpha_uploads_match_for_tracked_sampled_and_verified_strips() {
-        use crate::metal::small_looks::TEST_A_FRAME;
+        use crate::metal::small_looks::TEST_MODE;
         use crate::metal::streaming::{Switch, test_set};
         let Some(m) = super::super::metal() else {
             println!("SKIPPED paired_alpha_uploads_match_for_tracked_sampled_and_verified_strips: no Metal bridge");
@@ -5030,9 +5108,9 @@ mod tests {
             for one_pass in [false, true] {
                 let _mode = test_set(Switch::HashOnePass, one_pass);
                 let make_strip = |mem, small| {
-                    let previous = TEST_A_FRAME.replace(Some(if small { 8 } else { 0 }));
+                    let previous = TEST_MODE.replace(Some(SmallMode::Separate(if small { 8 } else { 0 })));
                     let t = make(mem, &desc, 0, None).unwrap();
-                    TEST_A_FRAME.set(previous);
+                    TEST_MODE.set(previous);
                     assert_eq!(t.small, small);
                     t
                 };
@@ -5883,7 +5961,7 @@ mod tests {
             println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
             return;
         };
-        use crate::metal::small_looks::TEST_A_FRAME;
+        use crate::metal::small_looks::TEST_MODE;
         const RGBA8_SRGB: u32 = 29;
         let (_, desc) = crate::resource::texture_memory(crate::resource::test_texture(13, 1, RGBA8_SRGB, 1)).expect("desc");
         let layout = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.clone();
@@ -5903,7 +5981,7 @@ mod tests {
             t.refresh(frame, &mut s).is_some()
         };
 
-        TEST_A_FRAME.set(Some(0));
+        TEST_MODE.set(Some(SmallMode::Separate(0)));
         let t = make(mem, &desc, 0, None).expect("a texture");
         assert!(!t.small && looks(&t, 1) && t.tracked_state.load(Ordering::Relaxed) == 2, "no write watch over this memory");
         put(5, 0xff11_2233);
@@ -5911,7 +5989,7 @@ mod tests {
         put(1, 0xff11_2233);
         assert!(looks(&t, 3), "the second is");
 
-        TEST_A_FRAME.set(Some(8));
+        TEST_MODE.set(Some(SmallMode::Separate(8)));
         let t = Arc::new(make(mem, &desc, 0, None).expect("a texture"));
         assert!(t.small && looks(&t, 1));
         assert!(!looks(&t, 2), "nothing changed");
@@ -5923,10 +6001,10 @@ mod tests {
         let mut todo = Vec::new();
         scan_kept(&entry, &mut todo);
         assert!(todo.len() == 1 && Arc::ptr_eq(&todo[0], &t));
-        TEST_A_FRAME.set(Some(0));
+        TEST_MODE.set(Some(SmallMode::Separate(0)));
         scan_kept(&entry, &mut todo);
         assert_eq!(todo.len(), 1, "no turns without the switch");
-        TEST_A_FRAME.set(Some(8));
+        TEST_MODE.set(Some(SmallMode::Shared));
         t.live_slots.store(0, Ordering::Relaxed);
         drop(entry);
 
@@ -5949,7 +6027,7 @@ mod tests {
         put(7, 0xffaa_bbcc);
         t.slot_took.store(u64::MAX, Ordering::Relaxed);
         add_slot(&t);
-        TEST_A_FRAME.set(Some(1));
+        TEST_MODE.set(Some(SmallMode::Separate(1)));
         let whole = refresh_viewed_as(now, &mut s, false);
         assert!(!whole.is_empty() && !t.again.load(Ordering::Relaxed));
         let w = m.wrap(out as *const u8, 1 << 16).expect("wrap");
@@ -5965,7 +6043,7 @@ mod tests {
         remove_slot(&t);
         remove_slot(&t);
         drop((w, staging, whole));
-        TEST_A_FRAME.set(None);
+        TEST_MODE.set(None);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(mem as *mut _, 0, MEM_RELEASE) };
         // SAFETY: as above.

@@ -276,7 +276,7 @@ FAULT_TRACKING | 1;0 | How changed memory is found: by write protection (1) or b
 METAL_VERIFY_UNTRACKED | WIDTHxHEIGHT@frames | Large pictures of this size are compared as a whole, so that text never stays old. |
 METAL_VERIFY_FIRST_SCENE | 1;0 | Checks once more for the first text and signs when a scene starts. |
 METAL_CPU_PICTURES | 1;0 | Small pictures the processor draws reach the GPU before they are used. |
-METAL_SMALL_LOOKS | number | Small pictures are compared in full, so that colours of the last owner do not show. |
+METAL_SMALL_LOOKS | shared;<number> | Compare small CPU pictures in full and when reused. | Shared uses the usual 64 checks across all sizes. A number sets a separate small-picture budget. Zero restores sampling.
 METAL_NARROW_OR | 1;0 | Mends marks for hair, leaves and glass that the M1's GPU writes to the wrong place. |
 METAL_PARTIAL_UNMAP | 1;0 | A texture keeps its content when the game gives back a part of its memory. |
 METAL_CLEAR_BARRIER | 1;0 | Clearing a picture is finished before something reads it. |

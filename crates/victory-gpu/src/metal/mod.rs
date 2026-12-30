@@ -854,7 +854,7 @@ impl Metal {
             if let Some(line) = wire_overlay::line(frames as f64) {
                 tracing::info!("{line}");
             }
-            if small_looks::a_frame() > 0 {
+            if small_looks::enabled() {
                 tracing::info!("metal small pictures (VICTORY_METAL_SMALL_LOOKS): {}", small_looks::line(frames));
             }
             if discards::on() {
