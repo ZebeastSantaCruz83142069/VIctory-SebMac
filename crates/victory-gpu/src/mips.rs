@@ -107,6 +107,10 @@
 //! what the card's budget asks; this line has no such figure for its
 //! heaps, so only the ceiling is implemented. A change whose name is found takes
 //! that texture with no buffer, read, detiling or upload ([`wants_reads`]).
+//! With `VICTORY_MIP_REUSE_TAIL=1`, a miss can also be filled by copying
+//! the requested levels from a matching, already recorded finer texture.
+//! This uses the same destination shape as a read and the same queue as a
+//! drop. Only a source recorded by a previous drain can serve another request.
 //!
 //! Optional bounded rereads of missing texture levels are described in [`gap`].
 //!
@@ -272,6 +276,9 @@ struct Change {
     /// the texture's hashes.
     found: bool,
     found_hashes: Option<Arc<Hashes>>,
+    /// A ready, finer texture supplying all requested levels. Held only
+    /// through recording the copy, never substituted for the destination.
+    tail: Option<Arc<Hosted>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
     /// mac ([`gap`]): one of its reads failed or brought none of its levels:
@@ -280,6 +287,13 @@ struct Change {
     /// mac ([`gap`]): it was asked to bring levels again that the title
     /// counts as held.
     again: bool,
+}
+
+impl Change {
+    /// Exact store hit, or the entire level set will be copied on the card.
+    fn answered(&self) -> bool {
+        self.found || self.tail.is_some()
+    }
 }
 
 /// A handle's record.
@@ -444,6 +458,9 @@ pub(crate) enum Op {
     Shows {
         handle: u64,
         hosted: Arc<Hosted>,
+        /// Every (level, slice) was supplied. Only these textures can
+        /// stand in for another handle on the card.
+        whole: bool,
         /// When the title asked for the change, if it read.
         asked: Option<std::time::Instant>,
     },
@@ -497,22 +514,17 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
     slot.record.as_mut().ok_or(STALE)
 }
 
-/// Opens a change of `r` to the levels from `first` on, bringing `new`:
-/// with the store's texture of its name if it has one (no read), else a
-/// texture of its own.
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
-    open_change_with(store, r, first, new, Hosted::for_handle);
-}
-
-/// [`open_change`], a texture of its own described by `describe`.
+/// Opens a change to the levels from `new.0` on, bringing `new`:
+/// use the store's matching texture when possible, else describe one
+/// from the shape already looked up for this level.
 fn open_change_with(
     store: &mut Store,
     r: &mut Record,
-    first: u32,
     new: (u32, u32),
+    shape: Option<Arc<Shape>>,
     describe: impl FnOnce(&Shape) -> Option<Arc<Hosted>>,
 ) {
-    let shape = mipcard::handle_shape(&r.key, first);
+    let first = new.0;
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
         (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
@@ -531,6 +543,15 @@ fn open_change_with(
             )
         });
     }
+    // A cold miss, an unresolved earlier change or a drop still follows
+    // its ordinary path. The check build must get the original file bytes.
+    let tail = if !found && new.0 < new.1 && first > 0 && hosted.is_some() && !r.range.shifted
+        && r.changes.is_empty() && !kept_check() && reuse_tail()
+    {
+        name.and_then(|name| store.finer_source(name, &r.key))
+    } else {
+        None
+    };
     let id = r.next_change;
     r.next_change += 1;
     r.target = first;
@@ -548,15 +569,21 @@ fn open_change_with(
         name,
         found,
         found_hashes,
+        tail,
         hashes: Hashes::new(),
         lost: false,
         again: false,
     });
 }
 
-/// The levels of `r`'s description.
-fn levels_of(r: &Record) -> u32 {
-    mipcard::handle_shape(&r.key, 0).map_or(0, |s| s.layout().desc.mips)
+/// A shape already includes the original mip count. Look it up once,
+/// before locking MIPS, even for a warm hand-out at a coarser base.
+/// A missing or out-of-range shape still opens an empty interval.
+fn first_shape(r: &Record) -> ((u32, u32), Option<Arc<Shape>>) {
+    let first = r.range.first;
+    let shape = mipcard::handle_shape(&r.key, first);
+    let end = shape.as_ref().map_or(first, |s| s.layout().desc.mips);
+    ((first, end), shape)
 }
 
 /// A handle for `range`, with a host texture of its levels being filled: the
@@ -583,11 +610,19 @@ pub fn hand_out(range: &Range) -> u64 {
         cpu_image: None,
         loaded: None,
     };
-    let mips = levels_of(&record);
+    let (new, shape) = first_shape(&record);
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        open_change_with(&mut m.store, &mut record, new, shape, Hosted::for_handle);
         insert(m, record)
     })
+}
+
+/// The descriptor cache reserves zero for unknown content. Keep all
+/// path bits even when the resident preview is disabled. The one pair
+/// that cannot be encoded must miss rather than alias another asset.
+fn texture_identity(content: Content) -> u64 {
+    let id = u64::from(content.path) << 32 | u64::from(content.index);
+    id.checked_add(1).unwrap_or(0)
 }
 
 /// `record` under a handle of its own: [`HANDLE`] (no record's) when every
@@ -608,18 +643,24 @@ fn insert(m: &mut Mips, record: Record) -> u64 {
     // mac: which texture the levels are, for a slot that showed another level set of it (`mipcard`, `ident`).
     static PREVIEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let preview = *PREVIEW.get_or_init(|| crate::switch::on("VICTORY_MIP_PREVIEW"));
-    let ident = record.range.content.map_or(0, |c| {
-        let id = u64::from(c.path) << 32 | u64::from(c.index);
-        // Keep all 32 path bits. Zero denotes an unknown texture.
-        if preview { id.checked_add(1).unwrap_or(0) } else { id | 1 << 63 }
-    });
+    let ident = record.range.content.map_or(0, texture_identity);
     let ready = if preview && ident != 0 {
         record.changes.front().and_then(|c| {
-            let h = m.store.preview(c.name?, &record.key, c.shape.as_ref()?.layout().desc.mips)?;
-            // Store::preview can also return a neighbouring level set. Only
-            // the exact Store::find hit is the first exchange's own texture.
-            let exact = c.found && c.hosted.as_ref().is_some_and(|t| Arc::ptr_eq(t, &h));
-            Some((h, exact))
+            let name = c.name?;
+            let levels = c.shape.as_ref()?.layout().desc.mips;
+            // The hand-out called Store::find under this very lock. On
+            // a ready exact hit, no second lookup or strong hold is needed.
+            if c.found && name.first < levels
+                && let Some(h) = c.hosted.as_ref()
+                && h.recorded.load(Ordering::Acquire) && !h.unmade()
+            {
+                return Some((Arc::downgrade(h), true));
+            }
+            // The drain can publish the exact hit in the meantime.
+            // Otherwise a neighbour may be the only complete chain.
+            let h = m.store.preview(name, &record.key, levels)?;
+            let exact = c.found && c.hosted.as_ref().is_some_and(|t| Arc::ptr_eq(t, h));
+            Some((Arc::downgrade(h), exact))
         })
     } else {
         None
@@ -649,6 +690,23 @@ fn free(m: &mut Mips, handle: u64) {
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
     mipcard::handle_released(handle);
+}
+
+/// Whether a swap from a coarser set may already show its finer base.
+/// For a single, read-only 2D block-compressed texture, require both the
+/// complete record and that exact allocation published at the drain. The
+/// swap caller owns the new handle until it releases the previous one.
+/// Contention or any uncertainty keeps the usual delayed update.
+pub fn ready_for_finer_view(handle: u64, texinfo: usize, first: u32, previous: u32) -> bool {
+    let Ok(mut state) = MIPS.try_lock() else { return false };
+    let Some(m) = state.as_mut() else { return false };
+    let Ok(r) = mip_record(m, handle) else { return false };
+    let Some((level, _, hosted)) = r.shown.as_ref() else { return false };
+    r.range.texinfo == texinfo && r.range.content.is_some() && !r.range.shifted && !r.range.cpu_read
+        && r.range.first == first && *level == first && r.target == first
+        && r.changes.is_empty() && r.shown_whole
+        && hosted.can_copy_tail(&r.key, first, previous)
+        && mipcard::published(handle, hosted)
 }
 
 /// The in-place handle's level set becomes the levels from `first` on
@@ -685,10 +743,11 @@ fn set_levels_in(
     let before = if r.gap.on { r.gap.requested } else { r.target };
     add(if first < before { GROWN } else { SHRUNK }, 1);
     let end = if r.gap.on { gap::brought_to(r, first) } else { before.max(first) };
-    open_change_with(store, r, first, (first, end), describe);
+    let shape = mipcard::handle_shape(&r.key, first);
+    open_change_with(store, r, (first, end), shape, describe);
     let c = r.changes.back_mut()?;
     // (A change answered from the store reads nothing.)
-    c.again = end > before.max(first) && !c.found;
+    c.again = end > before.max(first) && !c.answered();
     c.again.then_some(end)
 }
 
@@ -698,7 +757,7 @@ fn set_levels_in(
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
     with_mips(|m| match mip_record(m, handle) {
-        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
+        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.answered()),
         Err(_) => true,
     })
 }
@@ -744,7 +803,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 match r.changes.back_mut().filter(|c| !c.issued) {
                     // A change answered from the store: read only for the
                     // check, which the change does not wait for.
-                    Some(c) if c.found => {
+                    Some(c) if c.answered() => {
                         if let (true, Some(name), Some(shape), Some(hosted)) =
                             (kept_check(), c.name, c.shape.clone(), c.hosted.clone())
                         {
@@ -1017,7 +1076,13 @@ pub fn landed(into: Destination, ok: bool) {
             });
             return None;
         }
-        let (added, twice) = cover(&mut b.landed, from, from + len);
+        // A single full request completes this buffer now. There is no
+        // prior range to overlap and no later use for a one-node tree.
+        let (added, twice) = if from == 0 && len == size && b.landed.is_empty() {
+            (size, false)
+        } else {
+            cover(&mut b.landed, from, from + len)
+        };
         b.covered += added;
         b.failed |= !ok;
         if twice {
@@ -1458,8 +1523,8 @@ fn advance_with(store: &mut Store, handle: u64, r: &mut Record, show: &mut impl 
 }
 
 /// What makes a texture a handle's: [`exchange`], or a test's.
-trait Show: FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Option<std::time::Instant>, Vec<Op>) {}
-impl<F: FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Option<std::time::Instant>, Vec<Op>)> Show for F {}
+trait Show: FnMut(u64, &Record, u32, Arc<Shape>, (Arc<Hosted>, bool), Option<std::time::Instant>, Option<Op>) {}
+impl<F: FnMut(u64, &Record, u32, Arc<Shape>, (Arc<Hosted>, bool), Option<std::time::Instant>, Option<Op>)> Show for F {}
 
 /// The change `c` of `handle` is complete: the levels it keeps are copied on
 /// the card from the texture the handle shows into its own, which the
@@ -1485,7 +1550,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
             store.release(name, &hosted);
             return;
         }
-        show(handle, r, c.first, shape.clone(), hosted.clone(), None, Vec::new());
+        show(handle, r, c.first, shape.clone(), (hosted.clone(), true), None, None);
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
             store.release(old_name, old);
         }
@@ -1495,7 +1560,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
     }
     let layout = shape.layout();
     let slices = if layout.desc.dimension == victory_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = gap::missing(layout, c.new, &c.done);
+    let from_tail = c.tail.is_some();
+    let missing = if from_tail { 0 } else { gap::missing(layout, c.new, &c.done) };
     if missing > 0 {
         premise(PLACE, || {
             format!(
@@ -1512,6 +1578,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
     if r.shown_whole
         && let Some((first, _, old)) = &r.shown
         && c.first < *first
+        && !from_tail
         && (missing != 0 || c.new.1 < *first)
         && !old.unmade()
     {
@@ -1540,9 +1607,24 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
     // Whether it will hold every piece of its levels, and their hashes.
     let mut whole = missing == 0;
     let mut hashes = c.hashes;
-    let mut ops = Vec::new();
-    let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
-    if !kept.is_empty() {
+    let mut copy = None;
+    // A resident source supplies every level, including any levels an
+    // earlier growth failed to deliver. Queue the same whole-subresource
+    // blits as a normal drop. The new texture keeps its original base.
+    if let Some(from) = c.tail {
+        let bytes = hosted.bytes().unwrap_or(0);
+        let pieces: Vec<_> = (c.first..layout.desc.mips).map(|level| (level, 0)).collect();
+        add(CARD_COPIES, pieces.len() as u64);
+        add(CARD_BYTES, bytes);
+        add(TAIL_HITS, 1);
+        add(TAIL_BYTES, bytes);
+        copy = Some(Op::Copy { from, into: hosted.clone(), pieces });
+    }
+    // The copy needs its pieces, but no separate list of their levels.
+    let mut kept = (c.first..layout.desc.mips)
+        .filter(|l| !(c.new.0..c.new.1).contains(l))
+        .peekable();
+    if !from_tail && kept.peek().is_some() {
         match &r.shown {
             Some((_, _, old)) => {
                 // (mac: with the switch of [`gap`], one Metal did not make has no level to copy.)
@@ -1550,7 +1632,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
                 let mut pieces = Vec::new();
                 let mut lacking = 0;
                 let mut bytes = 0;
-                for &level in &kept {
+                for level in kept {
                     for slice in 0..slices {
                         if old.holds(level, slice) && hosted.holds(level, slice) {
                             pieces.push((level, slice));
@@ -1571,12 +1653,13 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
                 add(CARD_COPIES, pieces.len() as u64);
                 add(CARD_BYTES, bytes);
                 if !pieces.is_empty() {
-                    ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), pieces });
+                    copy = Some(Op::Copy { from: old.clone(), into: hosted.clone(), pieces });
                 }
             }
             None => {
                 whole = false;
                 premise(PLACE, || {
+                    let kept: Vec<_> = kept.collect();
                     format!("handle {handle:#x} keeps levels {kept:?} it never held (its first change brought none): not uploaded")
                 });
             }
@@ -1588,7 +1671,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
     if gap::stays(r, c.first, false, whole, &hosted) {
         return;
     }
-    show(handle, r, c.first, shape.clone(), hosted.clone(), (c.new.0 < c.new.1).then_some(c.asked), ops);
+    show(handle, r, c.first, shape.clone(), (hosted.clone(), whole), (c.new.0 < c.new.1 && !from_tail).then_some(c.asked), copy);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
@@ -1602,7 +1685,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, show: &mu
 }
 
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture
-/// from now on, after `ops`: the registry's entry and the ops under the
+/// from now on, after its optional copy: the registry entry and both ops under the
 /// queue's lock, so a drain takes both or neither (its making of the
 /// handle's slots finds the new entry). A texture no drain has sent waits
 /// behind the handle's entry until the drain that takes these ops has
@@ -1613,15 +1696,21 @@ fn exchange(
     r: &Record,
     first: u32,
     shape: Arc<Shape>,
-    hosted: Arc<Hosted>,
+    (hosted, whole): (Arc<Hosted>, bool),
     asked: Option<std::time::Instant>,
-    mut ops: Vec<Op>,
+    copy: Option<Op>,
 ) {
-    ops.push(Op::Shows { handle, hosted: hosted.clone(), asked });
+    let shows = Op::Shows { handle, hosted: hosted.clone(), whole, asked };
     add(EXCHANGED, 1);
     let mut waiting = OPS.lock().unwrap_or_else(|e| e.into_inner());
     mipcard::handle_shows(handle, r.key, first, shape, hosted);
-    push(&mut waiting, ops);
+    // A change copies either a resident tail or the previous texture,
+    // never both. Append the entire exchange under the same lock and
+    // advertise the resulting count once, with no temporary heap buffer.
+    match copy {
+        Some(copy) => push(&mut waiting, [copy, shows]),
+        None => push(&mut waiting, [shows]),
+    }
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -1684,17 +1773,46 @@ struct Store {
     limit: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_REUSE_TAIL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn reuse_tail() -> bool {
+    #[cfg(test)]
+    if let Some(use_tail) = TEST_REUSE_TAIL.get() {
+        return use_tail;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MIP_REUSE_TAIL").is_ok_and(|v| v.trim() == "1"))
+}
+
 impl Store {
+    /// `find` had no exact hit. Only consider a strict superset. Prefer
+    /// the smallest matching texture and leave the store's ownership and
+    /// eviction order alone. The queue holds it just as for a normal drop.
+    fn finer_source(&self, name: Name, key: &[u32; 14]) -> Option<Arc<Hosted>> {
+        if name.first == 0 || name.first >= 16
+            || self.by_name.get(&name).is_some_and(|s| s.key != *key || !s.hosted.unmade())
+        {
+            return None;
+        }
+        (0..name.first).rev().find_map(|first| {
+            let s = self.by_name.get(&Name { first, ..name })?;
+            (s.key == *key && s.hosted.can_copy_tail(key, first, name.first)).then(|| s.hosted.clone())
+        })
+    }
+
     /// Only whole textures are indexed. A cache hit alone is insufficient:
     /// its upload may still be waiting for the first ordered drain.
     /// Prefer the requested chain, then a finer one, then a coarser one.
-    fn preview(&self, name: Name, key: &[u32; 14], levels: u32) -> Option<Arc<Hosted>> {
+    fn preview(&self, name: Name, key: &[u32; 14], levels: u32) -> Option<&Arc<Hosted>> {
         if name.first >= levels {
             return None;
         }
         (0..=name.first).rev().chain(name.first + 1..levels).find_map(|first| {
             let s = self.by_name.get(&Name { first, ..name })?;
-            (s.key == *key && s.hosted.recorded.load(Ordering::Acquire) && !s.hosted.unmade()).then(|| s.hosted.clone())
+            (s.key == *key && s.hosted.recorded.load(Ordering::Acquire) && !s.hosted.unmade()).then_some(&s.hosted)
         })
     }
 
@@ -1732,16 +1850,21 @@ impl Store {
     /// `hosted`, a complete texture of `name` that a handle shows from now
     /// on, made by a change that was not found: the store's, with that
     /// handle its user, unless a texture of the name has users already (it
-    /// was read again while another was on its way: shown, not indexed). A
-    /// kept one of the name is dropped for it.
+    /// was read again while another was on its way: shown, not indexed).
+    /// A held allocation that permanently failed at the drain may be
+    /// replaced by a retry of the same shape. Outstanding handles own their
+    /// Arcs, and release checks the pointer before changing user counts.
     fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, hashes: Option<Arc<Hashes>>) -> bool {
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
-                add(NOT_INDEXED, 1);
-                return false;
+                if s.key != key || !s.hosted.unmade() || hosted.unmade() {
+                    add(NOT_INDEXED, 1);
+                    return false;
+                }
+            } else {
+                self.kept.remove(&s.since);
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             }
-            self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
@@ -2130,7 +2253,9 @@ const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
 const BANDED_BYTES: usize = 44;
-const COUNTS: usize = 45;
+const TAIL_HITS: usize = 45;
+const TAIL_BYTES: usize = 46;
+const COUNTS: usize = 47;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2226,6 +2351,12 @@ pub(crate) fn line(frames: u64) {
             w[2],
             w[3],
             w[4],
+        );
+    }
+    if reuse_tail() {
+        tracing::info!(
+            "mip tail reuse, {frames} frames: {} exact misses filled on the card, {:.3} MiB copied",
+            c[TAIL_HITS], mb(TAIL_BYTES),
         );
     }
     if c[CHECK_COMPARED] + c[CHECK_UNCOMPARED] > 0 {
@@ -2361,6 +2492,19 @@ pub fn on() -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn descriptor_identity_keeps_the_top_path_bit_and_reserves_zero() {
+        let id = |path, index| texture_identity(Content { path, index });
+        for index in [0, 1, 0x8000_0001, u32::MAX] {
+            let low = id(7, index);
+            let high = id(0x8000_0007, index);
+            assert_ne!(low, high);
+            assert!(low != 0 && high != 0);
+        }
+        assert_ne!(id(0, u32::MAX), id(1, 0));
+        assert_eq!(id(u32::MAX, u32::MAX), 0);
+    }
+
     /// A handle is bit 62, a generation and an index; a view's record
     /// carries its 40 low bits and gives the handle back; generation 0 and
     /// other shapes name no record.
@@ -2412,16 +2556,55 @@ mod tests {
         assert!(store.enter(Name { first: 3, ..name }, key, &coarse, None));
         assert!(store.preview(name, &key, 9).is_none());
         coarse.recorded.store(true, Ordering::Release);
-        assert!(Arc::ptr_eq(&store.preview(name, &key, 9).unwrap(), &coarse));
+        assert!(Arc::ptr_eq(store.preview(name, &key, 9).unwrap(), &coarse));
         assert!(store.preview(Name { path: 0x8000_0005, ..name }, &key, 9).is_none());
         assert!(store.preview(Name { index: 9, ..name }, &key, 9).is_none());
         assert!(store.preview(name, &[0; 14], 9).is_none());
         assert!(store.preview(name, &key, 1).is_none());
         let exact = make(1);
         assert!(store.enter(name, key, &exact, None));
-        assert!(Arc::ptr_eq(&store.preview(name, &key, 9).unwrap(), &coarse));
+        assert!(Arc::ptr_eq(store.preview(name, &key, 9).unwrap(), &coarse));
         exact.recorded.store(true, Ordering::Release);
-        assert!(Arc::ptr_eq(&store.preview(name, &key, 9).unwrap(), &exact));
+        assert!(Arc::ptr_eq(store.preview(name, &key, 9).unwrap(), &exact));
+    }
+
+    #[test]
+    fn tail_reuse_requires_a_recorded_matching_read_only_chain() {
+        let mut store = Store::default();
+        let key = mipcard::desc_key(&desc());
+        let source = Name { path: 0x8080_3142, index: 10, first: 1 };
+        let request = Name { first: 3, ..source };
+        let make = |key: &[u32; 14], first| Hosted::for_handle(&mipcard::handle_shape(key, first).unwrap()).unwrap();
+        let resident = make(&key, 1);
+        // No hit before the ordered drain, even with every piece in the store.
+        assert!(store.enter(source, key, &resident, None));
+        assert!(store.finer_source(request, &key).is_none());
+        resident.recorded.store(true, Ordering::Release);
+        assert!(Arc::ptr_eq(&store.finer_source(request, &key).unwrap(), &resident));
+        assert_eq!(store.by_name[&source].users, 1);
+        assert!(store.finer_source(Name { path: 0x0080_3142, ..request }, &key).is_none());
+        assert!(store.finer_source(Name { index: 11, ..request }, &key).is_none());
+        assert!(store.finer_source(request, &[0; 14]).is_none());
+        for first in [0, 1, 9, u32::MAX] {
+            assert!(store.finer_source(Name { first, ..request }, &key).is_none());
+        }
+        let nearer = make(&key, 2);
+        nearer.recorded.store(true, Ordering::Release);
+        assert!(store.enter(Name { first: 2, ..source }, key, &nearer, None));
+        assert!(Arc::ptr_eq(&store.finer_source(request, &key).unwrap(), &nearer));
+        let exact = make(&key, 3);
+        assert!(store.enter(request, key, &exact, None));
+        assert!(store.finer_source(request, &key).is_none(), "an exact hit stays on the normal path");
+        for (index, value) in [(7, 2 | 9 << 16), (8, 28), (12, 1), (12, 2), (12, 4), (12, 8)] {
+            let mut other = key;
+            other[11] = 0x109;
+            other[index] = value;
+            let mut rejected = Store::default();
+            let candidate = make(&other, 1);
+            candidate.recorded.store(true, Ordering::Release);
+            assert!(rejected.enter(source, other, &candidate, None));
+            assert!(rejected.finer_source(request, &other).is_none(), "unsupported {index}:{value}");
+        }
     }
 
     /// The op queue is one for the process: the tests that take from it run
@@ -2461,6 +2644,25 @@ mod tests {
         assert_eq!(d.done, [(0, 0)]);
         assert_eq!(d.cpu, [(0, vec![0x5a; 64 * 64 * 8])]);
         assert!(d.upload.is_none());
+    }
+
+    #[test]
+    fn hand_out_uses_the_requested_shape_and_the_full_level_count() {
+        let _alone = alone();
+        for first in [0, 1, 3, 8, 9, 10] {
+            let handle = hand_out(&range(Kind::Whole, first, 1 << 20));
+            let expected = mipcard::handle_shape(&mipcard::desc_key(&desc()), first);
+            with_mips(|m| {
+                let c = mip_record(m, handle).unwrap().changes.front().unwrap();
+                assert_eq!(c.new, (first, first.max(9)));
+                match (&c.shape, &expected) {
+                    (Some(a), Some(b)) => assert!(Arc::ptr_eq(a, b)),
+                    (None, None) => assert!(c.hosted.is_none()),
+                    _ => panic!("wrong shape for first level {first}"),
+                }
+            });
+            release(handle);
+        }
     }
 
     /// A change is complete only when it was issued and every byte of its
@@ -2777,6 +2979,44 @@ mod tests {
             [Op::Copy { from, into, .. }, Op::Shows { hosted, .. }]
                 if Arc::ptr_eq(from, old) && Arc::ptr_eq(into, hosted)
                     && hosted.holds(4, 0) && !hosted.holds(3, 0)));
+        release(handle);
+    }
+
+    #[test]
+    fn two_drops_queue_each_copy_immediately_before_its_exchange() {
+        let _alone = alone();
+        let layout = mipcard::placed_layout(&desc()).unwrap();
+        let handle = hand_out(&range(Kind::InPlace, 0, layout.size));
+        let at = read_into(handle, 0, layout.size) as usize;
+        issued(handle);
+        landed(destination(at, layout.size as usize), true);
+        let initial = take();
+        let Some(Op::Shows { handle: h, hosted: base, whole: true, asked: Some(_) }) = initial.last() else {
+            panic!("expected the initial exchange after any upload");
+        };
+        assert_eq!(*h, handle);
+
+        // Both changes are ready before the next drain. The second must
+        // read from the first destination, and never from the original.
+        for first in [1, 3] {
+            set_levels(handle, first);
+            issued(handle);
+        }
+        let ops = take();
+        let [
+            Op::Copy { from, into, pieces },
+            Op::Shows { handle: a, hosted: middle, whole: true, asked: None },
+            Op::Copy { from: next, into: end, pieces: rest },
+            Op::Shows { handle: b, hosted: last, whole: true, asked: None },
+        ] = ops.as_slice() else {
+            panic!("expected two copy/exchange pairs");
+        };
+        assert_eq!((*a, *b), (handle, handle));
+        assert!(Arc::ptr_eq(from, base) && Arc::ptr_eq(into, middle));
+        assert!(Arc::ptr_eq(next, middle) && Arc::ptr_eq(end, last));
+        assert!(!Arc::ptr_eq(base, middle) && !Arc::ptr_eq(middle, last));
+        assert!(pieces.iter().copied().eq((1..layout.desc.mips).map(|l| (l, 0))));
+        assert!(rest.iter().copied().eq((3..layout.desc.mips).map(|l| (l, 0))));
         release(handle);
     }
 

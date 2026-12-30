@@ -1,8 +1,22 @@
 # VIctory-SebMac release history
 
+## v0.2.0 · R7 Visual and VIctory Launcher 1.1.13
+
+**[Download v0.2.0](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.0)** · [Launcher 1.1.13 (build 17) and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.0/VIctory-SebMac-v0.2.0-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.0/VIctory-SebMac-v0.2.0-macOS-arm64.zip.sha256) · [Setup](docs/sebmac-setup.md)
+
+[Changes and test scope](docs/changes-v0.2.0.md) · [Benchmarks](docs/benchmarks-v0.2.0.md) · [Previous stable release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.9)
+
+- **Motion.** Generated frames follow road markings under the car, check both sides of moving silhouettes and preserve thin detail through gaps in foliage.
+- **Light.** R7 checks thin lamp coverage and depth at window edges, smooths transitions between light probes and repairs invalid color samples before MetalFX can carry them into later frames.
+- **Streaming.** The renderer can reuse compatible texture levels during a partial upload. It retries failed reads and rejects substitutes with a different layout.
+- **Startup and pacing.** The launcher ships 4,705 pipeline keys. The runtime corrects a verified blend mismatch, prepares more depth variants and wakes a waiting frame directly.
+- **Performance.** The frame-generation pass used 4.2–5.7% less GPU time across five synthetic scenes on a 24-core GPU M1 Max. These measurements cover one pass. See the benchmark report for gameplay results and limitations.
+
+The launcher preserves your selection. In **Builds**, refresh the list, select your locally built v0.2.0 runtime and choose **Verify files**. Keep v0.1.9 available for rollback. Both versions use the same saves.
+
 ## v0.1.9 · R7 Visual and VIctory Launcher 1.1.12
 
-**[Download v0.1.9](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.9)** · [Launcher 1.1.12 (build 16) and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.9/VIctory-SebMac-v0.1.9-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.9/VIctory-SebMac-v0.1.9-macOS-arm64.zip.sha256) · [Setup](docs/sebmac-setup.md)
+**[Download v0.1.9](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.9)** · [Launcher 1.1.12 (build 16) and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.9/VIctory-SebMac-v0.1.9-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.9/VIctory-SebMac-v0.1.9-macOS-arm64.zip.sha256) · [Setup](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.9/docs/sebmac-setup.md)
 
 [Changes and test scope](docs/changes-v0.1.9.md) · [Benchmarks](docs/benchmarks-v0.1.9.md) · [Previous stable release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.8)
 
@@ -18,7 +32,7 @@ This version adapts selected [ZverDVD v0.6.5 changes](https://github.com/Animacu
 
 ## v0.1.8 · R7 Visual and VIctory Launcher 1.1.11
 
-**[Download v0.1.8](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.8)** · [Launcher and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip.sha256) · [Setup](docs/sebmac-setup.md)
+**[Download v0.1.8](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.8)** · [Launcher and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip.sha256) · [Setup](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.8/docs/sebmac-setup.md)
 
 Press **F6** to switch first person on or off while parked. Open **F7** to navigate the new Race, Drive, View, Tools and Image pages. The renderer checks motion at vehicle edges, separates windshield streaks from moving scenery and corrects shadow-mask reads. Optional 1440p upscaling handles both Frame Blend inputs consistently.
 

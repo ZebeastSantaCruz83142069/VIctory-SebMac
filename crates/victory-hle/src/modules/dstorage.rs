@@ -551,8 +551,8 @@ struct Lane {
     auto_submit: bool,
     /// mac ([`Lanes::batch_order`]): the first status entry with reads ahead of it
     /// not started (`None`: the title has queued none behind them yet), their
-    /// bytes, and the class's finished batches when they became the first
-    /// (`None`: no read waits).
+    /// bytes (shortest-first only), and the class's finished batches when
+    /// they became the first (`None`: no read waits).
     head_batch_status: Option<u64>,
     head_batch_remaining: u64,
     head_batch_epoch: Option<u64>,
@@ -817,7 +817,7 @@ impl Lanes {
                     let key = match l.head_batch_status {
                         // Older status numbers already take priority. Keep the
                         // bypass limit for queues awaiting their first status.
-                        Some(status) if self.batch_order == BatchOrder::Oldest => (1u8, status, l.head_batch_remaining, first, id),
+                        Some(status) if self.batch_order == BatchOrder::Oldest => (1u8, status, 0, first, id),
                         // Passed by enough others: the oldest such first. (Reads
                         // with no entry behind them too: a batch of more than
                         // half a queue is submitted before its entry comes, and
@@ -861,7 +861,9 @@ impl Lanes {
         self.staged += staging;
         let size = request_size(&request);
         if self.batch_order != BatchOrder::RoundRobin {
-            lane.head_batch_remaining = lane.head_batch_remaining.saturating_sub(size);
+            if self.batch_order == BatchOrder::Shortest {
+                lane.head_batch_remaining = lane.head_batch_remaining.saturating_sub(size);
+            }
             let next = lane.reads.keys().next().copied();
             let done = lane.head_batch_status.is_some_and(|status| next.is_none_or(|next| next > status));
             self.batch_completions[class] += u64::from(done);
@@ -870,7 +872,7 @@ impl Lanes {
                 lane.head_batch_epoch = None;
             }
             if done || next.is_none() {
-                lane.recompute_head_batch(self.batch_completions[class]);
+                lane.recompute_head_batch(self.batch_completions[class], self.batch_order);
             }
         }
         self.now = self.clock[class];
@@ -940,7 +942,7 @@ impl Lanes {
         // too; without it, held ones get theirs at the Submit, after reads
         // queued later.
         let ordered = self.ordered;
-        let mut commands: Vec<(Option<u64>, Command)> = Vec::new();
+        let mut held = Vec::new();
         if explicit {
             if std::mem::take(&mut lane.overtaken) && !lane.held.is_empty() {
                 let reads = lane.held.iter().filter(|(_, c)| matches!(c, Command::Read(_))).count();
@@ -949,18 +951,21 @@ impl Lanes {
                 *overtaken += reads as u64;
                 *statuses += (lane.held.len() - reads) as u64;
             }
-            commands = std::mem::take(&mut lane.held);
+            held = std::mem::take(&mut lane.held);
         }
         // WinMac v0.1.14 (77ead6e), 2026 WinMac contributors, GPL-3.0-or-later.
         // Keep the allocation so the next batch can reuse it under the scheduler lock.
-        for command in lane.unsubmitted.drain(..) {
-            let seq = ordered.then(|| {
-                self.next_seq += 1;
-                self.next_seq - 1
-            });
-            commands.push((seq, command));
+        // Assign the same contiguous sequence range before processing held
+        // commands. Drain in place so no second command buffer is needed.
+        let queued = lane.unsubmitted.drain(..);
+        let first = self.next_seq;
+        if ordered {
+            self.next_seq += queued.len() as u64;
         }
-        for (seq, command) in commands {
+        let numbered = queued
+            .enumerate()
+            .map(|(i, command)| (ordered.then(|| first + i as u64), command));
+        for (seq, command) in held.into_iter().chain(numbered) {
             let hold = !explicit
                 && match &command {
                     Command::Read(r) => r.options & PAGE_DESTINATION != 0,
@@ -1000,7 +1005,7 @@ impl Lanes {
             stats.written(lane.written.drain(..));
         }
         if self.batch_order != BatchOrder::RoundRobin {
-            lane.recompute_head_batch(self.batch_completions[class]);
+            lane.recompute_head_batch(self.batch_completions[class], self.batch_order);
         }
     }
 }
@@ -1029,10 +1034,10 @@ impl Lane {
     }
 
     /// Looks again which status entry the first waiting read is for, and the
-    /// bytes of the reads before that. The batch's age starts at `epoch`
+    /// bytes before it for shortest-first. The batch's age starts at `epoch`
     /// when its reads come first in the queue, the entry queued behind them
     /// or not yet, and goes on when it comes.
-    fn recompute_head_batch(&mut self, epoch: u64) {
+    fn recompute_head_batch(&mut self, epoch: u64, order: BatchOrder) {
         let status = self.reads.keys().next().and_then(|&first| Some(*self.statuses.range(first + 1..).next()?.0));
         let same = self.head_batch_status.is_none() || self.head_batch_status == status;
         self.head_batch_epoch = match self.head_batch_epoch {
@@ -1041,7 +1046,16 @@ impl Lane {
             _ => Some(epoch),
         };
         self.head_batch_status = status;
-        self.head_batch_remaining = status.map_or(0, |status| self.reads.range(..status).map(|(_, r)| request_size(r)).sum());
+        // Oldest compares globally unique status numbers (or the first
+        // read's sequence on aged lanes without a status). Counting the
+        // bytes again on every submit cannot change that order.
+        self.head_batch_remaining = if order == BatchOrder::Shortest {
+            status.map_or(0, |status| {
+                self.reads.range(..status).map(|(_, r)| request_size(r)).sum()
+            })
+        } else {
+            0
+        };
     }
 
     /// Requests and status entries held, submitted or not.
@@ -2115,7 +2129,7 @@ fn into_destination_with(
     };
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(&list(), offset, len) {
+    if let Some(mut window) = super::xmem::page_window(list(), offset, len) {
         return fill(window.bytes()).map(drop);
     }
     match scratch {
@@ -2917,6 +2931,80 @@ mod tests {
         assert_eq!(parse_batch_order(Some("oldest")), BatchOrder::Oldest);
         for value in [None, Some(""), Some("0"), Some("other")] {
             assert_eq!(parse_batch_order(value), BatchOrder::RoundRobin);
+        }
+    }
+
+    #[test]
+    fn mixed_batches_keep_submission_order_and_shortest_ties() {
+        // A held page batch, two equal-sized batches (the larger lane id
+        // submits first), second batches on busy lanes and a read with no
+        // status. Check global sequence numbers as well as the lane chosen.
+        for (order, ordered, expected) in [
+            (
+                BatchOrder::Oldest,
+                true,
+                [(7, 0), (5, 2), (5, 3), (3, 5), (7, 7), (5, 9), (9, 11)],
+            ),
+            (
+                BatchOrder::Oldest,
+                false,
+                [(5, 0), (5, 1), (3, 3), (7, 5), (7, 7), (5, 9), (9, 11)],
+            ),
+            (
+                BatchOrder::Shortest,
+                true,
+                [(5, 2), (5, 3), (5, 9), (3, 5), (7, 0), (7, 7), (9, 11)],
+            ),
+            (
+                BatchOrder::Shortest,
+                false,
+                [(5, 0), (5, 1), (5, 9), (3, 3), (7, 5), (7, 7), (9, 11)],
+            ),
+        ] {
+            let mut l = lanes(STAGING);
+            l.batch_order = order;
+            l.ordered = ordered;
+            for id in [7, 5, 3, 9] {
+                l.lanes.insert(id, Lane::new(2, 64));
+            }
+            let array = status_array(5).cast::<Instance<StatusArray>>();
+            let mark = |l: &mut Lanes, id: u64, index: u32| {
+                add_ref_instance(array);
+                let status = Status::new(array, index);
+                status.entry().store(E_PENDING, Ordering::Release);
+                l.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Status(status));
+            };
+            read(&mut l, 7, PAGE_DESTINATION, 768);
+            mark(&mut l, 7, 0);
+            l.submit_as(7, false);
+            assert_eq!(l.lanes[&7].held.len(), 2);
+            read(&mut l, 5, 0, 128);
+            read(&mut l, 5, 0, 128);
+            mark(&mut l, 5, 1);
+            l.submit(5);
+            read(&mut l, 3, 0, 256);
+            mark(&mut l, 3, 2);
+            l.submit(3);
+            read(&mut l, 7, 0, 128);
+            mark(&mut l, 7, 3);
+            l.submit(7);
+            read(&mut l, 5, 0, 128);
+            mark(&mut l, 5, 4);
+            l.submit(5);
+            read(&mut l, 9, 0, 16);
+            l.submit(9);
+            assert_eq!(l.next_seq, 12);
+            assert!((0..5).all(|i| status_result(array, i) == E_PENDING));
+            let bytes = if order == BatchOrder::Shortest { 256 } else { 0 };
+            assert_eq!(l.lanes[&5].head_batch_remaining, bytes);
+            for pair in expected {
+                let job = l.start().unwrap();
+                assert_eq!((job.lane, job.seq), pair, "{order:?} ordered={ordered}");
+                l.finish(&job, Ok(()));
+            }
+            assert!(l.start().is_none());
+            assert!((0..5).all(|i| status_result(array, i) == S_OK));
+            release(array);
         }
     }
 

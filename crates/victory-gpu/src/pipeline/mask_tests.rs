@@ -102,3 +102,34 @@ fn a_depth_only_draw_leaves_depth_where_its_mask_keeps_a_pixel() {
         }
     }
 }
+
+#[test]
+fn a_learned_depth_only_pipeline_prepares_before_the_first_masked_draw() {
+    let Some(m) = crate::metal::metal().filter(|_| crate::metal::on()) else {
+        println!("SKIPPED learned depth-only pipeline: no Metal bridge");
+        return;
+    };
+    let p = depth_only();
+    let wait = |there: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !there() {
+            assert!(started.elapsed() < Duration::from_secs(30), "depth pipeline was not made");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    make::begin(&p);
+    wait(&|| make::state(&p).is_some());
+    let base = make::ready_metal(&p).expect("Metal refused the depth pipeline");
+    assert_eq!(base.stages.len(), 1);
+    make::lod_jobs::consider_with(&p, |key| key == p.key.as_str());
+    make::lod_jobs::idle();
+    wait(&|| p.lod.get().is_some());
+    let (masked, _) = p.lod.get().unwrap();
+    assert!(masked.stages[1].0.is_coverage());
+    let mask = 0b1001;
+    for (i, d) in depth_after(m, masked, Some(mask)).into_iter().enumerate() {
+        let (x, y) = (i as u32 % SIDE, i as u32 / SIDE);
+        assert_eq!(d, if (x ^ y) & 1 == 0 { Z } else { 1.0 });
+    }
+    assert!(depth_after(m, base, None).iter().all(|&d| d == Z));
+}

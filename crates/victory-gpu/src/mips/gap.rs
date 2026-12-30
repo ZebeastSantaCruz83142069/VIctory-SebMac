@@ -87,11 +87,11 @@ fn chain_after(r: &Record) -> Option<u32> {
         if hosted.unmade() {
             return held;
         }
-        if !c.found && c.issued && c.open == 0 && missing(shape.layout(), c.new, &c.done) != 0 {
+        if !c.answered() && c.issued && c.open == 0 && missing(shape.layout(), c.new, &c.done) != 0 {
             return held;
         }
         let keeps = c.new.1 < shape.layout().desc.mips;
-        let whole = c.found || (!c.lost && (!keeps || held.is_some_and(|held| held <= c.new.1)));
+        let whole = c.answered() || (!c.lost && (!keeps || held.is_some_and(|held| held <= c.new.1)));
         if whole { Some(c.first) } else { held }
     })
 }

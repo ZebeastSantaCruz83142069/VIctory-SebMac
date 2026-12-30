@@ -112,6 +112,11 @@ pub(crate) fn handle_shape(key: &[u32; 14], first: u32) -> Option<Arc<Shape>> {
 pub(crate) struct Hosted {
     /// All uploads and copies precede this texture in the ordered stream.
     pub(crate) recorded: std::sync::atomic::AtomicBool,
+    /// The source of a copy failed at the drain, after the change was
+    /// accepted. Even a destination allocated for its own new levels
+    /// cannot be published or supply another change in that case.
+    #[cfg(windows)]
+    lost_copy: std::sync::atomic::AtomicBool,
     key: [u32; 14],
     first: u32,
     mips: u32,
@@ -158,6 +163,8 @@ impl Hosted {
             .sum();
         Some(Arc::new(Hosted {
             recorded: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(windows)]
+            lost_copy: std::sync::atomic::AtomicBool::new(false),
             key: shape.key,
             first: shape.first,
             mips: l.desc.mips,
@@ -176,6 +183,23 @@ impl Hosted {
     /// Whether it holds title level `level` of slice `slice`.
     pub(crate) fn holds(&self, level: u32, slice: u32) -> bool {
         level >= self.first && level < self.mips && slice < self.slices
+    }
+
+    /// A source for a smaller immutable level set. The destination will
+    /// have a new allocation at its requested base, exactly as for an upload.
+    pub(crate) fn can_copy_tail(&self, key: &[u32; 14], source: u32, first: u32) -> bool {
+        let d = resource_desc(key);
+        self.key == *key
+            && self.first == source && source < first && first < self.mips
+            && self.mips == u32::from(d.mip_levels)
+            && self.slices == 1 && self.depth == 1
+            && d.dimension == 3 && d.depth_or_array_size == 1 && d.sample_count == 1
+            && d.flags & 15 == 0
+            && (1..=16384).contains(&d.width) && (1..=16384).contains(&d.height)
+            && self.bytes <= 8 << 20
+            && super::format::compressed(super::format::pixel(crate::resource::pc_format(d.format)))
+            && self.recorded.load(std::sync::atomic::Ordering::Acquire)
+            && !self.unmade()
     }
 
     /// The texels of title level `level`, `depth` slices deep.
@@ -238,10 +262,17 @@ impl Hosted {
         assert!(self.texture.set(None).is_ok(), "it was asked for already");
     }
 
-    /// Whether Metal was asked for it and made none.
+    /// The drain cannot use a texture with a missing input, even when its
+    /// own allocation succeeded. A failed allocation stays in the OnceLock.
+    #[cfg(windows)]
+    fn for_drain(&self) -> Option<&Arc<MetalTexture>> {
+        if self.lost_copy.load(std::sync::atomic::Ordering::Acquire) { None } else { self.texture() }
+    }
+
+    /// Whether an allocation or a required copy has already failed.
     pub(crate) fn unmade(&self) -> bool {
         #[cfg(windows)]
-        { matches!(self.texture.get(), Some(None)) }
+        { self.lost_copy.load(std::sync::atomic::Ordering::Acquire) || matches!(self.texture.get(), Some(None)) }
         #[cfg(not(windows))]
         { false }
     }
@@ -262,9 +293,29 @@ impl Drop for Hosted {
     }
 }
 
+/// Can a new view use exactly this backing now? Never wait for a
+/// pending transfer or accept a preview from another handle.
+pub(crate) fn published(handle: u64, hosted: &Arc<Hosted>) -> bool {
+    REGISTRY.try_lock().ok().is_some_and(|r| {
+        r.as_ref()
+            .and_then(|all| all.get(&handle))
+            .and_then(|e| e.shown.as_ref())
+            .is_some_and(|shown| Arc::ptr_eq(shown, hosted))
+    })
+}
+
 /// A heap slot made at a handle: the record key it was made from and its
-/// view (resource description, view description with the handle).
-type Slot = (u64, [u32; 14], [u32; 16]);
+/// view (unordered, resource description, view description with the handle).
+/// An unordered view takes one mip from word 2, a shader view a range from word 4.
+#[derive(Clone, Copy)]
+struct Slot {
+    key: u64,
+    unordered: bool,
+    // True only after writing an exact preview to this particular slot.
+    bound: bool,
+    resource: [u32; 14],
+    desc: [u32; 16],
+}
 
 #[derive(Default)]
 struct Entry {
@@ -272,6 +323,9 @@ struct Entry {
     preview: std::sync::Weak<Hosted>,
     /// The preview is the exact store hit for this handle's first change.
     exact: bool,
+    /// A first exchange can lack pieces. It still belongs to this handle
+    /// for gap repair but cannot supply another view's missing levels.
+    partial: bool,
     shown: Option<Arc<Hosted>>,
     /// mac: the frame (plus one) a slot was first made null at this handle while it showed nothing; 0: none.
     first_null: u64,
@@ -298,12 +352,11 @@ fn with_registry<R>(f: impl FnOnce(&mut HashMap<u64, Entry>) -> R) -> R {
 
 /// `handle` is handed out: known from here on, showing nothing, so that a
 /// slot made at it before its first exchange is noted and written then.
-pub(crate) fn handle_made(handle: u64, ident: u64, ready: Option<(Arc<Hosted>, bool)>) {
+pub(crate) fn handle_made(handle: u64, ident: u64, ready: Option<(std::sync::Weak<Hosted>, bool)>) {
     with_registry(|r| {
         let e = r.entry(handle).or_default();
         e.ident = ident;
-        e.exact = ready.as_ref().is_some_and(|(_, exact)| *exact);
-        e.preview = ready.as_ref().map(|(h, _)| Arc::downgrade(h)).unwrap_or_default();
+        (e.preview, e.exact) = ready.unwrap_or_default();
     });
 }
 
@@ -400,26 +453,127 @@ fn exact_srv(e: &Entry, h: &Hosted, resource: &[u32; 14], srv: &[u32; 16]) -> bo
         && srv[6] == 0 && srv[7] == 0
 }
 
+// A full, single-slice, read-only 2D view can keep a complete level
+// set through a failed first read. Never allocate a texture for this
+// fallback, or let it become the handle's source for a later card copy.
+#[cfg(windows)]
+fn complete_stand_in(
+    h: &Hosted, own: &Hosted, resource: &[u32; 14], srv: &[u32; 16],
+) -> Option<Arc<MetalTexture>> {
+    if h.key != own.key || h.key != desc_key(resource)
+        || !h.recorded.load(std::sync::atomic::Ordering::Acquire)
+        || h.unmade() || h.slices != 1 || h.depth != 1 || h.first >= h.mips
+        || srv[1] != 4 || !matches!(srv[2], 0 | 0x1688) || srv[4] >= h.mips
+        || (srv[5] != 0 && srv[5] < h.mips - srv[4]) || srv[6] != 0 || srv[7] != 0
+    {
+        return None;
+    }
+    let d = resource_desc(&h.key);
+    let t = h.texture.get()?.as_ref()?;
+    (d.dimension == 3 && d.depth_or_array_size == 1 && d.sample_count == 1
+        && u32::from(d.mip_levels) == h.mips && d.flags & 15 == 0
+        && t.card && !t.target && t.drop == h.first && t.mips == h.mips
+        && (srv[0] == 0 || super::format::pixel(crate::resource::pc_format(srv[0])) == t.format))
+        .then(|| t.clone())
+}
+
+/// A slot can outlive its original handle. Even an identical content
+/// name must not carry a texture of a different shape into the next view.
+/// The dimensions describe the original resource, before resident mip drops.
+#[cfg(windows)]
+pub(crate) fn same_mip_shape(t: &MetalTexture, resource: &[u32; 14]) -> bool {
+    let d = resource_desc(resource);
+    t.card && d.format == t.console_format && d.width == u64::from(t.width)
+        && d.height.max(1) == t.height && u32::from(d.mip_levels).max(1) == t.mips
+        && d.sample_count.max(1) == t.samples
+        && u32::from(d.depth_or_array_size).max(1) == t.depth_or_layers
+        && (d.dimension == 4) == (t.kind == super::texture::kind::THREE)
+}
+
+/// A normal, full SRV may still hold its last complete texture after
+/// the source handle and even its cache entry have been released. Use
+/// only a direct read-only binding with matching live dimensions. No
+/// new owner is added to the store and the chain stays partial.
+#[cfg(windows)]
+fn held_stand_in(t: &MetalTexture, own: &Hosted, resource: &[u32; 14], srv: &[u32; 16]) -> bool {
+    let d = resource_desc(&own.key);
+    own.key == desc_key(resource)
+        && d.dimension == 3 && d.depth_or_array_size == 1 && d.sample_count == 1 && d.flags & 15 == 0
+        && d.format == t.console_format && u32::from(d.mip_levels) == t.mips
+        && d.width == u64::from(t.width) && d.height == t.height
+        && t.card && !t.target && t.usage & 2 == 0 && t.drop < t.mips
+        && t.samples == 1 && t.kind == super::texture::kind::TWO && t.depth_or_layers == 1
+        && srv[1] == 4 && matches!(srv[2], 0 | 0x1688) && srv[4] <= t.drop
+        && (srv[5] == 0 || srv[5] >= t.mips - srv[4]) && srv[6] == 0 && srv[7] == 0
+        && (srv[0] == 0 || super::format::pixel(crate::resource::pc_format(srv[0])) == t.format)
+}
+
 /// mac: the texture `handle` shows now (none before its first exchange) and its [`Entry::ident`]. With `stand_in`,
 /// a handle that shows none yet gets the texture another handle of the same texture of the title's shows (another
-/// level set of it), and says so (the third value).
-#[cfg(windows)]
+/// level set of it), and says so (the third value). Without an SRV only
+/// the handle's own texture is eligible and the returned identity is zero.
+#[cfg(all(windows, test))]
 pub(crate) fn shown_and_ident(
     handle: u64, stand_in: bool, srv: Option<(&[u32; 14], &[u32; 16])>,
+) -> (Option<Arc<MetalTexture>>, u64, bool) {
+    shown_in_slot(handle, stand_in, srv, |_| None)
+}
+
+/// Only call the holder when an incomplete read lacks another compatible
+/// backing. The caller already holds the slot stripe for the entire lookup.
+#[cfg(windows)]
+pub(crate) fn shown_in_slot<'a>(
+    handle: u64, stand_in: bool, srv: Option<(&[u32; 14], &[u32; 16])>,
+    previous: impl FnOnce(u64) -> Option<&'a Arc<MetalTexture>>,
 ) -> (Option<Arc<MetalTexture>>, u64, bool) {
     let read_only = srv.is_some();
     let visible = |e: &Entry| Some(e.shown.as_ref()?.texture()?.clone());
     with_registry(|r| {
         let Some(e) = r.get(&handle) else { return (None, 0, false) };
+        // The same identity can also retain a previous heap entry. In
+        // particular never let a UAV borrow an SRV, or leave a writable
+        // view eligible for a subsequent SRV to keep.
+        if !read_only {
+            return (visible(e), 0, false);
+        }
         let ident = e.ident;
         if let Some(t) = visible(e) {
+            if e.partial {
+                // Leave the original completion and its retry bookkeeping
+                // intact. Reuse a complete view only until recovery.
+                if stand_in && ident != 0
+                    && let Some((resource, view)) = srv
+                    && let Some(own) = e.shown.as_deref()
+                {
+                    let valid = |h: &Hosted| complete_stand_in(h, own, resource, view);
+                    let prior = with_by_ident(|b| b.get(&ident).copied())
+                        .and_then(|other| r.get(&other))
+                        .filter(|o| !o.partial && o.ident == ident)
+                        .and_then(|o| o.shown.as_deref()).and_then(valid);
+                    if let Some(old) = prior.or_else(|| e.preview.upgrade().as_deref().and_then(valid)) {
+                        return (Some(old), ident, true);
+                    }
+                    if let Some(old) = previous(ident)
+                        && held_stand_in(old, own, resource, view)
+                    {
+                        return (Some(old.clone()), ident, true);
+                    }
+                }
+                return (Some(t), 0, false);
+            }
             return (Some(t), ident, false);
         }
         if !stand_in || ident == 0 {
             return (None, ident, false);
         }
         let other = with_by_ident(|b| b.get(&ident).copied());
-        let alternate = other.filter(|&o| o != handle).and_then(|o| r.get(&o)).filter(|o| o.ident == ident);
+        // Path and index alone do not imply layout compatibility. Match
+        // Store::find even before the first drain, including for a sibling
+        // which became visible after this handle was handed out.
+        let Some((resource, _)) = srv else { return (None, 0, false) };
+        let alternate = other.filter(|&o| o != handle).and_then(|o| r.get(&o))
+            .filter(|o| o.ident == ident && !o.partial)
+            .filter(|o| o.shown.as_ref().is_some_and(|h| h.key == desc_key(resource)));
         let t = alternate.and_then(visible);
         static FINER: OnceLock<bool> = OnceLock::new();
         if t.is_some()
@@ -453,6 +607,7 @@ pub(crate) fn shown_and_ident(
         }
         if t.is_none() && read_only
             && let Some(h) = e.preview.upgrade()
+            && h.key == desc_key(resource)
             && let Some(t) = h.texture()
         {
             PREVIEWS.fetch_add(1, Relaxed);
@@ -463,15 +618,38 @@ pub(crate) fn shown_and_ident(
     })
 }
 
-/// Slot `index` of the heap at `heap` was made from record `key` as the view
-/// `(resource, desc)` of `handle`: written again when the handle's texture
-/// changes.
-pub(crate) fn slot_made(handle: u64, heap: usize, index: u32, key: u64, resource: &[u32; 14], desc: &[u32; 16]) {
+/// Register before resolving the view, even if the exchange is concurrent.
+/// Return whether the resolved entry could be this handle's exact preview.
+pub(crate) fn slot_made(handle: u64, heap: usize, index: u32, key: u64, unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> bool {
     with_registry(|r| {
-        if let Some(e) = r.get_mut(&handle) {
-            e.slots.insert((heap, index), (key, *resource, *desc));
-        }
-    });
+        let Some(e) = r.get_mut(&handle) else { return false };
+        e.slots.insert((heap, index), Slot { key, unordered, bound: false, resource: *resource, desc: *desc });
+        !unordered && e.exact && e.shown.is_none()
+    })
+}
+
+/// Called after a successful full SRV write while still under the slot's
+/// stripe. A busy registry or a concurrent exchange takes the normal path.
+/// The identity alone cannot prove this: a different handle can have the
+/// same identity and be preferred over the exact preview.
+#[cfg(windows)]
+pub(crate) fn preview_bound(handle: u64, heap: usize, index: u32, key: u64, used: &Arc<MetalTexture>) {
+    let Ok(mut guard) = REGISTRY.try_lock() else { return };
+    let Some(e) = guard.as_mut().and_then(|r| r.get_mut(&handle)) else { return };
+    if e.shown.is_some() || !e.exact {
+        return;
+    }
+    let Some(slot) = e.slots.get(&(heap, index)) else { return };
+    if slot.key != key || slot.unordered {
+        return;
+    }
+    let Some(h) = e.preview.upgrade() else { return };
+    if h.texture.get().and_then(Option::as_ref).is_some_and(|t| Arc::ptr_eq(t, used))
+        && exact_srv(e, &h, &slot.resource, &slot.desc)
+        && let Some(slot) = e.slots.get_mut(&(heap, index))
+    {
+        slot.bound = true;
+    }
 }
 
 /// The slots of `stale`, each as it was when noted from that record, show
@@ -485,7 +663,7 @@ fn forget_slots(handle: u64, stale: &[((usize, u32), u64)]) {
     with_registry(|r| {
         let Some(e) = r.get_mut(&handle) else { return };
         for (at, key) in stale {
-            if e.slots.get(at).is_some_and(|slot| slot.0 == *key) {
+            if e.slots.get(at).is_some_and(|slot| slot.key == *key) {
                 e.slots.remove(at);
             }
         }
@@ -542,6 +720,12 @@ pub(crate) fn pending() -> bool {
 fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging> {
     let mut staging = Vec::new();
     let mut remade = 0u64;
+    // Drain-local scratch. Snapshot each handle under the registry
+    // lock, then rebuild outside it. No texture or heap reference is
+    // retained by either list, only descriptor words and keys.
+    let mut slots: Vec<((usize, u32), Slot)> = Vec::new();
+    let mut stale = Vec::new();
+    let mut batch = crate::descriptor::metal::MipBatch::default();
     for op in ops {
         match op {
             Op::Upload { into, buffer, staging: memory, pieces } => {
@@ -555,47 +739,70 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                 staging.push(memory);
             }
             Op::Copy { from, into, pieces } => {
-                if let (Some(a), Some(b)) = (from.texture(), into.texture()) {
+                // A dependency may have failed in this very drain. Propagate
+                // that state through queued growths, drops and cache hits.
+                let Some(a) = from.for_drain() else {
+                    into.lost_copy.store(true, std::sync::atomic::Ordering::Release);
+                    continue;
+                };
+                if let Some(b) = into.for_drain() {
                     for (level, slice) in pieces {
                         let size = into.texels(level, into.depth >> level);
                         stream.copy_texture((a.handle, level - from.first, slice), [0; 3], size, (b.handle, level - into.first, slice), [0; 3]);
                     }
                 }
             }
-            Op::Shows { handle, hosted, asked } => {
+            Op::Shows { handle, hosted, whole, asked } => {
+                // If a late allocation or copy failed, leave the preceding
+                // texture and its slots alone. The store and gap repair see
+                // the failed chain as unmade. A later valid exchange can
+                // still update every slot through the ordinary path.
+                if hosted.for_drain().is_none() {
+                    continue;
+                }
+                hosted.recorded.store(true, std::sync::atomic::Ordering::Release);
                 if let Some(asked) = asked {
                     note_delivery(asked.elapsed());
                 }
-                // Made here if no read needed it (a change of kept levels
-                // alone), so that the slots find it.
-                if hosted.texture().is_some() {
-                    hosted.recorded.store(true, std::sync::atomic::Ordering::Release);
-                }
-                let slots: Vec<((usize, u32), Slot)> = with_registry(|r| match r.get_mut(&handle) {
+                slots.clear();
+                with_registry(|r| match r.get_mut(&handle) {
                     // Released since: nothing shows it.
-                    None => Vec::new(),
+                    None => (),
                     Some(e) => {
                         if e.shown.is_none() && e.first_null != 0 {
                             note_null_wait(crate::frame::current().saturating_sub(e.first_null - 1));
                         }
-                        if e.ident != 0 {
-                            with_by_ident(|b| b.insert(e.ident, handle));
+                        // Inspired by Florida Driving Sim v1.5.0, mipcard::record
+                        // (NOTICE.md). Prove the binding per slot, since another
+                        // handle can win resolution here.
+                        // The weak reference keeps this allocation's identity
+                        // unique. Only the first whole exchange can elide a
+                        // write. Keep the slot registered for later changes.
+                        let exact = whole && e.shown.is_none() && e.exact
+                            && e.preview.as_ptr() == Arc::as_ptr(&hosted);
+                        if whole {
+                            if e.ident != 0 {
+                                with_by_ident(|b| b.insert(e.ident, handle));
+                            }
+                            e.preview = std::sync::Weak::new();
+                        } else if e.ident != 0 {
+                            with_by_ident(|b| {
+                                if b.get(&e.ident) == Some(&handle) {
+                                    b.remove(&e.ident);
+                                }
+                            });
                         }
-                        e.preview = std::sync::Weak::new();
+                        e.partial = !whole;
                         e.shown = Some(hosted);
-                        e.slots.iter().map(|(&at, &slot)| (at, slot)).collect()
+                        slots.extend(e.slots.iter().filter(|(_, s)| !exact || !s.bound).map(|(&at, &slot)| (at, slot)));
                     }
                 });
                 // Outside the registry's lock: a making takes its heap's
                 // stripe lock, then the registry's ([`shown`], [`slot_made`]).
-                let mut stale = Vec::new();
-                for ((heap, index), (key, resource, desc)) in slots {
-                    if crate::descriptor::metal::remake_mip(heap, index, key, &resource, &desc) {
-                        remade += 1;
-                    } else {
-                        stale.push(((heap, index), key));
-                    }
-                }
+                stale.clear();
+                remade += crate::descriptor::metal::remake_mip(&mut batch, &slots, &mut stale, |slot| {
+                    (slot.key, slot.unordered, &slot.resource, &slot.desc)
+                });
                 forget_slots(handle, &stale);
             }
         }
@@ -697,6 +904,8 @@ mod tests {
     #[test]
     fn only_recorded_compatible_read_only_supersets_replace_a_coarse_stand_in() {
         let make = |first| Hosted {
+            #[cfg(windows)]
+            lost_copy: std::sync::atomic::AtomicBool::new(false),
             key: [0; 14],
             first,
             mips: 10,
@@ -794,12 +1003,12 @@ mod tests {
         let handle = 0x7_1000_0003_u64;
         handle_made(handle, 0, None);
         let (resource, desc) = ([0u32; 14], [0u32; 16]);
-        slot_made(handle, 1, 5, 11, &resource, &desc);
-        slot_made(handle, 1, 6, 12, &resource, &desc);
+        slot_made(handle, 1, 5, 11, false, &resource, &desc);
+        slot_made(handle, 1, 6, 12, false, &resource, &desc);
         let collected = [((1usize, 5u32), 11u64), ((1, 6), 12)];
-        slot_made(handle, 1, 5, 13, &resource, &desc);
+        slot_made(handle, 1, 5, 13, false, &resource, &desc);
         forget_slots(handle, &collected);
-        let left = with_registry(|r| r[&handle].slots.iter().map(|(&at, slot)| (at, slot.0)).collect::<Vec<_>>());
+        let left = with_registry(|r| r[&handle].slots.iter().map(|(&at, slot)| (at, slot.key)).collect::<Vec<_>>());
         assert_eq!(left, [((1, 5), 13)]);
         handle_released(handle);
     }

@@ -29,7 +29,7 @@ OBJC
     "    const uint2 gid=min(uint2(id.x),k.osz-1u);\n"
     "    const int2 p=int2(gid);\n"
 OBJC
-    sed -n '/^    "static inline void resolve_body(/,/^    "    float4 v = lvl0.read/ {
+    sed -n '/^    "static inline [[:alpha:]]* resolve_body(/,/^    "    float4 v = lvl0.read/ {
         /^    "    const float2 sc = /,/^    "    const int2 r = /p
     }' "$src"
     if grep -q '^    "    const int2 gridA = ' "$src"; then

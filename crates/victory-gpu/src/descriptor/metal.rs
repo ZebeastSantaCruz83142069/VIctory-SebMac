@@ -118,7 +118,7 @@ struct SlotMeta {
     /// from ([`made::typed`]; `made::typed::NO`: it is none).
     typed: u8,
     /// `VICTORY_MIPS_ON_CARD`: the view is of a mip handle: which texture its
-    /// levels are (`mipcard::shown_and_ident`), and whether the handle showed
+    /// levels are (`mipcard::shown_in_slot`), and whether the handle showed
     /// none yet (the entry made is null).
     mip: bool,
     mip_ident: u64,
@@ -2310,7 +2310,7 @@ impl MetalHeap {
 
     /// What slot `index` holds now, for a test with no thread writing it.
     #[cfg(test)]
-    pub(super) fn entry_at(&self, index: u32) -> Entry {
+    pub(crate) fn entry_at(&self, index: u32) -> Entry {
         assert!(index < self.count);
         // SAFETY: inside the entries.
         unsafe { self.entries.add(index as usize).read() }
@@ -3067,6 +3067,19 @@ impl MetalHeap {
     /// entry of a texture waiting for its upload this way; that switch is
     /// not here.
     fn set(&self, index: u32, entry: Entry, late: bool, old: Option<&Arc<crate::metal::texture::MetalTexture>>) {
+        self.set_with_hold(index, entry, late, || old.cloned());
+    }
+
+    // A remake can transfer the displaced texture directly to its late
+    // entry. Other writers keep their own hold through the stripe unlock.
+    #[inline]
+    fn set_with_hold(
+        &self,
+        index: u32,
+        entry: Entry,
+        late: bool,
+        hold: impl FnOnce() -> Option<Arc<crate::metal::texture::MetalTexture>>,
+    ) {
         let i = index as usize;
         if let Some(s) = self.slot_mip_idents.get(i) {
             s.store(0, Ordering::Relaxed);
@@ -3085,7 +3098,7 @@ impl MetalHeap {
         waits.last = (turn, entry);
         self.late_bits[i >> 6].fetch_or(bit, Ordering::Release);
         LATE_PENDING.fetch_add(1, Ordering::Release);
-        LATE.lock().unwrap_or_else(|e| e.into_inner()).push(Late { heap: me, index, turn, _old: old.cloned() });
+        LATE.lock().unwrap_or_else(|e| e.into_inner()).push(Late { heap: me, index, turn, _old: hold() });
         LATE_WRITES.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -3095,42 +3108,42 @@ impl MetalHeap {
     /// recorded before the next [`take_late`]. The slot holds the new texture
     /// from here; the old one is held by the late entry until the GPU has run
     /// it. False: the slot was written since.
-    fn remake(&self, index: u32, key: u64, view: &View) -> bool {
+    fn remake(
+        &self,
+        stripe: &mut SlotTextures<Arc<crate::metal::texture::MetalTexture>>,
+        index: u32,
+        key: u64,
+        view: &View,
+    ) -> bool {
         if index >= self.count {
             return false;
         }
         let i = index as usize;
         let bit = 1u64 << (i & 63);
-        let old = {
-            let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
-            let mut stripe = self.slot_locks[(i >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
-            if self.keys[i].load(Ordering::Acquire) != key {
-                return false;
+        if self.keys[i].load(Ordering::Acquire) != key {
+            return false;
+        }
+        let mut meta = SlotMeta::default();
+        let entry = entry_at(view, self.sampler, &mut meta, Some((self, stripe, index)));
+        let ident = if meta.mip_null { 0 } else { meta.mip_ident };
+        self.note_picture(i, meta.texture.as_ref());
+        let old = match meta.texture {
+            Some(t) => {
+                self.tex_bits[i >> 6].fetch_or(bit, Ordering::Release);
+                stripe.insert(index, t)
             }
-            let mut meta = SlotMeta::default();
-            let entry = entry(view, self.sampler, &mut meta);
-            let ident = if meta.mip_null { 0 } else { meta.mip_ident };
-            self.note_picture(i, meta.texture.as_ref());
-            let old = match meta.texture {
-                Some(t) => {
-                    self.tex_bits[i >> 6].fetch_or(bit, Ordering::Release);
-                    stripe.insert(index, t)
-                }
-                None => {
-                    self.tex_bits[i >> 6].fetch_and(!bit, Ordering::Release);
-                    stripe.remove(&index)
-                }
-            };
-            if let Some(old) = &old {
-                crate::metal::texture::remove_slot(old);
+            None => {
+                self.tex_bits[i >> 6].fetch_and(!bit, Ordering::Release);
+                stripe.remove(&index)
             }
-            self.set(index, entry, true, old.as_ref());
-            if let Some(s) = self.slot_mip_idents.get(i) {
-                s.store(ident, Ordering::Relaxed);
-            }
-            old
         };
-        drop(old);
+        if let Some(old) = &old {
+            crate::metal::texture::remove_slot(old);
+        }
+        self.set_with_hold(index, entry, true, || old);
+        if let Some(s) = self.slot_mip_idents.get(i) {
+            s.store(ident, Ordering::Relaxed);
+        }
         true
     }
 
@@ -3182,15 +3195,18 @@ impl MetalHeap {
         // entry is made, under the stripe's lock: an exchange of the handle's
         // texture that runs meanwhile finds the slot and writes it again when
         // this is done ([`remake_mip`]).
-        if let Some(View::Placed(_, resource, desc)) = view.as_deref()
+        let heap = self as *const MetalHeap as usize;
+        let preview = if let Some(View::Placed(unordered, resource, desc)) = view.as_deref()
             && resource[0] != 1
             && crate::mips::is_handle(u64::from(desc[11]) << 32)
         {
             let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            crate::metal::mipcard::slot_made(handle, self as *const MetalHeap as usize, index, key, resource, desc);
-        }
+            crate::metal::mipcard::slot_made(handle, heap, index, key, *unordered, resource, desc).then_some(handle)
+        } else {
+            None
+        };
         let entry = match view.as_deref() {
-            Some(v) => entry(v, self.sampler, &mut meta),
+            Some(v) => entry_at(v, self.sampler, &mut meta, Some((self, stripe, index))),
             None => unwritten(self.sampler),
         };
         #[cfg(test)]
@@ -3261,12 +3277,19 @@ impl MetalHeap {
             made::typed_made(meta.typed, kept_now);
         }
         let kind = meta.kind;
+        let preview = preview.filter(|_| meta.mip && !meta.mip_null && meta.texture.is_some());
         let slot = MadeSlot { entry, meta, words, stride, has_view, epoch_before };
         // mac (`VICTORY_SLOT_NULLS=check`; one load without it): against what was kept of the record.
         if nulls::mode() == nulls::Mode::Check {
             nulls::check(key, &slot);
         }
         let written = self.write_made_in_stripe(stripe, index, key, view, slot, kinds);
+        if let Some(handle) = preview
+            && let Some(t) = stripe.get(&index)
+            && t.card && !t.target && entry.view == t.resource_id
+        {
+            crate::metal::mipcard::preview_bound(handle, heap, index, key, t);
+        }
         if let (Some(started), Some(entry_made), Some(words_made)) = (timer, entry_made, words_made) {
             crate::metal::upload_stats::kind_timed(started, kind);
             crate::metal::upload_stats::parts_timed(entry_made - started, words_made - entry_made, words_made.elapsed());
@@ -3388,12 +3411,13 @@ impl MetalHeap {
                 self.slot_mip_idents.get(idx_u).map_or(0, |s| s.load(Ordering::Relaxed)),
                 self.late_bits[idx_u >> 6].load(Ordering::Acquire) & bit != 0,
             )
-            && match stripe.get(&index) {
-                Some(old) => {
+            && match (stripe.get(&index), view.as_deref()) {
+                (Some(old), Some(View::Placed(false, resource, _)))
+                    if crate::metal::mipcard::same_mip_shape(old, resource) => {
                     meta.texture = Some(old.clone());
                     true
                 }
-                None => false,
+                _ => false,
             };
         // Even adding zero makes all heap workers write the same counter
         // for every buffer slot, including hits in the made cache.
@@ -3844,14 +3868,67 @@ fn forget_missed_heap(heap: usize) {
     }
 }
 
-/// `VICTORY_MIPS_ON_CARD`: slot `index` of the heap at `heap`, made from
-/// record `key` as the view `(resource, desc)` of a mip handle, is written
-/// again for the texture the handle shows now, late ([`MetalHeap::remake`]).
-/// False: the heap is gone or the slot was written since, and the handle
-/// forgets it.
-pub(crate) fn remake_mip(heap: usize, index: u32, key: u64, resource: &[u32; 14], desc: &[u32; 16]) -> bool {
-    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|l| l.get(&heap)?.upgrade());
-    live.is_some_and(|h| h.remake(index, key, &View::Placed(false, *resource, *desc)))
+/// A single live heap pin per mip drain. Reuse the common heap even for
+/// handles that each have just one slot. Never retain a failed lookup.
+#[derive(Default)]
+pub(crate) struct MipBatch {
+    heap: Option<Arc<MetalHeap>>,
+}
+
+impl MipBatch {
+    fn live(&mut self, addr: usize) -> Option<&MetalHeap> {
+        if self.heap.as_ref().is_none_or(|h| Arc::as_ptr(h) as usize != addr) {
+            let next = {
+                let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+                live.as_ref()?.get(&addr)?.upgrade()?
+            };
+            // The previous heap's destructor also needs LIVE.
+            self.heap = Some(next);
+        }
+        self.heap.as_deref()
+    }
+}
+
+/// Process the slots of one exchange in their snapshot order. Share
+/// BUILDING and a single stripe lock only across short, consecutive runs.
+/// Every slot still validates its own record key under that lock and
+/// resolves its own view. Never cache a null, alternate or writable view.
+pub(crate) fn remake_mip<S>(
+    batch: &mut MipBatch,
+    mut slots: &[((usize, u32), S)],
+    stale: &mut Vec<((usize, u32), u64)>,
+    parts: impl Fn(&S) -> (u64, bool, &[u32; 14], &[u32; 16]),
+) -> u64 {
+    let stripe_id = |index: u32| (index as usize >> 8) & (SLOT_LOCKS - 1);
+    let mut remade = 0;
+    while let Some(&((addr, index), _)) = slots.first() {
+        let sid = stripe_id(index);
+        let mut n = 1;
+        while n < slots.len().min(8) {
+            let (heap, next) = slots[n].0;
+            if heap != addr || stripe_id(next) != sid {
+                break;
+            }
+            n += 1;
+        }
+        let (run, tail) = slots.split_at(n);
+        slots = tail;
+        let Some(heap) = batch.live(addr) else {
+            stale.extend(run.iter().map(|(at, slot)| (*at, parts(slot).0)));
+            continue;
+        };
+        let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        let mut stripe = heap.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
+        for (at, slot) in run {
+            let (key, unordered, resource, desc) = parts(slot);
+            if heap.remake(&mut stripe, at.1, key, &View::Placed(unordered, *resource, *desc)) {
+                remade += 1;
+            } else {
+                stale.push((*at, key));
+            }
+        }
+    }
+    remade
 }
 
 /// An entry for the GPU to write ([`MetalHeap::set`]): its slot, its turn
@@ -3873,11 +3950,67 @@ struct Waiting {
     staged: usize,
 }
 
+// Keep the first pending descriptor in the slot. The common single
+// write then needs no vector allocation under LATE_SLOTS. Only
+// overlapping writes grow a list, still in the order they were made.
+#[derive(Default, Debug)]
+enum WaitingEntries {
+    #[default]
+    Empty,
+    One(Waiting),
+    Many(Vec<Waiting>),
+}
+
+impl WaitingEntries {
+    fn push(&mut self, next: Waiting) {
+        match self {
+            Self::Empty => *self = Self::One(next),
+            Self::One(previous) => {
+                let mut entries = Vec::with_capacity(4);
+                entries.push(*previous);
+                entries.push(next);
+                *self = Self::Many(entries);
+            }
+            Self::Many(entries) => entries.push(next),
+        }
+    }
+
+    fn remove_turn(&mut self, turn: u64) {
+        match self {
+            Self::One(w) if w.turn == turn => *self = Self::Empty,
+            Self::Many(entries) => entries.retain(|w| w.turn != turn),
+            _ => {}
+        }
+    }
+}
+
+impl std::ops::Deref for WaitingEntries {
+    type Target = [Waiting];
+
+    fn deref(&self) -> &[Waiting] {
+        match self {
+            Self::Empty => &[],
+            Self::One(w) => std::slice::from_ref(w),
+            Self::Many(entries) => entries,
+        }
+    }
+}
+
+impl std::ops::DerefMut for WaitingEntries {
+    fn deref_mut(&mut self) -> &mut [Waiting] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(w) => std::slice::from_mut(w),
+            Self::Many(entries) => entries,
+        }
+    }
+}
+
 /// What a slot waits for.
 #[derive(Default, Debug)]
 struct SlotWaits {
     /// The entries the GPU has yet to write, oldest first.
-    waiting: Vec<Waiting>,
+    waiting: WaitingEntries,
     /// The last one made (its turn), also once it is no longer among those:
     /// submissions are not settled in their order, and one may fail.
     last: (u64, Entry),
@@ -3923,13 +4056,29 @@ pub(crate) fn late_queued(taken: Taken) {
 
 /// Entries a submission writes: their slots take entries at once again
 /// when it is dropped, once the GPU ran it.
-pub(crate) struct Published(Vec<(Arc<MetalHeap>, Late)>);
+pub(crate) struct Published(HeldEntries);
+
+// One live heap can cover the whole submission. Keep the original queue
+// with all its turns and displaced textures, and one strong heap hold.
+enum HeldEntries {
+    One(Vec<Late>, Arc<MetalHeap>),
+    Mixed(Vec<(Arc<MetalHeap>, Late)>),
+}
 
 impl Drop for Published {
     fn drop(&mut self) {
         let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-        for (h, late) in &self.0 {
-            written(&mut slots, late, Some(h));
+        match &self.0 {
+            HeldEntries::One(entries, h) => {
+                for late in entries {
+                    written(&mut slots, late, Some(h));
+                }
+            }
+            HeldEntries::Mixed(entries) => {
+                for (h, late) in entries {
+                    written(&mut slots, late, Some(h));
+                }
+            }
         }
         // (The heaps and textures go after the lock: a heap's end takes it.)
         drop(slots);
@@ -3944,7 +4093,7 @@ fn written(slots: &mut Option<HashMap<(usize, u32), SlotWaits>>, late: &Late, h:
     let Some(map) = slots.as_mut() else { return };
     let key = (late.heap, late.index);
     let Some(waits) = map.get_mut(&key) else { return };
-    waits.waiting.retain(|w| w.turn != late.turn);
+    waits.waiting.remove_turn(late.turn);
     if !waits.waiting.is_empty() {
         return;
     }
@@ -3979,6 +4128,41 @@ fn forget_late(heap: usize) {
     LATE_PENDING.fetch_sub(gone.len() as u64, Ordering::Release);
 }
 
+// A submission can rewrite many entries of the same heap. While LIVE
+// is locked, take one strong hold per heap. A failed Weak upgrade cannot
+// begin succeeding again while the map cannot replace that weak pointer.
+fn late_heaps(late: &[Late], live: Option<&HashMap<usize, Weak<MetalHeap>>>) -> HashMap<usize, Arc<MetalHeap>> {
+    let mut heaps = HashMap::new();
+    let Some(live) = live else { return heaps };
+    let mut previous = None;
+    for l in late {
+        if previous == Some(l.heap) {
+            continue;
+        }
+        previous = Some(l.heap);
+        if let std::collections::hash_map::Entry::Vacant(v) = heaps.entry(l.heap)
+            && let Some(h) = live.get(&l.heap).and_then(Weak::upgrade)
+        {
+            v.insert(h);
+        }
+    }
+    heaps
+}
+
+// One sorted traversal is enough. A stable sort in reverse queue order
+// keeps the newest entry of each slot first, even if a turn wrapped.
+// The original list still holds every reference through completion.
+fn latest_late_slots(late: &[Late], live: impl Fn(usize) -> bool) -> (Vec<&Late>, bool) {
+    let mut last = Vec::with_capacity(late.len());
+    last.extend(late.iter().rev().filter(|l| live(l.heap)));
+    // Measure before deduplication. Several writes to one live slot
+    // are fine, but a dead heap alongside one live heap is not.
+    let all_live = last.len() == late.len();
+    last.sort_by_key(|l| (l.heap, l.index));
+    last.dedup_by_key(|l| (l.heap, l.index));
+    (last, all_live)
+}
+
 /// Records into `stream`, after the uploads it holds, the GPU's writes of
 /// the late entries: each slot's last. The staging memory to keep until the
 /// GPU ran it, and what to hand to [`late_queued`] once the stream is
@@ -3987,11 +4171,17 @@ fn forget_late(heap: usize) {
 ///
 /// From the WinMac port (GPL-3.0).
 pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> (Option<crate::metal::texture::Staging>, Taken) {
+    take_late_with(stream, crate::metal::texture::stage)
+}
+
+fn take_late_with(
+    stream: &mut crate::metal::Stream,
+    stage: impl FnOnce(usize) -> Option<(Handle, *mut u8, crate::metal::texture::Staging)>,
+) -> (Option<crate::metal::texture::Staging>, Taken) {
     let (late, heaps) = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         let late = std::mem::take(&mut *LATE.lock().unwrap_or_else(|e| e.into_inner()));
-        let heaps: HashMap<usize, Arc<MetalHeap>> =
-            late.iter().filter_map(|l| Some((l.heap, live.as_ref()?.get(&l.heap)?.upgrade()?))).collect();
+        let heaps = late_heaps(&late, live.as_ref());
         (late, heaps)
     };
     let taken = Taken(late.len() as u64);
@@ -3999,14 +4189,22 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> (Option<crate::met
         return (None, taken);
     }
     // Each slot's last, in slot order.
-    let last: std::collections::BTreeMap<(usize, u32), u64> =
-        late.iter().filter(|l| heaps.contains_key(&l.heap)).map(|l| ((l.heap, l.index), l.turn)).collect();
+    let only = if heaps.len() == 1 { heaps.keys().next().copied() } else { None };
+    let (last, all_live) = latest_late_slots(&late, |heap| only.map_or_else(|| heaps.contains_key(&heap), |h| h == heap));
     let size = size_of::<Entry>();
-    let staged = (!last.is_empty()).then(|| crate::metal::texture::stage(last.len() * size)).flatten();
+    let staged = if last.is_empty() {
+        None
+    } else {
+        let bytes = last.len() * size;
+        stage(bytes).or_else(|| crate::metal::texture::spare_for_late(bytes))
+    };
     let mut runs: Vec<(usize, u32, usize, u32)> = Vec::new();
+    let shared = only.filter(|_| all_live).map(|id| Arc::clone(&heaps[&id]));
+    let mut kept = Vec::with_capacity(if shared.is_some() { 0 } else { late.len() });
     let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, at, _)) = &staged {
-        for (k, (&(heap, index), &turn)) in last.iter().enumerate() {
+        for (k, l) in last.iter().enumerate() {
+            let (heap, index, turn) = (l.heap, l.index, l.turn);
             let waiting = slots.as_mut().and_then(|m| m.get_mut(&(heap, index))).and_then(|w| w.waiting.iter_mut().find(|w| w.turn == turn));
             let Some(w) = waiting else { unreachable!("a late entry without its slot's record") };
             // SAFETY: inside the staging memory, page-aligned.
@@ -4020,16 +4218,20 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> (Option<crate::met
             }
         }
     }
-    let mut kept = Vec::with_capacity(late.len());
-    for l in late {
-        match heaps.get(&l.heap) {
-            Some(h) => kept.push((h.clone(), l)),
-            None => written(&mut slots, &l, None),
+    let records = if let Some(h) = shared {
+        HeldEntries::One(late, h)
+    } else {
+        for l in late {
+            match heaps.get(&l.heap) {
+                Some(h) => kept.push((h.clone(), l)),
+                None => written(&mut slots, &l, None),
+            }
         }
-    }
+        HeldEntries::Mixed(kept)
+    };
     drop(slots);
     // Without staging memory the CPU writes them, as this goes ([`written`]).
-    let published = Published(kept);
+    let published = Published(records);
     let Some((buffer, _, mut staging)) = staged else { return (None, taken) };
     for (heap, first, k, n) in runs {
         let to = u64::from(first) * size as u64;
@@ -4093,6 +4295,12 @@ pub(crate) fn buffer_range(desc: &[u32; 10], unordered: bool, len: u64) -> (u64,
 }
 
 fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
+    entry_at(view, sampler, meta, None)
+}
+
+type PreviousSlot<'a> = (&'a MetalHeap, &'a SlotTextures<Arc<crate::metal::texture::MetalTexture>>, u32);
+
+fn entry_at(view: &View, sampler: bool, meta: &mut SlotMeta, previous: Option<PreviousSlot<'_>>) -> Entry {
     // mac: what the slot is made, for the heap sync's counts (log only): a
     // null view, and a view nothing is made for, stay `kind::EMPTY`.
     use crate::metal::upload_stats::kind;
@@ -4146,7 +4354,14 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 // written again when its texture changes ([`remake_mip`]).
                 let words: Option<&[u32; 10]> = desc[..10].try_into().ok();
                 let srv = (!*unordered).then_some((resource, desc));
-                let (shown, ident, stood) = crate::metal::mipcard::shown_and_ident(address, mip_keep_on(), srv);
+                let (shown, ident, stood) = crate::metal::mipcard::shown_in_slot(address, mip_keep_on(), srv, |ident| {
+                    // Both indices are local to this stripe. A UAV and an
+                    // incomplete slot with no stand-in always have id zero.
+                    let (heap, stripe, index) = previous?;
+                    let prior = heap.slot_mip_idents.get(index as usize)?.load(Ordering::Relaxed);
+                    if prior != ident { return None; }
+                    stripe.get(&index)
+                });
                 meta.mip = true;
                 meta.mip_ident = ident;
                 if stood {
@@ -5667,6 +5882,88 @@ mod tests {
         Entry { gpu: v, view: v + 1, metadata: v + 2 }
     }
 
+    #[test]
+    fn failed_late_staging_uses_an_idle_chunk_before_any_cpu_write() {
+        let (Some(m), Some(h)) = (crate::metal::metal(), MetalHeap::new(false, 8)) else {
+            println!("SKIPPED failed_late_staging_uses_an_idle_chunk_before_any_cpu_write: no Metal bridge");
+            return;
+        };
+        let _alone = crate::metal::queue::hold_late_alone();
+        let (_, desc) = crate::resource::texture_memory(crate::resource::test_texture(16, 16, 28, 1)).unwrap();
+        let old = Arc::new(crate::metal::texture::for_handle(&desc, 0).expect("displaced texture"));
+        let weak = Arc::downgrade(&old);
+        // Return a full upload chunk to the free pool for the cold path.
+        drop(crate::metal::texture::stage(8 << 20).expect("spare upload chunk"));
+        // SAFETY: these two entries are initialized, sampled only before
+        // submission and after completion, under the test's exclusive lock.
+        let read = || unsafe { [h.entries.add(2).read_volatile(), h.entries.add(3).read_volatile()] };
+        h.set(2, numbered(10), false, None);
+        h.set(3, numbered(11), false, None);
+        h.set(2, numbered(20), true, Some(&old));
+        h.set(2, numbered(30), false, None);
+        h.set(3, numbered(40), true, None);
+        drop(old);
+
+        let errors = m.errors();
+        let mut stream = crate::metal::Stream::default();
+        // Refuse the ordinary stage, including its wrapped-allocation fallback.
+        let (staging, taken) = take_late_with(&mut stream, |_| None);
+        let before = read();
+        let kept = weak.strong_count() > 0;
+        let serial = (!stream.is_empty()).then(|| m.submit(&mut stream).expect("ordered descriptor copies"));
+        late_queued(taken);
+        if let Some(serial) = serial {
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        }
+        drop(staging);
+        assert_eq!(before, [numbered(10), numbered(11)], "the CPU exposed an upload too soon");
+        assert!(kept && weak.upgrade().is_none(), "hold the old texture until the copies retire");
+        assert!(serial.is_some() && settled(&h, 2) && settled(&h, 3));
+        assert_eq!(read(), [numbered(30), numbered(40)]);
+        assert_eq!(h.late_missed.load(Ordering::Relaxed), 0);
+        assert_eq!(m.errors(), errors);
+    }
+
+    #[test]
+    fn latest_late_slots_follow_queue_order_including_wrapped_turns() {
+        for (n, heaps, stride, period) in [
+            (0, 1, 1, 1), (1, 1, 1, 1), (144, 1, 1, 48),
+            (1000, 7, 47, 513), (4096, 5, 31, 3), (32768, 23, 257, 2039),
+        ] {
+            let mut entries = Vec::new();
+            let mut expected = std::collections::BTreeMap::new();
+            for i in 0..n {
+                let heap = i % heaps;
+                let index = (i * stride % period) as u32;
+                let turn = (i as u64).wrapping_sub((n / 2) as u64);
+                entries.push(Late { heap, index, turn, _old: None });
+                if heap % 3 != 2 {
+                    expected.insert((heap, index), turn);
+                }
+            }
+            let (actual, all_live) = latest_late_slots(&entries, |h| h % 3 != 2);
+            assert!(actual.iter().map(|l| ((l.heap, l.index), l.turn)).eq(expected));
+            assert_eq!(all_live, entries.iter().all(|l| l.heap % 3 != 2));
+            let (gone, all_live) = latest_late_slots(&entries, |_| false);
+            assert!(gone.is_empty());
+            assert_eq!(all_live, entries.is_empty());
+            assert_eq!(entries.len(), n);
+        }
+    }
+
+    #[test]
+    fn sharing_a_late_heap_requires_every_original_record_to_be_live() {
+        let make = |heap, turn| Late { heap, index: 2, turn, _old: None };
+        let mut entries = vec![make(1, u64::MAX), make(1, 0), make(1, 1)];
+        let (latest, live) = latest_late_slots(&entries, |h| h == 1);
+        assert!(live && latest.len() == 1 && latest[0].turn == 1);
+        entries.insert(1, make(2, 9));
+        let (latest, live) = latest_late_slots(&entries, |h| h == 1);
+        assert!(!live && latest.len() == 1 && latest[0].turn == 1);
+        let (latest, live) = latest_late_slots(&entries, |_| true);
+        assert!(live && latest.len() == 2);
+    }
+
     /// From the WinMac port (GPL-3.0).
     #[test]
     fn late_entries_are_written_by_the_gpu_and_hold_later_ones_back() {
@@ -5691,6 +5988,42 @@ mod tests {
         h.set(5, numbered(50), false, None);
         assert_eq!(read(5), numbered(50));
         assert_eq!(h.late_missed.load(Ordering::Relaxed), 0, "none the GPU left out");
+    }
+
+    #[test]
+    fn late_slot_waiters_keep_staged_updates_and_settle_out_of_order() {
+        let mut slots = WaitingEntries::default();
+        let wait = |i| Waiting { turn: i, entry: numbered(i), staged: i as usize + 1 };
+        slots.push(wait(0));
+        assert!(matches!(&slots, WaitingEntries::One(_)));
+        slots.remove_turn(8);
+        slots[0].staged = 256;
+        slots[0].entry.view = 640;
+        for i in 1..130 {
+            slots.push(wait(i));
+        }
+        assert_eq!(slots.len(), 130);
+        assert_eq!((slots[0].staged, slots[0].entry.view), (256, 640));
+        // Stage words are allowed to change after an entry takes its turn.
+        for w in slots.iter_mut() {
+            w.staged += 1024;
+        }
+        for i in (1usize..130).step_by(2).rev() {
+            slots.remove_turn(i as u64);
+        }
+        assert!(slots.iter().map(|w| w.turn).eq((0..130).step_by(2)));
+        assert_eq!(slots[0].staged, 1280);
+        for w in &slots[1..] {
+            assert_eq!((w.entry, w.staged), (numbered(w.turn), w.turn as usize + 1025));
+        }
+        for i in (0..130).step_by(2) {
+            slots.remove_turn(i);
+        }
+        assert!(slots.is_empty());
+        let mut only = WaitingEntries::default();
+        only.push(wait(3));
+        only.remove_turn(3);
+        assert!(matches!(only, WaitingEntries::Empty));
     }
 
     /// From the WinMac port (GPL-3.0).

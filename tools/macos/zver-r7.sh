@@ -4,12 +4,15 @@ export VICTORY_FRAMEGEN_PAIR=1
 export VICTORY_METALFX_FAST_PACK=1
 export VICTORY_METAL_SHARPEN_TILE=1
 export VICTORY_METAL_SHARPEN_LIMIT=1
+export VICTORY_METAL_SHARPEN_LINEAR=1
 export VICTORY_FRAMEGEN=mvfg
 export VICTORY_FAULT_TRACKING=0
 # Check a bounded set of atlas candidates even when the sparse samples match.
 export VICTORY_METAL_VERIFY_UNTRACKED=2048x2048@1
 # Recheck the first CPU write to a blank atlas during scene startup.
 export VICTORY_METAL_VERIFY_FIRST_SCENE=1
+# Keep 64 total rotating checks. Compare small pictures in full and again on reuse.
+export VICTORY_METAL_SMALL_LOOKS=shared
 export VICTORY_OUTPUT=1920x1080
 export VICTORY_UI_SIZE=1920x1080
 export VICTORY_MIPS_ON_CARD=1
@@ -98,6 +101,8 @@ export VICTORY_KEPT_MIPS_MB=4096
 export VICTORY_MIP_PREVIEW=1
 # Only exact, recorded read-only views can substitute for a coarse resident chain.
 export VICTORY_MIP_FINE_PREVIEW=1
+export VICTORY_MIP_REUSE_TAIL=1
+export VICTORY_MIP_EARLY_VIEW=1
 export VICTORY_DSTORAGE_BCPACK_DIRECT=1
 export VICTORY_FRAMEGEN_STABLE=1
 # Generated pictures: fill the gaps fast near objects leave from the background around them.
@@ -143,6 +148,7 @@ export VICTORY_WATER_FIX=1
 export VICTORY_HALVES_EXACT_FIRST=1
 export VICTORY_DISPATCH_WAIT=1
 export VICTORY_LOD_MASK_ALL=1
+export VICTORY_METAL_LOD_HISTORY=1
 export VICTORY_SPEED_DETAIL_PATCH=1
 export VICTORY_METAL_CONSERVATIVE=1
 export VICTORY_METAL_RETINA=1
@@ -176,6 +182,9 @@ export VICTORY_METALFX_WIRES=1  # wires and thin masts reach MetalFX as lines, n
 export VICTORY_METALFX_DITHER=1  # the dots at the edges of shadows are evened out before MetalFX
 export VICTORY_METAL_UPSCALER_SHARPEN=0.6  # drawn drives keep 2 to 5 % more of the detail than with 0.4 and edges stay clean; the launcher's slider wins
 export VICTORY_METALFX_REACTIVE=1  # limit stale color on newly uncovered road
+export VICTORY_METALFX_FOLIAGE=1
+# Replace nonfinite color samples before they enter the temporal history.
+export VICTORY_METALFX_REPAIR=1
 # Keep measured depth bounds optional until generated edges also improve.
 export VICTORY_METALFX_EDGE_BOUNDS=0
 export VICTORY_FRAMEGEN_QUEUE=1
@@ -278,6 +287,11 @@ export VICTORY_METAL_SHADOW_PAIRS=1
 export VICTORY_METAL_SMALL_PASSES=1
 export VICTORY_AMBIENT_LAYERS=1
 export VICTORY_AMBIENT_POINTS=1
+# Keep the light from crossing a thin post or the edge of a window.
+export VICTORY_AMBIENT_POSTS=1
+export VICTORY_AMBIENT_COVERAGE=1
+export VICTORY_AMBIENT_GRID=1
+export VICTORY_AMBIENT_BULBS=1
 export VICTORY_WIRE_OVERLAY=1
 export VICTORY_METAL_UPSCALE_WAIT=1
 

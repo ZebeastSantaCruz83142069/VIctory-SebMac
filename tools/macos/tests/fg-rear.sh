@@ -4,6 +4,9 @@
 # sh fg-rear.sh [--bridge /path/to/metal-bridge.sh] [--ablate] [--scale 1.5|5/3|1.875|2]
 # sh tools/macos/tests/fg-rear.sh --cross [--bridge FILE] [--scale 1.5|5/3|1.875|2]
 # Add --r7-lamps to exercise the launcher lighting and moving traffic paths.
+# --shoulders compares projected paint with the same path disabled. Opposing
+# sweeps across the lamp-lit road test color, brightness and moving shadows.
+# The steady case must improve so a disabled correction cannot pass.
 # The previous lamp level stays available for historical comparisons.
 # Compare only the road recovery at a fast bumper. The same source with
 # its earlier rejection restored in memory supplies the reference. Read
@@ -42,14 +45,16 @@ probe=0
 selftest=0
 v016=
 cross=0
+shoulders=0
 lamps=1
 chrome=0
-usage() { echo 'sh fg-rear.sh [--bridge FILE] [--scale 1.5|5/3|1.875|2] [--chrome] [--turn-v016 FILE] [--cross] [--r7-lamps] [--ablate] [--probe dev|holdout] [--score-selftest]'; }
+usage() { echo 'sh fg-rear.sh [--bridge FILE] [--scale 1.5|5/3|1.875|2] [--chrome] [--turn-v016 FILE] [--cross] [--shoulders] [--r7-lamps] [--ablate] [--probe dev|holdout] [--score-selftest]'; }
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --bridge) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; bridge=$2; shift ;;
         --scale) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; scale=$2; shift ;;
         --cross) cross=1 ;;
+        --shoulders) shoulders=1; lamps=2 ;;
         --r7-lamps) lamps=2 ;;
         --turn-v016) [ -n "${2-}" ] || { usage >&2; exit 2; }; v016=$2; shift ;;
         --chrome) chrome=1 ;;
@@ -84,7 +89,11 @@ LC_ALL=C /usr/bin/awk '
 }
 extract_fg "$bridge" > "$tmp/mvfg.inc" || { echo 'Unrecognized MVFG source or host layout' >&2; exit 2; }
 digest=$(/usr/bin/shasum -a 256 < "$tmp/mvfg.inc") || exit 2
-if [ "$cross" = 1 ]; then
+if [ "$shoulders" = 1 ]; then
+    [ "$probe$ablate$selftest$chrome$cross" = 00000 ] && [ -z "$v016" ] || { usage >&2; exit 2; }
+    printf '\n#define REAR_SHOULDERS 1\n' >> "$tmp/mvfg.inc"
+    label=rear_shoulders_v1
+elif [ "$cross" = 1 ]; then
     [ "$probe$ablate$selftest$chrome" = 0000 ] && [ -z "$v016" ] || { usage >&2; exit 2; }
     printf '\n#define CROSS_PAIR 1\n' >> "$tmp/mvfg.inc"
     label=rear_cross_v1
@@ -230,6 +239,31 @@ static float grain(float x, float z) { // smooth noise, 8 cm wide
 }
 // The ray through (x, y): right, down, ahead, one metre deep.
 static void ray(float x, float y, float d[3]) { d[0] = x*LENS; d[1] = y*LENS + DOWN; d[2] = 1 - y*LENS*DOWN; }
+#ifdef REAR_SHOULDERS
+static int shoulderLight;
+// A passing beam and an adjacent shadow cross the dash. Exposure on
+// either side changes in opposite directions, keeping their mean level.
+// The third moving case changes tint at nearly constant luminance.
+static void sweep(float at,float x,float z,float c[3]){
+    if(!shoulderLight||fabsf(x+.55f)>.8f)return;
+    if(shoulderLight==4){
+        // A broad, warm pool fixed on the road sweeps over a moving dash.
+        const float w=fminf(1,fmaxf(0,1.6f-.26f*fabsf(z-6.1f)));
+        const float level=w*(.16f+.08f*cosf(.42f*(at+z)+x));
+        c[0]*=1+level;c[1]*=1+.78f*level;c[2]*=1+.36f*level;
+        return;
+    }
+    if(fabsf(z-6.29f)>.52f)return;
+    const float dab=fabsf(x+.55f-.202f*cosf(3.14159265f*at/STEP));
+    const float beam=fminf(1,fmaxf(0,(.105f-dab)/.055f));
+    const float edge=fminf(1,fmaxf(0,(.105f-fabsf(dab-.404f))/.055f));
+    const float near=fminf(1,fmaxf(0,(.52f-fabsf(z-6.29f))/.1f));
+    const float light=(shoulderLight==2?.4f:-.4f)*(beam-edge)*near;
+    c[0]*=1+light*(shoulderLight==3?-.95f:1);
+    c[1]*=1+light*(shoulderLight==3?.80f:1);
+    c[2]*=1+light*(shoulderLight==3?-.65f:1);
+}
+#endif
 // The existing drive's procedural road, walls, lane paint, shadow and posts.
 static void background(float at, float shift, float x, float y, float c[3], float *z) {
     static const struct scene scene = { {0.42f,0.40f,0.37f}, 100, 1, 2.1f, 6, 0, 0 };
@@ -248,6 +282,9 @@ static void background(float at, float shift, float x, float y, float c[3], floa
             const float in_ = fminf(1.25f - fabsf(X - shift), fminf(Z - 5.0f, 9.5f - Z)), dark = in_ > 0 ? fminf(in_/0.15f, 1) : 0; // its shadow
             const float under = s->bridge > 0 ? fmaxf(fminf(fminf(W - s->bridge, s->bridge + 4 - W)/0.15f, 1), 0) : 0; // (one shadow in another is not darker)
             for (int i = 0; i < 3; ++i) c[i] *= 1 - 0.65f*fmaxf(dark, under);
+#ifdef REAR_SHOULDERS
+            sweep(at,X,Z,c);
+#endif
         }
     }
     if (d[0] < 0 || s->right > 0) { // a wall to the left, or on both sides, thin lines along it
@@ -540,7 +577,8 @@ static unsigned regions(Pose a,Pose m,Pose b,float u,float v) {
     return mask;
 }
 typedef struct {
-    uint64_t n, bins[256], candidates, ghosts, leaks, linked;
+    uint64_t n, bins[256], candidates, ghosts, leaks, linked, sideN, sideGhosts;
+    uint64_t paintN, paintMiss, bandN, bandMiss;
     double am,bm,ab,blend,gm,ga,gb,temporal,peakMAE;
     int peakPair;
 } Stats;
@@ -583,6 +621,27 @@ static void score(Stats *stats,Previous *prev,int pair,Pose a,Pose m,Pose b,
             s->gm+=gm; s->ga+=ga; s->gb+=gb; s->bins[(gm+1)/3]++;
             if (am>=3*32) { ++s->candidates; s->ghosts+=2*ga<am; }
             if (bm>=3*32) { ++s->candidates; s->ghosts+=2*gb<bm; }
+            // Beyond the flat section the road passes the sloping flank.
+            // Count both endpoints independently, as in the whole strip.
+            if (k==OUTER && fabsf(u+0.5f)>174.0f) {
+                s->sideN+=(am>=96)+(bm>=96);
+                s->sideGhosts+=(am>=96 && 2*ga<am)+(bm>=96 && 2*gb<bm);
+            }
+            // Label challenging center pixels from geometry and the three
+            // independent renders. A dash remains bright in the middle
+            // then disappears. A dark band can pass between two samples
+            // of equally bright lane paint. An endpoint hold fails at
+            // least one class, including a hold chosen by screen contrast.
+            if (k==OUTER && fabsf(u+0.5f)<=174.0f) {
+                if (am<=18 && bm>=96 && pm[1]>=pb[1]+32) {
+                    ++s->paintN;
+                    s->paintMiss+=gm>36;
+                }
+                if (ab<=12 && am>=96 && bm>=96 && pa[1]>=pm[1]+32 && pb[1]>=pm[1]+32) {
+                    ++s->bandN;
+                    s->bandMiss+=gm>36;
+                }
+            }
             if (k==INNER) s->leaks+=cyan(pg)<96;
             if (k==OUTER) s->leaks+=cyan(pg)>96;
             if (old->mask & BIT(k)) { ++s->linked; s->temporal+=change; }
@@ -666,6 +725,27 @@ static BOOL report(const char *config,int test,Stats *s,Edge *edge,BOOL quality)
             gm,r->ga/d,r->gb/d,p95(r),r->peakMAE,r->peakPair,temporal,(unsigned long long)r->linked,rate(r->ghosts,r->candidates),
             (unsigned long long)r->candidates,leak,!coverage?"EMPTY":!quality?"INFO":good?"ok":"FAIL");
         if (!coverage || (quality && !good)) ok=NO;
+        if (quality && REAR_LAMP==2 && test==TRACK && k==OUTER) {
+            const BOOL enough=r->sideN>=300 && r->candidates>=1000;
+            const BOOL clear=3*r->sideGhosts<r->sideN && 3*r->ghosts<r->candidates;
+            printf("bumper sides=%llu/%llu all=%llu/%llu status=%s\n",
+                (unsigned long long)r->sideGhosts,(unsigned long long)r->sideN,
+                (unsigned long long)r->ghosts,(unsigned long long)r->candidates,
+                !enough?"EMPTY":clear?"ok":"FAIL");
+            if (!enough || !clear) ok=NO;
+            const uint64_t count=r->candidates-r->sideN, misses=r->ghosts-r->sideGhosts;
+            const BOOL coverage=count>=1000 && r->paintN>=64 && r->bandN>=64;
+            // Keep each grid below one fifth. Standard also has enough
+            // fully covered pixels for a separate check on each feature.
+            const BOOL stable=5*misses<count && (DW!=1280 ||
+                (20*misses<count && 5*r->paintMiss<r->paintN && 5*r->bandMiss<r->bandN));
+            printf("bumper center=%llu/%llu paint_error12=%llu/%llu band_error12=%llu/%llu status=%s\n",
+                (unsigned long long)misses,(unsigned long long)count,
+                (unsigned long long)r->paintMiss,(unsigned long long)r->paintN,
+                (unsigned long long)r->bandMiss,(unsigned long long)r->bandN,
+                !coverage?"EMPTY":stable?"ok":"FAIL");
+            if (!coverage || !stable) ok=NO;
+        }
     }
     // A well tracked plate and two lamps must beat simple screen substitution.
     // The static case intentionally has no such improvement available.
@@ -1310,6 +1390,103 @@ static int crossingPairs(id<MTLDevice> dev,id<MTLCommandQueue> queue) {
     return blind?2:bad?1:0;
 }
 #endif
+#ifdef REAR_SHOULDERS
+// Compare only the extra projected-paint choice. The reference keeps every
+// other road, material, motion and lighting rule on these same inputs.
+// Signed stripe contrast in eighths of an SDR level. Compare the
+// center against its two flanks, independent of the generator score.
+static int lightSum(const uint8_t *p){return p[0]+2*p[1]+p[2];}
+static int stripeContrast(const uint8_t *p){
+    return 2*lightSum(p)-lightSum(p-4*42)-lightSum(p+4*42);
+}
+static int shoulderPairs(id<MTLDevice> dev,id<MTLCommandQueue> queue){
+    struct maker ref={0},cur={0};
+    NSString *s=[NSString stringWithUTF8String:MVFG_SOURCE];
+    NSString *guard=@"if (supported && !crossed &&";
+    if([s componentsSeparatedByString:guard].count!=2||!ready(&cur,dev,queue,YES))return 2;
+    __attribute__((objc_precise_lifetime)) NSString *off=
+        [s stringByReplacingOccurrencesOfString:guard withString:@"if (false && supported && !crossed &&"];
+    const char *saved=MVFG_SOURCE;
+    MVFG_SOURCE=off.UTF8String;
+    if(!ready(&ref,dev,queue,YES))return 2;
+    MVFG_SOURCE=saved;
+    int failures=0;
+    const char *names[]={"steady","shadow","glow","color","warm"};
+    for(int kind=0;kind<5;kind++)@autoreleasepool{
+        for(int k=0;k<2;k++){
+            memset(ref.held[k].contents,0,4);memset(cur.held[k].contents,0,4);
+            ref.prior[k]=cur.prior[k]=nil;ref.latest[k]=cur.latest[k]=nil;
+        }
+        shoulderLight=kind;
+        long changed=0,major=0,ghosts=0,body=0,opposite=0,unmatched=0,selected=0;
+        long long before=0,after=0;
+        long long err[2]={0},trend[2]={0};
+        long support=0,events=0,soft[2]={0},flat[2]={0};
+        int16_t prev[61][91][3]={0};
+        Pose a=pose(TRACK,0);
+        uint8_t *A=paint(a,NO);
+        struct shot first=input(dev,a,pose(TRACK,-1),A);
+        for(int n=0;n<28;n++)@autoreleasepool{
+            Pose b=pose(TRACK,n+1),m=middle(a,b);
+            uint8_t *B=paint(b,NO);
+            struct shot second=input(dev,b,a,B);
+            uint32_t flags=n?513:1537;
+            uint8_t *R=make(&ref,first,second,flags),*G=make(&cur,first,second,flags);
+            if(!R||!G)return 2;
+            if(n>=16){
+                const uint32_t *c0=ref.held[ref.now].contents,*c1=cur.held[cur.now].contents;
+                if((c0[0]&7)!=3||(c1[0]&7)!=3||!c0[1]||!c1[1])return 2;
+                uint8_t *M=paint(m,YES);
+                for(int v=132;v<244;v++)for(int u=-237;u<237;u++){
+                    const int j=4*((m.y+v)*OW+m.x+u);
+                    if(R[j+3]!=255||G[j+3]!=255)return 2;
+                    const int am=error3(A+j,M+j),bm=error3(B+j,M+j);
+                    const BOOL air=material(u+.5f,v+.5f)==AIR;
+                    const int left=j-4*42+1,right=j+4*42+1;
+                    const int dl=(int)A[left]-B[left],dr=(int)A[right]-B[right];
+                    const int sa=A[left]+A[right],sb=B[left]+B[right];
+                    const BOOL swaps=air&&u>=-160&&u< -70&&v>=166&&v<=226&&dl*dr<0&&
+                        abs(dl)>=10&&abs(dr)>=10&&100*MAX(sa,sb)<118*MIN(sa,sb);
+                    opposite+=swaps;unmatched+=swaps&&am>=30&&bm>=30;
+                    if(air&&u>=-160&&u<=-70&&v>=166&&v<=226){
+                        int16_t *cell=prev[v-166][u+160];
+                        const int c[3]={stripeContrast(R+j),stripeContrast(G+j),stripeContrast(M+j)};
+                        const int change=c[2]-cell[2];
+                        const BOOL edge=c[2]>=8*24, step=n>16&&abs(change)>=8*24;
+                        support+=edge;events+=step;
+                        for(int k=0;k<2;k++){
+                            const int d=c[k]-cell[k];
+                            if(edge){err[k]+=abs(c[k]-c[2]);soft[k]+=2*c[k]<c[2];}
+                            if(step){trend[k]+=abs(d-change);flat[k]+=2*(change>0?d:-d)<abs(change);}
+                        }
+                        for(int k=0;k<3;k++)cell[k]=c[k];
+                    }
+                    if(!error3(R+j,G+j))continue;
+                    ++changed;selected+=swaps;body+=!air;
+                    const int pr=error3(R+j,M+j),cu=error3(G+j,M+j);
+                    before+=pr;after+=cu;major+=cu>=pr+30;
+                    ghosts+=(am>=96&&2*error3(A+j,R+j)>=am&&2*error3(A+j,G+j)<am);
+                    ghosts+=(bm>=96&&2*error3(B+j,R+j)>=bm&&2*error3(B+j,G+j)<bm);
+                }
+                free(M);
+            }
+            free(A);free(R);free(G);A=B;a=b;first=second;
+        }
+        free(A);
+        const BOOL positive=kind==0||kind==4;
+        const BOOL blind=!support||!events||(positive?!changed:opposite<100||unmatched<100);
+        const BOOL bad=after>before||(positive&&after==before)||major||ghosts||body||
+            err[1]>err[0]||trend[1]>trend[0]||soft[1]>soft[0]||flat[1]>flat[0];
+        printf("contrast %s n=%ld weak=%ld->%ld abs=%lld->%lld events=%ld flat=%ld->%ld temporal=%lld->%lld\n",
+               names[kind],support,soft[0],soft[1],err[0],err[1],events,flat[0],flat[1],trend[0],trend[1]);
+        printf("shoulders %s balanced=%ld unmatched=%ld selected=%ld changed=%ld error=%lld->%lld major=%ld ghosts=%ld body=%ld %s\n",
+               names[kind],opposite,unmatched,selected,changed,before,after,major,ghosts,body,blind?"EMPTY":bad?"FAIL":"ok");
+        if(blind)return 2;
+        failures+=bad;
+    }
+    return failures?1:0;
+}
+#endif
 int main(int argc,char **argv) { @autoreleasepool {
     probe=argc>=3?atoi(argv[2]):0;
     if (probe) sceneID[SWERVE]=probe==2?"C04_holdout":"C03_dev";
@@ -1329,7 +1506,9 @@ int main(int argc,char **argv) { @autoreleasepool {
     printf("rear_chrome_v1 result=%s\n",status==2?"INCONCLUSIVE":status?"FAIL":"PASS");
     return status;
 #endif
-#ifdef CROSS_PAIR
+#ifdef REAR_SHOULDERS
+    return shoulderPairs(dev,queue);
+#elif defined(CROSS_PAIR)
     return crossingPairs(dev,queue);
 #elif defined(TURN_V016_PAIR)
     return turnPairs(dev,queue);

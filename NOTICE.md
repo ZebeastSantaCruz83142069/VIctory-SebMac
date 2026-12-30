@@ -320,3 +320,33 @@ patches for Wine, which are under Wine's licence.
   The complete [BSD-3-Clause license and inherited notices](crates/victory-hle/src/opus/LICENSE)
   stay with the source. The R7 packager copies this text into
   `PROVENANCE.txt` for runtime distribution.
+
+## Florida Driving Sim v1.5.0, December 30, 2026
+
+The optional tree atlas correction follows Florida’s
+[imposter mip calculation](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/apps/fds-run/src/imposters.rs)
+and [build metadata](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/apps/fds-run/src/builds.rs)
+by RobinWithoutBatman and contributors, GPL-3.0-or-later. Florida credits
+PengVIn for the idea. SebMac supplies a private read-only quality table for
+the standard Series S profile and leaves the original setter in charge.
+
+The exact-preview optimization in the Metal mip registry draws on
+[Florida Driving Sim v1.5.0](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/commit/5f5cf64acde501fed8fd8dfc01c3b38c8c5fe572/crates/fds-gpu/src/metal/mipcard.rs)
+by RobinWithoutBatman and contributors, GPL-3.0-or-later. See their
+[credits](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/NOTICE)
+and [source history](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/docs/provenance.md).
+SebMac verifies the binding of each read-only slot separately. Writable,
+partial, replaced and alternate views still take the ordinary update path.
+The batched update in the same files adapts the idea of sharing heap and lock
+lookups from Florida’s [descriptor updates](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/crates/fds-gpu/src/descriptor/metal.rs).
+SebMac preserves exchange order, retains the displaced texture until the GPU
+has finished and checks the ownership of every slot before updating it.
+
+The Metal ambient pass adapts the [sky sample validation](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/crates/fds-gpu/src/metal/ambient.rs)
+from that revision. SebMac uses a bit test under Metal fast math. The
+single-source limit and color continuity for reflections are local.
+
+The page-list retry in SebMac also addresses the hazard described by the
+[Florida physical-page code](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/crates/fds-hle/src/modules/xmem.rs).
+Our implementation keeps SebMac’s table lock, validates the entire list,
+waits outside the lock and rechecks outstanding work before retiring it.

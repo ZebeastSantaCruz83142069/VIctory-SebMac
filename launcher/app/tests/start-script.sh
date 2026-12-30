@@ -157,7 +157,7 @@ X
     cp "$b/RELEASE.sha256" "$top/complete"
     grep -v 'zver-r7.sh' "$top/complete" > "$b/RELEASE.sha256"
     t=$(run "$h" -- "$b" "$o" "$g"); has 'an incomplete manifest' "$t" 'PROBLEM The build is incomplete'
-    for x in v0.1.7 v0.1.8 v0.1.9; do
+    for x in v0.1.7 v0.1.8 v0.1.9 v0.2.0; do
         echo "Runtime release $x" > "$b/PROVENANCE.txt"
         grep -v '/winebus.so$' "$top/complete" > "$b/RELEASE.sha256"
         (cd "$b" && shasum -a 256 PROVENANCE.txt >> RELEASE.sha256)
@@ -520,8 +520,15 @@ os.utime(sys.argv[1], ns=(1700000000900000000,)*2)
 PYTIME
     play; same 'same second, same inode, changed input' "$states" "$with"
     play; same 'rewritten input reused' "$states" "$without"
-    echo 0123456789abcdef0123456789abcdef >> "$top/first-pipelines.txt"
-    play; same 'new launcher list' "$states" "$with"; play; same 'same launcher list' "$states" "$without"
+    # An updated launcher includes one learned key and one new one.
+    # Keep the learned prefix, then append only the genuinely missing key.
+    { echo abcdef0123456789abcdef0123456789; echo 0123456789abcdef0123456789abcdef; cat "$top/first-pipelines.txt"; } > "$list"
+    { cat "$list"; echo fedcba9876543210fedcba9876543210; } > "$top/expected-upgrade"
+    { echo 0123456789abcdef0123456789abcdef; echo fedcba9876543210fedcba9876543210; } >> "$top/first-pipelines.txt"
+    play; same 'new launcher list' "$states" "$with"
+    cmp -s "$top/expected-upgrade" "$list" && ok || no 'new launcher list lost, repeated or reordered learned pipelines'
+    play; same 'same launcher list' "$states" "$without"
+    cmp -s "$top/expected-upgrade" "$list" && ok || no 'warm restart changed the upgraded pipeline list'
     printf '0123456789abcdef0123456789abcdef' > "$list"
     play; same 'truncated list despite an existing marker' "$states" "$with"
     play; same 'restored list is retained' "$states" "$without"
@@ -586,7 +593,7 @@ PYTIME
     # A current bridge that could not initialize its archive must never
     # use the pre-release fallback, even when older archives survive.
     local list release n=0; list=$(cat "$b/RELEASE.sha256")
-    for release in v0.1.4 V1.05 v0.1.6 v1.0.6 v0.1.7 v0.1.8 v0.1.9; do
+    for release in v0.1.4 V1.05 v0.1.6 v1.0.6 v0.1.7 v0.1.8 v0.1.9 v0.2.0; do
         n=$((n + 1)); echo "Runtime release $release" > "$b/PROVENANCE.txt"
         (echo "$list"; cd "$b" && shasum -a 256 PROVENANCE.txt) > "$b/RELEASE.sha256"
         echo "VICTORY_POSTFX_BLOOM=$n" > "$o"
@@ -622,6 +629,36 @@ PYTIME
     play; same 'updated segment, warm restart' "$states" "$without"
     rm "$extra"; play; same 'missing earlier segment' "$states" "$with"
     play; same 'remaining segment, warm restart' "$states" "$without"
+
+    # Roll back with the v0.2.0 list already on disk. Change only the
+    # verified provenance so the fixture also checks preparation identity.
+    local history="$cache/pipelines/early-pipelines.txt" incompatible=22b3807dbcc21fc2868256a7434511d6
+    local rollback="$top/expected-rollback" upgraded="$top/expected-return"
+    grep -Fqx "$incompatible" "$history" && ok || no 'v0.2.0 did not seed the repaired pipeline'
+    { echo abcdef0123456789abcdef0123456789; cat "$history"; } > "$top/learned" || exit 2
+    cp "$top/learned" "$history" || exit 2
+    grep -Fvx "$incompatible" "$history" > "$rollback" || exit 2
+    { cat "$rollback"; echo "$incompatible"; } > "$upgraded" || exit 2
+    echo 'Runtime release v0.1.9' > "$b/PROVENANCE.txt"
+    (echo "$list"; cd "$b" && shasum -a 256 PROVENANCE.txt) > "$b/RELEASE.sha256"
+    play; same 'v0.1.9 prepares after rollback' "$states" "$with"
+    cmp -s "$rollback" "$history" && ok || no 'rollback must omit only the incompatible key from both lists'
+    play; same 'v0.1.9 stays warm without the omitted key' "$states" "$without"
+    cmp -s "$rollback" "$history" && ok || no 'warm rollback changed the learned order'
+    # A failed draw can reintroduce the key. The next preparation must
+    # filter it again, but a warm launch should leave the history alone.
+    echo "$incompatible" >> "$history"
+    play; same 'a learned incompatible key does not force another pass' "$states" "$without"
+    cmp -s "$upgraded" "$history" && ok || no 'warm rollback rewrote gameplay history'
+    echo "VICTORY_POSTFX_BLOOM=$((n + 2))" > "$o"
+    play; same 'changed settings prepare on rollback' "$states" "$with"
+    cmp -s "$rollback" "$history" && ok || no 'rollback retained the incompatible key on re-preparation'
+    echo 'Runtime release v0.2.0' > "$b/PROVENANCE.txt"
+    (echo "$list"; cd "$b" && shasum -a 256 PROVENANCE.txt) > "$b/RELEASE.sha256"
+    play; same 'return to v0.2.0 prepares the complete list' "$states" "$with"
+    cmp -s "$upgraded" "$history" && ok || no 'upgrade must restore the repaired key after all learned entries'
+    play; same 'v0.2.0 stays warm after rollback' "$states" "$without"
+    cmp -s "$upgraded" "$history" && ok || no 'warm upgrade changed the restored list'
 }
 
 check_start || exit 1

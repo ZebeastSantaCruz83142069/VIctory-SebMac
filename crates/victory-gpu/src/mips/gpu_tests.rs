@@ -513,6 +513,307 @@ fn a_slot_changes_after_its_copies_and_before_the_passes_of_its_submission() {
     none_left(name);
 }
 
+/// An exact preview already wrote the first level set. Skip only that
+/// duplicate write, even when an alternate is available for the next handle.
+#[test]
+fn an_exact_preview_skips_only_its_own_first_exchange_write() {
+    let name = "an_exact_preview_skips_only_its_own_first_exchange_write";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x50a3_e5c7);
+    let mut picture = Picture::new(m);
+    let image = Image::new(28, (256, 256), 1, 9, 0x109, random.next());
+    let content = Some(Content { path: 0xcea0_0203, index: 29 });
+    let texel = |level| <[u8; 4]>::try_from(&image.level(level, 0)[..4]).unwrap();
+    assert_ne!(texel(3), texel(6));
+    let warm = hand_out(&image.range(Kind::Whole, 3, content));
+    let reads = image.reads(warm, 3, 9);
+    issued(warm);
+    image.land(&reads, &mut random);
+    submit(m, |_| {});
+    release(warm);
+
+    let next = hand_out(&image.range(Kind::InPlace, 3, content));
+    assert!(!wants_reads(next));
+    let writes = || crate::descriptor::metal::late_writes().0;
+    let before = writes();
+    picture.view(&image, next, 3);
+    assert_eq!(writes(), before + 1);
+    let preview = crate::switch::on("VICTORY_MIP_PREVIEW")
+        && !std::env::var("VICTORY_METAL_MIP_KEEP").is_ok_and(|s| s.trim() == "0");
+    issued(next);
+    submit(m, |s| picture.draw(s, false, 0));
+    assert_eq!(picture.colours(0, name), [texel(3); 2]);
+    assert_eq!(writes(), before + if preview { 1 } else { 2 }, "only a matching preview saves a write");
+
+    let before = writes();
+    set_levels(next, 6);
+    issued(next);
+    submit(m, |s| picture.draw(s, true, 0));
+    assert_eq!(writes(), before + 1, "a later exchange must update the same slot");
+    assert_eq!(picture.colours(0, name), [texel(6); 2]);
+
+    // RGBA8 takes the live alternate instead of the cached BC-only
+    // fine preview. The exact cache hit must still replace that alternate.
+    let last = hand_out(&image.range(Kind::Whole, 3, content));
+    assert!(!wants_reads(last));
+    picture.view(&image, last, 3);
+    submit(m, |s| picture.draw(s, false, 0));
+    if !std::env::var("VICTORY_METAL_MIP_KEEP").is_ok_and(|s| s.trim() == "0") {
+        assert_eq!(picture.colours(0, name), [texel(6); 2]);
+    }
+    let before = writes();
+    issued(last);
+    submit(m, |s| picture.draw(s, true, 0));
+    assert_eq!(writes(), before + 1, "the slot held another backing");
+    assert_eq!(picture.colours(0, name), [texel(3); 2]);
+    release(next);
+    release(last);
+    drop(picture);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    none_left(name);
+}
+
+/// A writable view cannot take another handle's texture, even temporarily.
+/// The late entry must use the UAV's level word and cover only that level.
+#[test]
+fn writable_mip_slots_never_borrow_and_keep_their_kind_at_the_exchange() {
+    let name = "writable_mip_slots_never_borrow_and_keep_their_kind_at_the_exchange";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x7628_ca05);
+    let image = Image::new(28, (256, 256), 1, 9, 0x109, random.next());
+    let content = Some(Content { path: 0xcea0_0201, index: 12 });
+    let old = hand_out(&image.range(Kind::Whole, 6, content));
+    let coarse = image.reads(old, 6, 9);
+    issued(old);
+    image.land(&coarse, &mut random);
+    submit(m, |_| {});
+    let new = hand_out(&image.range(Kind::Whole, 3, content));
+    let fine = image.reads(new, 3, 9);
+    issued(new);
+
+    let heap = MetalHeap::new(false, 8).unwrap();
+    let mut words = Box::new([[0u32; 4]; 8]);
+    let mut bind = |h: u64, writable: bool| {
+        let mut d = [0u32; 16];
+        d[..6].copy_from_slice(if writable { &[28, 4, 4, 0, 0, 0] } else { &[28, 4, 0x1688, 0, 0, 9] });
+        (d[10], d[11]) = (h as u32, (h >> 32) as u32);
+        let slot = words[SLOT as usize].as_mut_ptr() as u64;
+        if writable {
+            crate::descriptor::create_placed_uav(std::ptr::null(), &image.desc, &d, slot);
+        } else {
+            // SAFETY: the descriptions and slot belong to this test.
+            unsafe { super::view(&image.desc, &d, slot) };
+        }
+        heap.mirror(SLOT, slot);
+        submit(m, |_| {});
+        heap.entry_at(SLOT)
+    };
+    let null = bind(0, true);
+    let prior = bind(old, false);
+    assert_ne!(prior.view, null.view);
+    let (t, keep, stood) = mipcard::shown_and_ident(new, true, None);
+    assert!(t.is_none() && !stood && keep == 0, "neither a borrowed texture nor a prior-slot key");
+    assert_eq!(bind(new, true), null, "an old slot cannot supply writable storage");
+    image.land(&fine, &mut random);
+    submit(m, |_| {});
+    let own = mipcard::shown_and_ident(new, true, None);
+    assert!(!own.2 && own.1 == 0);
+    let t = own.0.expect("own level set");
+    let view = t.view((t.format, t.kind, 4, 1, 0, 1, 0)).unwrap().resource_id;
+    assert_ne!(view, t.resource_id);
+    assert_eq!(heap.entry_at(SLOT).view, view, "the exchange preserves the requested UAV level");
+    assert_eq!(bind(new, true).view, view);
+    drop(t);
+    check(m, old, &image, 6, name);
+    check(m, new, &image, 3, name);
+    release(new);
+    release(old);
+    drop(heap);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    none_left(name);
+}
+
+/// Rewriting a slot before the first exchange must discard any earlier
+/// proof. Different handles can name the same image and the same backing.
+#[test]
+fn a_preview_proof_does_not_follow_a_rewritten_slot() {
+    let name = "a_preview_proof_does_not_follow_a_rewritten_slot";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x37c1_61a2);
+    let mut picture = Picture::new(m);
+    let image = Image::new(28, (256, 256), 1, 9, 0x109, random.next());
+    let content = Some(Content { path: 0xcea0_0204, index: 31 });
+    let texel = |l| <[u8; 4]>::try_from(&image.level(l, 0)[..4]).unwrap();
+    let keep = !std::env::var("VICTORY_METAL_MIP_KEEP").is_ok_and(|s| s.trim() == "0");
+    let preview = keep && crate::switch::on("VICTORY_MIP_PREVIEW");
+    let warm = hand_out(&image.range(Kind::Whole, 3, content));
+    let reads = image.reads(warm, 3, 9);
+    issued(warm);
+    image.land(&reads, &mut random);
+    submit(m, |_| {});
+    release(warm);
+
+    // Mark a successful full view, then rewrite the very same handle's
+    // slot when another handle shows a different level set of the image.
+    let fine = hand_out(&image.range(Kind::InPlace, 3, content));
+    assert!(!wants_reads(fine));
+    picture.view(&image, fine, 3);
+    submit(m, |s| picture.draw(s, true, 0));
+    if preview {
+        assert_eq!(picture.colours(0, name), [texel(3); 2]);
+    }
+    let coarse = hand_out(&image.range(Kind::Whole, 6, content));
+    let reads = image.reads(coarse, 6, 9);
+    issued(coarse);
+    image.land(&reads, &mut random);
+    submit(m, |_| {});
+    picture.view(&image, fine, 0);
+    submit(m, |s| picture.draw(s, false, 0));
+    if keep {
+        assert_eq!(picture.colours(0, name), [texel(6); 2], "the prior handle is preferred for RGBA8");
+    }
+    issued(fine);
+    submit(m, |s| picture.draw(s, true, 0));
+    assert_eq!(picture.colours(0, name), [texel(3); 2], "replace the alternate");
+
+    // Now rewrite a successful preview on the same handle as a UAV.
+    // Before its exchange it cannot borrow, even from an identical backing.
+    let writable = hand_out(&image.range(Kind::Whole, 3, content));
+    assert!(!wants_reads(writable));
+    picture.view(&image, writable, 3);
+    submit(m, |_| {});
+    let mut d = [0u32; 16];
+    d[..6].copy_from_slice(&[28, 4, 4, 0, 0, 0]);
+    (d[10], d[11]) = (writable as u32, (writable >> 32) as u32);
+    let slot = picture.records[SLOT as usize].as_mut_ptr() as u64;
+    crate::descriptor::create_placed_uav(std::ptr::null(), &image.desc, &d, slot);
+    picture.heap.mirror(SLOT, slot);
+    submit(m, |_| {});
+    let before = picture.heap.entry_at(SLOT).view;
+    issued(writable);
+    submit(m, |_| {});
+    let own = mipcard::shown_and_ident(writable, true, None).0.expect("the UAV owns this level set");
+    let uav = own.view((own.format, own.kind, 4, 1, 0, 1, 0)).unwrap().resource_id;
+    assert_ne!(before, uav);
+    assert_eq!(picture.heap.entry_at(SLOT).view, uav, "the previous SRV proof cannot cover a UAV");
+    drop(own);
+
+    // A stale registration left behind by a skipped first exchange must
+    // never touch another handle's slot on a later drop.
+    let stale = hand_out(&image.range(Kind::InPlace, 3, content));
+    assert!(!wants_reads(stale));
+    picture.view(&image, stale, 3);
+    picture.view(&image, fine, 4);
+    issued(stale);
+    submit(m, |s| picture.draw(s, false, 0));
+    assert_eq!(picture.colours(0, name), [texel(4); 2]);
+    set_levels(stale, 6);
+    issued(stale);
+    submit(m, |s| picture.draw(s, true, 0));
+    assert_eq!(picture.colours(0, name), [texel(4); 2], "another record owns the slot");
+    for handle in [fine, coarse, writable, stale] {
+        release(handle);
+    }
+    drop(picture);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    none_left(name);
+}
+
+/// Multiple heaps, stripes, writable slots and stale records in one
+/// exchange. A second drop exercises the displaced texture holds and the
+/// keys kept after pruning the stale registrations.
+#[test]
+fn batched_mip_slots_keep_each_generation_and_view_kind() {
+    let name = "batched_mip_slots_keep_each_generation_and_view_kind";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x2ccc_15ad);
+    let image = Image::new(28, (256, 256), 1, 9, 0x109, random.next());
+    let other = hand_out(&image.range(Kind::Whole, 4, None));
+    let reads = image.reads(other, 4, 9);
+    issued(other);
+    image.land(&reads, &mut random);
+    submit(m, |_| {});
+    let handle = hand_out(&image.range(Kind::InPlace, 3, None));
+    let reads = image.reads(handle, 3, 9);
+    issued(handle);
+    let heaps = [MetalHeap::new(false, 520).unwrap(), MetalHeap::new(false, 520).unwrap()];
+    let mut words = vec![[0u32; 4]; 1041];
+    let mut bind = |h: &MetalHeap, record: usize, index: u32, owner: u64, write: bool, level: u32| {
+        let mut desc = [0u32; 16];
+        desc[0] = 28;
+        desc[1] = 4;
+        desc[2] = if write { level } else { 0x1688 };
+        if !write {
+            desc[4] = level;
+            desc[5] = 1;
+        }
+        (desc[10], desc[11]) = (owner as u32, (owner >> 32) as u32);
+        let slot = words[record].as_mut_ptr() as u64;
+        if write {
+            crate::descriptor::create_placed_uav(std::ptr::null(), &image.desc, &desc, slot);
+        } else {
+            // SAFETY: the descriptions and slot belong to this test.
+            unsafe { super::view(&image.desc, &desc, slot) };
+        }
+        h.mirror(index, slot);
+    };
+    let indices: Vec<u32> = (0..48).chain([254, 255, 256, 257, 511, 512, 513, 519]).collect();
+    let orphan = MetalHeap::new(false, 8).unwrap();
+    bind(&orphan, 1040, 5, handle, false, 3);
+    for (id, h) in heaps.iter().enumerate() {
+        for &index in &indices {
+            bind(h, 520 * id + index as usize, index, handle, index % 2 == 1, 3 + index % 5);
+        }
+    }
+    submit(m, |_| {});
+    drop(orphan);
+    let mut live = 0;
+    for (id, h) in heaps.iter().enumerate() {
+        for &index in &indices {
+            if index % 7 == id as u32 {
+                bind(h, 520 * id + index as usize, index, other, false, 5);
+            } else {
+                live += 1;
+            }
+        }
+    }
+    drop(bind);
+    submit(m, |_| {});
+    let other_tex = mipcard::shown_and_ident(other, false, None).0.unwrap();
+    let other_view = other_tex.view((other_tex.format, other_tex.kind, 5, 1, 0, 1, 0)).unwrap().resource_id;
+    drop(other_tex);
+    for first in [3, 6] {
+        let alone = hold();
+        let before = crate::descriptor::metal::late_writes().0;
+        if first == 3 {
+            image.land(&reads, &mut random);
+        } else {
+            set_levels(handle, first);
+            issued(handle);
+        }
+        submit_held(m, alone, |_| {});
+        assert_eq!(crate::descriptor::metal::late_writes().0 - before, live, "only current slots");
+        let t = mipcard::shown_and_ident(handle, false, None).0.unwrap();
+        assert_eq!(t.drop, first);
+        for (id, h) in heaps.iter().enumerate() {
+            for &index in &indices {
+                let expected = if index % 7 == id as u32 {
+                    other_view
+                } else {
+                    t.view((t.format, t.kind, 3 + index % 5, 1, 0, 1, 0)).unwrap().resource_id
+                };
+                assert_eq!(h.entry_at(index).view, expected, "heap {id}, slot {index}, resident {first}");
+            }
+        }
+        drop(t);
+        check(m, handle, &image, first, name);
+    }
+    release(handle);
+    release(other);
+    drop(heaps);
+    none_left(name);
+}
+
 /// The title's order once its reads have landed: the exchange is recorded and
 /// submitted behind work that still reads the slot, and only then does the
 /// title write its view again in the same slot, when the handle shows the new
@@ -577,6 +878,143 @@ fn a_view_written_again_after_the_exchange_waits_for_the_work_before() {
     submit(m, |_| {});
     drop(picture);
     none_left(name);
+}
+
+/// Eligibility follows actual publication, including when another handle
+/// has already published the same content. Unavailable means wait as before.
+#[test]
+fn a_finer_view_requires_its_own_recorded_complete_exchange() {
+    let name = "a_finer_view_requires_its_own_recorded_complete_exchange";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x62a3_11c6);
+    for (i, kind) in [Kind::Whole, Kind::InPlace].into_iter().enumerate() {
+        let image = Image::new(71, (256, 128), 1, 9, 0x109, random.next());
+        let id = Some(Content { path: 0xcca0_0200, index: i as u32 });
+        let range = image.range(kind, 2, id);
+        let ready = |h| ready_for_finer_view(h, range.texinfo, 2, 4);
+        let h = hand_out(&range);
+        let reads = image.reads(h, 2, 9);
+        issued(h);
+        assert!(!ready(h));
+        let held = hold();
+        image.land(&reads, &mut random);
+        assert!(!ready(h));
+        submit_held(m, held, |_| {});
+        assert!(ready(h));
+        assert!(!ready_for_finer_view(h, range.texinfo + 1, 2, 4));
+        assert!(!ready_for_finer_view(h, range.texinfo, 1, 4));
+        assert!(!ready_for_finer_view(h, range.texinfo, 2, 2));
+        assert!(!ready_for_finer_view(h, range.texinfo, 2, 9));
+        with_mips(|_| assert!(!ready(h), "lookup must never wait"));
+        check(m, h, &image, 2, name);
+
+        let both = hand_out(&range);
+        assert!(!wants_reads(both));
+        let held = hold();
+        issued(both);
+        assert!(!ready(both), "other handle is not permission");
+        submit_held(m, held, |_| {});
+        assert!(ready(both));
+        if kind == Kind::InPlace {
+            set_levels(h, 1);
+            assert!(!ready(h), "another change pending");
+            let more = image.reads(h, 1, 2);
+            issued(h);
+            image.land(&more, &mut random);
+            submit(m, |_| {});
+            assert!(!ready(h), "old target has changed");
+        }
+        release(both);
+        release(h);
+        assert!(!ready(h) && !ready(both));
+        submit(m, |_| {});
+    }
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    none_left(name);
+}
+
+/// Reuse a complete chain without changing the number, base or contents
+/// of levels seen through the new handle. Verify bytes on the card, including
+/// the last sub-block levels. Also exercise eviction before the copy records.
+#[test]
+fn resident_tail_skips_reads_and_matches_every_requested_level() {
+    let name = "resident_tail_skips_reads_and_matches_every_requested_level";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x521A_6154);
+    let mut total = 0;
+    for dxgi in [71, 83, 95, 98] {
+        for mode in [0, 0x109] {
+            let content = Content { path: 0xdcee_0200 + dxgi, index: mode };
+            let image = Image::new(dxgi, (256, 128), 1, 9, mode, random.next());
+            let request = |kind, first| image.range(kind, first, Some(content));
+            let forget = |first| with_mips(|m| {
+                let name = Name { path: content.path, index: content.index, first };
+                if let Some(s) = m.store.by_name.remove(&name) {
+                    assert_eq!(s.users, 0);
+                    assert_eq!(m.store.kept.remove(&s.since), Some(name));
+                    m.store.kept_bytes -= s.bytes;
+                }
+            });
+            TEST_REUSE_TAIL.set(Some(true));
+            let src = hand_out(&request(Kind::InPlace, 1));
+            assert!(wants_reads(src));
+            let reads = image.reads(src, 1, 9);
+            issued(src);
+            let held = hold();
+            image.land(&reads, &mut random);
+            let waiting = hand_out(&request(Kind::Whole, 4));
+            assert!(wants_reads(waiting), "an unrecorded source is not usable");
+            release(waiting);
+            submit_held(m, held, |_| {});
+            check(m, src, &image, 1, "finer source");
+
+            TEST_REUSE_TAIL.set(Some(false));
+            let off = hand_out(&request(Kind::Whole, 4));
+            assert!(wants_reads(off), "the ordinary path still requests a read");
+            release(off);
+            TEST_REUSE_TAIL.set(Some(true));
+            for (cpu_read, shifted) in [(true, false), (false, true)] {
+                let item = hand_out(&Range { cpu_read, shifted, ..request(Kind::Whole, 4) });
+                assert!(wants_reads(item));
+                release(item);
+            }
+
+            let uploaded = mipcard::uploaded();
+            let held = hold();
+            let handle = hand_out(&request(Kind::InPlace, 5));
+            assert!(!wants_reads(handle), "recorded source holds the requested levels");
+            issued(handle);
+            assert!(!reads_pending(handle));
+            assert!(mipcard::shown_and_ident(handle, false, None).0.is_none());
+            submit_held(m, held, |_| {});
+            check(m, handle, &image, 5, "first request");
+
+            let held = hold();
+            assert_eq!(set_levels(handle, 3), None);
+            assert!(!wants_reads(handle), "growth can copy all six levels");
+            issued(handle);
+            release(src);
+            forget(1);
+            submit_held(m, held, |_| {});
+            check(m, handle, &image, 3, "source evicted before drain");
+            // A further exact hit can use the copy immediately.
+            let exact = hand_out(&request(Kind::Whole, 3));
+            assert!(!wants_reads(exact));
+            issued(exact);
+            submit(m, |_| {});
+            check(m, exact, &image, 3, "exact hit on copied tail");
+            assert_eq!(mipcard::uploaded(), uploaded, "no staging uploads");
+            release(exact);
+            release(handle);
+            forget(3);
+            forget(5);
+            none_left(name);
+            total += 1;
+        }
+    }
+    TEST_REUSE_TAIL.set(None);
+    assert_eq!(total, 8);
+    assert_eq!(BUFFERS.load(Relaxed), 0);
 }
 
 /// A retry issued while growth is pending can supply every missing level
@@ -718,6 +1156,282 @@ fn the_growth_after_a_failed_one_shows_every_level() {
         submit(m, |_| {});
         check(m, handle, &image, 0, "nothing missing any more");
         release(handle);
+        submit(m, |_| {});
+    }
+    none_left(name);
+    assert_eq!(BUFFERS.load(Relaxed), 0);
+}
+
+/// A successful read from another shape of the same file entry cannot
+/// be used before the first exchange. Check live, cached and slot-only
+/// stand-ins, padding, and recovery by the real resource.
+#[test]
+fn a_pending_mip_does_not_borrow_another_shape() {
+    let name = "a_pending_mip_does_not_borrow_another_shape";
+    if !on() || std::env::var("VICTORY_METAL_MIP_KEEP").is_ok_and(|v| v.trim() == "0") {
+        println!("SKIPPED {name}: needs mip slot identities and stand-ins");
+        return;
+    }
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0xbf12_f01d);
+    let mut picture = Picture::new(m);
+    let first = Image::new(28, (256, 256), 1, 9, 0x109, random.next());
+    let next = Image::new(28, (512, 512), 1, 10, 0x109, random.next());
+    let content = Some(Content { path: 0xcef9_1301, index: 89 });
+    let h = hand_out(&next.range(Kind::InPlace, 3, content));
+    let reads = next.reads(h, 3, 10);
+    issued(h);
+    let sibling = hand_out(&first.range(Kind::Whole, 6, content));
+    let older = first.reads(sibling, 6, 9);
+    issued(sibling);
+    first.land(&older, &mut random);
+    submit(m, |_| {});
+    let srv = [28, 4, 0x1688, 0, 3, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let stood = |handle, res: &[u32; 14]| mipcard::shown_and_ident(handle, true, Some((res, &srv))).2;
+    let other = hand_out(&first.range(Kind::Whole, 6, content));
+    let mut padded = first.desc;
+    padded[1] = 0xfeed;
+    padded[13] = 1;
+    assert!(stood(other, &padded));
+    assert!(!stood(h, &next.desc), "live sibling has a different shape");
+    picture.view(&first, sibling, 6);
+    submit(m, |s| picture.draw(s, false, 0));
+    let before = picture.colours(0, name);
+    assert_ne!(before, [[0; 4]; 2]);
+    release(sibling);
+    assert!(!stood(other, &next.desc), "weak preview has a different shape");
+    release(other);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    picture.view(&next, h, 3);
+    submit(m, |s| picture.draw(s, true, 0));
+    let waiting = picture.colours(0, name);
+    next.land(&reads, &mut random);
+    submit(m, |s| picture.draw(s, false, 0));
+    let restored = picture.colours(0, name);
+    let texel = <[u8; 4]>::try_from(&next.level(3, 0)[..4]).unwrap();
+    release(h);
+    drop(picture);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    none_left(name);
+    assert_eq!(waiting, [[0; 4]; 2], "slot retained a different shape");
+    assert_eq!(restored, [texel; 2]);
+}
+
+/// A compatible stand-in can reach a slot after hand-out. Losing its
+/// original handle and store entry must not erase the slot's own hold.
+#[test]
+fn a_failed_chain_keeps_its_bound_sibling_after_the_owner_leaves() {
+    let name = "a_failed_chain_keeps_its_bound_sibling_after_the_owner_leaves";
+    if !on() || std::env::var("VICTORY_METAL_MIP_KEEP").is_ok_and(|v| v.trim() == "0") {
+        println!("SKIPPED {name}: needs mip slot identities and stand-ins");
+        return;
+    }
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x619e_f72a);
+    let mut picture = Picture::new(m);
+    let image = Image::new(28, (256, 256), 1, 9, 0x109, random.next());
+    let texel = |level| <[u8; 4]>::try_from(&image.level(level, 0)[..4]).unwrap();
+    let content = Some(Content { path: 0x5d20_d901, index: 83 });
+
+    // There is no weak preview at the time of the first request.
+    let h = hand_out(&image.range(Kind::InPlace, 3, content));
+    with_mips(|m| mip_record(m, h).unwrap().gap.on = true);
+    let missing = image.reads(h, 3, 9);
+    issued(h);
+    let sibling = hand_out(&image.range(Kind::Whole, 6, content));
+    let coarse = image.reads(sibling, 6, 9);
+    issued(sibling);
+    image.land(&coarse, &mut random);
+    submit(m, |_| {});
+    picture.view(&image, h, 3);
+    submit(m, |s| picture.draw(s, false, 0));
+    assert_eq!(picture.colours(0, name), [texel(6); 2], "initial stand-in");
+
+    let previous = Arc::downgrade(&mipcard::shown_and_ident(sibling, false, None).0.unwrap());
+    release(sibling);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    for &(to, _, len) in &missing {
+        landed(destination(to, len), false);
+    }
+    submit(m, |s| picture.draw(s, true, 0));
+    let after = picture.colours(0, name);
+    with_mips(|m| {
+        let r = mip_record(m, h).unwrap();
+        assert!(!r.shown_whole && r.gap.short && r.shown_name.is_none());
+    });
+    {
+        let old = previous.upgrade().expect("only the slot still owns the prior image");
+        let srv = [28, 4, 0x1688, 0, 3, 6, 0, 0, 0, 0, h as u32, (h >> 32) as u32, 0, 0, 0, 0];
+        let pick = |res: &[u32; 14], view: &[u32; 16]| {
+            mipcard::shown_in_slot(h, true, Some((res, view)), |_| Some(&old)).2
+        };
+        assert!(pick(&image.desc, &srv));
+        let mut changed = image.desc;
+        changed[4] *= 2;
+        assert!(!pick(&changed, &srv));
+        for (word, value) in [(0, 71), (1, 5), (2, 0x1924), (4, 7), (5, 1), (6, 1), (7, 1)] {
+            let mut bad = srv;
+            bad[word] = value;
+            assert!(!pick(&image.desc, &bad));
+        }
+        let unavailable = |_: u64| -> Option<&'static Arc<MetalTexture>> { panic!("unexpected slot lookup") };
+        assert!(!mipcard::shown_in_slot(h, true, None, unavailable).2);
+        assert!(!mipcard::shown_in_slot(h, false, Some((&image.desc, &srv)), unavailable).2);
+    }
+    assert_eq!(set_levels(h, 1), Some(9));
+    let retry = image.reads(h, 1, 9);
+    issued(h);
+    picture.view(&image, h, 1);
+    submit(m, |s| picture.draw(s, false, 0));
+    let during = picture.colours(0, name);
+    image.land(&retry, &mut random);
+    submit(m, |s| picture.draw(s, true, 0));
+    let restored = picture.colours(0, name);
+
+    // Same dimensions, same slot, different asset. A prior binding cannot
+    // be carried forward by geometry alone, including on a fresh write.
+    let other = hand_out(&image.range(Kind::InPlace, 3, Some(Content { path: 0x5d20_d901, index: 84 })));
+    let failed = image.reads(other, 3, 9);
+    issued(other);
+    for &(to, _, len) in &failed {
+        landed(destination(to, len), false);
+    }
+    submit(m, |_| {});
+    picture.view(&image, other, 3);
+    submit(m, |_| {});
+    let expected = mipcard::shown_and_ident(other, false, None).0.unwrap().resource_id;
+    assert_eq!(picture.heap.glass_slot(SLOT), Some(expected));
+    release(other);
+    release(h);
+    drop(picture);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    none_left(name);
+    assert_eq!(after, [texel(6); 2], "failed read replaced the slot's complete image");
+    assert_eq!(during, [texel(6); 2], "lost the old image on rebinding");
+    assert_eq!(restored, [texel(1); 2], "the successful retry must still win");
+}
+
+/// When a named texture already has a complete level set on another
+/// handle, a missing first read must not displace it with unfilled levels.
+/// The failed change stays visible to the retry logic on its own handle.
+#[test]
+fn a_missing_first_chain_cannot_replace_a_compatible_complete_view() {
+    let name = "a_missing_first_chain_cannot_replace_a_compatible_complete_view";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x7105_6acf);
+    let mut picture = Picture::new(m);
+    let image = Image::new(28, (256, 256), 1, 9, 0x109, random.next());
+    let texel = |level| <[u8; 4]>::try_from(&image.level(level, 0)[..4]).unwrap();
+    let content = Some(Content { path: 0xcea0_0202, index: 21 });
+    let old = hand_out(&image.range(Kind::Whole, 6, content));
+    let coarse = image.reads(old, 6, 9);
+    issued(old);
+    image.land(&coarse, &mut random);
+    submit(m, |_| {});
+    let new = hand_out(&image.range(Kind::InPlace, 3, content));
+    with_mips(|m| mip_record(m, new).unwrap().gap.on = true);
+    let missing = image.reads(new, 3, 9);
+    issued(new);
+    picture.view(&image, new, 3);
+    submit(m, |s| picture.draw(s, false, 0));
+    assert_eq!(picture.colours(0, name), [texel(6); 2], "complete stand-in before the failure");
+    for &(to, _, len) in &missing {
+        landed(destination(to, len), false);
+    }
+    submit(m, |s| picture.draw(s, true, 0));
+    assert_eq!(picture.colours(0, name), [texel(6); 2], "no hole at the exchange");
+    let srv = [28, 4, 0x1688, 0, 3, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let pick = |h: u64, res: &[u32; 14], view: &[u32; 16]| mipcard::shown_and_ident(h, true, Some((res, view)));
+    assert!(pick(new, &image.desc, &srv).2);
+    assert!(!mipcard::shown_and_ident(new, false, Some((&image.desc, &srv))).2);
+    assert!(!mipcard::shown_and_ident(new, true, None).2);
+    let mut different = image.desc;
+    different[4] *= 2;
+    assert!(!pick(new, &different, &srv).2);
+    for (word, value) in [(0, 71), (1, 5), (2, 0x1924), (4, u32::MAX), (5, 1), (6, 1), (7, 1)] {
+        let mut bad = srv;
+        bad[word] = value;
+        assert!(!pick(new, &image.desc, &bad).2);
+    }
+    // A third handle must still find the first one rather than the partial one.
+    let third = hand_out(&image.range(Kind::Whole, 2, content));
+    let other = pick(third, &image.desc, &srv).0.unwrap();
+    assert_eq!(other.drop, 6);
+    drop(other);
+    release(third);
+    with_mips(|m| {
+        let r = mip_record(m, new).unwrap();
+        assert!(!r.shown_whole && r.gap.short && r.shown_name.is_none());
+    });
+    assert_eq!(set_levels(new, 1), Some(9), "the full span still needs to be read");
+    let retry = image.reads(new, 1, 9);
+    issued(new);
+    picture.view(&image, new, 1);
+    submit(m, |s| picture.draw(s, false, 0));
+    assert_eq!(picture.colours(0, name), [texel(6); 2], "stand-in until retry completes");
+    image.land(&retry, &mut random);
+    submit(m, |s| picture.draw(s, true, 0));
+    assert_eq!(picture.colours(0, name), [texel(1); 2], "recovered fine levels");
+    assert!(!pick(new, &image.desc, &srv).2);
+    check(m, new, &image, 1, name);
+    check(m, old, &image, 6, name);
+    release(new);
+    release(old);
+    drop(picture);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    none_left(name);
+}
+
+/// A drop allocates at the drain. By then the next change may already
+/// have staged its own new levels and queued a copy from the drop.
+#[test]
+fn late_mip_allocation_failure_keeps_the_last_good_chain() {
+    let name = "late_mip_allocation_failure_keeps_the_last_good_chain";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x20ac_5b31);
+    for dependent_changes in 0..=2 {
+        let image = Image::new(71, (256, 128), 1, 9, 0x109, random.next());
+        let h = hand_out(&image.range(Kind::InPlace, 3, None));
+        with_mips(|all| mip_record(all, h).unwrap().gap.on = true);
+        let pending = || with_mips(|all| mip_record(all, h).unwrap().shown.as_ref().unwrap().2.clone());
+        let reads = image.reads(h, 3, 9);
+        issued(h);
+        image.land(&reads, &mut random);
+        submit(m, |_| {});
+        check(m, h, &image, 3, "initial complete chain");
+
+        let held = hold();
+        assert_eq!(set_levels(h, 5), None);
+        issued(h);
+        let mut chain = vec![pending()];
+        if dependent_changes >= 1 {
+            assert_eq!(set_levels(h, 2), None);
+            let reads = image.reads(h, 2, 5);
+            issued(h);
+            image.land(&reads, &mut random);
+            chain.push(pending());
+        }
+        if dependent_changes == 2 {
+            assert_eq!(set_levels(h, 4), None);
+            issued(h);
+            chain.push(pending());
+        }
+        // Simulate a refusal after every virtual exchange was accepted.
+        chain[0].refuse_for_test();
+        submit_held(m, held, |_| {});
+        for failed in chain {
+            assert!(failed.unmade());
+            assert!(!failed.recorded.load(Ordering::Acquire));
+        }
+        check(m, h, &image, 3, "failed drop and all dependents stay out of the registry");
+
+        assert_eq!(set_levels(h, 1), Some(9), "no failed chain supplies retained levels");
+        let reads = image.reads(h, 1, 9);
+        issued(h);
+        image.land(&reads, &mut random);
+        submit(m, |_| {});
+        check(m, h, &image, 1, "first valid exchange after the failure");
+        release(h);
         submit(m, |_| {});
     }
     none_left(name);

@@ -109,6 +109,10 @@ int main(void) {
         printf("clean input %s: dark picture with negative texels every frame: %d channels below zero, the least %.5f\n", upscale_clean_on() ? "on " : "off", below, least);
         const int first = (int)(clean[0] * 1000);
         assert(first > 50 && first < 900 && "the picture itself came through");
+        if (getenv("CHECK_REPAIRED")) {
+            printf("After repair and four clean frames, %d channels more than 0.02 from the clean sequence\n", off);
+            return odd != 0 || below != 0 || off != 0;
+        }
         return upscale_clean_on() ? odd != 0 || below != 0 : 0;
     }
 }
@@ -118,3 +122,6 @@ sdk=$(sed -n '/| \/usr\/bin\/clang -arch x86_64 -mmacosx-version-min=15.0/,$p' "
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wno-everything "$tmp/t.m" $sdk -o "$tmp/t"
 VICTORY_METAL_CACHE="$tmp" VICTORY_METAL_UPSCALER=metalfx "$tmp/t" 2>"$tmp/off.err" || { tail -5 "$tmp/off.err"; exit 1; }
 VICTORY_METAL_CACHE="$tmp" VICTORY_METAL_UPSCALER=metalfx VICTORY_METALFX_CLEAN_INPUT=1 "$tmp/t" 2>"$tmp/on.err" || { tail -5 "$tmp/on.err"; exit 1; }
+VICTORY_METAL_CACHE="$tmp" VICTORY_METAL_UPSCALER=metalfx VICTORY_METALFX_DITHER=1 VICTORY_METALFX_WIRES=1 \
+    VICTORY_METALFX_REPAIR=1 VICTORY_METALFX_CLEAN_INPUT=0 CHECK_REPAIRED=1 "$tmp/t" 2>"$tmp/repair.err" || { tail -5 "$tmp/repair.err"; exit 1; }
+grep -q 'VICTORY_METALFX_REPAIR=1: same-surface repair' "$tmp/repair.err"

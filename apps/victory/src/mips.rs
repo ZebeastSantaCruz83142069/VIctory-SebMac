@@ -252,14 +252,15 @@ impl At {
     /// The texture's view from level `first` on. A texture without a view has none to set, and the title's function reads
     /// the view without a look: with [`spares_views`] it is not called for one (a view made later does not get the level
     /// from here).
-    fn set_min_mip(&self, texture: u64, first: u32) {
+    fn set_min_mip(&self, texture: u64, first: u32) -> bool {
         // SAFETY: the title's texture object, its view's address in the word at +0x28.
         if spares_views() && (texture == 0 || unsafe { get::<u64>(texture as usize + 0x28) } == 0) {
             no_view(&format!("texture {texture:#x}, to be shown from level {first} on"));
-            return;
+            return false;
         }
         // SAFETY: `desc_texture_srv_set_min_mip(texture, 2, first)`.
         unsafe { self.call3(self.m.calls.set_min_mip, texture, 2, u64::from(first)) };
+        true
     }
     fn slot_set_min_mip(&self, texinfo: usize, first: u32) {
         // SAFETY: `tex_mip_slot_srv_set_min_mip(slot index, first)`.
@@ -737,6 +738,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                 entries_seen += 1;
                 if cur >= w {
                     drops_seen += 1;
+                    times::superseded(texinfo);
                     // A drop to a coarser whole set (or the
                     // same): one read of the set into a new whole range.
                     if w >= 1 && n >= w {
@@ -752,7 +754,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         t.slot(texinfo).set_requested(entry.wanted());
                     }
                 } else {
-                    times::asked(texinfo);
+                    times::asked(texinfo, (cur, w));
                     if cur == 0 {
                         let texture = if n >= w {
                             // The first residency, whole.
@@ -1012,9 +1014,6 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
     let slot = t.slot(texinfo);
     let class = t.class(texinfo);
     let n = class.n();
-    if w > cur {
-        times::shown(texinfo);
-    }
     if n >= cur {
         // The old whole range.
         slot.set_requested(w);
@@ -1022,10 +1021,14 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
         if slot.pending().load(Ordering::SeqCst) == 0 {
             slot.set_resident(entry.wanted());
             let first = slot.shown(class);
-            if class.late_view() {
-                t.set_min_mip(slot.texture(), first);
+            let changed = if class.late_view() {
+                t.set_min_mip(slot.texture(), first)
             } else {
                 t.slot_set_min_mip(texinfo, first);
+                true
+            };
+            if w > cur && changed {
+                times::shown(texinfo, (cur, w));
             }
         }
         let size = t.round_size(u32::from(class.pages(class.first(entry.cur()))) << 12);
@@ -1110,6 +1113,29 @@ extern "system" fn swap_in(texinfo: u64, entry: u64) -> u64 {
     0
 }
 
+/// VICTORY_MIP_EARLY_VIEW=1 (off unless requested). If the entire
+/// replacement is already in the ordered stream, the existing view
+/// rewrite can name its finer levels at the swap. Slot accounting,
+/// release fences and the final view update stay on the original path.
+fn early_view() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MIP_EARLY_VIEW").as_deref() == Ok("1"))
+}
+
+/// Only the last possible growth. A second growth before the release
+/// would otherwise put the coarser view back for a frame. The job stores
+/// a three-bit count even for a class with eight entries. Both slot counts
+/// must describe the same complete old range, with one pending swap.
+fn finer_base(entries: u32, cur: u32, wanted: u32, pending: u8, requested: u8, resident: u8) -> Option<u32> {
+    if wanted == entries.min(7) && wanted > cur && cur != 0 && pending == 1
+        && requested == resident && u32::from(resident) == cur
+    {
+        entries.checked_sub(wanted)
+    } else {
+        None
+    }
+}
+
 /// The body of `tex_mip_swap_in_levels`.
 fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
     let slot = t.slot(texinfo);
@@ -1121,8 +1147,8 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
     let class = t.class(texinfo);
     let n = class.n();
     if w > cur {
-        // A texture whose memory changes shows the finer levels at its release.
-        times::came_in(texinfo, cur == 0 || (n < cur && n < w));
+        // A memory change may need a second view update at release.
+        times::came_in(texinfo, (cur, w), cur == 0 || (n < cur && n < w));
     }
     if cur != 0 && (n >= cur || n >= w) {
         let old = memory(texture);
@@ -1154,7 +1180,18 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
         slot.set_requested(entry.wanted());
     }
     if !class.late_view() || entry.memory() == 0 {
-        t.set_min_mip(slot.texture(), slot.shown(class));
+        let first = slot.shown(class);
+        // Do not touch deliberately late views, first allocations, drops,
+        // in-place updates or a job overtaken by another swap.
+        let finer = if w > cur && cur != 0 && n >= cur && early_view() && layer::is_handle(entry.memory()) {
+            finer_base(class.entries(), cur, w, slot.pending().load(Ordering::SeqCst), slot.requested(), slot.resident())
+                .filter(|&next| layer::ready_for_finer_view(memory(texture), texinfo, next, first))
+        } else {
+            None
+        };
+        if t.set_min_mip(slot.texture(), finer.unwrap_or(first)) && finer.is_some() {
+            times::early(texinfo, (cur, w));
+        }
     }
 }
 

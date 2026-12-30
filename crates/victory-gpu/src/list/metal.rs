@@ -2518,18 +2518,10 @@ impl Recording {
                 }
                 return None; // no pixel of any quad is kept
             }
-            let lod = crate::pipeline::lod_pipeline(self.pipeline as This);
-            crate::mask_count::drawn(lod.is_some());
-            lod
+            crate::pipeline::lod_pipeline(self.pipeline as This, p.geometry.is_some(), self.rect_draw)
         } else {
             None
         };
-        // (A draw goes through a geometry program, or for rectangles a vertex
-        // program of their own, or does not, by the title's own pipeline: a
-        // variant that differs in that cannot take its place.)
-        let lod = lod.filter(|pair| {
-            pair.0.geometry.is_some() == p.geometry.is_some() && (!self.rect_draw || pair.0.rect_vertex.is_some())
-        });
         let p = lod.map_or(p, |pair| &pair.0);
         self.glow_read(p);
         self.lamp_read(p);

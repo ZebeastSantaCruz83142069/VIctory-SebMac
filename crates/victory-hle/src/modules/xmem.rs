@@ -1308,15 +1308,24 @@ impl Drop for View {
 /// title's own mapping calls share with every DirectStorage worker. `None`
 /// if a page is unknown or `pages` ends early.
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
+    runs_after(pages, offset, len, victory_gpu::metal_wait_serial)
+}
+
+fn runs_after(
+    pages: &[usize],
+    offset: usize,
+    len: usize,
+    mut wait: impl FnMut(u64),
+) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
     let mut wait_serial = 0u64;
     let runs = {
-        let mut physical = physical();
+        let physical = physical();
         let mut runs: Vec<(Slice, usize)> = Vec::new();
         for page in pages {
-            let slice = physical.pages.get(page)?.clone();
-            if let Some(s) = physical.unmapped_until.remove(&slice.key(0)) {
+            let slice = physical.pages.get(page)?;
+            if let Some(&s) = physical.unmapped_until.get(&slice.key(0)) {
                 wait_serial = wait_serial.max(s);
             }
             match runs.last_mut() {
@@ -1326,13 +1335,36 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
                 {
                     *n += 1;
                 }
-                _ => runs.push((slice, 1)),
+                _ => runs.push((slice.clone(), 1)),
             }
         }
         runs
     };
-    if wait_serial != 0 {
-        victory_gpu::metal_wait_serial(wait_serial);
+    // The title can hand DirectStorage a list with an as-yet unknown
+    // page. Leave every unmap token visible until the entire list resolves
+    // and the GPU wait finishes. A failed lookup is retried from a fresh
+    // list. Another worker or remap may need the same wait in the meantime.
+    while wait_serial != 0 {
+        let waited = wait_serial;
+        wait(waited);
+        wait_serial = 0;
+        // Only the deferred case takes the table lock again. The runs pin
+        // their sections even if the title returned these page numbers.
+        let mut table = physical();
+        for (slice, n) in &runs {
+            for k in 0..*n {
+                if let std::collections::hash_map::Entry::Occupied(entry) =
+                    table.unmapped_until.entry(slice.key(k))
+                {
+                    let newer = *entry.get();
+                    if newer <= waited {
+                        entry.remove();
+                    } else {
+                        wait_serial = wait_serial.max(newer);
+                    }
+                }
+            }
+        }
     }
     if trail::on() {
         for (slice, n) in &runs {
@@ -1405,16 +1437,25 @@ impl PageWindow {
 /// `None` otherwise (pages of several allocations, out of order, or
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
-pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
-    let runs = runs(pages, offset, len)?;
+pub(crate) fn page_window(mut pages: Vec<usize>, offset: usize, len: usize) -> Option<PageWindow> {
+    let runs = runs(&pages, offset, len)?;
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
+    // Keep the worker's private snapshot for Drop. DirectStorage gives
+    // exactly the pages in reach, with offset inside the first. For wider
+    // lists keep only the range already checked in runs.
+    let first = offset / PAGE;
+    let end = (offset + len).div_ceil(PAGE);
+    if first != 0 {
+        pages.copy_within(first..end, 0);
+    }
+    pages.truncate(end - first);
     Some(PageWindow {
         view: View::map(slice, *n)?,
         within: offset % PAGE,
         len,
-        pages: pages.get(offset / PAGE..(offset + len).div_ceil(PAGE)).unwrap_or(&[]).to_vec(),
+        pages,
     })
 }
 
@@ -3615,6 +3656,20 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_page_list_keeps_the_prefix_wait_for_the_retry() {
+        let a = allocate(1);
+        let key = physical().pages[&a[0]].key(0);
+        physical().unmapped_until.insert(key, 17);
+        // DirectStorage snapshots the page list before the title has filled it.
+        // No write is possible yet, even to the known first page.
+        let incomplete = runs(&[a[0], 0], 0, PAGE + 1);
+        let pending = physical().unmapped_until.remove(&key);
+        assert_eq!(XMemFreePhysicalPages(1, a.as_ptr()), 1);
+        assert!(incomplete.is_none());
+        assert_eq!(pending, Some(17));
+    }
+
+    #[test]
     fn runs_group_consecutive_pages_of_one_allocation() {
         let (a, b) = (allocate(3), allocate(1));
         let lengths = |pages: &[usize], offset, len| {
@@ -3639,6 +3694,41 @@ mod tests {
         assert_eq!(lengths(&a, usize::MAX, 2), None);
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn page_list_wait_stays_visible_and_includes_a_later_unmap() {
+        let a = allocate(4);
+        let keys = {
+            let mut table = physical();
+            let keys = [0, 1, 2, 3].map(|i| table.pages[&a[i]].key(0));
+            for (key, serial) in keys.into_iter().zip([31, 11, 17, 29]) {
+                table.unmapped_until.insert(key, serial);
+            }
+            keys
+        };
+        let mut waits = Vec::new();
+        // Touch the middle two pages. The injected wait takes the table lock
+        // just as a concurrent mapping call could while the worker is waiting.
+        let resolved = runs_after(&a, PAGE + 1, PAGE, |serial| {
+            waits.push(serial);
+            let mut table = physical();
+            if waits.len() == 1 {
+                assert_eq!(table.unmapped_until.get(&keys[2]), Some(&17));
+                table.unmapped_until.insert(keys[1], 23);
+            } else {
+                assert_eq!(waits.len(), 2);
+                assert_eq!(table.unmapped_until.get(&keys[1]), Some(&23));
+            }
+        });
+        let pending = {
+            let mut table = physical();
+            keys.map(|k| table.unmapped_until.remove(&k))
+        };
+        assert_eq!(XMemFreePhysicalPages(4, a.as_ptr()), 1);
+        assert_eq!(resolved.unwrap().iter().map(|(_, n)| *n).sum::<usize>(), 2);
+        assert_eq!(waits, [17, 23]);
+        assert_eq!(pending, [Some(31), None, None, Some(29)]);
     }
 
     #[test]
@@ -3674,7 +3764,7 @@ mod tests {
         assert!(!a.is_null() && !b.is_null());
         assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
         REPORTED.with(|r| r.borrow_mut().clear());
-        let mut window = page_window(&pages, 0, 16).expect("one run");
+        let mut window = page_window(pages.clone(), 0, 16).expect("one run");
         // Mapped at `b`, unmapped from `a`, while the bytes are written.
         assert_eq!(XMemMapPhysicalPages(b, 1, pages.as_ptr()), b);
         assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);
@@ -3692,9 +3782,28 @@ mod tests {
     }
 
     #[test]
+    fn page_windows_reuse_the_workers_private_page_snapshot() {
+        let a = allocate(3);
+        let snapshot = a.clone();
+        let original = snapshot.as_ptr();
+        let window = page_window(snapshot, 7, 3 * PAGE - 7).unwrap();
+        assert_eq!(window.pages.as_ptr(), original);
+        assert_eq!(window.pages, a);
+        drop(window);
+
+        let subset = a.clone();
+        let original = subset.as_ptr();
+        let window = page_window(subset, PAGE + 1, 2).unwrap();
+        assert_eq!(window.pages.as_ptr(), original);
+        assert_eq!(window.pages, [a[1]]);
+        drop(window);
+        assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
+    }
+
+    #[test]
     fn page_windows_cover_one_run_in_place() {
         let (a, b) = (allocate(3), allocate(1));
-        let mut window = page_window(&a, PAGE + 3, PAGE).expect("one run");
+        let mut window = page_window(a.clone(), PAGE + 3, PAGE).expect("one run");
         assert_eq!(window.bytes().len(), PAGE);
         window.bytes().fill(0x5a);
         drop(window);
@@ -3704,11 +3813,11 @@ mod tests {
         assert!(third[..3].iter().all(|&b| b == 0x5a));
         assert!(third[3..].iter().all(|&b| b == 0));
         // Several runs, or an unknown page: no window.
-        assert!(page_window(&[a[0], b[0]], 0, PAGE + 1).is_none());
-        assert!(page_window(&[a[1], a[0]], 0, PAGE + 1).is_none());
-        assert!(page_window(&[0x10], 0, 1).is_none());
+        assert!(page_window(vec![a[0], b[0]], 0, PAGE + 1).is_none());
+        assert!(page_window(vec![a[1], a[0]], 0, PAGE + 1).is_none());
+        assert!(page_window(vec![0x10], 0, 1).is_none());
         // One page of several is still one run.
-        assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
+        assert!(page_window(vec![a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
     }

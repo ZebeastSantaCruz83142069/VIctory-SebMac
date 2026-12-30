@@ -332,9 +332,7 @@ pub fn decode_wide(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Resul
         return Err(Error("destination is not a whole number of blocks"));
     }
     let (widths, per) = layout(bc);
-    let (models, controls) =
-        tables.wide.get_or_init(|| (wide::Models::new(tables), blocks::Controls::new(tables)));
-    let Some(mut rebuild) = blocks::Blocks::new(bc, tables, controls) else {
+    let Some((models, mut rebuild)) = blocks::Blocks::new(bc, tables) else {
         return decode(bc, src, dst, tables);
     };
     // A truncated stream must not leave early chunks in a live texture.
@@ -1646,6 +1644,44 @@ mod tests {
                 lanes(&t, widths, per, blocks, |_| next.next(), &mut got).unwrap();
                 assert_eq!(got, records.concat(), "{widths:?} x{per}, {blocks} blocks");
             }
+        }
+    }
+
+    #[test]
+    fn wide_bcpack_bc7_rolls_back_to_the_right_dictionary_each_time() {
+        let (widths, per) = layout(7);
+        let mut records = random_records(widths, per, 2305, true);
+        // The first 255 references visit every initial dictionary entry,
+        // then the rings wrap repeatedly and the stream crosses a chunk.
+        for record in &mut records[..DICTIONARY] {
+            record[..4].copy_from_slice(&[0, 0, 15, 15]);
+            assert_eq!(references(record, true), (255, 255));
+        }
+        let a = Tables::parse(&tables()).unwrap();
+        let src = stream(&a, widths, per, &records);
+        let mut b = Tables::parse(&tables()).unwrap();
+        for (i, (ep, ix)) in b.bc7.iter_mut().enumerate() {
+            ep.ctrl = 0x46;
+            ep.rows[0] = [(i as u16 ^ 0x5a) << 8; 8];
+            ix.bits = [4, 0];
+            ix.ix[0] = [(i as i16 & 15) - 8; 16];
+        }
+        let mut unsupported = Tables::parse(&tables()).unwrap();
+        unsupported.bc7[0].1.bits[0] = 9;
+        let scalar = |t: &Tables| {
+            let mut out = vec![0u8; 16 * records.len()];
+            decode(7, &src, &mut out, t).unwrap();
+            out
+        };
+        let (plain_a, plain_b, fallback) = (scalar(&a), scalar(&b), scalar(&unsupported));
+        assert!(plain_a != plain_b);
+        let mut got = vec![0u8; plain_a.len()];
+        for (t, want) in [
+            (&b, &plain_b), (&a, &plain_a), (&b, &plain_b), (&unsupported, &fallback), (&a, &plain_a),
+        ] {
+            got.fill(0x44);
+            decode_wide(7, &src, &mut got, t).unwrap();
+            assert_eq!(got.iter().zip(want).position(|(v, w)| v != w), None);
         }
     }
 

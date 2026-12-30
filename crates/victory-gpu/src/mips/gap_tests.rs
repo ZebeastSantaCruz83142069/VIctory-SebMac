@@ -77,9 +77,9 @@ impl Texture {
         };
         let counts = std::array::from_fn(|_| AtomicU64::new(0));
         let mut t = Texture { store: Store::default(), r, counts, shown: Vec::new(), refuse: false };
-        let levels = levels_of(&t.r);
-        assert!(levels > first, "the layout library knows the description and its levels");
-        open_change_with(&mut t.store, &mut t.r, first, (first, levels), |shape| described(shape, refuse));
+        let (new, shape) = first_shape(&t.r);
+        assert!(new.1 > first, "the layout library knows the description and its levels");
+        open_change_with(&mut t.store, &mut t.r, new, shape, |shape| described(shape, refuse));
         t.asked(1);
         t
     }
@@ -122,7 +122,7 @@ impl Texture {
 
     fn advance(&mut self) {
         let shown = &mut self.shown;
-        let mut show = |_: u64, _: &Record, first: u32, _: Arc<Shape>, _: Arc<Hosted>, _: Option<std::time::Instant>, ops: Vec<Op>| {
+        let mut show = |_: u64, _: &Record, first: u32, _: Arc<Shape>, _: (Arc<Hosted>, bool), _: Option<std::time::Instant>, ops: Option<Op>| {
             let copied = ops.iter().map(|op| if let Op::Copy { pieces, .. } = op { pieces.len() } else { 0 }).sum();
             shown.push((first, copied));
         };
@@ -525,6 +525,40 @@ fn a_texture_of_the_store_not_made_before_the_change_is_issued_lets_its_own_hold
     t.store.release(name(1), &pending);
     assert!(!t.store.by_name.contains_key(&name(1)));
     assert_eq!(t.store.kept_bytes, 0);
+}
+
+/// A late failed copy may already have several consumers. Its permanent
+/// failure must not hide a recorded tail or the successful replacement.
+#[test]
+fn an_unmade_exact_chain_cannot_hide_a_recovered_cache_entry() {
+    let mut key = KEY;
+    key[8] = 71;
+    key[11] = 0x109;
+    let make = |first, failed| described(&mipcard::handle_shape(&key, first).unwrap(), failed).unwrap();
+    let mut store = Store::default();
+    let finer = make(1, false);
+    finer.recorded.store(true, Ordering::Release);
+    let exact = make(3, false);
+    let good = make(3, false);
+    assert!(store.enter(name(1), key, &finer, None));
+    assert!(store.enter(name(3), key, &exact, None));
+    let held = store.find(name(3), &key, 0).unwrap().0;
+    assert!(store.finer_source(name(3), &key).is_none());
+    assert!(!store.enter(name(3), key, &good, None), "normal duplicates keep their owner");
+    exact.refuse_for_test();
+    assert!(store.find(name(3), &key, 0).is_none());
+    assert!(Arc::ptr_eq(&store.finer_source(name(3), &key).unwrap(), &finer));
+    assert!(!store.enter(name(3), key, &make(3, true), None));
+    let wrong = described(&mipcard::handle_shape(&KEY, 3).unwrap(), false).unwrap();
+    assert!(!store.enter(name(3), KEY, &wrong, None));
+    assert!(store.enter(name(3), key, &good, None));
+    store.release(name(3), &exact);
+    store.release(name(3), &held);
+    assert_eq!(store.by_name[&name(3)].users, 1);
+    assert!(Arc::ptr_eq(&store.find(name(3), &key, 0).unwrap().0, &good));
+    assert!(store.finer_source(name(3), &key).is_none());
+    assert_eq!(store.kept_bytes, 0);
+    assert!(store.kept.is_empty());
 }
 
 /// The control of the tests above: nothing is asked again of a handle whose growths and drops all arrive, whatever their

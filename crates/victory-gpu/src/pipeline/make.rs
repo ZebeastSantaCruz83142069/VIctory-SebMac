@@ -33,9 +33,13 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::frame_wait::FrameWait;
 use super::host::{GraphicsState, HostPipeline};
+use super::library::lod_history;
 use super::once;
 use super::short_first;
 use super::screen;
+
+pub(super) mod lod_jobs;
+pub(super) use lod_jobs::want_lod;
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -60,6 +64,8 @@ pub(crate) struct Pending {
     /// whether a worker has it to make or has tried.
     pub(super) lod: OnceLock<(super::metal::MetalPipeline, Option<super::metal::PullPipeline>)>,
     lod_asked: AtomicBool,
+    lod_seen: lod_history::Observation,
+    pub(super) lod_refused: AtomicBool,
     /// A pass over the screen (see [`screen`]).
     screen: bool,
     /// mac: permanent decorations and lighting tables, even with vertex input or depth.
@@ -146,6 +152,8 @@ impl Pending {
             pull: OnceLock::new(),
             lod: OnceLock::new(),
             lod_asked: AtomicBool::new(false),
+            lod_seen: lod_history::Observation::new(),
+            lod_refused: AtomicBool::new(false),
             skipped_shader,
             used: AtomicBool::new(false),
             lifetime: FrameWait::new(),
@@ -195,9 +203,12 @@ impl Pending {
                     "metal pipeline made"
                 );
                 let _ = self.metal.set(made);
-                if super::merge_draws() && self.metal.get().is_some_and(|m| m.as_ref().is_some_and(|m| m.mesh)) {
+                if super::merge_draws()
+                    && let Some(Some(base)) = self.metal.get()
+                    && base.mesh
+                {
                     let merged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        super::metal::MetalPipeline::new_merged(&self.shaders, self.graphics.as_deref())
+                        super::metal::MetalPipeline::new_merged(&self.shaders, self.graphics.as_deref(), base)
                     }))
                     .ok()
                     .flatten();
@@ -242,11 +253,41 @@ impl Pending {
         // wait or disappear if the optional crossfade is unavailable.
         if crate::mask_count::enabled()
             && self.metal.get().is_some_and(Option::is_some)
-            && self.shaders.iter().any(|s| s.stage == "pixel" && crate::mask_count::selected(&s.hash))
-            && !self.lod_asked.swap(true, Ordering::Relaxed)
+            && self.preset_lod()
+            && self.claim_lod()
         {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.prepare_lod()));
+            self.try_lod(false);
         }
+    }
+
+    fn preset_lod(&self) -> bool {
+        self.shaders.iter().any(|s| s.stage == "pixel" && crate::mask_count::selected(&s.hash))
+    }
+
+    pub(super) fn observed_lod(&self, binding: crate::mask_count::Binding) {
+        self.lod_seen.binding(&self.key, binding, &self.now, || self.preset_lod());
+    }
+
+    fn claim_lod(&self) -> bool {
+        !self.lod_asked.swap(true, Ordering::Acquire)
+    }
+
+    fn try_lod(&self, speculative: bool) -> bool {
+        if speculative {
+            self.lod_seen.started();
+        }
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.prepare_lod()));
+        if matches!(made, Ok(Some(()))) {
+            return true;
+        }
+        if speculative {
+            // A failed prediction must still allow the ordinary demand attempt.
+            self.lod_seen.failed();
+            self.lod_asked.store(false, Ordering::Release);
+        } else {
+            self.lod_refused.store(true, Ordering::Relaxed);
+        }
+        false
     }
 
     fn prepare_lod(&self) -> Option<()> {
@@ -471,41 +512,6 @@ pub(crate) fn ready_merged(p: &Arc<Pending>) -> Option<&super::metal::MetalPipel
 /// `p`'s pull variant (`VICTORY_METAL_MESH_PULL`), once made.
 pub(crate) fn ready_pull(p: &Arc<Pending>) -> Option<&super::metal::PullPipeline> {
     p.pull.get()?.as_ref()
-}
-
-/// `VICTORY_LOD_MASK_ALL=1`: a draw under a sample mask uses `p`, whose
-/// variant for such draws is not there. It is made by two threads of their
-/// own below the title's, so that no pipeline a draw waits for stands behind
-/// it; asked for once, and where it is refused the draws stay whole.
-pub(super) fn want_lod(p: &Arc<Pending>) {
-    use std::sync::mpsc::{Sender, channel};
-    if p.lod_asked.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    static ASKED: OnceLock<Sender<Arc<Pending>>> = OnceLock::new();
-    let asked = ASKED.get_or_init(|| {
-        let (asked, queue) = channel::<Arc<Pending>>();
-        let queue = Arc::new(Mutex::new(queue));
-        for i in 0..2 {
-            let queue = queue.clone();
-            let spawned = std::thread::Builder::new().name(format!("victory-pipelines-mask-{i}")).spawn(move || {
-                set_priority(windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL);
-                loop {
-                    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    let Ok(p) = next else { break };
-                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.prepare_lod())).ok().flatten();
-                    if made.is_none() {
-                        tracing::info!(shaders = ?p.shaders, "no variant for draws under a sample mask; they are drawn whole");
-                    }
-                }
-            });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no worker for the variants of draws under a sample mask");
-            }
-        }
-        asked
-    });
-    let _ = asked.send(p.clone());
 }
 
 /// Starts making `p` now, without waiting for it.
@@ -794,7 +800,9 @@ fn queue(p: Arc<Pending>, now: bool) {
         // No worker: made here instead.
         if !p.taken.swap(true, Ordering::Relaxed) {
             p.make();
-            WAITING.fetch_sub(1, Ordering::Relaxed);
+            if WAITING.fetch_sub(1, Ordering::AcqRel) == 1 {
+                lod_jobs::idle();
+            }
             if p.screen {
                 screen::made();
             }
@@ -890,8 +898,12 @@ fn work(kind: usize) {
         }
         if p.screen {
             screen::made();
+        } else {
+            lod_jobs::consider(&p);
         }
-        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        // Publish weak hints to whichever worker drains the ordinary queues.
+        if WAITING.fetch_sub(1, Ordering::AcqRel) == 1 {
+            lod_jobs::idle();
             drained();
         } else {
             super::library::save(false);

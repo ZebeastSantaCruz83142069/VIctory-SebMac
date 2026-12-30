@@ -3597,8 +3597,13 @@ static void fg_turn_go(int now)
     atomic_store(&fg_turn_going, 0);
 }
 static dispatch_queue_t fg_hand_queue; // what is handed over after an answer of the display's (VICTORY_FRAMEGEN_HAND)
+static inline double fg_display_time(double at)
+{
+    return isfinite(at) && at > 0.0 ? at : 0.0;
+}
 static void fg_turn_seen(u64 pair, double at, int hand)
 {
+    at = fg_display_time(at);
     os_unfair_lock_lock(&fg_turn_lock);
     if (pair <= fg_seen_pair) { os_unfair_lock_unlock(&fg_turn_lock); return; }
     fg_seen_pair = pair;
@@ -3618,7 +3623,11 @@ static void fg_turn_first(void)
     const double deadline = fg_clock() + 0.025;
     for (int i = 0; i < 100; i++) {
         os_unfair_lock_lock(&fg_turn_lock);
-        const int waits = fg_turn.drawable != nil;
+        // A display callback can be queued behind another handoff.
+        // Its answer is already protected by this lock. fg_turn_go(1)
+        // claims the title once and preserves the exact timed target.
+        const int waits = fg_turn.drawable != nil &&
+                          fg_seen_pair < fg_turn.pair && fg_late_pair < fg_turn.pair;
         os_unfair_lock_unlock(&fg_turn_lock);
         if (!waits) break;
         const double left = deadline - fg_clock();
@@ -3631,9 +3640,14 @@ static void fg_turn_first(void)
 static void fg_turn_shown(u64 pair, double at, double half)
 {
     os_unfair_lock_lock(&fg_turn_lock);
-    if (!(at > 0.0) || pair <= fg_shown_pair || pair < fg_gone_pair) { os_unfair_lock_unlock(&fg_turn_lock); return; }
+    if (!fg_display_time(at) || pair <= fg_shown_pair || pair < fg_gone_pair ||
+        (pair == fg_seen_pair && at < fg_seen_at)) {
+        os_unfair_lock_unlock(&fg_turn_lock);
+        return;
+    }
     fg_shown_pair = pair;
-    if (half > 0.0 && pair == fg_seen_pair && pair == fg_timed_pair && fg_seen_at > 0.0) {
+    // A pair coalesced onto one refresh is not a measurement of lead.
+    if (half > 0.0 && pair == fg_seen_pair && pair == fg_timed_pair && fg_seen_at > 0.0 && at > fg_seen_at) {
         double late = at - fg_seen_at - half;
         if (fabs(late) < 0.025) fg_lead = fmax(-0.0085, fmin(0.0085, fg_lead + 0.1 * late));
     }
@@ -3859,7 +3873,7 @@ static int fw_pair(const struct fg_inputs *a, const struct fg_inputs *b, u64 ser
 static u64 bm_number; // VICTORY_METAL_BLINK_METER: the number of the last upscaling
 static u64 fg_context = ~0ull;
 static _Atomic u64 fg_n_hitch;
-static _Atomic u64 fg_n_real, fg_n_gen, fg_n_reset, fg_n_noin, fg_n_fast, fg_n_wait, fg_n_skipped, fg_gpu_ns, fg_gpu_n;
+static _Atomic u64 fg_n_real, fg_n_gen, fg_n_reset, fg_n_noin, fg_n_fast, fg_n_wait, fg_n_skipped, fg_gpu_ns, fg_gpu_n, fg_split_done;
 
 // R4: among candidates with equal depth and motion keys, take the closest
 // projected source, then its row-major index. No racing texture stores.
@@ -4352,6 +4366,218 @@ static const char *MVFG_SOURCE =
     "}\n"
     "#endif\n"
     "#endif\n"
+    "#ifndef CORONA_FG\n"
+    "#define CORONA_FG (STABLE_FG && FILL_FG && CAMERA_FG && ROAD_FG && HALO_FG && LAMP_FG > 1 && TRAIL_FG)\n"
+    "#endif\n"
+    "#if CORONA_FG\n"
+    "// An isolated lamp draws a glow over a farther surface. Only the small\n"
+    "// luminous core has the lamp's measured motion, not the light around it.\n"
+    "// Register it only if both pictures have that core with the same falloff.\n"
+    "static inline bool corona_size(const K k)\n"
+    "{\n"
+    "    return k.flags == (F_DEPTH_INVERTED | F_PLANE) && k.t == 0.5f &&\n"
+    "           all(k.rszA == k.rsz) && all(k.rsz == uint2(1280,720)) && all(k.osz == uint2(1920,1080));\n"
+    "}\n"
+    "// A finite marking can be perfectly flat at its center. For a\n"
+    "// rescued lamp require the real background sample and the proposed\n"
+    "// glow sample to have support at the same radius on the other side\n"
+    "// of the emitter, as well as both perpendicular directions.\n"
+    "static inline bool corona_radial(const K k, T image, float2 center, float2 q, float3 value)\n"
+    "{\n"
+    "    const float2 d = q-center, n = float2(-d.y,d.x);\n"
+    "    const float2 bound = max(abs(d),abs(n)), size = float2(k.osz);\n"
+    "    if (!all(center-bound >= 0.5f) || !all(center+bound < size-0.5f)) return false;\n"
+    "    const float3 raw = value*(1.0f/255.0f);\n"
+    "    const float3 across = image.sample(linearClamp,(center-d)/size,level(0.0f)).rgb;\n"
+    "    if (any(abs(raw-across)>0.046f)) return false;\n"
+    "    const float3 left = image.sample(linearClamp,(center-n)/size,level(0.0f)).rgb;\n"
+    "    const float3 right = image.sample(linearClamp,(center+n)/size,level(0.0f)).rgb;\n"
+    "    return all(max(abs(raw-left),abs(raw-right))<=0.046f);\n"
+    "}\n"
+    "// Validate the raw values separately. A NaN on one side can vanish\n"
+    "// in max(), and a negative sentinel can look like sky. Both zero\n"
+    "// encodings are valid clear depth on this reversed-Z path.\n"
+    "static inline bool corona_depth(float z)\n"
+    "{\n"
+    "    const uint u = as_type<uint>(z);\n"
+    "    return u <= 0x3f800000u || u == 0x80000000u;\n"
+    "}\n"
+    "static inline bool corona_behind(float a, float b, float limitA, float limitB)\n"
+    "{\n"
+    "    return corona_depth(a) && corona_depth(b) && a < limitA && b < limitB;\n"
+    "}\n"
+    "static inline void corona_note(const K k, device atomic_uint *keys, int2 p,\n"
+    "                               T frameA, T frameB, T depthA, T depthB, T mvB)\n"
+    "{\n"
+    "    if (!corona_size(k) || p.y > 312) return;\n"
+    "    const device uint *notes = (const device uint *)keys + TILE_OF(k,p);\n"
+    "    if (!(notes[0] | notes[1])) return;\n"
+    "    const float2 size = float2(k.rsz);\n"
+    "    float peak = 0.0f;\n"
+    "    int2 core = int2(-1);\n"
+    "    for (int j=0; j<16; ++j) {\n"
+    "        const int2 q = p + int2(j & 3, j >> 2)*2 - 3;\n"
+    "        const float g = frameB.sample(linearClamp,(float2(q)+0.5f)/size,level(0.0f)).g;\n"
+    "        if (g > peak) { peak = g; core = q; }\n"
+    "    }\n"
+    "    // The 4x4 search sees only odd columns on odd rows. A small\n"
+    "    // emitter can disappear on the next pixel of motion even though\n"
+    "    // the depth edge and the broad glow are present in both pictures.\n"
+    "    // Only inspect missed silhouette texels on a dim, sparse tile.\n"
+    "    const bool rescued = !(peak > 0.59f);\n"
+    "    if (rescued) {\n"
+    "        if (!(peak > 0.20f && peak < 0.52f)) return;\n"
+    "        const uint lo = notes[0] & 0x55ff55ffu, hi = notes[1] & 0x55ff55ffu;\n"
+    "        if (popcount(lo) + popcount(hi) > 12u) return;\n"
+    "        peak = 0.59f;\n"
+    "        core = int2(-1);\n"
+    "        for (int row = 0; row < 2; ++row) {\n"
+    "            uint mask = row ? hi : lo;\n"
+    "            while (mask) {\n"
+    "                const int bit = int(ctz(mask));\n"
+    "                const int2 q = p - 4 + int2(bit & 7, (bit >> 3) + row * 4);\n"
+    "                const float g = frameB.sample(linearClamp,(float2(q)+0.5f)/size,level(0.0f)).g;\n"
+    "                if (g > peak) { peak = g; core = q; }\n"
+    "                mask &= mask - 1u;\n"
+    "            }\n"
+    "        }\n"
+    "        if (core.x < 0) return;\n"
+    "        // A larger emitter whose center lies in a neighboring tile\n"
+    "        // already has an anchor. Reject its fringe rather than compete.\n"
+    "        for (int j=0; j<4; ++j) {\n"
+    "            const int2 axis = (j & 1) ? int2(0,1) : int2(1,0);\n"
+    "            const int2 q = core + ((j & 2) ? axis : -axis);\n"
+    "            if (frameB.sample(linearClamp,(float2(q)+0.5f)/size,level(0.0f)).g >= 0.52f) return;\n"
+    "        }\n"
+    "    }\n"
+    "    const float2 move = mB(core), b = float2(core) + 0.5f, a = b + move;\n"
+    "    if (!(dot(move,move) > 12.0f && dot(move,move) < 1764.0f)) return;\n"
+    "    if (any(min(a,b) < 15.0f) || any(max(a,b) >= size - 15.0f)) return;\n"
+    "    const float z = rzB(core), za = rzA(int2(a));\n"
+    "    if (!corona_depth(z) || !corona_depth(za)) return;\n"
+    "    if (!(z > 0.0f && meters(k,z) < 65.0f && meters(k,z) > 5.0f && abs(za-z) < 0.18f*z)) return;\n"
+    "    const float3 ca = frameA.sample(linearClamp,a/size,level(0.0f)).rgb;\n"
+    "    const float3 cb = frameB.sample(linearClamp,b/size,level(0.0f)).rgb;\n"
+    "    if (!(ca.g>0.55f && all(abs(ca-cb)<0.12f))) return;\n"
+    "    // Equal image-space radii describe different points during an\n"
+    "    // approach. Compare each spoke at the same radius on the lamp.\n"
+    "    const float radiusA = meters(k,z) / meters(k,za);\n"
+    "    int agree=0;\n"
+    "    float residual=0.0f;\n"
+    "    float2 backdropMove = move;\n"
+    "    for (int j=0; j<8; ++j) {\n"
+    "        const float2 axis = j<4 ? float2((j&1) ? 1 : -1, (j&2) ? 1 : -1)*0.70710678f\n"
+    "                                : float2((j&1) ? 0 : 1, (j&1) ? 1 : 0)*((j&2) ? 1.0f : -1.0f);\n"
+    "        const float2 d = axis * 4.5f, far_ = axis*10.5f;\n"
+    "        // A nearby core can hide one inner spoke. A bright edge on the\n"
+    "        // outer ring still vetoes the lamp, even if that edge travels\n"
+    "        // parallel to the lamp and both pictures agree on its color.\n"
+    "        const float outerB = frameB.sample(linearClamp,(b+far_)/size,level(0.0f)).g;\n"
+    "        const float outerA = frameA.sample(linearClamp,(a+radiusA*far_)/size,level(0.0f)).g;\n"
+    "        if (max(outerA,outerB)>=0.39f) return;\n"
+    "        if (!corona_behind(rzA(int2(a+radiusA*d)),rzB(int2(b+d)),0.68f*za,0.68f*z)) continue;\n"
+    "        bool valid;\n"
+    "        const float2 farMotion = mT(k,mvB,int2(b+d),k.rsz,k.vscale,valid);\n"
+    "        if (!valid || dot(farMotion-move,farMotion-move)<9.0f) continue;\n"
+    "        const float innerB = frameB.sample(linearClamp,(b+d)/size,level(0.0f)).g;\n"
+    "        const float innerA = frameA.sample(linearClamp,(a+radiusA*d)/size,level(0.0f)).g;\n"
+    "        const float error = max(abs(innerB-innerA),abs(outerB-outerA));\n"
+    "        residual += error;\n"
+    "        if (error<0.045f &&\n"
+    "            min(innerB-outerB,innerA-outerA)>0.041f && max(innerB,innerA)<peak-0.12f) {\n"
+    "            // A single stale motion vector must not steer both tests\n"
+    "            // away from a repeating surface. Check the agreeing spokes\n"
+    "            // against one reference before using their displacement.\n"
+    "            if (rescued) {\n"
+    "                const float2 drift = farMotion-backdropMove;\n"
+    "                if (agree && dot(drift,drift)>4.0f) return;\n"
+    "                if (!agree) backdropMove = farMotion;\n"
+    "            }\n"
+    "            ++agree;\n"
+    "        }\n"
+    "    }\n"
+    "    // Against texture the light no longer moves on its own. Test all\n"
+    "    // visible spokes, including outliers rejected by the local fit.\n"
+    "    // A projected radial halo may agree by accident on periodic texture.\n"
+    "    // Require tighter agreement when the two rings are at different scales.\n"
+    "    float limit = mix(0.012f,0.004f,smoothstep(0.005f,0.03f,abs(radiusA-1.0f)));\n"
+    "    if (agree<6 || residual>limit*float(agree)) return;\n"
+    "    // The two broad rings can miss a marking that passes between them.\n"
+    "    // Only a newly recovered emitter has to pass this extra check. Look\n"
+    "    // for independently moving bright texture before spreading the anchor.\n"
+    "    if (rescued) {\n"
+    "        // When the background repeats after one relative step,\n"
+    "        // its wrong midpoint is half a step from the source. Orient\n"
+    "        // the last ring along that displacement, including on rolls.\n"
+    "        const float2 mid = 0.5f*(move-backdropMove);\n"
+    "        const float radius = length(mid);\n"
+    "        if (any(min(b,size-b)<1.41421356f*radius+0.5f)) return;\n"
+    "        // A repeating grid can match both pictures and all quarter\n"
+    "        // turns. Compare the diagonals with the cardinal directions\n"
+    "        // at the same radius. Keep the second brightest of each four\n"
+    "        // to tolerate one close emitter and a dark support post.\n"
+    "        float previous = 1.0f;\n"
+    "        for (int tap=0; tap<7; ++tap) {\n"
+    "            float2 top = float2(0.0f);\n"
+    "            float diagonal = 0.0f;\n"
+    "            for (int j=0; j<8; ++j) {\n"
+    "                const float2 axis = j<4 ? float2((j&1) ? 1 : -1, (j&2) ? 1 : -1)*0.70710678f\n"
+    "                                        : float2((j&1) ? 0 : 1, (j&1) ? 1 : 0)*((j&2) ? 1.0f : -1.0f);\n"
+    "                const float2 along = axis.x*mid + axis.y*float2(-mid.y,mid.x);\n"
+    "                // Compare a repeated edge and its corner at the two\n"
+    "                // possible midpoint distances, even on short steps.\n"
+    "                const float2 d = tap<5 ? axis*(3.0f+2.25f*float(tap)) :\n"
+    "                                         along*(tap==5 ? 1.0f : 1.41421356f);\n"
+    "                const float2 v = b+d;\n"
+    "                const float gb = frameB.sample(linearClamp,v/size,level(0.0f)).g;\n"
+    "                // The extra midpoint ring is measured in B alone.\n"
+    "                if (tap<5) {\n"
+    "                    const float2 u = a+radiusA*d;\n"
+    "                    const float ga = frameA.sample(linearClamp,u/size,level(0.0f)).g;\n"
+    "                    if (abs(ga-gb)>0.060f &&\n"
+    "                        corona_behind(rzA(int2(u)),rzB(int2(v)),0.68f*za,0.68f*z)) return;\n"
+    "                }\n"
+    "                top.y = max(top.y,min(top.x,gb));\n"
+    "                top.x = max(top.x,gb);\n"
+    "                if (j==3) { diagonal = top.y; top = float2(0.0f); }\n"
+    "            }\n"
+    "            // At an intermediate angle a grid can hit all eight\n"
+    "            // spokes at once. Its common profile rises again, unlike\n"
+    "            // a fading glow. Keep the lower of the robust estimates.\n"
+    "            const float profile = min(diagonal,top.y);\n"
+    "            if (abs(diagonal-top.y)>0.040f || (tap<5 && profile>previous+0.008f)) return;\n"
+    "            previous = profile;\n"
+    "        }\n"
+    "    }\n"
+    "    // A rescue may fill an empty tile but never evict an ordinary\n"
+    "    // anchor. Both searches require peak > 0.59, so every 10-bit\n"
+    "    // rank has bit 9 set. Clear only that bit for rescues. Preserve\n"
+    "    // the order within each class and the exact ordinary word.\n"
+    "    const uint rank = uint(min(1.0f,peak)*1023.0f);\n"
+    "    const uint code = ((rescued ? rank & 511u : rank)<<21u) | uint(core.y)<<11u | uint(core.x);\n"
+    "    const int2 lo = max(int2((min(a,b)-18.0f)/8.0f),int2(0));\n"
+    "    const int2 hi = min(int2((max(a,b)+18.0f)/8.0f),int2(k.rsz/8u)-1);\n"
+    "    for (int y=lo.y; y<=hi.y; ++y)\n"
+    "        for (int x=lo.x; x<=hi.x; ++x)\n"
+    "            atomic_fetch_max_explicit(keys+TILE_OF(k,(int2(x,y)*8))+3u,code,memory_order_relaxed);\n"
+    "}\n"
+    "// A thin sign or marking can share a lamp's hue. Check the original\n"
+    "// surface at each projected endpoint before replacing it with a glow.\n"
+    "// Even a one-pixel feature leaves curvature along at least one axis.\n"
+    "static inline bool corona_smooth(const K k, T image, float2 q)\n"
+    "{\n"
+    "    if (!all(q >= 1.0f) || !all(q < float2(k.osz)-1.0f)) return false;\n"
+    "    const int2 at = int2(q);\n"
+    "    const float3 mid = image.read(uint2(at)).rgb;\n"
+    "    for (int j=0; j<2; ++j) {\n"
+    "        const int2 d = j == 0 ? int2(1,0) : int2(0,1);\n"
+    "        const float3 lo = image.read(uint2(at-d)).rgb;\n"
+    "        const float3 hi = image.read(uint2(at+d)).rgb;\n"
+    "        if (any(abs(2.0f*mid - lo - hi) > 0.035f)) return false;\n"
+    "    }\n"
+    "    return true;\n"
+    "}\n"
+    "#endif\n"
     "kernel void mvfg_prep(uint3 id [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]], uint gang [[simdgroup_index_in_threadgroup]],\n"
     "                      constant K &kc [[buffer(0)]], device uint *keys [[buffer(1)]],\n"
     "                      T depthB [[texture(2)]], T mvB [[texture(3)]],\n"
@@ -4373,6 +4599,9 @@ static const char *MVFG_SOURCE =
     "    if (o.x >= int(k.rsz.x) || o.y >= int(k.rsz.y))\n"
     "        return;\n"
     "    keys[uint(o.y) * k.rsz.x + uint(o.x)] = 0u;\n"
+    "#if CORONA_FG\n"
+    "    if (lane==0u && corona_size(k)) keys[TILE_OF(k,o)+3u] = 0u;\n"
+    "#endif\n"
     "#if STABLE_FG\n"
     "    keys[k.rsz.x * k.rsz.y + uint(o.y) * k.rsz.x + uint(o.x)] = 0u;\n"
     "#endif\n"
@@ -4513,9 +4742,18 @@ static const char *MVFG_SOURCE =
     "#endif\n"
     "    dil.write(float4(bm, max(bd, 0.0f), apart), uint2(o));\n"
     "#if CAMERA_FG\n"
-    "    const bool any_ = simd_any(edge);\n"
+    "    // A nonzero word still means this half-tile has an edge. Keep\n"
+    "    // its exact locations for the sparse lamp search in mvfg_cut.\n"
+    "    uint edges = uint(simd_any(edge));\n"
+    "#if CORONA_FG\n"
+    "    // Only the first 39 tile rows are examined by corona_note. All\n"
+    "    // other consumers need the older nonzero flag alone. Both tests\n"
+    "    // are uniform inside this 8x8 threadgroup's 32-lane halves.\n"
+    "    if (edges != 0u && o.y < 312 && corona_size(k))\n"
+    "        edges = simd_sum(uint(edge) << (lane & 31u));\n"
+    "#endif\n"
     "    if (simd_is_first())\n"
-    "        keys[TILE_OF(k, o) + (gang & 1u)] = any_ ? 1u : 0u;\n"
+    "        keys[TILE_OF(k, o) + (gang & 1u)] = edges;\n"
     "#endif\n"
     "#undef prepDepth\n"
     "}\n"
@@ -4527,6 +4765,9 @@ static const char *MVFG_SOURCE =
     "    const int2 p = int2(id.xy) * 8 + 4;\n"
     "    if (p.x >= int(k.rsz.x) || p.y >= int(k.rsz.y))\n"
     "        return;\n"
+    "#if CORONA_FG\n"
+    "    corona_note(k,keys,p,frameA,frameB,depthA,depthB,mvB);\n"
+    "#endif\n"
     "    device atomic_uint *n = keys + CUT_AT(k);\n"
     "    atomic_fetch_add_explicit(n, 1u, memory_order_relaxed);\n"
     "    // Missing motion cannot confirm a depth match at the same screen position.\n"
@@ -4724,6 +4965,16 @@ static const char *MVFG_SOURCE =
     "#define CAM_NEAR (1.0f / 3.0f)\n"
     "#define CAM_ENOUGH 150.0f\n"
     "#define CAM_OPEN 3u\n"
+    "// One streak of valid motion along a scanline cannot constrain a\n"
+    "// camera. Measure the two-dimensional spread of the weighted points\n"
+    "// in half-width units, before dividing by any of the solver pivots.\n"
+    "static inline bool camera_support(float4 xx, float4 yy, float4 sum)\n"
+    "{\n"
+    "    if (sum.z <= 32.0f) return false;\n"
+    "    const float2 mean = sum.xy / sum.z;\n"
+    "    const float3 cov = float3(xx.x, xx.y, yy.y) / sum.z - mean.xxy * mean.xyy;\n"
+    "    return cov.x * cov.z - cov.y * cov.y > 1e-6f;\n"
+    "}\n"
     "kernel void mvfg_steps(uint which [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]], uint gang [[simdgroup_index_in_threadgroup]], uint gangs [[simdgroups_per_threadgroup]],\n"
     "                        constant K &kc [[buffer(0)]], device uint *keys [[buffer(1)]],\n"
     "                        T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]])\n"
@@ -4746,7 +4997,10 @@ static const char *MVFG_SOURCE =
     "            const int2 o = CAM_PLACE(i);\n"
     "            bool measured;\n"
     "            const float2 m = which == 0u ? mT(k, mvB, o, k.rsz, k.vscale, measured) : older_motion(k, mvA, o, measured);\n"
-    "            point[i] = measured ? float3(to_unit(float2(o) + 0.5f + m, s), 1.0f / meters(k, which == 0u ? rzB(o) : rzA(o))) : float3(0.0f, 0.0f, -1.0f);\n"
+    "            const float z = which == 0u ? rzB(o) : rzA(o);\n"
+    "            const uint raw = as_type<uint>(z);\n"
+    "            measured = measured && (raw <= 0x3f800000u || raw == 0x80000000u);\n"
+    "            point[i] = measured ? float3(to_unit(float2(o) + 0.5f + m, s), 1.0f / meters(k, z)) : float3(0.0f, 0.0f, -1.0f);\n"
     "#if GLASS_FG && TRACK_FG && HALO_FG && CAMERA_FG && CABIN_FG\n"
     "            // Near points on the roof and pillars agree in screen space.\n"
     "            // Ignore the wheel and moving objects in the lower center.\n"
@@ -4786,6 +5040,7 @@ static const char *MVFG_SOURCE =
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        const float reach = beyond.x >= CAM_ENOUGH ? CAM_FAR : beyond.y >= CAM_ENOUGH ? CAM_NEAR : 1e9f;\n"
     "#endif\n"
+    "        bool fitted = false; // An initial identity is not a measured camera step.\n"
     "        for (uint it = 0u; it <= CAM_LAST; ++it) {\n"
     "            const Cam now = cam;\n"
     "            float4 a[CAM_SUMS];\n"
@@ -4809,6 +5064,13 @@ static const char *MVFG_SOURCE =
     "#endif\n"
     "                    if (it == CAM_LAST) { // the answer: how much of what is farther than 4 m it explains\n"
     "                        a[0] += float4(1.0f, r < 1.5f, iz < 0.25f, iz < 0.25f && r < 1.5f);\n"
+    "                        // The outliers excluded by this step can be what\n"
+    "                        // gave an earlier estimate its apparent coverage.\n"
+    "                        if (r < 1.5f) {\n"
+    "                            a[1] += q * x.x;\n"
+    "                            a[2] += q * x.y;\n"
+    "                            a[3] += q;\n"
+    "                        }\n"
     "                        continue;\n"
     "                    }\n"
     "                    const float e = r / LIMIT[it];\n"
@@ -4834,8 +5096,13 @@ static const char *MVFG_SOURCE =
     "                    for (uint g = 1u; g < gangs; ++g) a[j] += part[g][j];\n"
     "                }\n"
     "                if (it == CAM_LAST) {\n"
-    "                    good = a[0].x > 0.0f && a[0].y > 0.25f * a[0].x && a[0].w > 0.4f * a[0].z && a[0].z > 0.05f * a[0].x ? 1.0f : 0.0f;\n"
-    "                } else if (a[14].w > 32.0f) {\n"
+    "                    good = fitted && camera_support(a[1], a[2], a[3]) && a[0].y > 0.25f * a[0].x &&\n"
+    "                        a[0].w > 0.4f * a[0].z && a[0].z > 0.05f * a[0].x ? 1.0f : 0.0f;\n"
+    "                } else if (camera_support(a[0], a[1], a[2])) {\n"
+    "                    // The weighted x,y,1 block has full rank. Depth and\n"
+    "                    // the remaining three coefficients are regularized\n"
+    "                    // below. Keep these reductions and divisions intact:\n"
+    "                    // changing them can move subpixel depth boundaries.\n"
     "                    // Rows of: the sums of q q | those times X.x, and of the way in x | those times X.y, and of the way in y.\n"
     "                    float4 L[4], P[4], R[4];\n"
     "                    for (int r = 0; r < 4; ++r) {\n"
@@ -4866,8 +5133,12 @@ static const char *MVFG_SOURCE =
     "                    const float3 c = float3(N[0].w, N[1].w, N[2].w);\n"
     "                    const float4 ax = float4(P[0].w + dot(P[0].xyz, c), P[1].w + dot(P[1].xyz, c), P[2].w + dot(P[2].xyz, c), P[3].w + dot(P[3].xyz, c));\n"
     "                    const float4 ay = float4(R[0].w + dot(R[0].xyz, c), R[1].w + dot(R[1].xyz, c), R[2].w + dot(R[2].xyz, c), R[3].w + dot(R[3].xyz, c));\n"
-    "                    if (all(isfinite(ax)) && all(isfinite(ay)) && all(isfinite(c)))\n"
+    "                    if (all((as_type<uint4>(ax) & 0x7fffffffu) < 0x7f800000u) &&\n"
+    "                        all((as_type<uint4>(ay) & 0x7fffffffu) < 0x7f800000u) &&\n"
+    "                        all((as_type<uint3>(c) & 0x7fffffffu) < 0x7f800000u)) {\n"
+    "                        fitted = true;\n"
     "                        cam = Cam{ ax + float4(1, 0, 0, 0), ay + float4(0, 1, 0, 0), float4(c.xy, 1.0f, c.z) };\n"
+    "                    }\n"
     "                }\n"
     "            }\n"
     "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -4875,7 +5146,7 @@ static const char *MVFG_SOURCE =
     "        if (lane == 0u) {\n"
     "            Cam c = cam; // scaled so that its third row gives z' / z\n"
     "            const float det = dot(c.x.xyz, cross(c.y.xyz, c.w.xyz)), f = det > 1e-6f ? pow(det, -1.0f / 3.0f) : 0.0f;\n"
-    "            if (det <= 1e-6f) { good = 0.0f; c = Cam{ float4(1, 0, 0, 0), float4(0, 1, 0, 0), float4(0, 0, 1, 0) }; }\n"
+    "            if (det <= 1e-6f || as_type<uint>(det) >= 0x7f800000u) { good = 0.0f; c = Cam{ float4(1, 0, 0, 0), float4(0, 1, 0, 0), float4(0, 0, 1, 0) }; }\n"
     "            else { c.x *= f; c.y *= f; c.w *= f; }\n"
     "            if (which == 0u) {\n"
     "                float turn;\n"
@@ -5208,14 +5479,52 @@ static const char *MVFG_SOURCE =
     "    float3 mixed = cA * wA + cB * (1.0f - wA);\n"
     "    if (much < 0.02f) return mixed;\n"
     "    float3 round_ = float3(0.0f), lo = own, hi = own;\n"
+    "    float2 gradient = float2(0.0f), relation = float2(0.0f);\n"
     "    for (int i = 0; i < 4; ++i) {\n"
     "        const float2 d = float2(i < 2 ? 1.0f - 2.0f * float(i) : 0.0f, i < 2 ? 0.0f : 5.0f - 2.0f * float(i));\n"
     "        const float3 x = bilinear(k, one ? frameA : frameB, q + d).rgb;\n"
     "        round_ += x; lo = min(lo, x); hi = max(hi, x);\n"
+    "        gradient += x.g * d;\n"
+    "        relation += (x.rb - own.rb) * (x.g - own.g);\n"
     "    }\n"
     "    const float3 steps = hi - lo;\n"
     "    const float calm = 1.0f - smoothstep(8.0f, 32.0f, max(steps.r, max(steps.g, steps.b))); // (sharpened, leaves before the sky are lone dots)\n"
     "    const float3 raw = own, fine = clamp(raw + (raw - 0.25f * round_) * 0.8f * much * calm, lo, hi) - raw;\n"
+    "    // A silhouette still has a dark side and a bright one a little farther\n"
+    "    // out in the other picture. A lone glint or alternating grille does not.\n"
+    "    // Use green for the normal. Other channels can fall as green\n"
+    "    // rises, but they must do so consistently in both pictures.\n"
+    "    if (steps.g > 48.0f && shared > 0.5f && (k.flags & (F_RESET_A | F_HDR)) == 0u) {\n"
+    "        const float2 normal = gradient * rsqrt(max(dot(gradient, gradient), 16.0f));\n"
+    "        const float2 d = normal * 2.0f;\n"
+    "        const float2 other = one ? qB : qA;\n"
+    "        const float3 bright = bilinear(k, one ? frameB : frameA, other + d).rgb;\n"
+    "        const float3 dark = bilinear(k, one ? frameB : frameA, other - d).rgb;\n"
+    "        const float reach = min(bright.g - hi.g, lo.g - dark.g);\n"
+    "        const float3 diff = abs(cA - cB);\n"
+    "        // A changing reflection can reverse just one color edge.\n"
+    "        // A narrow slice through overlapping materials can have an\n"
+    "        // unrelated slope. Keep their common response unless the\n"
+    "        // second view shows a reversal, or the channel is flat.\n"
+    "        const float2 span = abs(bright.rb-dark.rb);\n"
+    "        const float2 resolved = saturate((span-0.5f*steps.rb)*0.125f);\n"
+    "        const float2 polarity = 2.0f*relation*sign(bright.rb-dark.rb)/max(float2(1.0f),steps.g*steps.rb);\n"
+    "        const float2 notFlat = saturate((span-1.0f)*0.125f);\n"
+    "        // A strong reversal is informative even over a short span.\n"
+    "        const float2 evidence = min(notFlat,saturate(polarity+(1.0f-resolved)));\n"
+    "        // Even modest agreement on direction makes a large color\n"
+    "        // mismatch significant for the whole edge. A reversal or\n"
+    "        // flat channel cannot veto recovery in the other channels.\n"
+    "        const float2 supported = min(diff.rb,20.0f)*saturate(4.0f*evidence);\n"
+    "        const float mismatch = max(max(diff.g,max(supported.x,supported.y)) / 16.0f,\n"
+    "                                   48.0f * (abs(gA - 1.0f) + abs(gB - 1.0f)));\n"
+    "        const float agree = saturate(min(min(1.25f - mismatch, 1.0f + reach / 8.0f),\n"
+    "                                     min((steps.g - 48.0f) / 32.0f, 4.0f * shared - 2.0f)));\n"
+    "        const float phase = dot(normal * normal, 1.0f - left);\n"
+    "        const float3 room = min(min(hi - own, own - lo) * 0.3f, 5.0f);\n"
+    "        const float2 support = min(float2(agree), evidence);\n"
+    "        return mixed + clamp((own - 0.25f * round_) * phase * 0.86f, -room, room) * float3(support.x,agree,support.y);\n"
+    "    }\n"
     "    return mixed + fine;\n"
     "}\n"
     "#endif\n"
@@ -5748,21 +6057,68 @@ static const char *MVFG_SOURCE =
     "    return true;\n"
     "}\n"
     "#endif\n"
-    "static inline void resolve_body(const K k, uint2 gid, const device uint *keys, T frameA, T frameB, T depthB, T mvB,\n"
+    "#if TRAIL_FG && HALO_FG && CAMERA_FG\n"
+    "// Reconstruct the area of a sharp edge over an output pixel. When a\n"
+    "// landing straddles two source texels the average alone is ambiguous.\n"
+    "// Recover the heavier tap from its measured contribution. Test the\n"
+    "// opposite side only where the old color is already in the interval.\n"
+    "static inline bool fringe_area(const K k, T image, float2 uv, float2 axis, float phase,\n"
+    "                               float3 tap, float3 base, thread float3 &area)\n"
+    "{\n"
+    "    const bool low = phase < 0.5f;\n"
+    "    const float w = min(phase,1.0f-phase);\n"
+    "    // At small shifts only a fraction w of a unit box can change.\n"
+    "    // A flat end off that interval rules out the old color.\n"
+    "    if (any(abs(tap-base) > 255.0f*w + 4.0f)) return false;\n"
+    "    const float2 origin = uv-axis*phase;\n"
+    "    const float3 faint = bilinear(k,image,origin+axis*(low ? 1.0f : 0.0f)).rgb;\n"
+    "    const float3 mainTap = (tap-w*faint)/(1.0f-w);\n"
+    "    area = base;\n"
+    "    // Use the same open tolerance as the endpoint match below. A color\n"
+    "    // three codes outside a flat patch is not inside the edge.\n"
+    "    if (any(base <= min(faint,mainTap)-3.0f) || any(base >= max(faint,mainTap)+3.0f)) return false;\n"
+    "    // A flat sample and an adjacent partial sample locate the edge\n"
+    "    // only when a plateau on its other side confirms the contrast.\n"
+    "    const bool atMain = all(abs(mainTap-base) < 3.0f);\n"
+    "    const bool atEnd = atMain || all(abs(faint-base) < 3.0f);\n"
+    "    // An interior color can be a real partial pixel. It must lie\n"
+    "    // within the box coverage reachable from both source texels.\n"
+    "    if (!atEnd && (any(abs(mainTap-base) > 255.0f*w+2.0f) ||\n"
+    "                   any(abs(faint-base) > 255.0f*(1.0f-w)+2.0f))) return false;\n"
+    "    const bool fromMain = atEnd ? atMain : dot(base-tap,mainTap-faint) > 0.0f;\n"
+    "    const bool fromLeft = fromMain == low;\n"
+    "    // At an endpoint look for the opposite plateau. For an interior\n"
+    "    // value the edge bends toward the plateau on its own side.\n"
+    "    const float2 far = origin+axis*((fromLeft == atEnd) ? 2.0f : -1.0f);\n"
+    "    if (any(far < 0.5f) || any(far > float2(k.osz)-0.5f)) return atEnd;\n"
+    "    const float3 partial = fromMain ? faint : mainTap;\n"
+    "    const float3 flat = bilinear(k,image,far).rgb;\n"
+    "    if (!atEnd) return all(abs(flat-(fromMain ? mainTap : faint)) < 6.0f);\n"
+    "    if (any(partial < min(base,flat)-3.0f) || any(partial > max(base,flat)+3.0f)) return true;\n"
+    "    const float shift = fromLeft ? 1.0f-phase : phase;\n"
+    "    // Integrate the uncovered part of the unit box, preserving bounds.\n"
+    "    area = clamp(partial+shift*(base-flat),min(base,partial),max(base,partial));\n"
+    "    return true;\n"
+    "}\n"
+    "#endif\n"
+    "// Only the measured, even SDR grid can be dispatched as separate halves.\n"
+    "// Keep the complete resolver for every other configuration.\n"
+    "template<uint band>\n"
+    "static inline bool resolve_body(const K k, uint2 gid, const device uint *keys, T frameA, T frameB, T depthB, T mvB,\n"
     "                                T depthA, T mvA, T dil, T lvl0, texture2d<float, access::write> outImg, T priorImg, uint priorState)\n"
     "{\n"
     "    const float t = k.t;\n"
     "    const int2 p = int2(gid);\n"
-    "    if (p.x >= int(k.osz.x) || p.y >= int(k.osz.y))\n"
-    "        return;\n"
+    "    if (p.x >= int(k.osz.x) || p.y >= int((band == 1u || band == 3u) ? k.osz.y / 2u : k.osz.y))\n"
+    "        return true;\n"
     "#if ROAD_FG\n"
-    "    if (p.y >= int(k.osz.y / 2u) && made_at(k, keys, p)) // (the bare road is there)\n"
-    "        return;\n"
+    "    if ((band == 2u || (band == 0u && p.y >= int(k.osz.y / 2u))) && made_at(k, keys, p)) // (the bare road is there)\n"
+    "        return true;\n"
     "#endif\n"
     "#if FILL_FG\n"
     "    if (keys[CUT_AT(k) + 2] * 100u < keys[CUT_AT(k)] * uint(CUT_PCT)) {\n"
     "        outImg.write(frameB.read(uint2(p)), uint2(p));\n"
-    "        return;\n"
+    "        return true;\n"
     "    }\n"
     "#endif\n"
     "    const float2 sc = float2(k.osz) / float2(k.rsz);\n"
@@ -5770,6 +6126,16 @@ static const char *MVFG_SOURCE =
     "    // Sample A on its own grid, but compare and iterate motion in B render pixels.\n"
     "    const float2 aToB = all(k.rszA == k.rsz) ? float2(1.0f) : scA / sc;\n"
     "    const int2 r = grid_cell(p, k.rsz, k.osz, sc);\n"
+    "    if (band == 3u) {\n"
+    "        // Only borrow the full resolver's easy upper pixels. The second\n"
+    "        // dispatch repeats none of their work and closes every other gap.\n"
+    "#if CORONA_FG\n"
+    "        if (corona_size(k) && p.y < 540 && keys[TILE_OF(k,r)+3u] != 0u) return false;\n"
+    "#endif\n"
+    "#if GLASS_FG && TRACK_FG && HALO_FG && CAMERA_FG && CABIN_FG\n"
+    "        if ((keys[CAM_AT(k) + CAM_CABIN] & 0xc000u) == 0x4000u) return false;\n"
+    "#endif\n"
+    "    }\n"
     "    float4 v = lvl0.read(uint2(r));\n"
     "    if (v.w < 0.5f)\n"
     "        v = float4(mB(r), rzB(r), 1.0f);\n"
@@ -5782,7 +6148,7 @@ static const char *MVFG_SOURCE =
     "        const float4 newer = frameB.read(gid);\n"
     "        if (any(abs(frameA.read(gid).rgb - newer.rgb) > 0.35f)) {\n"
     "            outImg.write(newer, gid);\n"
-    "            return;\n"
+    "            return true;\n"
     "        }\n"
     "    }\n"
     "#endif\n"
@@ -5792,6 +6158,7 @@ static const char *MVFG_SOURCE =
     "#if CAMERA_FG\n"
     "    // A gap that a still point of A reaches is that point: its place is known, nothing is searched for.\n"
     "    if (hole || (LEFT_FG && keys[KEYS_A(k) + uint(r.y) * k.rsz.x + uint(r.x)] != 0u)) {\n"
+    "        if (band == 3u) return false;\n"
     "        const uint at = KEYS_A(k) + uint(r.y) * k.rsz.x + uint(r.x);\n"
     "        hole = true;\n"
     "        if (keys[at] != 0u) {\n"
@@ -5815,7 +6182,7 @@ static const char *MVFG_SOURCE =
     "            off = bend(k, keys, at - off, v);\n"
     "    }\n"
     "#endif\n"
-    "    if (hole && !stood && (k.flags & F_NOCORE) == 0u) {\n"
+    "    if (band != 3u && hole && !stood && (k.flags & F_NOCORE) == 0u) {\n"
     "        float2 M = v.xy;\n"
     "        const float2 pr = (float2(p) + 0.5f) / sc, rlim = float2(k.rsz);\n"
     "        for (int it = 0; it < 4 && !offB; ++it) {\n"
@@ -5843,7 +6210,7 @@ static const char *MVFG_SOURCE =
     "            M = n;\n"
     "        }\n"
     "    }\n"
-    "    if (hole && !stood && !offB && (k.flags & (F_NOGAP | F_RESET_A)) == 0u) {\n"
+    "    if (band != 3u && hole && !stood && !offB && (k.flags & (F_NOGAP | F_RESET_A)) == 0u) {\n"
     "        float2 cm = v.xy;\n"
     "        float3 best = v.xyz, near_ = v.xyz;\n"
     "        float best_z = -1.0f, near_r = 1e30f;\n"
@@ -5884,8 +6251,8 @@ static const char *MVFG_SOURCE =
     "    }\n"
     "    const float2 m = v.xy * sc;\n"
     "    const float2 c = float2(p) + 0.5f;\n"
-    "    const float2 qA = c + t * m - off * sc;\n"
-    "    const float2 qB = c - (1.0f - t) * m - off * sc;\n"
+    "    const float2 qA = fma(-off,sc,c+t*m);\n"
+    "    const float2 qB = fma(-off,sc,c-(1.0f-t)*m);\n"
     "    float4 cA = bilinear(k, frameA, qA), cB = bilinear(k, frameB, qB);\n"
     "    const float3 backdropB = cB.rgb;\n"
     "#if HALO_FG\n"
@@ -5901,6 +6268,7 @@ static const char *MVFG_SOURCE =
     "    const float2 lim = float2(k.osz);\n"
     "    const bool inA = all(qA >= float2(0.0f, 0.0f)) && all(qA < lim);\n"
     "    const bool inB = all(qB >= float2(0.0f, 0.0f)) && all(qB < lim);\n"
+    "    if (band == 3u && !inB) return false;\n"
     "    bool visA = inA;\n"
     "    float2 crossA = float2(0.0f);\n"
     "    float softA = 1.0f;\n"
@@ -5922,6 +6290,15 @@ static const char *MVFG_SOURCE =
     "    }\n"
     "#if GLASS_FG && TRACK_FG && HALO_FG && CAMERA_FG && CABIN_FG\n"
     "    bool clearPair = false;\n"
+    "#endif\n"
+    "#if HALO_FG\n"
+    "    if (band == 3u && crossA.x > 0.0f && crossA.x < 0.8f * v.z && meters(k, v.z) < 12.0f) {\n"
+    "        // A moving background can replace either tap, and a stationary\n"
+    "        // foreground can lend its vector to a different surface.\n"
+    "        if ((differentTaps && dot(v.xy,v.xy) > 4.0f) ||\n"
+    "            (validA && dot(v.xy,v.xy) <= 0.25f && crossA.x < 0.65f * v.z))\n"
+    "            return false;\n"
+    "    }\n"
     "#endif\n"
     "    bool visB = visB0, silhouette = false, pair_depth = false, rejected_flank = false;\n"
     "#if HALO_FG\n"
@@ -5949,7 +6326,8 @@ static const char *MVFG_SOURCE =
     "        // Preparation can take the near depth from a single diagonal.\n"
     "        // Follow that corner only when the opposite side is still present\n"
     "        // in A, both measured velocities agree and no other edge competes.\n"
-    "        if (silhouette && crossB.y <= 0.9f * v.z) {\n"
+    "        if (band == 3u && silhouette) return false;\n"
+    "        if (band != 3u && silhouette && crossB.y <= 0.9f * v.z) {\n"
     "            silhouette = false;\n"
     "            const float2 delta = mA_land - v.xy;\n"
     "            if (crossB.y < 0.65f * v.z && dot(delta, delta) < 2.25f && all(k.rszA == k.rsz) &&\n"
@@ -5983,7 +6361,7 @@ static const char *MVFG_SOURCE =
     "                    }\n"
     "                }\n"
     "            }\n"
-    "        } else if (silhouette) {\n"
+    "        } else if (band != 3u && silhouette) {\n"
     "            const float nearZ = 0.9f * v.z;\n"
     "            const int dx = int(neighbors.z > nearZ) - int(neighbors.x > nearZ);\n"
     "            const int dy = int(neighbors.w > nearZ) - int(neighbors.y > nearZ);\n"
@@ -6017,6 +6395,7 @@ static const char *MVFG_SOURCE =
     "    float4 fill = float4(0.0f);\n"
     "#if FILL_FG\n"
     "    if (!visA && !visB && !filled) {\n"
+    "        if (band == 3u) return false;\n"
     "        // Prefer the nearest ring with a depth-consistent background sample.\n"
     "        const int2 D4[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };\n"
     "        float bz = -1.0f;\n"
@@ -6109,6 +6488,10 @@ static const char *MVFG_SOURCE =
     "    if (!filled && (visA || visB))\n"
     "        o.rgb = clamp(crisp(k, frameA, frameB, qA, qB, cA.rgb, cB.rgb, gainA, gainB, wA), 0.0f, 255.0f);\n"
     "#endif\n"
+    "    if (band == 3u) {\n"
+    "        outImg.write(out_of(k,o.rgb,fetch(k,frameB,p).a),gid);\n"
+    "        return true;\n"
+    "    }\n"
     "#if CAMERA_FG\n"
     "    // A narrow gap between points of B, a hole in moving leaves say: what belongs there was hidden in both frames, or\n"
     "    // stood in the blur of an edge. It is kept within the colours on its two sides, or it is a chip in the picture.\n"
@@ -6232,6 +6615,121 @@ static const char *MVFG_SOURCE =
     "        }\n"
     "    }\n"
     "#endif\n"
+    "#if TRAIL_FG && HALO_FG && CAMERA_FG\n"
+    "    // A camera-following silhouette can lend a stationary vector to\n"
+    "    // the moving surface just outside it. The usual wall correction\n"
+    "    // requires a moving foreground. Here the raw motions must agree,\n"
+    "    // and both pictures must show the same detail at its two landings.\n"
+    "    if (!visA && visB && validA && k.flags == (F_DEPTH_INVERTED | F_PLANE) &&\n"
+    "        all(k.rszA == k.rsz) && t == 0.5f && dot(v.xy,v.xy) <= 0.25f && dot(off*sc,off*sc) <= 1e-6f &&\n"
+    "        crossA.x > 0.0f && crossA.x < 0.65f * v.z && meters(k,v.z) < 12.0f &&\n"
+    "        dot(mA_land,mA_land) >= 4.0f) {\n"
+    "        bool valid;\n"
+    "        const float2 bg = mT(k, mvB, int2(c / sc), k.rsz, k.vscale, valid);\n"
+    "        const float d = crossA.x;\n"
+    "        // The centered ray estimates where both images see the same\n"
+    "        // wall. At speed the two half-steps have different depths.\n"
+    "        const float4 ray = float4(to_unit(c,lim),1.0f,1.0f/meters(k,d));\n"
+    "        float2 ax = c + 0.5f*bg*sc, bx = c - 0.5f*bg*sc;\n"
+    "        float2 next = qA - bg*sc;\n"
+    "        const float2 prev = qB + bg*sc;\n"
+    "        float ha = 1.0f, hb = 1.0f;\n"
+    "        if (keys[CAM_AT(k)+CAM_GOOD] & 2u) {\n"
+    "            const float3 a = carried(cam_of(k,keys,CAM_B_HALF),ray);\n"
+    "            const float3 b = carried(cam_of(k,keys,CAM_A_HALF),ray);\n"
+    "            const float3 v = carried(cam_of(k,keys,CAM_A_B),ray);\n"
+    "            // The camera may be parked or looking past an independently\n"
+    "            // moving vehicle. For lateral motion at constant depth keep\n"
+    "            // the measured translation when the two predictions disagree.\n"
+    "            // The same depth, motion and color tests still apply at both ends.\n"
+    "            const float2 proj = to_pixel(v.xy/max(v.z,0.5f),lim);\n"
+    "            const float2 expected = (c-proj)/sc;\n"
+    "            const float2 delta = bg-expected;\n"
+    "            const float spread = max(dot(bg,bg),dot(expected,expected));\n"
+    "            if (max(abs(a.z-1.0f),abs(b.z-1.0f)) > 0.001f ||\n"
+    "                dot(delta,delta) <= max(1.0f,0.0625f*spread)) {\n"
+    "                ha = max(a.z,0.5f);\n"
+    "                hb = max(b.z,0.5f);\n"
+    "                ax = to_pixel(a.xy/ha,lim);\n"
+    "                bx = to_pixel(b.xy/hb,lim);\n"
+    "                next = proj+(qA-c);\n"
+    "            }\n"
+    "        }\n"
+    "        if (valid && dot(mA_land-bg,mA_land-bg) < 0.25f && max(abs(ha-1.0f),abs(hb-1.0f)) < 0.25f &&\n"
+    "            all(min(min(prev,next),min(ax,bx)) > sc) && all(max(max(prev,next),max(ax,bx)) < lim-sc)) {\n"
+    "            const float4 za = rz_of4(k,depthA.gather(nearClamp,c / lim));\n"
+    "            const float4 zb = rz_of4(k,depthB.gather(nearClamp,c / lim));\n"
+    "            const float4 ua = rz_of4(k,depthA.gather(nearClamp,ax / lim));\n"
+    "            const float4 ub = rz_of4(k,depthB.gather(nearClamp,bx / lim));\n"
+    "            if (all(max(abs(za-d),abs(zb-d)) < 0.04f*d) && all(max(abs(ha*ua-d),abs(hb*ub-d)) < 0.035f*d)) {\n"
+    "                const int2 ra = int2(ax / scA);\n"
+    "                bool oldValid, nowValid;\n"
+    "                const float2 old = older_motion(k,mvA,ra,oldValid);\n"
+    "                const float2 now = mT(k,mvB,int2(bx/sc),k.rsz,k.vscale,nowValid);\n"
+    "                float2 da = old - bg*(1.0f+ha-hb)/(ha*max(2.0f*ha-hb,0.5f));\n"
+    "                const float2 db = now - (ax-bx)/sc;\n"
+    "                if (!oldValid || !nowValid) da = float2(1.0f);\n"
+    "                // On a turn the older displacement includes a change\n"
+    "                // of direction as well as scale. Check that measurement\n"
+    "                // against the preceding step at its exact texel center.\n"
+    "                else if (dot(da,da) >= 0.5f && dot(db,db) < 0.5f &&\n"
+    "                         (ha != 1.0f || hb != 1.0f) && CAMERA_OF(k,keys) == 3u &&\n"
+    "                         as_type<float>(keys[CAM_AT(k)+CAM_TURN]) > 0.04f) {\n"
+    "                    const float2 size = float2(k.rszA), at = float2(ra)+0.5f;\n"
+    "                    const float4 q = float4(to_unit(at,size),1.0f,1.0f/meters(k,rzA(ra)));\n"
+    "                    const float3 prior = carried(cam_of(k,keys,CAM_A_BEFORE),q);\n"
+    "                    if (prior.z > 0.5f && prior.z < 1.5f)\n"
+    "                        da = old - (to_pixel(prior.xy/prior.z,size)-at);\n"
+    "                }\n"
+    "                const float3 a = bilinear(k,frameA,ax).rgb, b = bilinear(k,frameB,bx).rgb;\n"
+    "                // The aligned pair alone can erase fixed marks or blinking\n"
+    "                // lamps. Both endpoint colors must follow this flow too.\n"
+    "                // Allow a rounding code on a strong edge only when each\n"
+    "                // landing is separated from the center by at least the\n"
+    "                // width of a depth gather. Overlapping support at small\n"
+    "                // motion is weaker evidence for an extra highlight.\n"
+    "                const bool separate = any(abs(ax-c) >= 2.0f*sc) && any(abs(bx-c) >= 2.0f*sc);\n"
+    "                const bool distinct = separate && all(abs(cA.rgb-cB.rgb) < 3.0f) && any(abs(a-o.rgb) > 128.0f);\n"
+    "                const bool aligned = all(abs(a-b) < (distinct ? 7.0f : 6.0f));\n"
+    "                if (max(dot(da,da),dot(db,db)) < 0.5f && aligned && any(abs(a-o.rgb) > 2.0f) &&\n"
+    "                    all(abs(bilinear(k,frameA,prev).rgb-cB.rgb) < 8.0f) &&\n"
+    "                    all(abs(bilinear(k,frameB,next).rgb-cA.rgb) < 8.0f)) {\n"
+    "                    // A pair of stationary marks can land exactly one step\n"
+    "                    // apart. Both must persist in place. Near the frame edge\n"
+    "                    // one extension can be absent. Require a visible break\n"
+    "                    // in the pattern and no evidence that it continues.\n"
+    "                    const float2 step = ax - bx;\n"
+    "                    const float2 earlier = ax + step, later = bx - step;\n"
+    "                    const bool seeA = all(earlier>sc) && all(earlier<lim-sc);\n"
+    "                    const bool seeB = all(later>sc) && all(later<lim-sc);\n"
+    "                    // When projected depth moves beyond the 4% gather\n"
+    "                    // tolerance, a faint match can just be road texture.\n"
+    "                    // Keep fixed marks only on equal-color landings.\n"
+    "                    const bool faint = all(abs(0.5f*(a+b)-o.rgb) < 16.0f);\n"
+    "                    const bool resize = faint && abs(ha-hb) > 0.04f;\n"
+    "                    const float match = resize ? 0.5f : 8.0f;\n"
+    "                    const bool persists = all(abs(bilinear(k,frameA,bx).rgb-b) < match) &&\n"
+    "                        all(abs(bilinear(k,frameB,ax).rgb-a) < match);\n"
+    "                    const bool weak = faint && all(abs(cA.rgb-cB.rgb) < 1.5f);\n"
+    "                    const bool pair = persists && (weak || ((seeA || seeB) &&\n"
+    "                        (!seeA || any(abs(bilinear(k,frameA,earlier).rgb-a) > 12.0f)) &&\n"
+    "                        (!seeB || any(abs(bilinear(k,frameB,later).rgb-b) > 12.0f))));\n"
+    "                    if (!pair) {\n"
+    "                        const float2 axis = abs(bg.x) >= abs(bg.y) ? float2(1,0) : float2(0,1);\n"
+    "                        const float2 f = float2(dot(fract(ax-0.5f),axis),dot(fract(bx-0.5f),axis));\n"
+    "                        const float2 w = min(f,1.0f-f);\n"
+    "                        float3 aa, bb;\n"
+    "                        if (!resize && max(w.x,w.y) > 0.015625f &&\n"
+    "                            fringe_area(k,frameA,ax,axis,f.x,a,o.rgb,aa) &&\n"
+    "                            fringe_area(k,frameB,bx,axis,f.y,b,o.rgb,bb)) {\n"
+    "                            if (all(abs(aa-bb) < 6.0f)) o.rgb = 0.5f*(aa+bb);\n"
+    "                        } else o.rgb = 0.5f*(a+b);\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "#endif\n"
     "    const float4 b0 = fetch(k, frameB, p);\n"
     "#if CAMERA_FG && HALO_FG && LEFT_FG && UNCOVER_FG\n"
     "    // A gap without a projected surface can borrow a post racing out of the frame.\n"
@@ -6243,6 +6741,48 @@ static const char *MVFG_SOURCE =
     "        const int2 axis = abs(v.x) >= abs(v.y) ? int2(1, 0) : int2(0, 1);\n"
     "        const int2 lo = max(int2(0), r - axis), hi = min(int2(k.rsz) - 1, r + axis);\n"
     "        const uint l = uint(lo.y) * k.rsz.x + uint(lo.x), h = uint(hi.y) * k.rsz.x + uint(hi.x);\n"
+    "        // The near projection can stop one cell short of this empty\n"
+    "        // cell. Keep the conservative margin unless the next source\n"
+    "        // texel is already background and even a whole extra foreground\n"
+    "        // texel at that depth would stop before this output pixel.\n"
+    "#if STABLE_FG && TRAFFIC_FG > 1\n"
+    "        if (t == 0.5f && (keys[CAM_AT(k)+CAM_GOOD] & 2u) != 0u && crossA.x > 1.15f * d && d > 0.0f && abs(rzA(r)-d) < 0.05f*d &&\n"
+    "            (KEY_OF(keys[l]) | KEY_OF(keys[h])) == 0u && all(abs(cB.rgb - b0.rgb) < 6.0f) &&\n"
+    "            all(abs(fetch(k, frameA, p).rgb - b0.rgb) < 3.0f)) {\n"
+    "            const uint aa = KEYS_A(k), idx = uint(r.y) * k.rsz.x + uint(r.x);\n"
+    "            const bool nearLo = keys[aa+l] != 0u, nearHi = keys[aa+h] != 0u;\n"
+    "            if (nearLo != nearHi && keys[aa + idx] == 0u && KEY_OF(keys[idx]) == 0u) {\n"
+    "                const int2 dir = nearLo ? axis : -axis;\n"
+    "                const uint point = keys[aa + k.rsz.x*k.rsz.y + (nearLo ? l : h)] & 0x0fffffffu;\n"
+    "                const int2 src = int2(point % k.rszA.x, point / k.rszA.x);\n"
+    "                const int2 next = src + dir;\n"
+    "                const float z = rzA(src);\n"
+    "                float4 flow; float2 center, curve; float mid; bool leftFrame;\n"
+    "                if (dot(v.xy, float2(dir)) > 0.0f && all(next >= 0) && all(next < int2(k.rszA)) &&\n"
+    "                    z > 1.15f*d && rzA(next) > 0.0f && rzA(next) < 0.85f*z &&\n"
+    "                    still_in_a(k,keys,depthA,mvA,src,flow,center,curve,mid,leftFrame) &&\n"
+    "                    leftFrame && mid > 1.15f*d && dot(flow.xy, float2(dir)) > 0.0f) {\n"
+    "                    const float4 ray = float4(to_unit(float2(next)+0.5f,float2(k.rszA)),1.0f,1.0f/meters(k,z));\n"
+    "                    const float3 edge = carried(cam_of(k,keys,CAM_A_HALF),ray);\n"
+    "                    if (edge.z > 0.1f) {\n"
+    "                        const float2 boundary = to_pixel(edge.xy / edge.z, float2(k.osz));\n"
+    "                        // The moving post must uncover a flat patch, not a\n"
+    "                        // painted edge crossing between the two landings.\n"
+    "                        const int2 side = axis.yx * 2;\n"
+    "                        if (dot(c - boundary,float2(dir)) > 0.5f &&\n"
+    "                            all(abs(backdropB - b0.rgb) < 3.0f) &&\n"
+    "                            all(abs(fetch(k,frameA,p+side).rgb-b0.rgb)<3.0f) &&\n"
+    "                            all(abs(fetch(k,frameA,p-side).rgb-b0.rgb)<3.0f) &&\n"
+    "                            all(abs(fetch(k,frameB,p+side).rgb-b0.rgb) < 3.0f) &&\n"
+    "                            all(abs(fetch(k,frameB,p-side).rgb-b0.rgb) < 3.0f) &&\n"
+    "                            all(abs(fetch(k,frameB,p+2*axis).rgb-b0.rgb) < 3.0f) &&\n"
+    "                            all(abs(fetch(k,frameB,p-2*axis).rgb-b0.rgb) < 3.0f))\n"
+    "                            o.rgb = b0.rgb;\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "#endif\n"
     "        if (crossA.x > 1.15f * d && d > 0.0f && abs(rzA(r) - d) < 0.05f * d &&\n"
     "            (keys[KEYS_A(k) + l] | keys[KEYS_A(k) + h]) == 0u) {\n"
     "            const float3 before = fetch(k, frameA, p).rgb;\n"
@@ -6295,9 +6835,64 @@ static const char *MVFG_SOURCE =
     "        }\n"
     "    }\n"
     "#endif\n"
+    "#if CORONA_FG\n"
+    "    if (band != 2u && corona_size(k) && p.y < 540 && !offB) {\n"
+    "        const uint code = keys[TILE_OF(k,r)+3u];\n"
+    "        if (code) {\n"
+    "            const int2 core = int2(code&2047u, (code>>11u)&1023u);\n"
+    "            const float z = rzB(core);\n"
+    "            const float2 move = mB(core);\n"
+    "            const float2 shift = bend(k,keys,float2(core)+0.5f,float4(move,z,1.0f));\n"
+    "            const float2 center = float2(core)+0.5f + 0.5f*move + shift;\n"
+    "            const float2 delta = c/sc-center;\n"
+    "            const float reach = min(length(delta),min(length(delta-0.5f*move),length(delta+0.5f*move)));\n"
+    "            const float2 ax = c/sc + 0.5f*move-shift, bx = c/sc - 0.5f*move-shift;\n"
+    "            if (dot(shift,shift)<2.25f && reach<18.0f && all(min(ax,bx)>=1.0f) && all(max(ax,bx)<float2(k.rsz)-1.0f) &&\n"
+    "                // The emitter body and its pole carry their own motion.\n"
+    "                // Correct only spill over the independently moving background.\n"
+    "                dot(delta,delta)>6.25f && corona_depth(v.z) && v.z<0.78f*z &&\n"
+    "                corona_behind(rzA(int2(ax)),rzB(int2(bx)),0.78f*z,0.78f*z)) {\n"
+    "                const float3 xa=bilinear(k,frameA,ax*sc).rgb, xb=bilinear(k,frameB,bx*sc).rgb;\n"
+    "                const float3 disagreement=abs(xa-xb);\n"
+    "                const float confidence = (1.0f - smoothstep(13.0f,18.0f,reach)) *\n"
+    "                    (1.0f - smoothstep(4.0f,14.0f,max(disagreement.x,max(disagreement.y,disagreement.z))));\n"
+    "                const float3 coreColor = bilinear(k,frameB,(float2(core)+0.5f)*sc).rgb;\n"
+    "                const float3 corrected = (xa+xb)*0.5f, change = corrected-o.rgb;\n"
+    "                const float gain = dot(change,coreColor)/max(1.0f,dot(coreColor,coreColor));\n"
+    "                const float3 residue = abs(change - gain*coreColor);\n"
+    "                // A displaced lamp halo only adds or removes the lamp's own\n"
+    "                // tint. An opaque background edge can have a different color.\n"
+    "                const float magnitude = max(abs(change.x),max(abs(change.y),abs(change.z)));\n"
+    "                const float mismatch = max(max(residue.x,residue.y),residue.z);\n"
+    "                // A small tint change is less reliable than the existing texture.\n"
+    "                float sameLight = smoothstep(7.0f,15.0f,magnitude) *\n"
+    "                    (1.0f-smoothstep(0.5f+0.07f*magnitude,1.2f+0.13f*magnitude,mismatch));\n"
+    "                if (confidence>0 && sameLight>0 && max(o.g,corrected.g)<0.435f*coreColor.g &&\n"
+    "                    min(fetch(k,frameA,p).g,b0.g)<max(xa.g,xb.g)+12.0f &&\n"
+    "                    corona_smooth(k,frameA,qA) && corona_smooth(k,frameB,qB)) {\n"
+    "                    // The ordinary scan samples odd/odd only. The rescue\n"
+    "                    // mask explicitly omits those positions.\n"
+    "                    bool supported = (core.x & core.y & 1) != 0;\n"
+    "                    if (!supported) {\n"
+    "                        // The road resolves the lower half independently.\n"
+    "                        // Fade only new corrections over one projected tile\n"
+    "                        // (8 render pixels), reaching zero on row 539.\n"
+    "                        sameLight *= smoothstep(0.0f,12.0f,539.0f-float(p.y));\n"
+    "                        const float2 b = (float2(core)+0.5f)*sc, a = b+move*sc;\n"
+    "                        supported = corona_radial(k,frameB,b,qB,backdropB) &&\n"
+    "                                    corona_radial(k,frameA,a,qA,bilinear(k,frameA,qA).rgb) &&\n"
+    "                                    corona_radial(k,frameB,b,bx*sc,xb) &&\n"
+    "                                    corona_radial(k,frameA,a,ax*sc,xa);\n"
+    "                    }\n"
+    "                    if (supported) o.rgb=mix(o.rgb,corrected,confidence*sameLight);\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "#endif\n"
     "    // Above the midpoint the separate HUD has no text in the picture, and\n"
     "    // neither ground probe applies. Keep edge pans on the full path.\n"
-    "    if ((k.flags & F_PLANE) != 0u && r.y < int(k.rsz.y / 2u) && !offB) {\n"
+    "    if ((band == 1u || (band == 0u && (k.flags & F_PLANE) != 0u && r.y < int(k.rsz.y / 2u))) && !offB) {\n"
     "#if STABLE_FG\n"
     "        if (!inA && !inB && !filled) o = b0;\n"
     "#endif\n"
@@ -6426,7 +7021,7 @@ static const char *MVFG_SOURCE =
     "        }\n"
     "#endif\n"
     "        outImg.write(out_of(k, o.rgb, b0.a), uint2(p));\n"
-    "        return;\n"
+    "        return true;\n"
     "    }\n"
     "    const int2 gridA = all(k.rszA == k.rsz) ? r : grid_cell(p, k.rszA, k.osz, scA);\n"
     "    const float dA0 = rzA(gridA), dB0 = rzB(r);\n"
@@ -6454,7 +7049,7 @@ static const char *MVFG_SOURCE =
     "    bool rest = true;\n"
     "    if ((k.flags & F_PLANE) != 0u) {\n"
     "        rest = false;\n"
-    "        if (r.y > int(k.rsz.y / 2u) && z0 < 15.0f) {\n"
+    "        if (band != 1u && r.y > int(k.rsz.y / 2u) && z0 < 15.0f) {\n"
     "            const float d = dB0, up = rzB(r - int2(0, 4)), down = rzB(r + int2(0, 4)), fall = (down - up) / (8.0f * max(d, 1e-9f));\n"
     "            rest = fall > 0.001f && fall < 0.04f && abs(up + down - 2.0f * d) < 0.02f * d;\n"
     "#if CAMERA_FG\n"
@@ -6640,7 +7235,7 @@ static const char *MVFG_SOURCE =
     "    // frames, closer than the same plane extrapolated up the screen.\n"
     "    const float3 below = min(a0.rgb, b0.rgb) - o.rgb;\n"
     "    const float dark = min(below.r, min(below.g, below.b));\n"
-    "    if (dark > 36.0f && du < 48.0f && dB0 > 0.0f && r.y > int(k.rsz.y / 2u)\n"
+    "    if (band != 1u && dark > 36.0f && du < 48.0f && dB0 > 0.0f && r.y > int(k.rsz.y / 2u)\n"
     "        && abs(dA0 - dB0) < 0.03f * dB0 && z0 < 8.0f) {\n"
     "        const float up = rzB(r - int2(0,4)), down = rzB(r + int2(0,4));\n"
     "        const float change = down - up;\n"
@@ -6660,7 +7255,7 @@ static const char *MVFG_SOURCE =
     "    // Residual after the short probe. Never touch a brightening or a cut.\n"
     "    const float3 excess = min(a0.rgb, b0.rgb) - o.rgb;\n"
     "    const float residual = dot(excess, float3(0.25f, 0.5f, 0.25f));\n"
-    "    if (residual > max(36.0f, du * 0.75f) && du < 88.0f && min(excess.r, min(excess.g, excess.b)) > 8.0f && dB0 > 0.0f && r.y >= int(3u * k.rsz.y / 4u)\n"
+    "    if (band != 1u && residual > max(36.0f, du * 0.75f) && du < 88.0f && min(excess.r, min(excess.g, excess.b)) > 8.0f && dB0 > 0.0f && r.y >= int(3u * k.rsz.y / 4u)\n"
     "        && abs(dA0 - dB0) < 0.03f * dB0 && z0 < 8.0f) {\n"
     "        // At the lower edge a clamped forward sample biases the plane slope.\n"
     "        // Shift the whole symmetric stencil back, preserving its baseline.\n"
@@ -6721,7 +7316,7 @@ static const char *MVFG_SOURCE =
     "    // Keep cuts, HUD, changed grids, holes, pans and all earlier\n"
     "    // fallback paths when there is no measured source to track.\n"
     "    if (k.flags == (F_DEPTH_INVERTED | F_PLANE) && t == 0.5f && all(k.rszA == k.rsz) &&\n"
-    "        !hole && !filled && !stood && !offB && inA && inB && visB && v.w == 1.0f &&\n"
+    "        band != 1u && !hole && !filled && !stood && !offB && inA && inB && visB && v.w == 1.0f &&\n"
     "        v.z > 0.0f && meters(k, v.z) < 12.0f && dot(v.xy, v.xy) > 4.0f && dot(off, off) < 1.0f) {\n"
     "        const uint at = k.rsz.x * k.rsz.y + uint(r.y) * k.rsz.x + uint(r.x);\n"
     "        const uint src = keys[at] & 0x0fffffffu;\n"
@@ -6732,13 +7327,14 @@ static const char *MVFG_SOURCE =
     "    }\n"
     "#endif\n"
     "    outImg.write(out_of(k, o.rgb, b0.a), uint2(p));\n"
+    "    return true;\n"
     "}\n"
     "kernel void mvfg_resolve(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
     "                         const device uint *keys [[buffer(1)]], constant uint &from [[buffer(4)]], T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
     "                         T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]],\n"
     "                         T dil [[texture(6)]], T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]], T priorImg [[texture(9)]], constant uint &priorState [[buffer(2)]])\n"
     "{\n"
-    "    resolve_body(kc, uint2(id.x, id.y + from), keys, frameA, frameB, depthB, mvB, depthA, mvA, dil, lvl0, outImg, priorImg, priorState);\n"
+    "    resolve_body<0u>(kc, uint2(id.x, id.y + from), keys, frameA, frameB, depthB, mvB, depthA, mvA, dil, lvl0, outImg, priorImg, priorState);\n"
     "}\n"
     "kernel void mvfg_resolve_sdr(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
     "                             const device uint *keys [[buffer(1)]], constant uint &from [[buffer(4)]], T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
@@ -6747,8 +7343,44 @@ static const char *MVFG_SOURCE =
     "{\n"
     "    K k = kc;\n"
     "    k.flags = F_DEPTH_INVERTED | (PLANE_FG ? F_PLANE : 0u);\n"
-    "    resolve_body(k, uint2(id.x, id.y + from), keys, frameA, frameB, depthB, mvB, depthA, mvA, dil, lvl0, outImg, priorImg, priorState);\n"
+    "    resolve_body<0u>(k, uint2(id.x, id.y + from), keys, frameA, frameB, depthB, mvB, depthA, mvA, dil, lvl0, outImg, priorImg, priorState);\n"
     "}\n"
+    "#if ROAD_FG && PLANE_FG && CAMERA_FG && STABLE_FG && HALO_FG == 1 && !defined(MVFG_BASIC_ONLY)\n"
+    "kernel void mvfg_resolve_quick(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
+    "                             const device uint *keys [[buffer(1)]], constant uint &from [[buffer(4)]], device uchar *done [[buffer(5)]], T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
+    "                             T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]],\n"
+    "                             T dil [[texture(6)]], T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]], T priorImg [[texture(9)]], constant uint &priorState [[buffer(2)]])\n"
+    "{\n"
+    "    K k = kc;\n"
+    "    k.flags = F_DEPTH_INVERTED | (PLANE_FG ? F_PLANE : 0u);\n"
+    "    const uint2 gid = uint2(id.x,id.y + from);\n"
+    "    if (gid.x >= k.osz.x || gid.y >= k.osz.y / 2u) return;\n"
+    "    const uint index = gid.y * k.osz.x + gid.x;\n"
+    "    done[index] = resolve_body<3u>(k, uint2(id.x, id.y + from), keys, frameA, frameB, depthB, mvB, depthA, mvA, dil, lvl0, outImg, priorImg, priorState);\n"
+    "}\n"
+    "kernel void mvfg_resolve_above(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
+    "                             const device uint *keys [[buffer(1)]], constant uint &from [[buffer(4)]], device uchar *done [[buffer(5)]], T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
+    "                             T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]],\n"
+    "                             T dil [[texture(6)]], T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]], T priorImg [[texture(9)]], constant uint &priorState [[buffer(2)]])\n"
+    "{\n"
+    "    K k = kc;\n"
+    "    k.flags = F_DEPTH_INVERTED | (PLANE_FG ? F_PLANE : 0u);\n"
+    "    const uint2 gid = uint2(id.x,id.y + from);\n"
+    "    if (gid.x >= k.osz.x || gid.y >= k.osz.y / 2u) return;\n"
+    "    const uint index = gid.y * k.osz.x + gid.x;\n"
+    "    if (done[index]) return;\n"
+    "    resolve_body<1u>(k, uint2(id.x, id.y + from), keys, frameA, frameB, depthB, mvB, depthA, mvA, dil, lvl0, outImg, priorImg, priorState);\n"
+    "}\n"
+    "kernel void mvfg_resolve_below(uint3 id [[thread_position_in_grid]], constant K &kc [[buffer(0)]],\n"
+    "                             const device uint *keys [[buffer(1)]], constant uint &from [[buffer(4)]], T frameA [[texture(0)]], T frameB [[texture(1)]],\n"
+    "                             T depthB [[texture(2)]], T mvB [[texture(3)]], T depthA [[texture(4)]], T mvA [[texture(5)]],\n"
+    "                             T dil [[texture(6)]], T lvl0 [[texture(7)]], texture2d<float, access::write> outImg [[texture(8)]], T priorImg [[texture(9)]], constant uint &priorState [[buffer(2)]])\n"
+    "{\n"
+    "    K k = kc;\n"
+    "    k.flags = F_DEPTH_INVERTED | (PLANE_FG ? F_PLANE : 0u);\n"
+    "    resolve_body<2u>(k, uint2(id.x, id.y + from), keys, frameA, frameB, depthB, mvB, depthA, mvA, dil, lvl0, outImg, priorImg, priorState);\n"
+    "}\n"
+    "#endif\n"
     "#if LIGHT_FG\n"
     "// The shadow of the camera's own car stands still on the screen while the road runs under it, so a sample carried\n"
     "// along with the road brings the light of another place. Close to the camera, on what stands still in the world and\n"
@@ -7114,8 +7746,10 @@ static const char *MVFG_SOURCE =
     "}\n"
     "static inline float4 mem_at(const device uint *m, float2 p, float2 size) { return m[0] == 0u ? float4(0.0f) : mem_four(m, mem_cell_at(m, p, size, lie_at(m, p, size).x)); }\n"
     "static inline float open_part(float2 lie) { return smoothstep(1.1f, 1.95f, lie.y); } // (by degrees towards what hides the road)\n"
-    "template <typename M> static inline float4 lit_at(const M m, float2 p, float2 size) // the light at a place, a colour each, and how sure that is\n"
+    "template <bool open, typename M> static inline float4 lit_sample(const M m, float2 p, float2 size, thread float &unknown, thread float2 &plain) // the light at a place, a colour each, and how sure that is\n"
     "{\n"
+    "    unknown = 0.0f;\n"
+    "    plain = float2(0.0f);\n"
     "    if (m[0] == 0u)\n"
     "        return float4(0.0f);\n"
     "    const float2 at = cell_at(p, size);\n"
@@ -7126,29 +7760,33 @@ static const char *MVFG_SOURCE =
     "    for (uint j = 0u; j < 4u; ++j) {\n"
     "        const uint n = 2u * ((j & 1u) + (j >> 1) * LIT_W);\n"
     "        const float4 v = float4(float2(as_type<half2>(c[n])), float2(as_type<half2>(c[n + 1u])));\n"
-    "        const float w = ((j & 1u) != 0u ? f.x : 1.0f - f.x) * (j > 1u ? f.y : 1.0f - f.y) * v.w;\n"
+    "        const float part = ((j & 1u) != 0u ? f.x : 1.0f - f.x) * (j > 1u ? f.y : 1.0f - f.y);\n"
+    "        if (open) {\n"
+    "            const uint cell = i.y * LIT_W + i.x + (n >> 1);\n"
+    "            const uint near = NEAR_AT + cell;\n"
+    "            const float light = float(as_type<half2>(m[RAW_AT + 3u * cell + 2u]).y);\n"
+    "            const float weight = light > 0.0f ? part : 0.0f;\n"
+    "            plain += float2(light * weight, weight);\n"
+    "            if (as_type<half2>(m[near]).y > 0.0h && as_type<half2>(c[n + 1u]).y < 0.08h)\n"
+    "                unknown += part;\n"
+    "        }\n"
+    "        const float w = part * v.w;\n"
     "        sum += float4(v.rgb * w, w);\n"
     "    }\n"
+    "    if (open) plain.x /= max(plain.y, 1e-4f);\n"
     "    return float4(sum.rgb / max(sum.w, 1e-4f), sum.w);\n"
     "}\n"
-    "template <typename M> static inline float unlit_at(const M m, float2 p, float2 size) // how much of a place shows open road whose light is not known yet\n"
+    "template <typename M> static inline float4 lit_at(const M m, float2 p, float2 size)\n"
     "{\n"
-    "    const float2 at = cell_at(p, size);\n"
-    "    const uint2 i = uint2(at);\n"
-    "    const float2 f = at - float2(i);\n"
-    "    const uint c = i.y * LIT_W + i.x;\n"
-    "    float sum = 0.0f;\n"
-    "    for (uint j = 0u; j < 4u; ++j) {\n"
-    "        const uint n = c + (j & 1u) + (j >> 1) * LIT_W;\n"
-    "        const float w = ((j & 1u) != 0u ? f.x : 1.0f - f.x) * (j > 1u ? f.y : 1.0f - f.y);\n"
-    "        sum += as_type<half2>(m[NEAR_AT + n]).y > 0.0h && as_type<half2>(m[LIT_AT + 2u * n + 1u]).y < 0.08h ? w : 0.0f;\n"
-    "    }\n"
-    "    return sum;\n"
+    "    float unused; float2 unusedPlain;\n"
+    "    return lit_sample<false>(m, p, size, unused, unusedPlain);\n"
     "}\n"
-    "template <typename M> static inline float4 lit_near(const M m, float2 p, float2 size) // the same, from close by where the place itself showed no road\n"
+    "template <typename M> static inline float4 lit_near(const M m, float2 p, float2 size, thread float2 &plain) // the same, from close by where the place itself showed no road\n"
     "{\n"
-    "    float4 l = lit_at(m, p, size);\n"
-    "    if (m[0] != 0u && unlit_at(m, p, size) > 0.05f)\n"
+    "    // The same four taps also tell how much open road is still unlit.\n"
+    "    float unknown;\n"
+    "    float4 l = lit_sample<true>(m, p, size, unknown, plain);\n"
+    "    if (unknown > 0.05f)\n"
     "        return float4(0.0f);\n"
     "    if (l.w > 0.05f || m[0] == 0u)\n"
     "        return l;\n"
@@ -7957,11 +8595,10 @@ static const char *MVFG_SOURCE =
     "// Ground behind the camera's own car that the older frame does not show, and nothing is known of it: the newer frame's\n"
     "// picture of this very place, half way between the brightness of the two. The shadow under the car stays whole there,\n"
     "// and the road looks the same half a step further on. False where it was not that car that hid it.\n"
-    "static inline bool hold_at(const K k, int2 p, constant uint *was, constant uint *now, T frameA, T frameB, T depthA, T mvA, bool newer, float2 at, float2 to, float rz, float way, float2 slope, thread float3 &o)\n"
+    "static inline bool hold_at(const K k, int2 p, constant uint *was, constant uint *now, T frameA, T frameB, T depthA, T mvA, bool newer, float2 at, float2 to, float rz, float way, float2 slope, float2 a, float2 b, thread float3 &o)\n"
     "{\n"
     "    const float2 lim = float2(k.osz), c = float2(p) + 0.5f;\n"
     "    const int2 q = int2(at * float2(k.rszA) / lim);\n"
-    "    const float2 a = plain_at(was, c, lim), b = plain_at(now, c, lim);\n"
     "    // (Or it shows it in a shadow that stays where it is on the screen, and the newer one does not show it any more.)\n"
     "    const bool only = any(to < 1.0f) || any(to >= lim - 1.0f);\n"
     "    // (Spots of light and shade under a tree lie on the road and run along with it. The car's own shadow does not: it is as\n"
@@ -8061,14 +8698,15 @@ static const char *MVFG_SOURCE =
     "static inline Apart apart_at(constant uint *m, float3 shown, float2 p, float2 size)\n"
     "{\n"
     "    const float2 at = cell_at(p, size);\n"
-    "    const int2 i = int2(floor(at));\n"
+    "    // cell_at clamps both components to [0, size of grid - 1.001].\n"
+    "    const uint2 i = uint2(at);\n"
+    "    const uint base = LEVELS_AT + 2u * (i.y * LIT_W + i.x);\n"
     "    const float2 f = at - float2(i);\n"
     "    const float3 l = log(shown + 3.0f);\n"
     "    float4 sum = float4(0.0f);\n"
     "    float2 amid = float2(0.0f);\n"
     "    for (int j = 0; j < 4; ++j) {\n"
-    "        const int2 c = clamp(i + int2(j & 1, j >> 1), int2(0), int2(LIT_W, LIT_H) - 1);\n"
-    "        const uint a = LEVELS_AT + 2u * (uint(c.y) * LIT_W + uint(c.x)), q = m[a];\n"
+    "        const uint a = base + 2u * (uint(j & 1) + uint(j >> 1) * LIT_W), q = m[a];\n"
     "        if (q == 0u)\n"
     "            continue;\n"
     "        const float3 x = unpacked_log(q), y = unpacked_log(m[a + 1u]);\n"
@@ -8130,7 +8768,8 @@ static const char *MVFG_SOURCE =
     "        outImg.write(out_of(k, clamp(strip, 0.0f, 255.0f), fetch(k, frameB, p).a), uint2(p));\n"
     "        return true;\n"
     "    }\n"
-    "    const float4 la = lit_near(was, c, lim), lb = lit_near(now, c, lim);\n"
+    "    float2 own_a, own_b;\n"
+    "    const float4 la = lit_near(was, c, lim, own_a), lb = lit_near(now, c, lim, own_b);\n"
     "#if LAMP_FG > 1\n"
     "    float3 own = float3(0.0f);\n"
     "    // (How much of road_behind counts, and what it says. Nothing where the road beside the car changes as well: a bridge's shadow, a flash.)\n"
@@ -8161,7 +8800,6 @@ static const char *MVFG_SOURCE =
     "    // (Nor in a lamp's light: it was seen in the dark before that, in too few levels.)\n"
     "    const float told = smoothstep(0.1f, 0.3f, max(la.w, lb.w)) * (LAMP_FG ? 1.0f - smoothstep(0.25f, 0.45f, dot(whole, LUM3)) : 1.0f);\n"
     "    float all_ = 0.0f, old = 0.0f, relit = 0.0f, full = 0.0f; // (sum, all_: what the frames show; olds, old: what is remembered)\n"
-    "    const float2 own_a = plain_at(was, c, lim), own_b = plain_at(now, c, lim); // (how bright the two show this very place)\n"
     "    const float relit_ = other_light(k, was, now, slope, pa * sc, pb * sc, lim);\n"
     "    float guessed = 0.0f;\n"
     "    for (int i = 0; i < 2 && !unlit; ++i) {\n"
@@ -8212,7 +8850,7 @@ static const char *MVFG_SOURCE =
     "    }\n"
     "    const float need = 1.0f - 0.9f * smoothstep(0.1f, 0.4f, all_), rest = 1.0f - smoothstep(0.1f, 0.5f, (all_ + old) / max(full, 0.01f));\n"
     "    // (Nothing to go by, or only a sample out of a deep shadow, which made lighter shows what else lay on the road there.)\n"
-    "    const bool hold_ = rest > 0.0f && hold_at(k, p, was, now, frameA, frameB, depthA, mvA, hereB, pa * sc, pb * sc, dG / az, length(step), slope, held);\n"
+    "    const bool hold_ = rest > 0.0f && hold_at(k, p, was, now, frameA, frameB, depthA, mvA, hereB, pa * sc, pb * sc, dG / az, length(step), slope, own_a, own_b, held);\n"
     "    if (all_ + old < (guessed > 0.9f ? max(0.06f * full, 0.01f) : 0.01f)) {\n"
     "        if (!hold_ && cross_ < 0.02f && ours <= 0.0f)\n"
     "            return false;\n"
@@ -8478,6 +9116,160 @@ static const char *MVFG_SOURCE =
     "            faint = (hA & hB & sA & sB & CELL_PLAIN) != 0u;\n"
     "        }\n"
     "    }\n"
+    "#if TRAIL_FG && LAMP_FG > 1\n"
+    "    // A transverse marking can pass a motionless car in the interval\n"
+    "    // between two alike samples of plain road. Look outside the car\n"
+    "    // along the same row of the road and require both views to show\n"
+    "    // that change at the expected time and with the same contrast.\n"
+    "    if (!easy && one && floorA && floorB && onA && onB && all(k.rszA == k.rsz) &&\n"
+    "        k.flags == (F_DEPTH_INVERTED | F_PLANE) && t == 0.5f && (now[0] & 2u) &&\n"
+    "        step.y < -8.0f && a.z < 1.35f && b.z > 0.65f) {\n"
+    "        const float2 at = cell_at(c,lim);\n"
+    "        constant uint *edge = now + SIDE_AT + 2u * LIT_H;\n"
+    "        if (edge[1] > edge[0] && at.x >= float(edge[0])-5.0f && at.x <= float(edge[1])+5.0f &&\n"
+    "            at.y >= float(edge[2])-16.0f && at.y <= float(edge[2])+8.0f &&\n"
+    "            all(pa >= 1.0f) && all(pa < s-1.0f) && all(pb >= 1.0f) && all(pb < s-1.0f) &&\n"
+    "            rzA(int2(pa)) > 1.12f*dG/a.z) {\n"
+    "            bool valid;\n"
+    "            const float2 car = older_motion(k,mvA,int2(pa),valid);\n"
+    "            const float2 flow = mB(int2(pb)) - step;\n"
+    "            const float d = dG/b.z;\n"
+    "            if (valid && dot(car,car) < 0.25f && dot(flow,flow) < 2.25f &&\n"
+    "                max(abs(rzA(int2(pb))-d),abs(rzB(int2(pb))-d)) < 0.03f*d) {\n"
+    "                const float3 x = fetch(k,frameA,p).rgb, y = fetch(k,frameB,p).rgb;\n"
+    "                const float3 old = bilinear(k,frameA,pb*sc).rgb, seen = bilinear(k,frameB,pb*sc).rgb;\n"
+    "                const float top = dot(old,LUM3), low = dot(seen,LUM3);\n"
+    "                if (abs(step.x) > 0.15f*abs(step.y) && top > 24.0f && low > 8.0f && low < 0.70f*top &&\n"
+    "                    all(max(abs(x-old),abs(y-old)) < 0.22f*top) &&\n"
+    "                    all(abs(old*(low/top)-seen) < 6.0f)) {\n"
+    "                    const float2 across = float2(copysign(0.055f*s.x,-step.x),0.0f);\n"
+    "                    const float2 u = pa + across/a.z, v = pb + across/b.z;\n"
+    "                    if (all(u >= 1.0f) && all(u < s-1.0f) && all(v >= 1.0f) && all(v < s-1.0f) &&\n"
+    "                        abs(rzA(int2(u))*a.z-dG) < 0.03f*dG && abs(rzB(int2(v))*b.z-dG) < 0.03f*dG) {\n"
+    "                        const float3 left = bilinear(k,frameA,u*sc).rgb, right = bilinear(k,frameB,v*sc).rgb;\n"
+    "                        const float3 before = bilinear(k,frameA,v*sc).rgb;\n"
+    "                        if (all(abs(left-right) < 14.0f) && all(abs(before*(low/top)-right) < 12.0f) &&\n"
+    "                            dot(right,LUM3) < 0.72f*dot(before,LUM3)) {\n"
+    "                            outImg.write(out_of(k,seen,fetch(k,frameB,p).a),uint2(p));\n"
+    "                            return 1u;\n"
+    "                        }\n"
+    "                    }\n"
+    "                }\n"
+    "                const float4 col = float4(dot(x,LUM3), dot(y,LUM3), top, low);\n"
+    "                const bool movedPaint = max(col.x,col.y) > 1.40f*min(col.x,col.y);\n"
+    "                const bool crossed = movedPaint && max(top,low) > 1.35f*min(top,low);\n"
+    "                // Matching projected colors alone cannot distinguish a\n"
+    "                // turning stripe from a change in illumination. Require\n"
+    "                // little rotation for this extra same-row comparison.\n"
+    "                const bool alike = min(top,low) > 16.0f && all(abs(old-seen) < 0.18f*top+1.0f) &&\n"
+    "                    (keys[CAM_AT(k) + CAM_GOOD] & 2u) && as_type<float>(keys[CAM_AT(k) + CAM_TURN]) < 0.003f;\n"
+    "                const bool repeated = min(col.x,col.y) > 1.25f*max(top,low) && all(abs(x-y) < 4.0f);\n"
+    "                if (abs(step.x) < 0.80f*abs(step.y) && min(col.x,col.y) > 10.0f &&\n"
+    "                    (crossed || (alike && (movedPaint || repeated)))) {\n"
+    "                    // Compare both sides at the same world-space separation.\n"
+    "                    // The light can differ between the two rows even when a\n"
+    "                    // painted stripe keeps its local contrast across them.\n"
+    "                    const float2 dx = float2(0.022f*lim.x,0.0f);\n"
+    "                    const float2 base = pb*sc;\n"
+    "                    float4 road = float4(0.0f);\n"
+    "                    float2 ratios = float2(0.0f);\n"
+    "                    bool steadySides = true;\n"
+    "                    float2 weakest = float2(1.0e6f), strongest = float2(0.0f);\n"
+    "                    // Lane paint may lie above a narrow piece of trim. Keep\n"
+    "                    // the ordinary resolve unless the whole footprint and\n"
+    "                    // the projected sample both belong to the moving road.\n"
+    "                    const float2 moved = lvl0.read(uint2(r)).xy;\n"
+    "                    const float4 layerA = rz_of4(k,depthA.gather(nearClamp,c/lim));\n"
+    "                    const float4 layerB = rz_of4(k,depthB.gather(nearClamp,c/lim));\n"
+    "                    const bool clear = all(max(abs(layerA-dG),abs(layerB-dG)) < 0.04f*dG);\n"
+    "                    bool ground = clear && length(moved-step) < 0.25f*length(step)+1.5f;\n"
+    "                    // The stationary bumper can win motion dilation even\n"
+    "                    // below its last depth sample. Both floor motions must\n"
+    "                    // agree. A changing stripe also has to extend through\n"
+    "                    // the row below in both frames.\n"
+    "                    if (!ground && clear && alike && dot(moved,moved) < 0.25f) {\n"
+    "                        const float2 u = mA(ia), v = mB(r);\n"
+    "                        const int2 upper = p-int2(0,1), lower = p+int2(0,1);\n"
+    "                        ground = dot(u,step) > 0.5f*dot(step,step) && length(u-v) < 1.5f &&\n"
+    "                            all(max(abs(fetch(k,frameA,upper).rgb-x),abs(fetch(k,frameB,upper).rgb-y)) < 3.0f) &&\n"
+    "                            (repeated || all(max(abs(fetch(k,frameA,lower).rgb-x),abs(fetch(k,frameB,lower).rgb-y)) < 3.0f));\n"
+    "                    }\n"
+    "                    // At the first road row, the top pair may still touch\n"
+    "                    // the car. Keep trim unless both colors continue into\n"
+    "                    // a fully exposed road footprint immediately below.\n"
+    "                    if (!clear && dot(moved,moved) < 0.25f) {\n"
+    "                        const float2 down = (c + float2(0.0f,sc.y))/lim;\n"
+    "                        const float4 da = rz_of4(k,depthA.gather(nearClamp,down));\n"
+    "                        const float4 db = rz_of4(k,depthB.gather(nearClamp,down));\n"
+    "                        const int2 lower = p+int2(0,1);\n"
+    "                        ground = all(max(abs(da-dG),abs(db-dG)) < 0.04f*dG) &&\n"
+    "                            all(max(abs(fetch(k,frameA,lower).rgb-x),abs(fetch(k,frameB,lower).rgb-y)) < 3.0f);\n"
+    "                    }\n"
+    "                    for (int i=0; i<2; ++i) {\n"
+    "                        const float2 e = (i == 0 ? -dx : dx);\n"
+    "                        const float2 q = c+e, z = base+e/b.z;\n"
+    "                        const int2 qr = int2(q/sc), zr = int2(z/sc);\n"
+    "                        ground = ground && q.x > 1.0f && q.x < lim.x-1.0f && z.x > 1.0f && z.x < lim.x-1.0f &&\n"
+    "                            max(abs(rzA(qr)-dG),abs(rzB(qr)-dG)) < 0.04f*dG &&\n"
+    "                            max(abs(rzA(zr)-d),abs(rzB(zr)-d)) < 0.04f*d;\n"
+    "                        const float3 sideA = bilinear(k,frameA,q).rgb, sideB = bilinear(k,frameB,q).rgb;\n"
+    "                        const float4 value = float4(dot(sideA,LUM3),dot(sideB,LUM3),\n"
+    "                                                   dot(bilinear(k,frameA,z).rgb,LUM3),dot(bilinear(k,frameB,z).rgb,LUM3));\n"
+    "                        const float2 lit = max(value.xz,value.yw);\n"
+    "                        // A crossing shadow can brighten one side as the other\n"
+    "                        // darkens. Their mean can stay fixed while the light on\n"
+    "                        // the paint changes. Require stable color on each side,\n"
+    "                        // including when one light replaces another at equal luma.\n"
+    "                        steadySides = steadySides && all(abs(sideA-sideB) < 1.0f+0.24f*min(value.x,value.y));\n"
+    "                        ratios[i] = value.w/max(value.z,1.0f);\n"
+    "                        road += 0.5f*value;\n"
+    "                        weakest = min(weakest,lit);\n"
+    "                        strongest = max(strongest,lit);\n"
+    "                    }\n"
+    "                    const float4 stripe = col/max(road,1.0f);\n"
+    "                    const bool supported = ground && all(weakest > 12.0f) && all(strongest < 1.32f*weakest);\n"
+    "                    if (supported && !crossed && steadySides && max(road.x,road.y) < 1.18f*min(road.x,road.y)) {\n"
+    "                        const float3 paint = col.x > col.y ? x : y;\n"
+    "                        const float3 predicted = seen * (max(road.x,road.y)/max(road.z,1.0f));\n"
+    "                        // Both projected samples can land inside a dash. Keep\n"
+    "                        // the matching lit endpoint only if both rows have\n"
+    "                        // the same contrast against the road on both sides.\n"
+    "                        if (movedPaint && min(stripe.x,stripe.y) < 1.30f && max(stripe.x,stripe.y) > 1.65f &&\n"
+    "                            min(stripe.z,stripe.w) > 1.65f && all(abs(ratios-1.0f) < 0.24f) &&\n"
+    "                            all(abs(paint-predicted) < 0.15f*dot(paint,LUM3)+1.0f)) {\n"
+    "                            outImg.write(out_of(k,paint,fetch(k,frameB,p).a),uint2(p));\n"
+    "                            return 1u;\n"
+    "                        }\n"
+    "                        // A band across a stripe can cancel the contrast\n"
+    "                        // change. The shoulders must independently measure\n"
+    "                        // the same attenuation. Reject a mark unlike the one\n"
+    "                        // seen through the band at the projected position.\n"
+    "                        const bool arriving = clear && movedPaint && abs(stripe.x-1.0f) < 0.22f &&\n"
+    "                            abs(stripe.z-stripe.x) < 0.22f && abs(stripe.y-stripe.w) < 0.16f*stripe.y;\n"
+    "                        if ((arriving || (repeated && stripe.x > 1.65f)) && stripe.y > 1.65f &&\n"
+    "                            stripe.z < 1.25f && stripe.w > 1.65f &&\n"
+    "                            all(ratios > 0.30f) && all(ratios < 0.66f) && abs(ratios.x-ratios.y) < 0.09f) {\n"
+    "                            const float3 attenuated = paint * (0.5f * (ratios.x+ratios.y));\n"
+    "                            if (all(abs(attenuated-predicted) < 0.12f*dot(attenuated,LUM3)+1.0f)) {\n"
+    "                                outImg.write(out_of(k,attenuated,fetch(k,frameB,p).a),uint2(p));\n"
+    "                                return 1u;\n"
+    "                            }\n"
+    "                        }\n"
+    "                    }\n"
+    "                    if (supported && crossed &&\n"
+    "                        all(max(stripe.xz,stripe.yw) > 1.55f) && all(min(stripe.xz,stripe.yw) < 1.34f)) {\n"
+    "                        const float3 choice = abs(stripe.x-stripe.w)<abs(stripe.y-stripe.w) ? x : y;\n"
+    "                        const float3 estimate = seen * (max(road.x,road.y)/max(max(road.z,road.w),1.0f));\n"
+    "                        if (all(abs(choice-estimate) < 0.18f*dot(choice,LUM3)+2.0f)) {\n"
+    "                            outImg.write(out_of(k,choice,fetch(k,frameB,p).a),uint2(p));\n"
+    "                            return 1u;\n"
+    "                        }\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "#endif\n"
     "    // What the frames carried to this place must be that ground too: a post or a trunk stands still in the world as the\n"
     "    // road does, and has to stay in front of it.\n"
     "    const uint seat = uint(r.y) * k.rsz.x + uint(r.x);\n"
@@ -9222,6 +10014,35 @@ static int fw_overlay_mode(const char *once, const char *jitter, const char *sam
     return samples && strtof(samples, NULL) >= 5.0f ? 1 : 2;
 }
 
+// Optional resolve specializations. Publish them as a set only after the
+// regular pipelines are available. All accesses thereafter are read-only.
+static id<MTLComputePipelineState> fg_parts[3];
+static atomic_int fg_parts_ready, fg_discard_road;
+enum { FG_PART_WIDTH = 1920, FG_PART_HEIGHT = 1080 };
+static id<MTLBuffer> fg_covered;
+static void fg_build_parts(id<MTLLibrary> library)
+{
+    NSString *names[3] = {@"mvfg_resolve_quick", @"mvfg_resolve_above", @"mvfg_resolve_below"};
+    id<MTLComputePipelineState> parts[3] = {nil};
+    for (int i = 0; i < 3; ++i) {
+        id<MTLFunction> f = [library newFunctionWithName:names[i]];
+        NSError *error = nil;
+        parts[i] = f ? [device newComputePipelineStateWithFunction:f error:&error] : nil;
+        if (!parts[i] || parts[i].maxTotalThreadsPerThreadgroup < 64) {
+            fprintf(stderr, "victory_metal: %s unavailable, keeping the full resolve (%s)\n",
+                    names[i].UTF8String, error.localizedDescription.UTF8String ?: "unsupported layout");
+            return;
+        }
+    }
+    // Allocate once here so a memory-constrained frame never starts
+    // another allocation on the present thread. Each upper byte is
+    // assigned in stage 5 and consumed in stage 6 on the title queue.
+    fg_covered = [device newBufferWithLength:FG_PART_WIDTH * (FG_PART_HEIGHT / 2)
+                                     options:MTLResourceStorageModePrivate];
+    if (!fg_covered) return;
+    for (int i = 0; i < 3; ++i) fg_parts[i] = parts[i];
+    atomic_store_explicit(&fg_parts_ready, 1, memory_order_release);
+}
 static id<MTLComputePipelineState> fg_pipe[22];
 static atomic_int fg_pipe_state; // 0 not asked for, 1 being built, 2 built, 3 not built
 // The passes are built on another thread, asked for at the first present with the generator on (the title is loading
@@ -9242,7 +10063,7 @@ static BOOL fg_pipelines(void)
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *e = nil;
             u64 start = now_ns();
-            BOOL ok = NO;
+            BOOL ok = NO, basicOnly = NO;
         again: ;
             const int road = fg_road();
             MTLCompileOptions *opts = [MTLCompileOptions new];
@@ -9269,6 +10090,11 @@ static BOOL fg_pipelines(void)
             if (fg_edges()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_EDGES=1: uncovered parts settle on the farther surface, still parts blend in\n");
             if (fg_rim()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_RIM=1: a shadow fixed to the camera holds its place at the bottom edge\n");
             if (fg_fill()) fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_FILL=1: gaps filled from surrounding background, cut fallback below %u%% depth agreement\n", (unsigned)FG_CUT_PCT);
+            if (basicOnly) {
+                NSMutableDictionary *defs = [opts.preprocessorMacros mutableCopy];
+                defs[@"MVFG_BASIC_ONLY"] = @1;
+                opts.preprocessorMacros = defs;
+            }
             id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:MVFG_SOURCE] options:opts error:&e];
             static NSString *names[22] = {@"mvfg_prep", @"mvfg_keys", @"mvfg_scatter", @"mvfg_tiled", @"mvfg_resolve_sdr", @"mvfg_resolve", @"mvfg_cut",
                                           @"mvfg_steps", @"mvfg_keys_a", @"mvfg_scatter_a", @"mvfg_light_sdr", @"mvfg_light",
@@ -9279,6 +10105,13 @@ static BOOL fg_pipelines(void)
                 id<MTLFunction> f = [l newFunctionWithName:names[i]];
                 fg_pipe[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
                 if (!fg_pipe[i]) ok = NO;
+            }
+            if (!ok && road && fg_stable() && !basicOnly) {
+                // An older compiler can reject an optional entry point
+                // while still supporting the ordinary road passes.
+                basicOnly = YES;
+                e = nil;
+                goto again;
             }
             if (!ok && road) {
                 fprintf(stderr, "victory_metal: framegen: the passes of VICTORY_FRAMEGEN_ROAD=1 did not build (%s); going on without them\n", e.localizedDescription.UTF8String ?: "?");
@@ -9295,6 +10128,8 @@ static BOOL fg_pipelines(void)
                     atomic_store(&fw_ready, 1);
                 } else fprintf(stderr, "victory_metal: wire motion unavailable, keeping the normal overlay\n");
             }
+            if (ok && road && fg_stable() && !basicOnly)
+                fg_build_parts(l);
         });
     }
     return atomic_load(&fg_pipe_state) == 2;
@@ -9733,13 +10568,22 @@ static void bm_light_pass(id<MTLComputeCommandEncoder> c, id<MTLTexture> t, id<M
     [c dispatchThreads:MTLSizeMake(BM_W, BM_H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 }
 // The generation's command buffer is its own, so its GPU time is the generation's alone.
-static void fg_timed(id<MTLCommandBuffer> commands)
+static void fg_timed(id<MTLCommandBuffer> commands, BOOL usedParts)
 {
     [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
         if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
             atomic_fetch_add(&fg_gpu_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
             atomic_fetch_add(&fg_gpu_n, 1);
+            if (usedParts) atomic_fetch_add_explicit(&fg_split_done, 1, memory_order_relaxed);
         } else if (done.status == MTLCommandBufferStatusError) {
+            // Do not treat a failed command as prior road history.
+            // Only the submitter touches fg_road_slot.
+            atomic_store_explicit(&fg_discard_road, 1, memory_order_release);
+            // A pipeline may build but fail on first execution. Do not
+            // submit another split pair once that failure is known.
+            // Previously encoded pairs still own the same resources.
+            if (usedParts && atomic_exchange_explicit(&fg_parts_ready, 0, memory_order_acq_rel))
+                fprintf(stderr, "victory_metal: framegen: split generation failed, keeping the full resolve\n");
             static _Atomic u64 said;
             if (atomic_fetch_add(&said, 1) < 4)
                 fprintf(stderr, "victory_metal: framegen: its command buffer failed: code %ld, %s\n", (long)done.error.code,
@@ -9784,6 +10628,16 @@ static BOOL fg_generate(int a, int b, int prev)
         if (!(fg_road_mem[i] = fg_buf(fg_road_mem[i], FG_ROAD_BYTES))) return NO;
     struct fg_k k = { { ib->rsz[0], ib->rsz[1] }, { ia->rsz[0], ia->rsz[1] }, { (uint32_t)pb.width, (uint32_t)pb.height },
                       { ib->vscale[0], ib->vscale[1] }, { ia->vscale[0], ia->vscale[1] }, 0.5f, 0, flags, ib->planes[0], ib->planes[1], 0 };
+    // Only the standard, same-grid SDR pair uses these kernels. With
+    // even heights the exact render-grid midpoint is output row 540.
+    const BOOL useParts = road && flags == (1u | FG_PLANE_BIT) &&
+        k.rsz[0] == 1280 && k.rsz[1] == 720 && k.rsz_a[0] == k.rsz[0] && k.rsz_a[1] == k.rsz[1] &&
+        k.osz[0] == FG_PART_WIDTH && k.osz[1] == FG_PART_HEIGHT &&
+        (pf == MTLPixelFormatRGBA8Unorm || pf == MTLPixelFormatBGRA8Unorm) &&
+        atomic_load_explicit(&fg_parts_ready, memory_order_acquire);
+    if (road && atomic_load_explicit(&fg_discard_road, memory_order_acquire) &&
+        atomic_exchange_explicit(&fg_discard_road, 0, memory_order_acq_rel))
+        fg_road_slot = -1;
     // The previous real picture is protected from reuse by fg_write_slot.
     // It can veto a reversal, never supply color to the new picture.
     id<MTLTexture> prior = pa;
@@ -9847,13 +10701,24 @@ static BOOL fg_generate(int a, int b, int prev)
             for (int i = 0; i < 3 && stages[s][i].pass >= 0; i++) {
                 const int pass = stages[s][i].pass;
                 MTLSize n = groups[pass];
+                id<MTLComputePipelineState> pipeline = fg_pipe[pass];
                 if (pass == resolve) {
-                    const uint32_t from = stages[s][i].from * 8;
+                    uint32_t from = stages[s][i].from * 8;
                     if (!stages[s][i].rows) continue;
-                    [c setBytes:&from length:sizeof from atIndex:4];
                     n.height = stages[s][i].rows;
+                    if (useParts) {
+                        // Both upper passes cover the same rows. The barrier
+                        // between stages 5 and 6 keeps their writes ordered.
+                        // The lower pass starts at the exact output midpoint.
+                        const uint32_t mid = k.osz[1] / 2;
+                        from = s == 12 ? mid : 0;
+                        n.height = (mid + 7) / 8;
+                        pipeline = fg_parts[s == 5 ? 0 : s == 6 ? 1 : 2];
+                        if (s != 12) [c setBuffer:fg_covered offset:0 atIndex:5];
+                    }
+                    [c setBytes:&from length:sizeof from atIndex:4];
                 }
-                [c setComputePipelineState:fg_pipe[pass]];
+                [c setComputePipelineState:pipeline];
                 [c dispatchThreadgroups:n threadsPerThreadgroup:pass == 21 ? g32 : pass == 3 || pass == 7 || pass == 13 || pass == 14 || pass == 16 ? g16 : g8];
             }
         }
@@ -9936,7 +10801,7 @@ static BOOL fg_generate(int a, int b, int prev)
                         n[0], n[1], n[2], n[3] & 0x7fffffffu, (way[36] & 2u) != 0, ahead, turn * 57.29578f, ground[0] != 0);
         }];
     }
-    fg_timed(commands);
+    fg_timed(commands, useParts);
     if (fg_own_queue()) fg_made_at[b] = fg_signal(commands);
     [commands commit];
     return YES;
@@ -10008,7 +10873,7 @@ static BOOL fg_interpolate(int a, int b, BOOL reset)
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         if (!commands) return NO;
         [fi encodeToCommandBuffer:commands];
-        fg_timed(commands);
+        fg_timed(commands, NO);
         if (fg_own_queue()) fg_made_at[b] = fg_signal(commands);
         [commands commit];
         return YES;
@@ -10023,6 +10888,9 @@ static void fg_report(void)
 {
     u64 real = atomic_load(&fg_n_real), n = atomic_load(&fg_gpu_n);
     if (!real || real % 300) return;
+    const u64 split = atomic_load_explicit(&fg_split_done, memory_order_relaxed);
+    if (split)
+        fprintf(stderr, "victory_metal: framegen: %llu split resolves completed with GPU timing\n", split);
     if (atomic_load(&fg_n_hitch))
         fprintf(stderr, "victory_metal: framegen: %llu MVFG resets after long frame gaps\n", atomic_load(&fg_n_hitch));
     if (fg_fill() && fg_cut_log() && fg_mode() == 2) fprintf(stderr, "victory_metal: framegen: cuts found: %llu (the newer frame shown in place of a generated one); of %llu pairs the camera's step was known in %llu, 0.12 m and more in %llu, the ground in %llu\n",
@@ -10130,7 +10998,7 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
                 double at = shown.presentedTime, told = (double)now_ns() * 1e-9;
                 if (rhythm == 2) { if (generated) fg_turn_seen(couple, at, hand); else fg_turn_shown(couple, at, half); }
                 fg_presented(generated, half > 0.0, at);
-                if (at > 0.0) mod_feedback(mod_frame, MOD_SEEN);
+                if (fg_display_time(at)) mod_feedback(mod_frame, MOD_SEEN);
                 if (fg_times()) fprintf(stderr, "victory_metal: framegen times: %llu %s handed %.4f hold %.4f shown %.4f own %d pace %d told %.4f half %.4f put %.4f woke %.4f drawable %.4f through %.4f side %d\n",
                                         n, generated ? "made" : "title", handed, hold, at, own, rhythm, told, half, put, woke, drawable_at, through_at, side);
             }];
@@ -10145,7 +11013,7 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
             }];
         } else if (mod_frame) {
             [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-                if (shown.presentedTime > 0.0) mod_feedback(mod_frame, MOD_SEEN);
+                if (fg_display_time(shown.presentedTime)) mod_feedback(mod_frame, MOD_SEEN);
             }];
         }
         if (half > 0.0) {} // below
@@ -10664,7 +11532,7 @@ static NTSTATUS present(void *p)
         }
         const u64 mod_frame = mod_encoded(mod_draw_panel(encoder, target, mods));
         if (mod_frame) [drawable addPresentedHandler:^(id<MTLDrawable> shownFrame) {
-            if (shownFrame.presentedTime > 0.0) mod_feedback(mod_frame, MOD_SEEN);
+            if (fg_display_time(shownFrame.presentedTime)) mod_feedback(mod_frame, MOD_SEEN);
         }];
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
@@ -13612,12 +14480,13 @@ static const char *CLAMP_SOURCE =
     "#endif\n"
     "kernel void clamp_batch(device const ClampJob *jobs [[buffer(0)]], device atomic_uint *budget [[buffer(1)]],\n"
     "                        device uchar *dest_base [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],\n"
-    "                        uint lane [[thread_index_in_threadgroup]] CUTS) {\n"
+    "                        uint lane [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],\n"
+    "                        uint groups [[simdgroups_per_threadgroup]] CUTS) {\n"
     "    ClampJob r = jobs[tg];\n"
     "    device const uchar *args = (device const uchar *)r.in_gpu;\n"
     "    device const uint *count = (device const uint *)r.count_gpu;\n"
     "    device uint *dest = (device uint *)(dest_base + r.out_off);\n"
-    "    threadgroup uint costs[64];\n"
+    "    threadgroup uint costs[64], subtotal[2];\n"
     "    uint walked = r.counted ? min(r.records, count[0]) : r.records;\n"
     "    uint words = r.kind >= 4 ? 8u : 5u;\n"
     "    for (uint tile = 0; tile < (r.records + 63) / 64; tile++) {\n"
@@ -13629,13 +14498,25 @@ static const char *CLAMP_SOURCE =
     "            for (uint j = 0; j < words; j++) d[j] = 0;\n"
     "        }\n"
     "        costs[lane] = cost;\n"
+    "        // A record costs at most 2^26. Each half fits in a uint, but a\n"
+    "        // full tile can cost exactly 2^32. Keep the two totals separate.\n"
+    "        if (groups == 2u) {\n"
+    "            uint sum = simd_sum(cost);\n"
+    "            if (simd_is_first()) subtotal[sg] = sum;\n"
+    "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        if (lane == 0 && tile * 64 < walked) {\n"
     "            uint used = atomic_load_explicit(budget, memory_order_relaxed);\n"
     "            uint left = (1u << 27) - min(used, 1u << 27);\n"
     "            uint spent = 0;\n"
-    "            for (uint i = 0; i < 64; i++) {\n"
-    "                if (costs[i] > left) { costs[i] = 0xffffffffu; left = 0; } else { left -= costs[i]; spent += costs[i]; }\n"
+    "            if (groups == 2u && subtotal[0] <= left && subtotal[1] <= left - subtotal[0]) {\n"
+    "                spent = subtotal[0] + subtotal[1];\n"
+    "            } else {\n"
+    "                // Near the cap, cut in record order from the first miss.\n"
+    "                const uint live = min(64u, walked - tile * 64u);\n"
+    "                for (uint i = 0; i < live; i++) {\n"
+    "                    if (costs[i] > left) { costs[i] = 0xffffffffu; left = 0; } else { left -= costs[i]; spent += costs[i]; }\n"
+    "                }\n"
     "            }\n"
     "            if (spent) atomic_fetch_add_explicit(budget, spent, memory_order_relaxed);\n"
     "        }\n"
@@ -14149,6 +15030,170 @@ static const char *AMBIENT_SOURCE =
     "#endif\n"
     "        if (near_edge) { front = recovered.xyz; front_n = recovered.w; }\n"
     "        else { back = recovered.xyz; back_n = recovered.w; }\n"
+    "#if AMBIENT_AREA && AMBIENT_COVERAGE\n"
+    "        // A narrow lit strip can straddle two half-size pixels and\n"
+    "        // vanish from all pure samples. Only try to separate its light\n"
+    "        // if no clean continuation was found and multiple footprints\n"
+    "        // support it. Require both layers to explain every measured\n"
+    "        // value, including the samples of the background alone.\n"
+    "        float pure = near_edge ? back_n : front_n;\n"
+    "        float area = near_edge ? near_n : float(samples) - near_n;\n"
+    "        // A 2x2 source aligned on one axis but not the other contributes\n"
+    "        // two neighboring half-covered samples. Require a distinct depth\n"
+    "        // layer, a full sample of area and a tighter local fit in this case.\n"
+    "        bool separate = cells[next].z > 0.0f && cells[next + 1u].z > 1.5f * cells[next].z;\n"
+    "        bool pair = separate && pure + 2.0f == float(samples) && area == 1.0f;\n"
+    "        bool split = separate && area <= 0.5f && pure + 2.0f >= float(samples) &&\n"
+    "                     metal::all(a.count >= 3u);\n"
+    "        // One quarter sample alone is ambiguous. Reject it before fitting\n"
+    "        // unless it lies exactly at a corner of the measured 10x10 grid.\n"
+    "        if (split && area < 0.5f) {\n"
+    "            uint want = near_edge ? 1u : 3u;\n"
+    "            split = GX==64u && GY==36u && s.width==640u && s.height==360u &&\n"
+    "                    area==0.25f && pure+1.0f==float(samples) &&\n"
+    "                    (uint(mask[0])==want || uint(mask[9])==want ||\n"
+    "                     uint(mask[90])==want || uint(mask[99])==want);\n"
+    "        }\n"
+    "        bool tiny = pair || split;\n"
+    "        if (recovered.w == 0.0f && pure >= 0.5f * float(samples) && (tiny || pure + 3.0f <= float(samples))) {\n"
+    "            float3 known = (near_edge ? back : front) / pure;\n"
+    "            float3 inferred = known + (all - known) * (float(samples) / area);\n"
+    "            bool evidence = any(abs(inferred - known) > 0.15f * max(max(inferred, known), float3(0.01f)));\n"
+    "            // A narrow opening can run through a shaded patch where\n"
+    "            // both layers have the same color. Dropping its geometry\n"
+    "            // there changes the reach of neighboring lights. Follow a\n"
+    "            // straight mixed edge only through matching depths. Keep\n"
+    "            // the *local* color only if a nearby segment has contrast.\n"
+    "            if (!tiny && !evidence && metal::all(abs(inferred - known) <= 0.001f * max(known, float3(0.01f)))) {\n"
+    "                uint confirmed = 0u;\n"
+    "                for (uint side = 0u; side < 4u; ++side) {\n"
+    "                    uint axis = side & 1u, across = 1u - axis;\n"
+    "                    if (lane >= a.count[across]) continue;\n"
+    "                    int step = side < 2u ? -1 : 1;\n"
+    "                    uint2 p = uint2(0);\n"
+    "                    p[axis] = step < 0 ? 0u : a.count[axis] - 1u;\n"
+    "                    p[across] = lane;\n"
+    "                    uint mixed = uint(mask[p.y * a.count.x + p.x]);\n"
+    "                    if (mixed == 0u || mixed >= 4u) continue;\n"
+    "                    int2 there = int2(at);\n"
+    "                    for (int n = 0; n < 4; ++n) {\n"
+    "                        there[axis] += step;\n"
+    "                        if (there[axis] < 0 || there[axis] >= int(axis == 0u ? GX : GY)) break;\n"
+    "                        uint q = uint(there.y) * GX + uint(there.x), tag = NEXT_AT + q * 4u;\n"
+    "                        Area b = cell_area(uint2(there), uint2(s.width, s.height));\n"
+    "                        if (any(b.span != b.count) || b.count[across] != a.count[across]) break;\n"
+    "                        float4 f = cells[tag], g = cells[tag + 1u];\n"
+    "                        if (!(f.w > 0.0f && g.w > 0.0f &&\n"
+    "                            abs(f.z - cells[next].z) < 0.05f * f.z && abs(g.z - cells[next+1u].z) < 0.05f * g.z)) break;\n"
+    "                        p[axis] = step < 0 ? b.count[axis] - 1u : 0u;\n"
+    "                        device const uchar *m = (device const uchar *)(cells + MASK_AT) + q * 576u;\n"
+    "                        if (uint(m[p.y * b.count.x + p.x]) != mixed) break;\n"
+    "                        uint2 other = p;\n"
+    "                        other[across] = lane < b.count[across] / 2u ? b.count[across]-1u : 0u;\n"
+    "                        if (uint(m[other.y * b.count.x + other.x]) != (near_edge ? 0u : 4u)) break;\n"
+    "                        float3 r = radiance.read(b.origin + p).xyz;\n"
+    "                        float3 t = radiance.read(b.origin + other).xyz;\n"
+    "                        if (metal::all(min(r, t) >= 0.0f) && luma(max(r, t)) < 20.0f &&\n"
+    "                            any(abs(r - t) > 0.15f * max(max(r, t), float3(0.01f)))) {\n"
+    "                            confirmed = 1u;\n"
+    "                            break;\n"
+    "                        }\n"
+    "                        p[axis] = step < 0 ? 0u : b.count[axis]-1u;\n"
+    "                        if (uint(m[p.y * b.count.x + p.x]) != mixed) break;\n"
+    "                    }\n"
+    "                }\n"
+    "                evidence = simd_max(confirmed) != 0u;\n"
+    "            }\n"
+    "            if (evidence && metal::all(inferred >= -0.001f) && luma(inferred) < 20.0f) {\n"
+    "                float3 other = max(inferred, float3(0.0f));\n"
+    "                uint wrong = 0u;\n"
+    "                for (uint k = lane; k < samples; k += size.x) {\n"
+    "                    float part = float(mask[k]) * 0.25f;\n"
+    "                    float3 expected = mix(known, other, near_edge ? part : 1.0f - part);\n"
+    "                    // This path already requires a.span == a.count, so\n"
+    "                    // the radiance position also gives the local mask index.\n"
+    "                    uint2 pos = area_pos(a, k);\n"
+    "                    float3 value = radiance.read(pos).xyz;\n"
+    "                    if (pair && part > 0.0f && part < 1.0f) {\n"
+    "                        uint w = a.count.x, x = pos.x - a.origin.x;\n"
+    "                        if (part != 0.5f ||\n"
+    "                            !((x > 0u && mask[k-1u] == 2u) || (x + 1u < w && mask[k+1u] == 2u) ||\n"
+    "                              (k >= w && mask[k-w] == 2u) || (k + w < samples && mask[k+w] == 2u))) wrong = 1u;\n"
+    "                    }\n"
+    "                    float3 limit = max((tiny ? 0.02f : 0.0625f) * expected, float3(0.0005f));\n"
+    "                    // A 2x2 emitter centered on a cell boundary puts half\n"
+    "                    // its area on each side. Require matching depth layers,\n"
+    "                    // the same mixed texel and the same background one\n"
+    "                    // sample farther in. No neighboring light is copied.\n"
+    "                    if (split && part > 0.0f && part < 1.0f) {\n"
+    "                        uint2 p = pos - a.origin;\n"
+    "                        bool matched = false;\n"
+    "                        if (area==0.25f) {\n"
+    "                            // Require a quarter of the same emitter in each\n"
+    "                            // of four touching corners. Compare only immutable\n"
+    "                            // inputs and reconstruct each cell from its own value.\n"
+    "                            uint2 base = at + p/9u;\n"
+    "                            if (metal::all(base>0u) && base.x<GX && base.y<GY) {\n"
+    "                                matched = true;\n"
+    "                                for (uint j=0u; j<4u; ++j) {\n"
+    "                                    uint2 quadrant = uint2(j&1u,j>>1u);\n"
+    "                                    uint2 cellAt = base - 1u + quadrant;\n"
+    "                                    uint idx = cellAt.y*GX+cellAt.x, tag=NEXT_AT+4u*idx;\n"
+    "                                    float4 f=cells[tag], g=cells[tag+1u];\n"
+    "                                    uint2 q=9u-9u*quadrant, r=8u-7u*quadrant;\n"
+    "                                    device const uchar *m=(device const uchar *)(cells+MASK_AT)+idx*576u;\n"
+    "                                    if (!(abs((near_edge?f.w:g.w)-0.0025f)<0.000001f &&\n"
+    "                                          abs(f.z-cells[next].z)<0.02f*f.z &&\n"
+    "                                          abs(g.z-cells[next+1u].z)<0.02f*g.z &&\n"
+    "                                          m[q.y*10u+q.x]==mask[k])) { matched=false; break; }\n"
+    "                                    float3 edge=radiance.read(cellAt*10u+q).xyz;\n"
+    "                                    float3 plain=radiance.read(cellAt*10u+r).xyz;\n"
+    "                                    if (!(metal::all(abs(edge-value)<=limit) &&\n"
+    "                                          metal::all(abs(plain-known)<=max(0.02f*known,float3(0.0005f))))) {\n"
+    "                                        matched=false; break;\n"
+    "                                    }\n"
+    "                                }\n"
+    "                            }\n"
+    "                        } else for (uint axis=0u; axis<2u; ++axis) {\n"
+    "                            if (p[axis] != 0u && p[axis]+1u != a.count[axis]) continue;\n"
+    "                            int step = p[axis] == 0u ? -1 : 1;\n"
+    "                            int2 adj = int2(at); adj[axis] += step;\n"
+    "                            if (adj[axis] < 0 || adj[axis] >= int(axis == 0u ? GX : GY)) continue;\n"
+    "                            uint index = uint(adj.y)*GX + uint(adj.x), tag = NEXT_AT + 4u*index;\n"
+    "                            Area b = cell_area(uint2(adj), uint2(s.width,s.height));\n"
+    "                            if (any(b.count != a.count) || any(b.count != b.span)) continue;\n"
+    "                            float4 f = cells[tag], g = cells[tag+1u];\n"
+    "                            if (!(abs((near_edge ? f.w : g.w)*float(samples)-0.5f) < 0.0001f &&\n"
+    "                                  abs(f.z-cells[next].z) < 0.02f*f.z && abs(g.z-cells[next+1u].z) < 0.02f*g.z)) continue;\n"
+    "                            if (pure + 2.0f == float(samples)) {\n"
+    "                                // Two quarter-covered samples must touch.\n"
+    "                                uint axis2=1u-axis, stride=axis2==0u?1u:a.count.x;\n"
+    "                                if ((near_edge ? part : 1.0f-part) != 0.25f ||\n"
+    "                                    !((p[axis2] && mask[k-stride]==mask[k]) ||\n"
+    "                                      (p[axis2]+1u<a.count[axis2] && mask[k+stride]==mask[k]))) continue;\n"
+    "                            }\n"
+    "                            uint2 q = p;\n"
+    "                            q[axis] = step < 0 ? b.count[axis]-1u : 0u;\n"
+    "                            uint2 r = q; r[axis] = step < 0 ? b.count[axis]-2u : 1u;\n"
+    "                            device const uchar *m = (device const uchar *)(cells+MASK_AT) + index*576u;\n"
+    "                            if (m[q.y*b.count.x+q.x]!=mask[k] || uint(m[r.y*b.count.x+r.x])!=(near_edge?0u:4u)) continue;\n"
+    "                            float3 edge = radiance.read(b.origin+q).xyz;\n"
+    "                            float3 plain = radiance.read(b.origin+r).xyz;\n"
+    "                            matched = metal::all(abs(edge-value)<=limit) &&\n"
+    "                                      metal::all(abs(plain-known)<=max(0.02f*known,float3(0.0005f)));\n"
+    "                            if (matched) break;\n"
+    "                        }\n"
+    "                        if (!matched) wrong = 1u;\n"
+    "                    }\n"
+    "                    if (!(metal::all(value >= 0.0f) && metal::all(abs(value - expected) <= limit) && luma(value) < 20.0f)) wrong = 1u;\n"
+    "                }\n"
+    "                if (simd_max(wrong) == 0u) {\n"
+    "                    if (near_edge) { front = other; front_n = 1.0f; }\n"
+    "                    else { back = other; back_n = 1.0f; }\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "#endif\n"
     "    }\n"
     "    if (lane != 0) return;\n"
     // A point of the title's half-size light is the mean of four texels: at an edge it is of neither layer. So a layer's
@@ -14270,11 +15315,47 @@ static const char *AMBIENT_SOURCE =
     "    if (s.sky_gain > 0.0f && s.sky_width > 0 && s.sky_height > 0) {\n"
     "        float3 all = float3(0.0f);\n"
     "        const uint N = 8u;\n"
+    "#if SEB_LAMP_CONTACT\n"
+    "        float3 peak = float3(0.0f);\n"
+    "        float top = 0.0f, next = 0.0f;\n"
+    "#endif\n"
     "        for (uint y = 0; y < N; y++)\n"
     "            for (uint x = 0; x < N; x++) {\n"
     "                uint2 sp = uint2((x * 2u + 1u) * s.sky_width / (N * 2u), (y * 2u + 1u) * s.sky_height / (N * 2u));\n"
-    "                all += clamp(sky.read(sp).xyz, 0.0f, 8.0f);\n"
+    "                // Florida 1.5.0 ambient.rs. Reject non-finite dome channels\n"
+    "                // before clamp. This remains a bit test under fast math.\n"
+    "                float3 value = sky.read(sp).xyz;\n"
+    "                uint3 exponent = as_type<uint3>(value) & uint3(0x7f800000u);\n"
+    "                value = select(value, float3(0.0f), exponent == uint3(0x7f800000u));\n"
+    "                value = clamp(value, 0.0f, 8.0f);\n"
+    "                all += value;\n"
+    "#if SEB_LAMP_CONTACT\n"
+    "                float brightness = luma(value);\n"
+    "                next = max(next, min(top, brightness));\n"
+    "                if (brightness > top) { top = brightness; peak = value; }\n"
+    "#endif\n"
     "            }\n"
+    "#if SEB_LAMP_CONTACT\n"
+    "        // One small source can drift onto the sparse dome grid. Preserve\n"
+    "        // broader flashes and the original daylight mean. Bound only the\n"
+    "        // unsupported part of an isolated peak while the sky stays dark.\n"
+    "        if (abs(s.sky_gain - 0.108f) < 1e-6f && s.sky_least == 0.05f && s.sky_power == 0.4f) {\n"
+    "            float limit = max(0.05f, next * 4.0f);\n"
+    "            float rest = luma(all - peak) / float(N * N - 1u);\n"
+    "            float dark = 1.0f - smoothstep(0.0125f, 0.05f, rest);\n"
+    "            // Interpolate reciprocal intensity. Letting through even a\n"
+    "            // small fraction of an HDR point can flip the night gate at\n"
+    "            // dusk. Keep the original fully dark and daylight endpoints.\n"
+    "            if (top > limit && dark > 0.0f) {\n"
+    "                // A blue point can have a bright channel at modest luma.\n"
+    "                // Scale only the unsupported part by peak channel / luma\n"
+    "                // so the estimate stays continuous at the original limit.\n"
+    "                const float high = max(peak.r, max(peak.g, peak.b));\n"
+    "                const float excess = dark * (top - limit) * high;\n"
+    "                all -= peak * (excess / (limit * top + excess));\n"
+    "            }\n"
+    "        }\n"
+    "#endif\n"
     "        float3 dome = all / float(N * N);\n"
     "        float m = luma(dome);\n"
     "        const float3 NIGHT = float3(0.6f, 0.75f, 1.0f);\n"
@@ -14368,7 +15449,11 @@ static const char *AMBIENT_SOURCE =
     "static inline float off_line(float a, float b, float c, int from, int at, int to) {\n"
     "    return to > from ? abs(b - mix(a, c, float(at - from) / float(to - from))) : 0.0f;\n"
     "}\n"
+    "#if AMBIENT_POSTS && AMBIENT_BULBS\n"
+    "static inline int2 point_texel(texture2d<float, access::read> depth, uint2 at, float2 size, thread int2 &extra) {\n"
+    "#else\n"
     "static inline int2 point_texel(texture2d<float, access::read> depth, uint2 at, float2 size) {\n"
+    "#endif\n"
     "    float2 tile = size / float2(PX, PY);\n"
     "    int2 mid = int2((float2(at) + 0.5f) * tile), low = mid, high = mid;\n"
     "    float here = depth.read(uint2(mid)).x, least = here, most = here;\n"
@@ -14385,7 +15470,9 @@ static const char *AMBIENT_SOURCE =
     "        if (d < least) { least = d; low = q; }\n"
     "        if (d > most) { most = d; high = q; }\n"
     "    }\n"
+    "#if !AMBIENT_POSTS\n"
     "    if (!(most > 1.1f * least)) return mid;\n"
+    "#endif\n"
     "    float bend = 0.0f;\n"
     "    for (uint j = 0; j < 4u; j++)\n"
     "        for (uint i = 0; i < 2u; i++) {\n"
@@ -14393,18 +15480,148 @@ static const char *AMBIENT_SOURCE =
     "            bend = max(bend, off_line(v[row], v[row + 1u], v[row + 2u], x[i], x[i + 1u], x[i + 2u]));\n"
     "            bend = max(bend, off_line(v[column], v[column + 4u], v[column + 8u], y[i], y[i + 1u], y[i + 2u]));\n"
     "        }\n"
+    "#if AMBIENT_POSTS\n"
+    "    // At 720p the sixteen taps see only odd rows and columns. A post\n"
+    "    // on an even column can miss every probe, including the rescue\n"
+    "    // ring. Complete one row and one column when the grid found no\n"
+    "    // edge. Compare at the actual texel to retain a sloping plane.\n"
+    "    if (!(most > 1.1f * least && bend > 0.3f * (most - least))) {\n"
+    "        for (uint k = 0; k < 4u; ++k) {\n"
+    "            int2 q = min(int2((float2(at) + float(k) * 0.25f) * tile), int2(size) - 1);\n"
+    "            int2 a = int2(q.x, y[1]), b = int2(x[1], q.y);\n"
+    "            float da = depth.read(uint2(a)).x, db = depth.read(uint2(b)).x;\n"
+    "            if (da < least) { least = da; low = a; }\n"
+    "            if (db < least) { least = db; low = b; }\n"
+    "            if (da > most) { most = da; high = a; }\n"
+    "            if (db > most) { most = db; high = b; }\n"
+    "            if (k == 0u) {\n"
+    "                bend = max(bend, off_line(da, v[4], v[5], q.x, x[0], x[1]));\n"
+    "                bend = max(bend, off_line(db, v[1], v[5], q.y, y[0], y[1]));\n"
+    "            } else {\n"
+    "                bend = max(bend, off_line(v[3u+k], da, v[4u+k], x[k-1u], q.x, x[k]));\n"
+    "                bend = max(bend, off_line(v[4u*k-3u], db, v[4u*k+1u], y[k-1u], q.y, y[k]));\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "#if !AMBIENT_BULBS\n"
+    "    if (!(most > 1.1f * least)) return mid;\n"
+    "#endif\n"
+    "#endif\n"
+    "#if AMBIENT_POSTS && AMBIENT_BULBS\n"
+    "    bool edgePoint = most > 1.1f * least && bend > 0.3f * (most - least);\n"
+    "    bool odd = ((at.x + at.y) & 1u) != 0u;\n"
+    "    int2 primary = edgePoint ? (odd ? high : low) : mid;\n"
+    "    if (all(tile == 8.0f)) {\n"
+    "        bool chooseHigh = edgePoint ? odd : here > 0.5f * (least + most);\n"
+    "        int2 missing = chooseHigh ? low : high;\n"
+    "        float wanted = chooseHigh ? least : most;\n"
+    "        float other = chooseHigh ? most : least;\n"
+    "        bool candidate = false;\n"
+    "        if (most > 1.5f * least) {\n"
+    "            uint support = 0u;\n"
+    "            for (uint k = 0; k < 16u; ++k)\n"
+    "                support += abs(v[k] - other) <= 0.05f * other ? 1u :\n"
+    "                           abs(v[k] - wanted) <= 0.05f * wanted ? 0u : 32u;\n"
+    "            candidate = support >= 12u && support <= 16u;\n"
+    "        } else if (most <= 1.05f * least) {\n"
+    "            // A short piece can fall between both rows or columns of\n"
+    "            // the original cross. Preserve the primary and find the\n"
+    "            // missing surface with one bit per remaining depth tap.\n"
+    "            const int2 start = int2(at) * 8;\n"
+    "            const float below = least * (1.0f / 1.5f), above = most * 1.5f;\n"
+    "            uint hits = 0u;\n"
+    "#pragma clang loop unroll(full)\n"
+    "            for (uint k = 0; k < 16u; ++k) {\n"
+    "                int2 pos = int2(2u * (k & 3u), (0x7510u >> (k & 12u)) & 7u);\n"
+    "                float a = depth.read(uint2(start + pos)).x;\n"
+    "                float b = depth.read(uint2(start + pos.yx)).x;\n"
+    "                uint both = uint(a < below || a > above) | (uint(b < below || b > above) << 1u);\n"
+    "                hits |= both << (2u * k);\n"
+    "            }\n"
+    "            if (hits) {\n"
+    "                uint bit = ctz(hits), k = bit >> 1u;\n"
+    "                int2 pos = int2(2u * (k & 3u), (0x7510u >> (k & 12u)) & 7u);\n"
+    "                missing = start + ((bit & 1u) == 0u ? pos : pos.yx);\n"
+    "                wanted = depth.read(uint2(missing)).x;\n"
+    "                other = here;\n"
+    "                candidate = true;\n"
+    "            }\n"
+    "        }\n"
+    "        if (candidate) {\n"
+    "            const int2 offset[] = {int2(8,0), int2(-8,0), int2(0,8), int2(0,-8)};\n"
+    "            // A depth clear, invalid value or lone noisy pixel does\n"
+    "            // not establish a physical surface.\n"
+    "            bool alone = as_type<uint>(wanted) <= as_type<uint>(1.0f) && wanted > 1e-7f;\n"
+    "            bool connected = false;\n"
+    "            for (uint k = 0; k < 4u; ++k) {\n"
+    "                int2 q = clamp(missing + offset[k], int2(0), int2(size) - 1);\n"
+    "                float z = depth.read(uint2(q)).x;\n"
+    "                alone = alone && abs(z - other) <= 0.05f * other;\n"
+    "                int2 edge = clamp(missing + offset[k] / 8, int2(0), int2(size) - 1);\n"
+    "                float same = depth.read(uint2(edge)).x;\n"
+    "                connected = connected || (any(edge != missing) && abs(same - wanted) <= 0.04f * wanted);\n"
+    "            }\n"
+    "            // An inclined one-pixel arm can touch only at corners.\n"
+    "            if (alone && !connected) {\n"
+    "                for (uint k = 0; k < 4u; ++k) {\n"
+    "                    int2 step = int2(k & 1u, k >> 1u) * 2 - 1;\n"
+    "                    int2 q = clamp(missing + step, int2(0), int2(size) - 1);\n"
+    "                    float z = depth.read(uint2(q)).x;\n"
+    "                    connected = connected || (any(q != missing) && abs(z - wanted) <= 0.04f * wanted);\n"
+    "                }\n"
+    "            }\n"
+    "            if (alone && connected) extra = missing;\n"
+    "        }\n"
+    "    }\n"
+    "    return primary;\n"
+    "#else\n"
     "    if (!(bend > 0.3f * (most - least))) return mid;\n"
     "    return ((at.x + at.y) & 1u) != 0u ? high : low;\n"
+    "#endif\n"
     "}\n"
+    "#if AMBIENT_LIGHT_GRID\n"
+    "static inline float3 grid_color(device const float4 *points, uint x, uint y) {\n"
+    "#if AMBIENT_ROWS\n"
+    "    return points[3u * PX * PY + y * PX + x].xyz;\n"
+    "#else\n"
+    "    uint j = (y * PX + x) * 3u;\n"
+    "    return float3(points[j].w, points[j + 1u].w, points[j + 2u].w);\n"
+    "#endif\n"
+    "}\n"
+    "#endif\n"
     "static inline float3 light_near(device const float4 *points, float2 part) {\n"
+    "#if AMBIENT_LIGHT_GRID\n"
+    "    // Interpolate the adjacent two-point means between tile boundaries.\n"
+    "    // Each mean samples one of each checker color, even along a border.\n"
+    "    float2 p = part * float2(PX, PY);\n"
+    "    int2 c = int2(floor(p));\n"
+    "    float2 f = p - float2(c);\n"
+    "    uint lx = uint(abs(c.x - 1)), rx = uint(min(c.x + 1, 2 * int(PX) - 3 - c.x));\n"
+    "    uint3 rows = uint3(abs(c.y - 1), c.y, min(c.y + 1, 2 * int(PY) - 3 - c.y));\n"
+    "    float3 weights = float3(0.5f * (1.0f - f.y), 0.5f, 0.5f * f.y);\n"
+    "    const int count = 3;\n"
+    "    float3 sum = float3(0.0f);\n"
+    "#pragma clang loop unroll(full)\n"
+    "    for (int k = 0; k < count; ++k) {\n"
+    "        float3 center = grid_color(points, uint(c.x), rows[k]);\n"
+    "        float3 side = mix(grid_color(points, lx, rows[k]), grid_color(points, rx, rows[k]), f.x);\n"
+    "        sum += (0.5f * weights[k]) * (center + side);\n"
+    "    }\n"
+    "    return sum;\n"
+    "#else\n"
     "    int2 g0 = int2(floor(part * float2(PX, PY) - 0.5f));\n"
     "    float3 sum = float3(0.0f);\n"
     "    for (int k = 0; k < 4; k++) {\n"
     "        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));\n"
+    "#if AMBIENT_ROWS\n"
+    "        sum += points[3u * PX * PY + uint(q.y * int(PX) + q.x)].xyz;\n"
+    "#else\n"
     "        uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
     "        sum += float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w);\n"
+    "#endif\n"
     "    }\n"
     "    return sum / 4.0f;\n"
+    "#endif\n"
     "}\n"
     "#endif\n"
     // VICTORY_METAL_AMBIENT_OPT (macros; none without it: the code as before): AMBIENT_DEPTH_CACHE, the gather keeps
@@ -14416,10 +15633,17 @@ static const char *AMBIENT_SOURCE =
     "                           device float *sample_z [[buffer(3)]],\n"
     "#endif\n"
     "                           constant AmbientSet &s [[buffer(2)]], texture2d<float, access::read> depth [[texture(1)]],\n"
+    "#if AMBIENT_POSTS && AMBIENT_BULBS\n"
+    "                           uint lane [[thread_index_in_simdgroup]],\n"
+    "#endif\n"
     "                           uint2 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= PX || at.y >= PY) return;\n"
     "    float2 size = float2(s.width, s.height);\n"
-    "#if AMBIENT_POINTS\n"
+    "#if AMBIENT_POSTS && AMBIENT_BULBS\n"
+    "    int2 extra = int2(-1);\n"
+    "    int2 texel = point_texel(depth, at, size, extra);\n"
+    "    float3 p = seen(depth, texel, size, s.near_z, s.tan_y);\n"
+    "#elif AMBIENT_POINTS\n"
     "    float3 p = seen(depth, point_texel(depth, at, size), size, s.near_z, s.tan_y);\n"
     "#else\n"
     "    float3 p = seen(depth, int2((float2(at) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y);\n"
@@ -14430,7 +15654,9 @@ static const char *AMBIENT_SOURCE =
     "    float r2 = 0.25f + 0.0025f * p.z * p.z;\n"
     "    float whole = 0.0f;\n"
     "    float3 toward = float3(0.0f), light = float3(0.0f), red = float3(0.0f), green = float3(0.0f), blue = float3(0.0f);\n"
-    "#if AMBIENT_UNROLL\n"
+    "#if AMBIENT_UNROLL == 4\n"
+    "#pragma clang loop unroll_count(4)\n"
+    "#elif AMBIENT_UNROLL\n"
     "#pragma clang loop unroll_count(6)\n"
     "#endif\n"
     "#if AMBIENT_LAYERS\n"
@@ -14490,6 +15716,75 @@ static const char *AMBIENT_SOURCE =
     "    points[at0]      = float4(red / whole - light.x * toward, light.x);\n"
     "    points[at0 + 1u] = float4(green / whole - light.y * toward, light.y);\n"
     "    points[at0 + 2u] = float4(blue / whole - light.z * toward, light.z);\n"
+    "#if AMBIENT_POSTS && AMBIENT_BULBS\n"
+    "    // Share each sparse secondary evaluation across active lanes. Use\n"
+    "    // lane ranks to cover every cell even at a partial tile row.\n"
+    "    uint target = at.y * PX + at.x;\n"
+    "    float3 additional = extra.x < 0 ? float3(0.0f) : seen(depth, extra, size, s.near_z, s.tan_y);\n"
+    "    // In an 8x4 group, XOR 1, 8 and 9 identify the other three\n"
+    "    // adjacent probes in a 2x2 block. All are inside the rescue radius,\n"
+    "    // including the last two rows. A 4% match covers the entire 5%\n"
+    "    // secondary interval within the ordinary 10% rescue threshold.\n"
+    "    if (simd_sum(uint(extra.x >= 0)) != 0u) {\n"
+    "        float3 adjacent = float3(simd_shuffle(p.z, ushort(lane ^ 1u)),\n"
+    "                                 simd_shuffle(p.z, ushort(lane ^ 8u)),\n"
+    "                                 simd_shuffle(p.z, ushort(lane ^ 9u)));\n"
+    "        if (any(abs(adjacent - additional.z) < 0.04f * additional.z))\n"
+    "            additional.z = 0.0f;\n"
+    "    }\n"
+    "    points[3u * PX * PY + target] = float4(light, additional.z);\n"
+    "    if (simd_max(additional.z) <= 0.0f) return;\n"
+    "    uint owner = additional.z > 0.0f ? lane : 1024u;\n"
+    "    uint rank = simd_prefix_inclusive_sum(1u) - 1u;\n"
+    "    uint step = simd_sum(1u);\n"
+    "    for (;;) {\n"
+    "        uint which = simd_min(owner);\n"
+    "        if (which == 1024u) break;\n"
+    "        float3 center = simd_shuffle(additional, ushort(which));\n"
+    "        float radius = 0.25f + 0.0025f * center.z * center.z;\n"
+    "        float4 rr = float4(0.0f), gg = float4(0.0f), bb = float4(0.0f), total = float4(0.0f);\n"
+    "#if AMBIENT_LAYERS\n"
+    "        const uint frontCount = GX * GY;\n"
+    "        const uint limit = frontCount + behind;\n"
+    "#else\n"
+    "        const uint limit = CELLS;\n"
+    "#endif\n"
+    "        for (uint j = rank; j < limit; j += step) {\n"
+    "            uint i = j;\n"
+    "            uint index = CELLS + 1u + i;\n"
+    "#if AMBIENT_LAYERS\n"
+    "            if (j >= frontCount) {\n"
+    "                uint k = j - frontCount;\n"
+    "                i = FAR_AT + uint(cells[COUNT_AT + 1u + k / 4u][k & 3u]);\n"
+    "                index = CELLS + i;\n"
+    "            }\n"
+    "#endif\n"
+    "            float4 c = cells[index];\n"
+    "            float3 d = c.xyz - center;\n"
+    "            float dd = dot(d, d);\n"
+    "            float w = c.w / (dd + radius);\n"
+    "            float4 ray = float4(d / sqrt(dd + 0.25f * radius), 1.0f);\n"
+    "            float3 tint = cells[i].xyz * w;\n"
+    "            total += w * ray;\n"
+    "            rr += tint.x * ray; gg += tint.y * ray; bb += tint.z * ray;\n"
+    "        }\n"
+    "        total = simd_sum(total);\n"
+    "        float norm = 1.0f / max(total.w, 1e-6f);\n"
+    "        rr = simd_sum(rr) * norm; gg = simd_sum(gg) * norm; bb = simd_sum(bb) * norm;\n"
+    "        if (lane == which) {\n"
+    "            uint q = 4u * PX * PY + 3u * target;\n"
+    "            float3 view = total.xyz * norm;\n"
+    "            points[q] = float4(rr.xyz - rr.w * view, rr.w);\n"
+    "            points[q + 1u] = float4(gg.xyz - gg.w * view, gg.w);\n"
+    "            points[q + 2u] = float4(bb.xyz - bb.w * view, bb.w);\n"
+    "            owner = 1024u;\n"
+    "        }\n"
+    "    }\n"
+    "#elif AMBIENT_ROWS\n"
+    "    // A contiguous row of light values for the reflection and air\n"
+    "    // passes, leaving the existing directional layout intact.\n"
+    "    points[3u * PX * PY + at.y * PX + at.x] = float4(light, 0.0f);\n"
+    "#endif\n"
     "}\n"
     "kernel void ambient_raise(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
     "#if AMBIENT_DEPTH_CACHE\n"
@@ -14527,7 +15822,29 @@ static const char *AMBIENT_SOURCE =
     // (AMBIENT_POINTS: what is a texel thin, nearer than both its neighbours along one way, has no slope of its own to read,
     // only that of what stands behind it, which changes with every step: it is taken to face the eye.)
     "#if AMBIENT_POINTS\n"
-    "        if (1.1f * c.z < min(l.z, r.z) || 1.1f * c.z < min(u.z, d.z)) n = -normalize(c);\n"
+    "        bool thin_x = 1.1f * c.z < min(l.z, r.z), thin_y = 1.1f * c.z < min(u.z, d.z);\n"
+    "#if AMBIENT_POSTS\n"
+    "        // A lamp seen through a gap one pixel wide has the same\n"
+    "        // missing slope as a foreground post. A vector to the front\n"
+    "        // layer would tip its normal sideways and overlight the slit.\n"
+    "        thin_x = thin_x || c.z > 1.1f * max(l.z, r.z);\n"
+    "        thin_y = thin_y || c.z > 1.1f * max(u.z, d.z);\n"
+    "#endif\n"
+    "        if (thin_x || thin_y) {\n"
+    "            n = -normalize(c);\n"
+    "#if AMBIENT_POSTS\n"
+    "            // A one-pixel post has no depth slope across it. Its\n"
+    "            // tangent along the post is still known. Keep the normal\n"
+    "            // perpendicular to it so a flat strip cannot occlude itself.\n"
+    "            if (thin_x != thin_y) {\n"
+    "                float3 axis = thin_x ? dy : dx;\n"
+    "                if (abs(axis.z) < 0.1f * c.z) {\n"
+    "                    float3 perpendicular = n * dot(axis, axis) - axis * dot(n, axis);\n"
+    "                    if (dot(perpendicular, perpendicular) > 1e-22f) n = normalize(perpendicular);\n"
+    "                }\n"
+    "            }\n"
+    "#endif\n"
+    "        }\n"
     "#endif\n"
     "        float px = min(s.radius * size.y / (2.0f * s.tan_y * c.z), 128.0f);\n"
     "        float noise = fract(52.9829189f * fract(dot(float2(p), float2(0.06711056f, 0.00583715f))));\n"
@@ -14580,7 +15897,13 @@ static const char *AMBIENT_SOURCE =
     "            floor_open = mix(stable, open, base.w);\n"
     "        }\n"
     "#endif\n"
-    "        float2 g = (float2(p) + 0.5f) / size * float2(PX, PY) - 0.5f + (noise - 0.5f) * 0.5f;\n"
+    "        float jitter = (noise - 0.5f) * 0.5f;\n"
+    "#if AMBIENT_POSTS\n"
+    "        // Keep the light probe centered at a silhouette. The noise\n"
+    "        // shift can move a sample two pixels onto another surface.\n"
+    "        if (any(abs(float4(l.z, r.z, u.z, d.z) - c.z) > 0.1f * c.z)) jitter = 0.0f;\n"
+    "#endif\n"
+    "        float2 g = (float2(p) + 0.5f) / size * float2(PX, PY) - 0.5f + jitter;\n"
     "        int2 g0 = int2(floor(g));\n"
     "        float2 f = g - float2(g0);\n"
     "        float4 sr = float4(0.0f), sg = float4(0.0f), sb = float4(0.0f);\n"
@@ -14624,9 +15947,17 @@ static const char *AMBIENT_SOURCE =
     "#if AMBIENT_POINTS\n"
     "        if (support < 0.38f) {\n"
     "            float rescue = 1.0f - smoothstep(0.03f, 0.38f, support);\n"
+    "#if AMBIENT_POSTS && AMBIENT_BULBS\n"
+    "            float before = sum;\n"
+    "#endif\n"
     "            for (int k = 0; k < 16; k++) {\n"
     "                int2 o = int2(k & 3, k >> 2) - 1;\n"
+    "                // A single correct-depth corner can have nearly zero\n"
+    "                // bilinear weight and no other support. Keep it in the\n"
+    "                // rescue footprint with its actual distance.\n"
+    "#if !AMBIENT_POSTS\n"
     "                if (o.x >= 0 && o.x < 2 && o.y >= 0 && o.y < 2) continue;\n"
+    "#endif\n"
     "                int2 q = clamp(g0 + o, int2(0, 0), int2(PX - 1, PY - 1));\n"
     "                float z = sample_z[uint(q.y) * PX + uint(q.x)];\n"
     "                if (abs(z - c.z) > 0.1f * c.z) continue;\n"
@@ -14637,6 +15968,18 @@ static const char *AMBIENT_SOURCE =
     "                uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
     "                sr += w * points[at0]; sg += w * points[at0 + 1u]; sb += w * points[at0 + 2u]; sum += w;\n"
     "            }\n"
+    "#if AMBIENT_POSTS && AMBIENT_BULBS\n"
+    "            // A valid primary or rescue sample keeps its exact lighting.\n"
+    "            if (support == 0.0f && before == sum) {\n"
+    "                uint t = (at.y >> 3u) * PX + (at.x >> 3u);\n"
+    "                if (all(size == float2(PX * 8u, PY * 8u)) &&\n"
+    "                    abs(points[3u * PX * PY + t].w - c.z) < 0.05f * c.z) {\n"
+    "                    uint q = 4u * PX * PY + 3u * t;\n"
+    "                    sr = points[q]; sg = points[q + 1u]; sb = points[q + 2u];\n"
+    "                    sum = 1.0f;\n"
+    "                }\n"
+    "            }\n"
+    "#endif\n"
     "        }\n"
     "#endif\n"
     "#if AMBIENT_SHADE\n"
@@ -14703,9 +16046,27 @@ static const char *AMBIENT_SOURCE =
     "        light.write(uint4(pack9995(there * (cap / has)), 0u, 0u, 0u), at);\n"
     "    } else if (s.reflect_least > 0.0f) {\n"
     "        float3 around = mix(seen_there, cells[CELLS].xyz, s.mean_part) * s.level;\n"
-    "        if (luma(around) < luma(cells[FLOOR_AT].xyz)) around = cells[FLOOR_AT].xyz;\n"
-    "        float3 least = around * s.reflect_least;\n"
-    "        if (has < luma(least)) light.write(uint4(pack9995(least), 0u, 0u, 0u), at);\n"
+    "#ifndef SEB_LAMP_HUE\n"
+    "#define SEB_LAMP_HUE (SEB_LAMP_CONTACT && AMBIENT_LIGHT_GRID && AMBIENT_ROWS)\n"
+    "#endif\n"
+    "        float4 sky = cells[FLOOR_AT];\n"
+    "        float env = luma(around), low = luma(sky.xyz);\n"
+    "        float3 least = (env < low ? sky.xyz : around) * s.reflect_least;\n"
+    "        float want = luma(least);\n"
+    "        if (has < want) {\n"
+    "#if SEB_LAMP_HUE\n"
+    "            // Near either minimum, a blue sky and a warm light can trade\n"
+    "            // places at equal luminance. Only add the missing light. The\n"
+    "            // correction at each crossing has zero luminance by construction.\n"
+    "            if (sky.w < 1.0f && s.held == 0.5f && s.reflect_least == 0.15f) {\n"
+    "                float2 ratio = saturate(float2(env, has) / max(float2(low, want), float2(1e-8f)));\n"
+    "                float2 weight = (1.0f - sky.w) * smoothstep(float2(0.4f), float2(1.0f), ratio);\n"
+    "                if (env < low) least += (s.reflect_least * weight.x) * (around - ratio.x * sky.xyz);\n"
+    "                least += weight.y * (there - ratio.y * least);\n"
+    "            }\n"
+    "#endif\n"
+    "            light.write(uint4(pack9995(least), 0u, 0u, 0u), at);\n"
+    "        }\n"
     "    }\n"
     "}\n";
 
@@ -14798,14 +16159,22 @@ static void ambient_mean_grid(id<MTLComputePipelineState> ps, MTLSize groups, MT
 struct ambient_programs {
     __strong id<MTLComputePipelineState> made[7], gather, raise, air, hold;
     int layers;
+    int separate;
+    int posts;
+    int grid;
+    int bulbs;
+    int unroll4;
     NSUInteger area_width;
     unsigned opt;
     int large_groups;
 };
 static const struct ambient_programs *ambient_compile_set(unsigned options, int attempt)
 {
-    static struct ambient_programs sets[2];
-    static dispatch_once_t once[2];
+    // Sets 0 and 1 serve the initial preparation and first-use retry.
+    // A failed allocation may need an immutable fallback family with
+    // ordinary points (2) or light rows without secondary probes (3).
+    static struct ambient_programs sets[4];
+    static dispatch_once_t once[4];
     struct ambient_programs *result = &sets[attempt];
     dispatch_once(&once[attempt], ^{
         __strong id<MTLComputePipelineState> *made = result->made;
@@ -14816,9 +16185,11 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
         const int requested = contact && !strcmp(contact, "1");
         int useContact = requested;
         int layers = ambient_layers();
+        const char *coverage = getenv("VICTORY_AMBIENT_COVERAGE");
+        int separate = layers && (opt & AO_AREA) && coverage && !strcmp(coverage, "1");
         static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
-        // At most two attempts per sampler. Keep the floor writer, reader
-        // and cached reader on the same variant after a compile or link failure.
+        // Keep the floor writer, reader and cached reader on the same
+        // variant after a compile or link failure.
         for (;;) {
             e = nil;
             co = nil;
@@ -14826,7 +16197,8 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
                 co = [MTLCompileOptions new];
                 co.preprocessorMacros = @{@"AMBIENT_RECIP": @((opt & AO_RECIP) ? 1 : 0), @"AMBIENT_SHADE": @((opt & AO_SHADE) ? 1 : 0),
                                           @"AMBIENT_UNROLL": @((opt & AO_UNROLL) ? 1 : 0), @"AMBIENT_AREA": @((opt & AO_AREA) ? 1 : 0),
-                                          @"SEB_LAMP_CONTACT": @(useContact), @"AMBIENT_LAYERS": @(layers)};
+                                          @"SEB_LAMP_CONTACT": @(useContact), @"AMBIENT_LAYERS": @(layers),
+                                          @"AMBIENT_COVERAGE": @(separate)};
             }
             id<MTLLibrary> l = rgb9_library(AMBIENT_SOURCE, "VICTORY_AMBIENT_FAST_PACK", co, &e);
             if (!l) fprintf(stderr, "victory_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -14841,6 +16213,11 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
                            ((opt & AO_AREA) && (!made[2].threadExecutionWidth ||
                             made[2].threadExecutionWidth != made[0].threadExecutionWidth ||
                             made[2].maxTotalThreadsPerThreadgroup < made[2].threadExecutionWidth)))) {
+                if (separate) {
+                    fprintf(stderr, "victory_metal: ambient coverage unavailable, retrying ordinary layers\n");
+                    separate = 0;
+                    continue;
+                }
                 fprintf(stderr, "victory_metal: ambient layers unavailable, retrying with a single layer\n");
                 layers = 0;
                 continue;
@@ -14863,6 +16240,7 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
             break;
         }
         result->layers = layers;
+        result->separate = separate && layers && (opt & AO_AREA);
         if ((opt & AO_LARGE) && made[4] && !useContact) result->large_groups = made[4].maxTotalThreadsPerThreadgroup >= 1024;
         if ((opt & AO_DEPTH) && made[3] && made[4]) {
             // A shifted point must be sampled using its own depth, including
@@ -14877,11 +16255,32 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
                 use_edges = 0;
                 fprintf(stderr, "victory_metal: centered lighting probes for the contact ray mesh\n");
             }
-            for (int edges = use_edges; edges >= 0; edges--) {
+            // The optional thin-post samples need the same depth-aware
+            // readers as ordinary edge points. Retry those before giving
+            // up edge lighting if the extended sampler cannot be linked.
+            const char *posts = getenv("VICTORY_AMBIENT_POSTS");
+            int mode = use_edges && posts && !strcmp(posts, "1") ? 2 : use_edges;
+            const char *grid = getenv("VICTORY_AMBIENT_GRID");
+            int blend = attempt != 2 && use_edges && grid && !strcmp(grid, "1");
+            const char *bulbs = getenv("VICTORY_AMBIENT_BULBS");
+            // A staggered gather can expose last frame's secondary
+            // surfaces to the current camera instead of measured geometry.
+            int isolated = attempt < 2 && mode == 2 && blend && result->separate && layers == 1 && !light_every() &&
+                           opt == (AO_DEPTH | AO_G84 | AO_AREA) && bulbs && !strcmp(bulbs, "1");
+            const char *four = getenv("VICTORY_AMBIENT_GATHER4");
+            int unroll4 = use_edges && !(opt & AO_UNROLL) && four && !strcmp(four, "1");
+            for (int edges = mode; edges >= 0;) {
                 MTLCompileOptions *cc = [MTLCompileOptions new];
                 NSMutableDictionary *macros = co ? [co.preprocessorMacros mutableCopy] : [NSMutableDictionary dictionary];
                 macros[@"AMBIENT_DEPTH_CACHE"] = @1;
                 if (edges) macros[@"AMBIENT_POINTS"] = @1;
+                if (edges == 2) macros[@"AMBIENT_POSTS"] = @1;
+                if (blend) {
+                    macros[@"AMBIENT_LIGHT_GRID"] = @1;
+                    macros[@"AMBIENT_ROWS"] = @1;
+                }
+                if (isolated) macros[@"AMBIENT_BULBS"] = @1;
+                if (unroll4) macros[@"AMBIENT_UNROLL"] = @4;
                 cc.preprocessorMacros = macros;
                 id<MTLLibrary> cached = rgb9_library(AMBIENT_SOURCE, "VICTORY_AMBIENT_FAST_PACK", cc, &e);
                 id<MTLComputePipelineState> family[4] = {nil};
@@ -14891,12 +16290,34 @@ static const struct ambient_programs *ambient_compile_set(unsigned options, int 
                     id<MTLFunction> f = [cached newFunctionWithName:names[i + 3]];
                     if (!f || !(family[i] = [device newComputePipelineStateWithFunction:f error:&e])) break;
                 }
-                if (i == count && (!result->large_groups || family[1].maxTotalThreadsPerThreadgroup >= 1024)) {
+                if (i == count && (!result->large_groups || family[1].maxTotalThreadsPerThreadgroup >= 1024) &&
+                    (!isolated || (family[0].threadExecutionWidth == 32 && family[0].maxTotalThreadsPerThreadgroup >= 32))) {
+                    result->bulbs = isolated;
+                    result->posts = edges == 2;
+                    result->grid = blend;
+                    result->unroll4 = unroll4;
                     result->gather = family[0]; result->raise = family[1];
                     result->air = family[2]; result->hold = family[3];
                     break;
                 }
-                if (edges) fprintf(stderr, "victory_metal: ambient edge points unavailable, retrying regular points\n");
+                if (isolated) {
+                    fprintf(stderr, "victory_metal: secondary probes unavailable, retaining continuous light grid\n");
+                    isolated = 0;
+                    continue;
+                }
+                if (unroll4) {
+                    fprintf(stderr, "victory_metal: four-cell gather unavailable, retrying ordinary gather\n");
+                    unroll4 = 0;
+                    continue;
+                }
+                if (blend) {
+                    fprintf(stderr, "victory_metal: continuous light grid unavailable, retrying adjacent mean\n");
+                    blend = 0;
+                    continue;
+                }
+                if (edges == 2) fprintf(stderr, "victory_metal: thin-post sampling unavailable, retrying ordinary edge points\n");
+                else if (edges) fprintf(stderr, "victory_metal: ambient edge points unavailable, retrying regular points\n");
+                --edges;
             }
         }
         result->opt = opt;
@@ -14927,9 +16348,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         const NSUInteger layered = (8 * 2304 + 5 + 576) * 16 + 2304 * 576;
         const NSUInteger bytes = ambient_layers() ? layered : (2 * 2304 + 2) * 16;
         ambient_cells = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-        ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
-        if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
         const unsigned options = ambient_opt();
         programs = ambient_compile(options);
         // A transient failure on the preparation worker must not poison
@@ -14946,9 +16365,29 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             }
             programs = retry;
         }
+        const MTLResourceOptions storage = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+        if (programs->bulbs) {
+            ambient_points = [device newBufferWithLength:160 * 90 * 112 options:storage];
+            if (!ambient_points) {
+                fprintf(stderr, "victory_metal: no room for secondary probes, retaining continuous light grid\n");
+                programs = ambient_compile_set(options, 3);
+                if (!ambient_complete(programs)) { programs = NULL; return; }
+            }
+        }
+        if (programs->grid && !programs->bulbs) {
+            ambient_points = [device newBufferWithLength:160 * 90 * 64 options:storage];
+            if (!ambient_points) {
+                fprintf(stderr, "victory_metal: no room for light rows, retrying ordinary lighting grid\n");
+                programs = ambient_compile_set(options, 2);
+                if (!ambient_complete(programs)) { programs = NULL; return; }
+            }
+        }
+        if (!programs->grid) ambient_points = [device newBufferWithLength:160 * 90 * 48 options:storage];
+        if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
         const unsigned opt = programs->opt;
         ambient_area_width = programs->area_width;
         ambient_layers_active = programs->layers;
+        if (programs->separate) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_COVERAGE: mixed layer samples active\n");
         ambient_large_groups = programs->large_groups;
         if ((opt & AO_DEPTH) && programs->made[3] && programs->made[4]) {
             ambient_cached_gather = programs->gather;
@@ -14961,6 +16400,10 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                 ambient_cached_air = programs->air;
                 ambient_cached_hold = programs->hold;
                 fprintf(stderr, "victory_metal: VICTORY_AMBIENT_POINTS: near and far edge samples active\n");
+                if (programs->posts) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_POSTS: thin-post samples active\n");
+                if (programs->grid) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_GRID: continuous light grid active\n");
+                if (programs->bulbs) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_BULBS: isolated-surface probes active at 1280x720\n");
+                if (programs->unroll4) fprintf(stderr, "victory_metal: VICTORY_AMBIENT_GATHER4: four-cell gather active\n");
             }
         }
         if (opt)
@@ -15039,19 +16482,31 @@ static struct upscale_history up_previous;
 // The last gathering's near plane, field of view, width and height (words 3, 4, 7 and 8 of its constants), the present
 // it was in, whether its depth was kept (else there is nothing to shade a later frame with), and whether the one being
 // encoded is left out.
-static struct { uint32_t of[4]; u64 in; int depth, now, valid; } light_last;
+static struct { uint32_t of[4]; u64 in; int depth, now, valid, previous; } light_last;
 // Submission order matters here. A recording thread can be ahead of
 // the image on screen, or its list can be replayed. Never apply old
 // points to fog or reflections after depth was refused.
 static int ambient_ready(u64 pass, int depth)
 {
     if (pass == 4 && !depth) memset(&light_last, 0, sizeof light_last);
+    // An explicitly held light estimate counts as a use in this picture.
+    if (pass == 4 && light_last.now) light_last.previous = 0;
     return (pass != 5 && pass != 6) || light_last.valid;
 }
 static void ambient_gather_done(int cached)
 {
+    light_last.previous = 0;
     light_last.valid = 1;
     light_last.depth = cached;
+}
+// A reflection or fog dispatch can precede its frame's gather. The
+// immediately preceding estimate is useful then. A complete title
+// picture with no gather or intentional hold breaks that continuity.
+static void ambient_presented(void)
+{
+    if (!light_last.valid) return;
+    if (light_last.previous) memset(&light_last, 0, sizeof light_last);
+    else light_last.previous = 1;
 }
 // LIGHT_HISTORY_END
 // Bad motion alone still leaves a spatial picture. Preserve the
@@ -15166,6 +16621,61 @@ static const char *UPSCALE_TIDY_SOURCE =
     "// The title's noise at a pixel, in one of the 8 places of its cycle: a wire's pixel is drawn where its opacity is above it.\n"
     "static float clean_noise(int2 p, uint place) { const float2 q = float2(p)+0.5f+5.588238f*float(place+9u); return fract(52.9829189f*fract(0.06711056f*q.x+0.00583715f*q.y)); }\n"
     "constexpr sampler CLEAN_AT(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
+    "// Repair only a corrupt half-float sample. Standalone cleanup and an\n"
+    "// explicit input clamp retain their old behavior. A complete opposing\n"
+    "// pair must see this same surface. An isolated foreground edge cannot\n"
+    "// borrow a bright background, or a neighbor from another frame.\n"
+    "static inline half4 tidy_read(texture2d<half,access::read> color,\n"
+    "                              depth2d<float,access::sample> depth, uint2 at, int2 top) {\n"
+    "    half4 center = color.read(at);\n"
+    "#if REPAIR_INPUT\n"
+    "    ushort3 bits = as_type<ushort3>(center.rgb);\n"
+    "    bool3 invalid = (bits & ushort3(0x7c00)) == ushort3(0x7c00);\n"
+    "    if (any(invalid)) {\n"
+    "        invalid = invalid || bits >= ushort3(0x8001);\n"
+    "        const float3 validCenter = float3(select(center.rgb,half3(0),invalid));\n"
+    "        const float2 inv = 1.0f / float2(top+1);\n"
+    "        const float z = depth.sample(CLEAN_AT, (float2(at)+0.5f)*inv, level(0.0f));\n"
+    "        if (as_type<uint>(z) > as_type<uint>(1.0f)) return select(center,half4(0),bool4(invalid,false));\n"
+    "        const float tolerance = z * 0.025f;\n"
+    "        float3 answer = float3(0);\n"
+    "        float best = 0.20f;\n"
+    "        for (int i=0; i<2; ++i) {\n"
+    "            int2 d = (i == 0) ? int2(1,0) : int2(0,1);\n"
+    "            int2 a = int2(at)-d, b = int2(at)+d;\n"
+    "            if (any(a<0) || any(b>top)) continue;\n"
+    "            float za = depth.sample(CLEAN_AT, (float2(a)+0.5f)*inv, level(0.0f));\n"
+    "            float zb = depth.sample(CLEAN_AT, (float2(b)+0.5f)*inv, level(0.0f));\n"
+    "            if (max(as_type<uint>(za),as_type<uint>(zb)) > as_type<uint>(1.0f)) continue;\n"
+    "            if (!(abs(z-za) <= tolerance && abs(z-zb) <= tolerance)) continue;\n"
+    "            half3 x = color.read(uint2(a)).rgb, y = color.read(uint2(b)).rgb;\n"
+    "            if (any(as_type<ushort3>(x) >= ushort3(0x7c00)) ||\n"
+    "                any(as_type<ushort3>(y) >= ushort3(0x7c00))) continue;\n"
+    "            float3 lo = float3(x), hi = float3(y);\n"
+    "            float3 mid = (lo+hi)*0.5f;\n"
+    "            // A valid dark component at the center can rule out a\n"
+    "            // bright pair on a different material at the same depth.\n"
+    "            if (any((!invalid) && mid > validCenter*2.0f+0.05f)) continue;\n"
+    "            float3 diff = abs(lo-hi)/(mid+0.015625f);\n"
+    "            float error = max(diff.r,max(diff.g,diff.b));\n"
+    "            // Both directions agree internally. At a color boundary,\n"
+    "            // prefer the dimmer estimate for a disputed channel so a\n"
+    "            // saturated stripe cannot spill across a missing sample.\n"
+    "            if (best < 0.20f && error < 0.20f) {\n"
+    "                const float3 low = min(mid,answer);\n"
+    "                const bool3 split = max(mid,answer) > 2.0f*low+0.05f;\n"
+    "                float3 chosen = error < best ? mid : answer;\n"
+    "                if (error == best) chosen = 0.5f*(mid+answer);\n"
+    "                answer = select(chosen, low, split);\n"
+    "                break;\n"
+    "            }\n"
+    "            if (error < best) { answer=mid; best=error; }\n"
+    "        }\n"
+    "        center.rgb = select(center.rgb,half3(answer),invalid);\n"
+    "    }\n"
+    "#endif\n"
+    "    return tidy_color(center);\n"
+    "}\n"
     "#define CLEAN_LOG(c) log(max(dot((c), half3(0.2126h, 0.7152h, 0.0722h)), 1e-4h))\n"
     "// 1. Every pixel. Light, dark, light, dark, light over five pixels of one surface, up or across, gives back half of its step, unless the pixels to both sides go up and down\n"
     "// with it: that is a groove, a slat or a line. On the way the frame's depth and motion are copied for the frame generator (not with NO_COPIES), and the tiles that hold a few\n"
@@ -15181,11 +16691,11 @@ static const char *UPSCALE_TIDY_SOURCE =
     "    if (li == 0u) atomic_store_explicit(&points, 0u, memory_order_relaxed);\n"
     "    const int2 at = int2(group)*8, top = int2(k.w, k.h)-1;\n"
     "    { const int2 o = int2(lane)*2; const float4 g = depth.gather(CLEAN_AT, (float2(at-4+o)+1.0f)/float2(k.w, k.h)); const int b = o.y*16+o.x; z[b] = g.w; z[b+1] = g.z; z[b+16] = g.x; z[b+17] = g.y; }\n"
-    "    half4 whole = tidy_color(color.read(uint2(min(int2(id), top))));\n"
+    "    half4 whole = tidy_read(color, depth, uint2(min(int2(id), top)), top);\n"
     "    l[(int(lane.y)+2)*12+int(lane.x)+2] = CLEAN_LOG(whole.rgb);\n"
     "    for (int i = int(li); i < 80; i += 64) {\n"
     "        const int2 o = i < 48 ? int2(i % 12, i < 24 ? i/12 : 8+i/12) : int2(((i-48) & 3)+(((i-48) & 2) != 0 ? 8 : 0), 2+(i-48)/4);\n"
-    "        l[o.y*12+o.x] = CLEAN_LOG(tidy_color(color.read(uint2(clamp(at-2+o, int2(0), top)))).rgb);\n"
+    "        l[o.y*12+o.x] = CLEAN_LOG(tidy_read(color, depth, uint2(clamp(at-2+o, int2(0), top)), top).rgb);\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    const int c = (int(lane.y)+4)*16+int(lane.x)+4, e = (int(lane.y)+2)*12+int(lane.x)+2; const float zc = z[c];\n"
@@ -15202,7 +16712,18 @@ static const char *UPSCALE_TIDY_SOURCE =
     "            const half most = max(abs(t0), max(abs(tp), abs(tm))), sure = smoothstep(0.16h, 0.32h, least)*smoothstep(0.45h, 0.70h, least/most);\n"
     "            if (sure*least > best) { best = sure*least; give = sure*t0; }\n"
     "        }\n"
-    "        if (give != 0.0h) whole.rgb *= exp(-0.5h*give);\n"
+    "        if (give != 0.0h) {\n"
+    "#if REPAIR_INPUT\n"
+    "            // Raising very saturated colors can overflow even with\n"
+    "            // finite input. Limit the gain before conversion to half.\n"
+    "            float scale = float(exp(-0.5h*give));\n"
+    "            float3 rgb = float3(whole.rgb);\n"
+    "            float peak = max(abs(rgb.r), max(abs(rgb.g),abs(rgb.b)));\n"
+    "            whole.rgb = half3(rgb * min(scale, 65504.0f / max(peak,1.0f)));\n"
+    "#else\n"
+    "            whole.rgb *= exp(-0.5h*give);\n"
+    "#endif\n"
+    "        }\n"
     "    }\n"
     "    // Partial tiles still need every lane at the barriers below.\n"
     "    if (all(id < uint2(k.w, k.h))) {\n"
@@ -15239,7 +16760,7 @@ static const char *UPSCALE_TIDY_SOURCE =
     "{\n"
     "    // z: 26x26 depths, the tile, 6 round it for the points, 3 more to see that a point is thin. pts: the thin points from the tile's corner, their depth, and whether a line has them.\n"
     "    const int N = 26, E = 9; const uint f0 = (k.number+k.offset) & 7u; const bool votes = ((tiles[group].x+3u*tiles[group].y+k.number) & 7u) == 0u; const uint fa = votes ? 0u : f0, fb = votes ? 8u : f0+1u;\n"
-    "    threadgroup half z[N*N]; threadgroup uchar counts[64]; threadgroup char2 pts[128]; threadgroup half zp[128]; threadgroup bool used[128];\n"
+    "    threadgroup half z[N*N]; threadgroup uchar counts[64]; threadgroup uint counts32[2]; threadgroup char2 pts[128]; threadgroup half zp[128]; threadgroup bool used[128];\n"
     "    // (What the halves of a group tell each other. Every step has a place of its own: one half may still read what the other goes on from.)\n"
     "    threadgroup float2 tried[8]; threadgroup float4 best; threadgroup float bestz; threadgroup float4 fit[8]; threadgroup float3 fit2[8]; threadgroup float4 light[8], ends[8], found[8]; threadgroup uint2 totals[8]; threadgroup uint fits_[8];\n"
     "    const int2 tile = int2(tiles[group])*8, top = int2(k.w, k.h)-1, lane = int2(li & 7u, li >> 3), p = tile+lane;\n"
@@ -15247,16 +16768,35 @@ static const char *UPSCALE_TIDY_SOURCE =
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    #define ZAT(o) float(z[((o).y+E)*N+(o).x+E])\n"
     "    // The thin points of 20x20, in a fixed order\n"
+    "    // Number the points in the same order on both paths, even if\n"
+    "    // the hardware maps logical thread indices to SIMD groups differently.\n"
+    "    const bool paired = sgs == 2u && simd_sum(1u) == 32u;\n"
+    "    const uint lane32 = simd_prefix_inclusive_sum(1u) - 1u;\n"
+    "    const uint order = paired ? 32u * sg + lane32 : li;\n"
     "    uint mine = 0u, noisy = 0u; char2 own[7];\n"
-    "    for (int i = int(li); i < 400; i += 64) { const int2 o = int2(i % 20, i / 20)-6; const int b = (o.y+E)*N+o.x+E; const half q = z[b], far = q*0.93h;\n"
+    "    for (int i = int(order); i < 400; i += 64) { const int2 o = int2(i % 20, i / 20)-6; const int b = (o.y+E)*N+o.x+E; const half q = z[b], far = q*0.93h;\n"
     "        if (q > 0.0h && (max(z[b+3*N], z[b-3*N]) < far || max(z[b+3], z[b-3]) < far || max(z[b+3*N+3], z[b-3*N-3]) < far || max(z[b+3*N-3], z[b-3*N+3]) < far)) { own[mine++] = char2(o); noisy += clean_noise(tile+o, f0) > 0.85f ? 1u : 0u; } }\n"
-    "    counts[li] = uchar(mine | noisy << 4);\n"
-    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    uint at = 0u, np = 0u, loud = 0u; for (uint i = 0u; i < 64u; ++i) { const uint n = counts[i]; at += i < li ? n & 15u : 0u; np += n & 15u; loud += n >> 4; }\n"
+    "    uint at = 0u, np = 0u, loud = 0u;\n"
+    "    if (paired) {\n"
+    "        // Each half counts at most 400 points total. Counts and\n"
+    "        // noisy points can therefore share one integer addition.\n"
+    "        const uint vote = mine | (noisy << 16);\n"
+    "        const uint prefix = simd_prefix_inclusive_sum(vote) - vote;\n"
+    "        const uint total = simd_sum(vote);\n"
+    "        if (simd_is_first()) counts32[sg] = total;\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        const uint both = counts32[0] + counts32[1];\n"
+    "        at = (prefix + (sg ? counts32[0] : 0u)) & 65535u;\n"
+    "        np = both & 65535u; loud = both >> 16;\n"
+    "    } else {\n"
+    "        counts[li] = uchar(mine | noisy << 4);\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        for (uint i = 0u; i < 64u; ++i) { const uint n = counts[i]; at += i < li ? n & 15u : 0u; np += n & 15u; loud += n >> 4; }\n"
+    "    }\n"
     "    if (np < 5u || np > 80u || loud*16u > np) return;\n"
     "    for (uint i = 0u; i < mine; ++i) { pts[at+i] = own[i]; zp[at+i] = half(ZAT(int2(own[i]))); used[at+i] = false; }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    half4 mixed = tidy_color(color.read(uint2(min(p, top)))); const half alpha = mixed.a; float3 now = float3(mixed.rgb); bool changed = false, cleared = false;\n"
+    "    half4 mixed = tidy_read(color, depth, uint2(min(p, top)), top); const half alpha = mixed.a; float3 now = float3(mixed.rgb); bool changed = false, cleared = false;\n"
     "#ifndef NO_COPIES\n"
     "    float fillz = 0.0f; half2 fillm = 0.0h;\n"
     "#endif\n"
@@ -15298,7 +16838,7 @@ static const char *UPSCALE_TIDY_SOURCE =
     "            const float2 o = float2(pts[s]); const float off = abs(dot(o-mm, v));\n"
     "            if (off < band) {\n"
     "                used[s] = true; const float t = dot(o-mm, u); first = min(first, t); last = max(last, t);\n"
-    "                const int2 q = tile+int2(pts[s]); const uint2 uq = uint2(clamp(q, int2(0), top)); sum += float4(float3(tidy_color(color.read(uq)).rgb), 1.0f); for (uint f = fa; f < fb; ++f) kept[f] = max(kept[f], clean_noise(q, f));\n"
+    "                const int2 q = tile+int2(pts[s]); const uint2 uq = uint2(clamp(q, int2(0), top)); sum += float4(float3(tidy_read(color, depth, uq, top).rgb), 1.0f); for (uint f = fa; f < fb; ++f) kept[f] = max(kept[f], clean_noise(q, f));\n"
     "#ifndef NO_COPIES\n"
     "                // An invalid vector averaged into the line can fall below the sentinel threshold.\n"
     "                const float2 raw = float2(motion.read(uq).rg);\n"
@@ -15335,7 +16875,7 @@ static const char *UPSCALE_TIDY_SOURCE =
     "        if (!here && (a <= 0.004f || zc > zl*(1.0f+CLEAN_NEAR))) continue; // (off the line, or something nearer covers it)\n"
     "        if (here && !cleared) { // one of its own points: what lies behind it, from both sides\n"
     "            float3 s = 0.0f; float ws = 0.0f; const int2 d = abs(v.x) > abs(v.y) ? int2(1, 0) : int2(0, 1);\n"
-    "            for (int side = -1; side <= 1; side += 2) for (int j = 1; j <= 5; ++j) { const int2 q = lane+d*side*j; if (ZAT(q) < 0.93f*zl) { const float g = 1.0f/float(j); s += g*float3(tidy_color(color.read(uint2(clamp(tile+q, int2(0), top)))).rgb); ws += g; break; } }\n"
+    "            for (int side = -1; side <= 1; side += 2) for (int j = 1; j <= 5; ++j) { const int2 q = lane+d*side*j; if (ZAT(q) < 0.93f*zl) { const float g = 1.0f/float(j); s += g*float3(tidy_read(color, depth, uint2(clamp(tile+q, int2(0), top)), top).rgb); ws += g; break; } }\n"
     "            if (ws == 0.0f) continue;\n"
     "            now = s/ws; cleared = true;\n"
     "        }\n"
@@ -15347,6 +16887,9 @@ static const char *UPSCALE_TIDY_SOURCE =
     "#endif\n"
     "    }\n"
     "    if (!changed || any(p > top)) return;\n"
+    "#if REPAIR_INPUT\n"
+    "    now = clamp(now, -65504.0f, 65504.0f);\n"
+    "#endif\n"
     "    out.write(tidy_color(half4(half3(now), alpha)), uint2(p));\n"
     "#ifndef NO_COPIES\n"
     "    if (fillz > 0.0f) { depth2.write(float4(fillz/CLEAN_Z), uint2(p)); motion2.write(half4(fillm, 0.0h, 0.0h), uint2(p)); }\n"
@@ -15365,32 +16908,50 @@ static int upscale_tidy_on(void) // 1 the wires, 2 the shadows' edges
     }
     return on;
 }
+static BOOL make_tidy_pipelines(BOOL clean, BOOL recover, NSError **error)
+{
+    int ok = 1;
+    for (int bare = 0; bare < 2 && ok; bare++) {
+        MTLCompileOptions *co = [MTLCompileOptions new];
+        if (clean) co.preprocessorMacros = bare ? @{@"NO_COPIES": @1, @"CLAMP_INPUT": @1} : @{@"CLAMP_INPUT": @1};
+        else if (recover) co.preprocessorMacros = bare ? @{@"NO_COPIES": @1, @"REPAIR_INPUT": @1} : @{@"REPAIR_INPUT": @1};
+        else if (bare) co.preprocessorMacros = @{@"NO_COPIES": @1};
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:UPSCALE_TIDY_SOURCE] options:co error:error];
+        NSString *names[3] = {@"clean_all", @"clean_seats", @"clean_lines"};
+        const int seat[3] = { bare, 2, 3 + bare };
+        for (int i = 0; i < 3 && ok; i++) {
+            if (bare && i == 1) continue;
+            id<MTLFunction> f = [l newFunctionWithName:names[i]];
+            up_tidy_pipe[seat[i]] = f ? [device newComputePipelineStateWithFunction:f error:error] : nil;
+            ok = up_tidy_pipe[seat[i]] != nil && (i == 1 || up_tidy_pipe[seat[i]].maxTotalThreadsPerThreadgroup >= 64);
+        }
+    }
+    return ok;
+}
 static int upscale_tidy_ready(void)
 {
     int none = 0;
     if (atomic_compare_exchange_strong(&up_tidy_state, &none, 1)) {
         const int clean = upscale_clean_on();
+        const char *repair = getenv("VICTORY_METALFX_REPAIR");
+        const BOOL recover = !clean && repair && !strcmp(repair, "1");
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *e = nil;
-            int ok = 1;
-            for (int bare = 0; bare < 2 && ok; bare++) {
-                MTLCompileOptions *co = [MTLCompileOptions new];
-                if (clean) co.preprocessorMacros = bare ? @{@"NO_COPIES": @1, @"CLAMP_INPUT": @1} : @{@"CLAMP_INPUT": @1};
-                else if (bare) co.preprocessorMacros = @{@"NO_COPIES": @1};
-                id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:UPSCALE_TIDY_SOURCE] options:co error:&e];
-                NSString *names[3] = {@"clean_all", @"clean_seats", @"clean_lines"};
-                const int seat[3] = { bare, 2, 3 + bare };
-                for (int i = 0; i < 3 && ok; i++) {
-                    if (bare && i == 1) continue;
-                    id<MTLFunction> f = [l newFunctionWithName:names[i]];
-                    up_tidy_pipe[seat[i]] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-                    ok = up_tidy_pipe[seat[i]] != nil && (i == 1 || up_tidy_pipe[seat[i]].maxTotalThreadsPerThreadgroup >= 64);
-                }
+            BOOL repaired = recover;
+            BOOL ok = make_tidy_pipelines(clean, recover, &e);
+            if (!ok && recover) {
+                // None of the pipelines is visible before the ready flag.
+                // Retry the entire set so both copy paths use the same filter.
+                repaired = NO;
+                fprintf(stderr, "victory_metal: repair unavailable, retrying the original wire and dither passes\n");
+                e = nil;
+                ok = make_tidy_pipelines(NO, NO, &e);
             }
             up_tidy_args = [device newBufferWithLength:64 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
             up_tidy_tiles = [device newBufferWithLength:UP_TIDY_SEATS * 4 options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
             ok = ok && up_tidy_args && up_tidy_tiles;
             if (ok) memset(up_tidy_args.contents, 0, 64);
+            if (ok && repaired) fprintf(stderr, "victory_metal: VICTORY_METALFX_REPAIR=1: same-surface repair before MetalFX\n");
             if (ok) fprintf(stderr, "victory_metal: before the upscaler:%s%s\n", upscale_tidy_on() & 1 ? " wires are drawn as lines (VICTORY_METALFX_WIRES=1)" : "",
                             upscale_tidy_on() & 2 ? " the dots of the shadows' edges are averaged (VICTORY_METALFX_DITHER=1)" : "");
             else fprintf(stderr, "victory_metal: before the upscaler: the passes of VICTORY_METALFX_WIRES and _DITHER did not build (%s); the title's picture goes in as it is\n",
@@ -15469,12 +17030,35 @@ static void upscale_tidy(id<MTLComputeCommandEncoder> enc, id<MTLTexture> color,
 // pixel's width round it, keeps all of it. FROM,TO,MOST instead of 1: other limits, for trying. VICTORY_METAL_AB=reactive: in every other 64 frames only.
 static id<MTLTexture> up_react;
 static float up_react_set[3] = { 2, 8, 0.8f };
+// VICTORY_METALFX_FOLIAGE=1 with the reactive mask. A distant cutout
+// scrolling with its background can use more of its subpixel samples.
+// Project distances into the title's reversed depth. No camera block, an
+// unknown projection or an unsupported range keep the regular response.
+static int up_react_foliage;
+struct up_react_params {
+    uint32_t w, h;
+    float sx, sy, from, to, most;
+    uint32_t inverted;
+    float full, start;
+};
+_Static_assert(sizeof(struct up_react_params) == 40, "Metal reactive constants");
+static void up_react_band(struct up_react_params *k, const uint32_t *c, u64 bytes)
+{
+    uint32_t planes[2];
+    if (!k->inverted || bytes < 80 || !fg_camera_planes(c, planes)) return;
+    float z[2];
+    memcpy(z, planes, sizeof z);
+    const float a = fminf(z[0], z[1]), b = fmaxf(z[0], z[1]);
+    if (!(a >= .001f && a <= 1.0f && b > 56.0f)) return;
+    k->full  = (a / 56.0f) * ((b - 56.0f) / (b - a));
+    k->start = (a / 28.0f) * ((b - 28.0f) / (b - a));
+}
 static const char *UPSCALE_REACT_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
-    "struct ReactSet { uint w, h; float2 scale; float from, to, most; uint inverted; };\n"
+    "struct ReactSet { uint w, h; float2 scale; float from, to, most; uint inverted; float full, start; };\n"
     "kernel void upscale_react(texture2d<float, access::read> motion [[texture(0)]], depth2d<float, access::sample> depth [[texture(1)]],\n"
-    "                          texture2d<half, access::write> out [[texture(2)]], constant ReactSet &k [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "                          texture2d<half, access::write> out [[texture(2)]], constant ReactSet &k [[buffer(0)]], uint width [[threads_per_simdgroup]], uint2 p [[thread_position_in_grid]]) {\n"
     "    if (p.x >= k.w || p.y >= k.h) return;\n"
     "    // The nearest of the pixels round this one says whose edge it is, as in the upscaler itself.\n"
     "    constexpr sampler near(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
@@ -15494,7 +17078,65 @@ static const char *UPSCALE_REACT_SOURCE =
     "    // Retain them along the road. Keep the full response at depth edges.\n"
     "    const float center = b.w, bend = max(abs(a.x+b.z-2.0f*center),abs(a.z+b.x-2.0f*center));\n"
     "    const float plane = k.inverted && center > 0.0f ? smoothstep(.001f*center,.004f*center,b.x-a.z) * (1.0f-smoothstep(.002f*center,.01f*center,bend)) : 0.0f;\n"
-    "    out.write(half4(half(known ? k.most * (1.0f - 0.1875f*plane) * smoothstep(k.from, k.to, length(m * k.scale)) : 0.0f)), p);\n"
+    "    float response = k.most;\n"
+    "    if (k.start > 0.0f && width == 32u) {\n"
+    "        float confidence = 0.0f, support = 0.0f;\n"
+    "        bool layers = false;\n"
+    "        const float2 rate = m * k.scale;\n"
+    "        if (best > 0.00001f && best < k.start && known && dot(rate,rate) > k.from*k.from) {\n"
+    "            // During a pan, samples of a distant cutout and its background\n"
+    "            // often travel together. Keep ordinary rejection for parallax.\n"
+    "            float far = center;\n"
+    "            int2 at = int2(0);\n"
+    "            for (int i = 0; i < 8; ++i) if (z[i] < far) { far = z[i]; at = o[i]; }\n"
+    "            layers = far < 0.7f*best;\n"
+    "            if (layers) {\n"
+    "                const float2 gap = motion.read(uint2(clamp(int2(p)+at,int2(0),int2(k.w,k.h)-1))).xy;\n"
+    "                const bool ok = all((as_type<uint2>(gap) & 0x7fffffffu) < as_type<uint>(5000.0f));\n"
+    "                const float2 rel = (gap-m)*k.scale;\n"
+    "                const bool sky = far == 0.0f && all(abs(gap) == 65504.0f);\n"
+    "                const float trust = ok ? 1.0f - smoothstep(.16f, .25f, dot(rel,rel)) :\n"
+    "                                    (sky ? .85f * smoothstep(20.0f, 40.0f, length(rate)) : 0.0f);\n"
+    "                // A layered sample contributes to both this pixel and a\n"
+    "                // vote shared with nearby pixels. Let both approach zero\n"
+    "                // before the gap closes, including on a receding wall.\n"
+    "                const float layerWeight = 1.0f-smoothstep(0.50f*best,0.70f*best,far);\n"
+    "                const float depthWeight = (1.0f-smoothstep(k.full,k.start,best))*layerWeight;\n"
+    "                confidence = depthWeight * trust;\n"
+    "                // The near and far layers can agree while a thinner\n"
+    "                // surface between them moves independently. Check its\n"
+    "                // own vector before giving this pixel more history.\n"
+    "                if (center > far && center < best && confidence > 0.0f) {\n"
+    "                    const float2 own = motion.read(p).xy;\n"
+    "                    const bool valid = all((as_type<uint2>(own) & 0x7fffffffu) < as_type<uint>(5000.0f));\n"
+    "                    const float2 delta = (own-m)*k.scale;\n"
+    "                    const float agree = valid ? 1.0f-smoothstep(.16f,.25f,dot(delta,delta)) : 0.0f;\n"
+    "                    confidence = min(confidence,depthWeight*agree);\n"
+    "                }\n"
+    "                // The membership of one sample affects the entire SIMD\n"
+    "                // group. Reduce its vote over a wider motion range.\n"
+    "                support = depthWeight * (ok ? saturate((0.3125f-dot(rel,rel))*6.25f) : trust);\n"
+    "            }\n"
+    "        }\n"
+    "        // An isolated lamp, wire or roof can touch a whole group after\n"
+    "        // dilation. A field of openings has a farther sample between\n"
+    "        // nearer ones within the same 3x3 footprint.\n"
+    "        const float axial = max(min(a.x,b.z), min(a.z,b.x));\n"
+    "        const float diagonal = max(min(a.w,b.y), min(c.x,c.y));\n"
+    "        const float across = max(axial, diagonal);\n"
+    "        // A single opening affects neighbors on the same SIMD group.\n"
+    "        // Fade its vote as the two depths approach each other.\n"
+    "        const float spanDepth = max(across,0.00001f);\n"
+    "        const float opening = (1.0f - smoothstep(0.5f*spanDepth,0.7f*spanDepth,center)) *\n"
+    "            smoothstep(0.00001f,0.00002f,across) * (1.0f-smoothstep(k.full,k.start,across));\n"
+    "        const float gaps = simd_sum(opening);\n"
+    "        confidence *= min(1.0f,0.5f*gaps);\n"
+    "        // Favor subpixel history only in a field of small gaps. An isolated\n"
+    "        // light or the edge of a vehicle should keep its normal response.\n"
+    "        const float neighbors = simd_sum(min(1.0f,1.25f*support));\n"
+    "        response *= (1.0f - 0.45f * smoothstep(17.0f,28.0f,neighbors) * confidence);\n"
+    "    }\n"
+    "    out.write(half4(half(known ? response * (1.0f - 0.1875f*plane) * smoothstep(k.from, k.to, length(m * k.scale)) : 0.0f)), p);\n"
     "}\n";
 static int upscale_react_on(void)
 {
@@ -15518,12 +17160,15 @@ static id<MTLComputePipelineState> upscale_react_pipeline(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
+        const char *v = getenv("VICTORY_METALFX_FOLIAGE");
+        up_react_foliage = v && !strcmp(v, "1");
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:UPSCALE_REACT_SOURCE] options:nil error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"upscale_react"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (made) fprintf(stderr, "victory_metal: the upscaler takes less of its history where things move by %.1f pixels a frame or more, %.0f%% less from %.1f on (VICTORY_METALFX_REACTIVE)\n",
                           up_react_set[0], 100 * up_react_set[2], up_react_set[1]);
         else fprintf(stderr, "victory_metal: VICTORY_METALFX_REACTIVE did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+        if (made && up_react_foliage) fprintf(stderr, "victory_metal: distant cutouts with matching motion (VICTORY_METALFX_FOLIAGE)\n");
     });
     return made;
 }
@@ -15556,9 +17201,16 @@ static const char *UPSCALE_SOURCE =
     "    t = max(t, float3(0.0f));\n"
     "    float tm = max3(t);\n"
     "    if (tm <= 1e-6f) return float3(0.0f);\n"
+    "#if SHARPEN_LINEAR\n"
+    "    // The bounded lobe cannot exceed the largest tone-mapped tap.\n"
+    "    // Keep the full range of a half-float light above the old 4,999 cut.\n"
+    "    float u2 = tm * tm;\n"
+    "    float m = u2 / max(1.0f - u2, 1e-6f);\n"
+    "#else\n"
     "    float u = min(tm, 0.9999f);\n"
     "    float u2 = u * u;\n"
     "    float m = u2 / max(1.0f - u2, 1e-4f);\n"
+    "#endif\n"
     "    m = min(m, max_linear * 1.25f + 0.25f);\n"
     "    return t * (m / tm);\n"
     "}\n"
@@ -15582,14 +17234,51 @@ static const char *UPSCALE_SOURCE =
     "#ifdef SHARPEN_LIMIT\n"
     "    sharp = clamp(sharp, min(mn4, e), max(mx4, e));\n"
     "#endif\n"
+    "#if SHARPEN_LINEAR\n"
+    "    // Near white, inverting the compressed peak loses precision. The\n"
+    "    // exact linear maximum is still available for a preserved highlight.\n"
+    "    if (hdr && max_lin >= 4096.0f && max3(sharp) >= max3(max(mx4, e)))\n"
+    "        return sharp * (max_lin / max(max3(sharp), 1e-6f));\n"
+    "#endif\n"
     "    return from_work(sharp, max_lin, hdr);\n"
     "}\n"
+    "#if SHARPEN_LINEAR\n"
+    "// Hold the original light and the scale factor, in the same four floats\n"
+    "// as the ordinary tile. Reject nonfinite inputs before floating-point\n"
+    "// math so a single invalid component cannot illuminate a neighborhood.\n"
+    "static float4 linear_tap(float3 raw, bool hdr) {\n"
+    "    float3 c = select(float3(0.0f), raw, as_type<uint3>(raw) < uint3(0x7f800000u));\n"
+    "    if (!hdr) return float4(saturate(c), 1.0f);\n"
+    "    c = min(c, float3(65000.0f));\n"
+    "    float m = max3(c);\n"
+    "    return float4(c, m > 1e-6f ? sqrt(m / (1.0f + m)) / m : 0.0f);\n"
+    "}\n"
+    "static float3 linear_finish(float4 b, float4 d, float4 e, float4 f, float4 h, K k) {\n"
+    "    float3 high = max(e.xyz, max(max(b.xyz, d.xyz), max(f.xyz, h.xyz)));\n"
+    "    float3 v = finish_sharp(b.xyz*b.w, d.xyz*d.w, e.xyz*e.w, f.xyz*f.w, h.xyz*h.w, max3(high), k);\n"
+    "    if (k.hdr == 0u) return v;\n"
+    "    // A constant channel carries no high-frequency detail. A shared\n"
+    "    // HDR gain can make it pulse as a light moves in another channel.\n"
+    "    // Preserve true variations, including recoverable blurred edges.\n"
+    "    float3 low = min(e.xyz, min(min(b.xyz, d.xyz), min(f.xyz, h.xyz)));\n"
+    "    bool3 fixed = (high == low) & (abs(v - low) > 0x1p-20f);\n"
+    "    return select(v, low, fixed);\n"
+    "}\n"
+    "#endif\n"
     "static float4 sharpened(texture2d<float, access::read> src, K k, uint2 tid)\n"
     "{\n"
     "    float4 center = src.read(tid);\n"
     "    if (!(k.strength > 0.0f)) return center;\n"
     "    int2 p = int2(tid), hi = int2(int(k.w) - 1, int(k.h) - 1);\n"
     "    bool hdr = k.hdr != 0u;\n"
+    "#if SHARPEN_LINEAR\n"
+    "    float4 b = linear_tap(src.read(uint2(clamp(p + int2(0, -1), int2(0), hi))).rgb, hdr);\n"
+    "    float4 d = linear_tap(src.read(uint2(clamp(p + int2(-1, 0), int2(0), hi))).rgb, hdr);\n"
+    "    float4 e = linear_tap(center.rgb, hdr);\n"
+    "    float4 f = linear_tap(src.read(uint2(clamp(p + int2(1, 0), int2(0), hi))).rgb, hdr);\n"
+    "    float4 h = linear_tap(src.read(uint2(clamp(p + int2(0, 1), int2(0), hi))).rgb, hdr);\n"
+    "    return float4(linear_finish(b,d,e,f,h,k), center.a);\n"
+    "#else\n"
     "    float3 bl = sane(src.read(uint2(clamp(p + int2(0, -1), int2(0), hi))).rgb);\n"
     "    float3 dl = sane(src.read(uint2(clamp(p + int2(-1, 0), int2(0), hi))).rgb);\n"
     "    float3 el = sane(center.rgb);\n"
@@ -15598,6 +17287,7 @@ static const char *UPSCALE_SOURCE =
     "    float3 b = to_work(bl, hdr), d = to_work(dl, hdr), e = to_work(el, hdr), f = to_work(fl, hdr), h = to_work(hl, hdr);\n"
     "    float max_lin = max(max(max(max3(bl), max3(dl)), max(max3(fl), max3(hl))), max3(el));\n"
     "    return float4(finish_sharp(b,d,e,f,h,max_lin,k), center.a);\n"
+    "#endif\n"
     "}\n"
     "kernel void upscale_sharpen(texture2d<float, access::read> src [[texture(0)]],\n"
     "                            texture2d<float, access::write> dst [[texture(1)]],\n"
@@ -15609,8 +17299,12 @@ static const char *UPSCALE_SOURCE =
     "}\n"
     "#ifdef SHARPEN_TILE\n"
     "static float4 tap(texture2d<float, access::read> src, uint2 p, K k) {\n"
+    "#if SHARPEN_LINEAR\n"
+    "    return linear_tap(src.read(p).rgb, k.hdr != 0u);\n"
+    "#else\n"
     "    float3 c = sane(src.read(p).rgb);\n"
     "    return float4(to_work(c, k.hdr != 0u), max3(c));\n"
+    "#endif\n"
     "}\n"
     "#endif\n"
     "kernel void upscale_sharpen_packed(texture2d<float, access::read> src [[texture(0)]],\n"
@@ -15637,8 +17331,12 @@ static const char *UPSCALE_SOURCE =
     "        float4 d = tile[t.x ? i-1 : 72+t.y];\n"
     "        float4 f = tile[t.x < 7 ? i+1 : 80+t.y];\n"
     "        float4 h = tile[t.y < 7 ? i+8 : 88+t.x];\n"
+    "#if SHARPEN_LINEAR\n"
+    "        float3 out = linear_finish(b,d,e,f,h,k);\n"
+    "#else\n"
     "        float peak = max(e.w,max(max(b.w,d.w),max(f.w,h.w)));\n"
     "        float3 out = finish_sharp(b.xyz,d.xyz,e.xyz,f.xyz,h.xyz,peak,k);\n"
+    "#endif\n"
     "        dst.write(uint4(pack9995(sane(out)),0u,0u,0u),tid);\n"
     "        return;\n"
     "    }\n"
@@ -15947,26 +17645,38 @@ static const struct upscale_programs *upscale_compile(int attempt)
         NSMutableDictionary *flags = [NSMutableDictionary dictionary];
         if (limit && !strcmp(limit, "1")) flags[@"SHARPEN_LIMIT"] = @1;
         if (tile && !strcmp(tile, "1")) flags[@"SHARPEN_TILE"] = @1;
+        // Try the constant-channel guard only with the existing tone-space
+        // limit. A refusal retries all four original programs as a set.
+        const char *linear = getenv("VICTORY_METAL_SHARPEN_LINEAR");
+        if (flags[@"SHARPEN_LIMIT"] && linear && !strcmp(linear, "1")) flags[@"SHARPEN_LINEAR"] = @1;
         MTLCompileOptions *co = nil;
-        if (flags.count) {
-            co = [MTLCompileOptions new];
-            co.preprocessorMacros = flags;
-        }
-        id<MTLLibrary> l = rgb9_library(UPSCALE_SOURCE, "VICTORY_METALFX_FAST_PACK", co, &e);
-        if (co) {
-            if (l) fprintf(stderr, "victory_metal: sharpening limit=%d tile=%d\n",
-                           flags[@"SHARPEN_LIMIT"] != nil, flags[@"SHARPEN_TILE"] != nil);
-            else {
+        for (;;) {
+            co = nil;
+            e = nil;
+            if (flags.count) {
+                co = [MTLCompileOptions new];
+                co.preprocessorMacros = flags;
+            }
+            id<MTLLibrary> l = rgb9_library(UPSCALE_SOURCE, "VICTORY_METALFX_FAST_PACK", co, &e);
+            if (co && !l && !flags[@"SHARPEN_LINEAR"]) {
                 fprintf(stderr, "victory_metal: sharpening fallback: %s\n", e.localizedDescription.UTF8String ?: "?");
                 co = nil;
                 l = rgb9_library(UPSCALE_SOURCE, "VICTORY_METALFX_FAST_PACK", nil, &e);
             }
-        }
-        static NSString *names[4] = {@"upscale_sharpen", @"upscale_sharpen_packed", @"upscale_plain", @"upscale_plain_packed"};
-        for (int i = 0; i < 4; i++) {
-            id<MTLFunction> f = [l newFunctionWithName:names[i]];
-            made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-            if (!made[i]) fprintf(stderr, "victory_metal: the upscaler's pass %d did not build: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+            static NSString *names[4] = {@"upscale_sharpen", @"upscale_sharpen_packed", @"upscale_plain", @"upscale_plain_packed"};
+            for (int i = 0; i < 4; i++) {
+                id<MTLFunction> f = [l newFunctionWithName:names[i]];
+                made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+                if (!made[i]) fprintf(stderr, "victory_metal: the upscaler's pass %d did not build: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+            }
+            if (flags[@"SHARPEN_LINEAR"] && (!made[0] || !made[1] || !made[2] || !made[3])) {
+                fprintf(stderr, "victory_metal: linear HDR limit unavailable, retrying ordinary sharpening\n");
+                [flags removeObjectForKey:@"SHARPEN_LINEAR"];
+                continue;
+            }
+            if (co) fprintf(stderr, "victory_metal: sharpening limit=%d tile=%d linear=%d\n",
+                            flags[@"SHARPEN_LIMIT"] != nil, flags[@"SHARPEN_TILE"] != nil, flags[@"SHARPEN_LINEAR"] != nil);
+            break;
         }
         if (!attempt && made[0] && made[1]) upscale_edge_prepare(co);
         if (trace_up_begin) {
@@ -16864,7 +18574,20 @@ static const char *PULL_SOURCE =
     "    const ulong limit = ulong(p.ring_bytes);\n"
     // 1: the pass's bytes, and its place.
     "    ulong mine = 0ul;\n"
-    "    for (uint t = 0u; t < tiles; t++) {\n"
+    "#ifdef PULL_SIMD\n"
+    "    // Both scans assign the same first job to this lane. Keep its\n"
+    "    // count so a short pass needs only one indirect read per draw.\n"
+    "    uint firstGroups = 0u;\n"
+    "    if (lane < p.jobs) {\n"
+    "        const PullJob firstJob = jobs[lane];\n"
+    "        firstGroups = groups_of(firstJob);\n"
+    "        mine = need_of(firstJob, firstGroups);\n"
+    "    }\n"
+    "    constexpr uint firstTile = 1u;\n"
+    "#else\n"
+    "    constexpr uint firstTile = 0u;\n"
+    "#endif\n"
+    "    for (uint t = firstTile; t < tiles; t++) {\n"
     "        uint i = t * width + lane;\n"
     "        if (i < p.jobs) { PullJob j = jobs[i]; mine += need_of(j, groups_of(j)); }\n"
     "    }\n"
@@ -16933,7 +18656,11 @@ static const char *PULL_SOURCE =
     "        uint i = t * width + lane;\n"
     "        bool has = i < p.jobs;\n"
     "        PullJob j = jobs[has ? i : 0u];\n"
+    "#ifdef PULL_SIMD\n"
+    "        uint groups = t == 0u ? firstGroups : (has ? groups_of(j) : 0u);\n"
+    "#else\n"
     "        uint groups = has ? groups_of(j) : 0u;\n"
+    "#endif\n"
     "        ulong need = has ? need_of(j, groups) : 0ul;\n"
     "#ifdef PULL_SIMD\n"
     "        uint3 partial = simd_prefix_inclusive_sum(pull_parts(need));\n"
@@ -17740,6 +19467,7 @@ static void present_half(void)
     // All present paths hold submit_lock here. Never change the frame
     // number during capture, upscale or resolve in the same submission.
     atomic_fetch_add(&present_no, 1);
+    ambient_presented();
     if (ab_by_frames()) {
         static u64 presents;
         const int b = atomic_load(&ab_b);
@@ -18424,6 +20152,20 @@ static inline int cut_before_cull(struct cull_scan *scan, const u64 *w, u64 kind
 static inline int needs_draw_clamp(const u64 *c, const int32_t *merge_role, const int32_t *pull_ind, u64 k)
 {
     return c[0] != 2 && c[4] && c[1] && !(merge_role && merge_role[k]) && !(pull_ind && pull_ind[k]);
+}
+
+// Indirect draws often share a buffer. Reuse its immutable GPU base
+// only for this scan. Every draw keeps its own offset, and only the
+// GPU reads the arguments or decides how many groups to dispatch.
+struct pull_source { u64 handle, base; };
+static inline u64 pull_argument_address(struct pull_source *last, const u64 *c)
+{
+    if (last->handle != c[1]) {
+        __unsafe_unretained id<MTLBuffer> ib = OBJ(c[1]);
+        last->base = ib.gpuAddress;
+        last->handle = c[1];
+    }
+    return last->base + c[2];
 }
 
 // Called with submit_lock held. On a split, words becomes the exact prefix
@@ -19677,6 +21419,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 u64 prepared_clamps = 0;
                 int counted_clamps = pull_draws && scratch;
                 if (counted_clamps) {
+                    struct pull_source source = {0};
                     const u64 *pp = NULL; // the K_PARGS since the last mesh draw
                     #define PULL_TAKE(role, gpu, n_groups) do { \
                         u64 plen = pp[1], o_off = (scratch_used + 15) & ~15ull; \
@@ -19700,8 +21443,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                         else if (hk == K_PARGS && l == 16) pp = c;
                         else if (hk == K_INDIRECT && l == 17) {
                             if (pp && c[0] == 3 && c[4] == 1 && !c[5] && c[1] && pull_ind && !(merge_role && merge_role[k])) {
-                                __unsafe_unretained id<MTLBuffer> ib = OBJ(c[1]);
-                                PULL_TAKE(pull_ind[k], ib.gpuAddress + c[2], 0);
+                                PULL_TAKE(pull_ind[k], pull_argument_address(&source, c), 0);
                             }
                             if (clamped_at && needs_draw_clamp(c, merge_role, pull_ind, k)) prepared_clamps++;
                             pp = NULL;
@@ -20886,8 +22628,11 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                         up_react = t;
                     }
                     if (up_react) {
-                        const struct { uint32_t w, h; float sx, sy, from, to, most; uint32_t inverted; } ur = {
-                            uc[0], uc[1], uf[6].f, uf[7].f, up_react_set[0], up_react_set[1], AB_ON("reactive") && !tour_word(tour_now, "reactive") ? up_react_set[2] : 0, (uc[8] & 2) != 0 };
+                        struct up_react_params ur = {
+                            uc[0], uc[1], uf[6].f, uf[7].f, up_react_set[0], up_react_set[1], AB_ON("reactive") && !tour_word(tour_now, "reactive") ? up_react_set[2] : 0, (uc[8] & 2) != 0, 0, 0 };
+                        if (up_react_foliage && umotion.width == udepth.width && umotion.height == udepth.height &&
+                            uc[0] <= udepth.width && uc[1] <= udepth.height)
+                            up_react_band(&ur, uc, o[6]);
                         want_conc = 0;
                         compute_cause = ENC_CLEAR_UAV;
                         COMPUTE

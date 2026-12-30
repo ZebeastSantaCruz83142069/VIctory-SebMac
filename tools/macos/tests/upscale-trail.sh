@@ -146,7 +146,7 @@ static void through(int first) {
 // The closest tap owns motion on a silhouette. On coplanar surfaces
 // the center must win, including when it reports no valid motion.
 static int react_test(void) {
-    enum { RW=64, RH=8, Y=4 };
+    enum { RW=192, RH=8, Y=4 };
     id<MTLComputePipelineState> pipe = upscale_react_pipeline();
     if (!pipe || !own_queue) return 2;
     id<MTLTexture> z = tex(MTLPixelFormatDepth32Float,RW,RH,MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget);
@@ -156,9 +156,25 @@ static int react_test(void) {
     if (!buf || !flow || !z || !mask) return 2;
     float *d = buf.contents;
     const int want[] = {204,102,204,0,0};
-    int bad = 0;
+    int bad = 0, checked = 0;
+    uint32_t cam[20] = {0};
+    const float planes[2] = {10000.f, .1f};
+    struct up_react_params guard = {.inverted = 1};
+    memcpy(cam+16, planes, sizeof planes);
+    up_react_band(&guard, NULL, 79);
+    assert(!guard.start && !guard.full);
+    cam[16] = 0x7fc00000u;
+    up_react_band(&guard, cam, sizeof cam);
+    assert(!guard.start && !guard.full);
+    cam[16] = 0x7f800000u;
+    up_react_band(&guard, cam, sizeof cam);
+    assert(fabsf(guard.start-.1f/28.f)<1e-7f && fabsf(guard.full-.1f/56.f)<1e-7f);
+    memcpy(cam+16, planes, sizeof planes);
+    for (uint32_t enabled=0; enabled<2; enabled++)
     for (uint32_t padded=0; padded<2; padded++) for (uint32_t inv=0; inv<2; inv++) {
-        const struct { uint32_t w,h; float sx,sy,from,to,most; uint32_t inverted; } k = {RW-padded,RH-padded,1,1,2,8,0.8f,inv};
+        struct up_react_params k = {RW-padded,RH-padded,1,1,2,8,0.8f,inv,0,0};
+        if (enabled) up_react_band(&k, cam, sizeof cam);
+        assert((k.start > k.full) == (inv && enabled));
         __fp16 vectors[RW*RH][2] = {{0}};
         uint8_t got[RW*RH];
         for (int i=0; i<RW*RH; i++) d[i] = 0.5f;
@@ -167,6 +183,32 @@ static int react_test(void) {
             vectors[at][0] = j==3 ? 0 : j==4 ? 65504 : 8;
             vectors[at+1][0] = 5;
             if (j==1 || j==2) d[at+(j==1)] = inv ? 0.75f : 0.25f;
+        }
+        // Layered silhouette, parallax, sky sentinel, malformed motion,
+        // close occluder, same plane, unknown on geometry, sky at center.
+        for (int j=0; j<8; j++) {
+            const int pos = Y*RW+56+8*j;
+            for (int y=-1; y<=1; y++) for (int x=-1; x<=1; x++) {
+                int at = pos+y*RW+x;
+                d[at] = j==4 ? .010f : .0015f;
+                vectors[at][0] = 8;
+            }
+            const int back = pos + (j==7 ? 0 : 1);
+            if (j!=5) d[back] = j==6 ? .00025f : 0;
+            if (j==1) vectors[back][0] = 3;
+            if (j==2 || j==6) vectors[back][0] = vectors[back][1] = 65504;
+            if (j==3) vectors[back][0] = NAN;
+        }
+        // Several depth discontinuities per lane group. Exercise
+        // coherent motion, unknown sky and genuine parallax separately.
+        for (int i=0; i<3; ++i) for (int y=0; y<6; ++y) for (int x=0; x<18; ++x) {
+            int pos = y*RW+120+24*i+x;
+            d[pos] = (x&1) ? 0 : .0015f;
+            vectors[pos][0] = i==1 ? 48 : 8;
+            if (x&1) {
+                if (i==1) vectors[pos][0] = vectors[pos][1] = 65504;
+                if (i==2) vectors[pos][0] = 3;
+            }
         }
         // A nearer surface in backing padding must not direct the edge
         // pixel to another active neighbor with a different motion.
@@ -190,7 +232,27 @@ static int react_test(void) {
         [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
         if (cb.status!=MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); return 2; }
         [mask getBytes:got bytesPerRow:RW fromRegion:MTLRegionMake2D(0,0,RW,RH) mipmapLevel:0];
+        for (int j=0; j<8; j++) {
+            const int actual = got[Y*RW+56+8*j];
+            const int expected = inv ? 204
+                                     : j==1 ? 14 : (j==2 || j==3 || j==6) ? 0 : 204;
+            if (abs(actual-expected)>1) {
+                fprintf(stderr,"cutout enabled=%u inverted=%u case=%d expected=%d got=%d\n",enabled,inv,j,expected,actual);
+                bad++;
+            }
+        }
+        const int dense[] = {112, 126, 204};
+        for (int i=0; i<3; ++i) {
+            const int actual = got[RW+128+24*i];
+            const int expected = inv ? (enabled ? dense[i] : 204) : i==1 ? 0 : i==2 ? 14 : 204;
+            if (abs(actual-expected)>1) {
+                fprintf(stderr,"dense enabled=%u inverted=%u case=%d expected=%d got=%d\n",enabled,inv,i,expected,actual);
+                bad++;
+            }
+        }
+        checked += 16;
         if (padded) {
+            checked += 3;
             const int edge[]={Y*RW+RW-2,(RH-2)*RW+52,(RH-2)*RW+RW-2};
             for (int i=0;i<3;i++) if (abs((int)got[edge[i]]-204)>1) bad++;
         }
@@ -199,7 +261,7 @@ static int react_test(void) {
             if (abs(v-want[j])>1) { fprintf(stderr,"reactive inverted=%u case=%d expected=%d got=%d\n",inv,j,want[j],v); bad++; }
         }
     }
-    printf("Reactive mask passed %d of 26 depth, motion and padding checks\n",26-bad);
+    printf("Reactive mask passed %d of %d depth, motion and padding checks\n",checked-bad,checked);
     return bad != 0;
 }
 int main(int argc, char **argv) { @autoreleasepool {

@@ -51,13 +51,35 @@ pub(crate) fn all() -> bool {
     })
 }
 
-/// Draws under a mask that obeyed it, and those drawn whole for want of a
-/// variant, since the last [`log`].
-static UNDER_MASK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Partial-mask binding decisions since the last frame line. A compiled variant
+/// can still be unusable for the geometry program or a rectangle draw.
+static UNDER_MASK: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-/// A draw under a mask was recorded: with its pipeline's variant or whole.
-pub(crate) fn drawn(obeyed: bool) {
-    UNDER_MASK[usize::from(!obeyed)].fetch_add(1, Ordering::Relaxed);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Binding {
+    Ready,
+    Pending,
+    Refused,
+    Geometry,
+    Rectangle,
+}
+
+fn binding(variant: Option<(bool, bool)>, geometry: bool, rect: bool, refused: bool) -> Binding {
+    match variant {
+        None if refused => Binding::Refused,
+        None => Binding::Pending,
+        Some((has_geometry, _)) if has_geometry != geometry => Binding::Geometry,
+        Some((_, false)) if rect => Binding::Rectangle,
+        Some(_) => Binding::Ready,
+    }
+}
+
+/// Count and return the same decision. This measures bindings, before any
+/// later recording failure, and excludes draws discarded by an empty mask.
+pub(crate) fn drawn(variant: Option<(bool, bool)>, geometry: bool, rect: bool, refused: bool) -> Binding {
+    let choice = binding(variant, geometry, rect, refused);
+    UNDER_MASK[choice as usize].fetch_add(1, Ordering::Relaxed);
+    choice
 }
 
 /// Only the pixel programs observed in LOD transitions get a different
@@ -292,9 +314,16 @@ pub(crate) fn counts() -> [u64; 4] {
 /// and starts the next; nothing while the switch is off. With
 /// `VICTORY_LOD_MASK_ALL=1`, how many of the draws under a mask obeyed it.
 pub(crate) fn log(frames: f64) {
-    let [obeyed, whole] = UNDER_MASK.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
-    if all() && obeyed + whole > 0.0 {
-        tracing::info!("VICTORY_LOD_MASK_ALL: {obeyed:.1} draws/frame obeyed their sample mask, {whole:.1} were drawn whole");
+    #[cfg(windows)]
+    crate::pipeline::log_lod_history();
+    let [ready, pending, refused, geometry, rectangle] = UNDER_MASK.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    let fallback = pending + refused + geometry + rectangle;
+    if all() && ready + fallback > 0 {
+        let [obeyed, whole] = [ready, fallback].map(|n| n as f64 / frames.max(1.0));
+        tracing::info!(
+            ready, pending, refused, geometry, rectangle,
+            "VICTORY_LOD_MASK_ALL: {obeyed:.1} draws/frame obeyed their sample mask, {whole:.1} were drawn whole"
+        );
     }
     if !on() {
         return;
@@ -310,6 +339,24 @@ mod tests {
 
     const HALF: u64 = 0xffff_0000_0000_ffff;
     const QUARTER: u64 = 0xffff;
+
+    #[test]
+    fn partial_mask_counts_only_compatible_bindings() {
+        assert_eq!(binding(None, false, false, false), Binding::Pending);
+        assert_eq!(binding(None, true, true, true), Binding::Refused);
+        for geometry in [false, true] {
+            for rect in [false, true] {
+                for has_geometry in [false, true] {
+                    for has_rect in [false, true] {
+                        let choice = binding(Some((has_geometry, has_rect)), geometry, rect, false);
+                        assert_eq!(choice == Binding::Ready, has_geometry == geometry && (!rect || has_rect));
+                        assert_eq!(choice == Binding::Geometry, has_geometry != geometry);
+                        assert_eq!(choice == Binding::Rectangle, has_geometry == geometry && rect && !has_rect);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn complementary_lod_masks_cover_each_pixel_once() {
