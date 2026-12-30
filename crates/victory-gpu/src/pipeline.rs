@@ -2051,6 +2051,7 @@ pub fn save_pipeline_cache() {
 pub enum ListedVariant {
     DualSource,
     Depth16,
+    MaxDepthOff,
 }
 
 /// The pre-build: a title pipeline made ahead of a run into the pipeline
@@ -2109,8 +2110,29 @@ impl Prebuild {
         let t = b.RenderTarget[0];
         if b.AlphaToCoverageEnable.as_bool() || t.LogicOpEnable.as_bool()
             || t.RenderTargetWriteMask != 15
-            || (t.BlendOp, t.BlendOpAlpha) != (D3D12_BLEND_OP_ADD, D3D12_BLEND_OP_ADD)
         {
+            return None;
+        }
+        // One three-target MAX pass also runs with depth testing off.
+        // Keep the attachment and both programs. The prebuilder still
+        // requires the full alternate key in the early list.
+        if g.targets.NumRenderTargets == 3
+            && g.targets.RTFormats.iter().map(|f| f.0).eq([41, 61, 61, 0, 0, 0, 0, 0])
+            && g.depth_format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            && (g.samples.Count, g.samples.Quality) == (1, 0)
+            && b.IndependentBlendEnable.as_bool() && t.BlendEnable.as_bool()
+            && (t.SrcBlend, t.DestBlend, t.BlendOp) == (D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_OP_MAX)
+            && (t.SrcBlendAlpha, t.DestBlendAlpha, t.BlendOpAlpha) == (D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD)
+            && g.depth.DepthEnable.as_bool() && !g.depth.StencilEnable.as_bool()
+            && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
+            && g.depth.DepthFunc == D3D12_COMPARISON_FUNC_GREATER_EQUAL
+            && self.shaders.iter().map(|s| s.stage).eq(["vertex", "pixel"])
+        {
+            g.depth.DepthEnable = false.into();
+            g.depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+            return Some((ListedVariant::MaxDepthOff, self));
+        }
+        if (t.BlendOp, t.BlendOpAlpha) != (D3D12_BLEND_OP_ADD, D3D12_BLEND_OP_ADD) {
             return None;
         }
         if g.targets.NumRenderTargets == 1
@@ -2138,6 +2160,9 @@ impl Prebuild {
             && g.targets.RTFormats[1..].iter().map(|f| f.0).eq([28, 28, 28, 34, 28, 0, 0])
         {
             g.depth_format = DXGI_FORMAT_D16_UNORM;
+            // The input may have been console D16_S8 mapped to D32_S8.
+            // A real D16_UNORM creation has no scaled stencil-depth bias.
+            g.title_d16_s8 = false;
             g.targets.NumRenderTargets = 1;
             g.targets.RTFormats[1..6].fill(DXGI_FORMAT_UNKNOWN);
             return Some((ListedVariant::Depth16, self));
@@ -2575,6 +2600,65 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn listed_max_depth_off_changes_only_the_observed_depth_fields() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let pack = || {
+            let mut g = host::GraphicsState::default();
+            g.targets.NumRenderTargets = 3;
+            g.targets.RTFormats[..3].copy_from_slice(&[41, 61, 61].map(DXGI_FORMAT));
+            g.depth_format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+            g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+            g.rasterizer.DepthBias = 13;
+            g.blend.IndependentBlendEnable = true.into();
+            let t = &mut g.blend.RenderTarget[0];
+            t.BlendEnable = true.into();
+            t.DestBlend = D3D12_BLEND_ONE;
+            t.BlendOp = D3D12_BLEND_OP_MAX;
+            Prebuild {
+                shaders: vec![Arc::new(Shader::new("vertex", b"v")), Arc::new(Shader::new("pixel", b"p"))],
+                graphics: Some(Box::new(g)),
+            }
+        };
+        let mut expected = pack();
+        let d = &mut expected.graphics.as_mut().unwrap().depth;
+        d.DepthEnable = false.into();
+        d.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        let (kind, off) = pack().listed_alternative().unwrap();
+        assert_eq!(kind, ListedVariant::MaxDepthOff);
+        assert_ne!(off.key(), pack().key());
+        assert_eq!(off.describe(), expected.describe());
+        assert_eq!(off.key(), expected.key());
+        assert!(off.listed_alternative().is_none());
+
+        let reject = |change: fn(&mut host::GraphicsState)| {
+            let mut p = pack();
+            change(p.graphics.as_deref_mut().unwrap());
+            assert!(p.listed_alternative().is_none());
+        };
+        reject(|g| g.targets.NumRenderTargets = 2);
+        reject(|g| g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM);
+        reject(|g| g.targets.RTFormats[1] = DXGI_FORMAT_R32_FLOAT);
+        reject(|g| g.depth_format = DXGI_FORMAT_D16_UNORM);
+        reject(|g| g.samples.Count = 2);
+        reject(|g| g.samples.Quality = 1);
+        reject(|g| g.depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS);
+        reject(|g| g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL);
+        reject(|g| g.depth.StencilEnable = true.into());
+        reject(|g| g.blend.IndependentBlendEnable = false.into());
+        reject(|g| g.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD);
+        reject(|g| g.blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE);
+        reject(|g| g.blend.RenderTarget[0].RenderTargetWriteMask = 7);
+        let mut mesh = pack();
+        mesh.shaders[0] = Arc::new(Shader::new("mesh", b"m"));
+        assert!(mesh.listed_alternative().is_none());
+        let mut no_pixel = pack();
+        no_pixel.shaders.truncate(1);
+        assert!(no_pixel.listed_alternative().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn listed_alternatives_preserve_other_state_and_programs() {
         use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
         let pack = || {
@@ -2637,6 +2721,15 @@ mod tests {
         expected.graphics.as_mut().unwrap().depth_format = DXGI_FORMAT(55);
         assert_eq!(one.describe(), expected.describe());
         assert_eq!(one.key(), expected.key());
+
+        // D16_S8 also arrives as D32_S8, but carries a bias scaling flag.
+        // Its D16-only variant must match a direct D16_UNORM creation.
+        let mut from_stencil = multi();
+        from_stencil.graphics.as_mut().unwrap().title_d16_s8 = true;
+        let (kind, pure_depth) = from_stencil.listed_alternative().unwrap();
+        assert_eq!(kind, ListedVariant::Depth16);
+        assert!(!pure_depth.graphics.as_ref().unwrap().title_d16_s8);
+        assert_eq!(pure_depth.key(), expected.key());
     }
 
     /// The pre-build reads a stream as the title's creation does: the same

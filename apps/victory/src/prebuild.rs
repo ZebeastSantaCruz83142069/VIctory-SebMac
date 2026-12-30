@@ -576,12 +576,14 @@ mod tests {
         let original = (4, None, Graphics(9));
         let dual = (7, Some(DualSource), Graphics(9));
         let depth = (12, Some(Depth16), Graphics(3));
-        let mut rows = vec![dual, depth, original, (4, Some(DualSource), Graphics(1)),
-            (12, Some(Depth16), Graphics(5)), (4, None, Graphics(10))];
+        let max_off = (14, Some(MaxDepthOff), Graphics(8));
+        let mut rows = vec![dual, depth, max_off, original, (4, Some(DualSource), Graphics(1)),
+            (12, Some(Depth16), Graphics(5)), (4, None, Graphics(10)),
+            (4, Some(MaxDepthOff), Graphics(2)), (14, Some(MaxDepthOff), Graphics(11))];
         for _ in 0..2 {
             let mut todo = rows.clone();
             order(&mut todo, true);
-            assert_eq!(todo, [original, dual, depth]);
+            assert_eq!(todo, [original, dual, depth, max_off]);
             rows.reverse();
         }
         let mut all = vec![(usize::MAX, None, Graphics(3)), (usize::MAX, None, Graphics(2))];

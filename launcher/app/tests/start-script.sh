@@ -520,8 +520,15 @@ os.utime(sys.argv[1], ns=(1700000000900000000,)*2)
 PYTIME
     play; same 'same second, same inode, changed input' "$states" "$with"
     play; same 'rewritten input reused' "$states" "$without"
-    echo 0123456789abcdef0123456789abcdef >> "$top/first-pipelines.txt"
-    play; same 'new launcher list' "$states" "$with"; play; same 'same launcher list' "$states" "$without"
+    # An updated launcher includes one learned key and one new one.
+    # Keep the learned prefix, then append only the genuinely missing key.
+    { echo abcdef0123456789abcdef0123456789; echo 0123456789abcdef0123456789abcdef; cat "$top/first-pipelines.txt"; } > "$list"
+    { cat "$list"; echo fedcba9876543210fedcba9876543210; } > "$top/expected-upgrade"
+    { echo 0123456789abcdef0123456789abcdef; echo fedcba9876543210fedcba9876543210; } >> "$top/first-pipelines.txt"
+    play; same 'new launcher list' "$states" "$with"
+    cmp -s "$top/expected-upgrade" "$list" && ok || no 'new launcher list lost, repeated or reordered learned pipelines'
+    play; same 'same launcher list' "$states" "$without"
+    cmp -s "$top/expected-upgrade" "$list" && ok || no 'warm restart changed the upgraded pipeline list'
     printf '0123456789abcdef0123456789abcdef' > "$list"
     play; same 'truncated list despite an existing marker' "$states" "$with"
     play; same 'restored list is retained' "$states" "$without"
