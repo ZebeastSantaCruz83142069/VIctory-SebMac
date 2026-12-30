@@ -95,7 +95,11 @@ pub(crate) fn is_back(before: u64, now: u64) -> bool {
 /// The places in a list of `len` whose turn it is, `n` of them at most, the
 /// first of them `start` places on from the list's own first.
 pub(crate) fn turn(start: usize, n: usize, len: usize) -> impl Iterator<Item = usize> {
-    (0..n.min(len)).map(move |k| (start % len.max(1) + k) % len)
+    // Two contiguous ranges, without a division for every texture.
+    let first = if start < len { start } else { start % len.max(1) };
+    let count = n.min(len);
+    let head = count.min(len - first);
+    (first..first + head).chain(0..count - head)
 }
 
 /// Since the last line: compared on coming back into use, and uploaded again
@@ -165,6 +169,18 @@ mod tests {
         assert!(!is_back(7, 7) && !is_back(6, 7), "in use from frame to frame");
         assert!(is_back(5, 7) && is_back(0, 1000));
         assert!(!is_back(8, 7), "a thread that is a frame ahead");
+    }
+
+    #[test]
+    fn split_ranges_preserve_all_turns_after_growth_and_wrap() {
+        for len in [0, 1, 17, 64, 69, 1024, 14601] {
+            for start in [0, 1, 63, 64, len, len + 1, usize::MAX] {
+                for quota in [0, 1, 32, 64, 4096, len, len + 1] {
+                    let old = (0..quota.min(len)).map(|k| (start % len.max(1) + k) % len);
+                    assert!(turn(start, quota, len).eq(old), "{len} {start} {quota}");
+                }
+            }
+        }
     }
 
     #[test]

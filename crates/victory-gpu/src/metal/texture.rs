@@ -750,6 +750,30 @@ impl Rotation {
 pub(super) const CHECKS_PER_FRAME: usize = 64;
 static NEXT_CHECK: AtomicU64 = AtomicU64::new(0);
 
+/// Reserve the next window in the current list, separately for each
+/// rotation. A lifetime count modulo the current length can stand still:
+/// after N looks at N entries, adding one entry per look always sends
+/// (N + i) * quota back to slot zero. Save a bounded position instead.
+/// The low bits count looks modulo four for the independent atlas check.
+fn reserve_window(cursor: &AtomicU64, len: usize, quota: usize) -> (usize, bool) {
+    if len == 0 || quota == 0 {
+        return (0, false);
+    }
+    let mut state = cursor.load(Ordering::Relaxed);
+    loop {
+        let position = (state >> 2) as usize;
+        let start = if position < len { position } else { 0 };
+        // The position is a Vec<usize> offset and quota is at most 4096.
+        let end = start + quota;
+        let next = if end >= len { end % len } else { end };
+        let update = ((next as u64) << 2) | ((state + 1) & 3);
+        match cursor.compare_exchange_weak(state, update, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return (start, state & 3 == 0),
+            Err(current) => state = current,
+        }
+    }
+}
+
 /// What a look at a texture's memory begins with
 /// ([`MetalTexture::look_begin`]): the memory, whether an upload was tried
 /// before, and whether a finer mip waits for its upload.
@@ -1305,11 +1329,11 @@ fn check_untracked(viewed: &[ViewedEntry], untracked: &[usize], out: &mut Vec<Ar
     if untracked.is_empty() {
         return;
     }
-    let start = NEXT_CHECK.fetch_add(CHECKS_PER_FRAME as u64, Ordering::Relaxed) as usize;
+    let (start, priority) = reserve_window(&NEXT_CHECK, untracked.len(), CHECKS_PER_FRAME);
     let ordinary = CHECKS_PER_FRAME.min(untracked.len());
     let frame = crate::frame::current();
-    for k in 0..ordinary {
-        let t = &viewed[untracked[(start + k) % untracked.len()]].tex;
+    for at in super::small_looks::turn(start, ordinary, untracked.len()) {
+        let t = &viewed[untracked[at]].tex;
         // mac (`super::cpu_pictures`): the lists that read it look at it, later than this look.
         if !t.turn.is_lists(frame) {
             out.push(t.clone());
@@ -1322,7 +1346,7 @@ fn check_untracked(viewed: &[ViewedEntry], untracked: &[usize], out: &mut Vec<Ar
         return;
     }
     if let Some(shape) = verification_shape() {
-        if start / CHECKS_PER_FRAME % 4 != 0 {
+        if !priority {
             static EARLY_CURSOR: AtomicUsize = AtomicUsize::new(0);
             if verify_early() {
                 let next = EARLY_CURSOR.load(Ordering::Relaxed);
@@ -1347,9 +1371,10 @@ fn check_untracked(viewed: &[ViewedEntry], untracked: &[usize], out: &mut Vec<Ar
 /// small pictures with no write watch (`small`, their places in `viewed`),
 /// the ones whose turn it is join `out`.
 fn check_small(viewed: &[ViewedEntry], small: &[usize], n: usize, out: &mut Vec<Arc<MetalTexture>>) {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     super::small_looks::viewed(small.len(), 0);
-    let (start, frame) = (NEXT.fetch_add(n, Ordering::Relaxed), crate::frame::current());
+    let (start, _) = reserve_window(&NEXT, small.len(), n);
+    let frame = crate::frame::current();
     for at in super::small_looks::turn(start, n, small.len()) {
         let t = &viewed[small[at]].tex;
         // As in `check_untracked`: the lists that read it look at it.
@@ -1372,9 +1397,13 @@ fn priority_check<'a>(
         return None;
     }
     let span = n.min(limit);
-    for k in 0..span {
-        let i = (cursor % span + k) % span;
-        if (i + n - start % n) % n < CHECKS_PER_FRAME {
+    // Turn within the priority span. The excluded ordinary window
+    // still wraps at the full length, even when only a prefix is scanned.
+    let first = start % n;
+    let end = first + CHECKS_PER_FRAME;
+    let wrapped = end.saturating_sub(n);
+    for i in super::small_looks::turn(cursor, span, span) {
+        if i < wrapped || (first..end).contains(&i) {
             continue;
         }
         let t = &viewed[untracked[i]].tex;
@@ -4722,6 +4751,51 @@ mod tests {
     }
 
     #[test]
+    fn shared_and_numeric_rotation_advance_when_the_list_grows() {
+        // The shared 64 checks and an independent numeric quota should
+        // cover the original entries even as new pictures join the end.
+        let original = 14_784usize;
+        for quota in [CHECKS_PER_FRAME, 32] {
+            let cursor = AtomicU64::new(0);
+            for i in 0..original {
+                let (start, priority) = reserve_window(&cursor, original, quota);
+                assert_eq!(start, (i * quota) % original);
+                assert_eq!(priority, i % 4 == 0);
+            }
+            let mut visits = vec![0; original];
+            for i in 0..original.div_ceil(quota) {
+                let len = original + i;
+                let lifetime = (original + i) * quota;
+                assert_eq!(lifetime % len, 0, "the old cursor stays on the same entries");
+                let (start, priority) = reserve_window(&cursor, len, quota);
+                assert_eq!(priority, (original + i) % 4 == 0);
+                for at in crate::metal::small_looks::turn(start, quota, len) {
+                    if at < original {
+                        visits[at] += 1;
+                    }
+                }
+            }
+            assert!(visits.iter().all(|&n| n == 1));
+        }
+    }
+
+    #[test]
+    fn rotation_wraps_and_shrinks_without_shifting_the_priority_cadence() {
+        let main = AtomicU64::new(0);
+        let small = AtomicU64::new(0);
+        assert_eq!(reserve_window(&main, 140, 64), (0, true));
+        assert_eq!(reserve_window(&main, 140, 64), (64, false));
+        assert_eq!(reserve_window(&small, 71, 32), (0, true));
+        assert_eq!(reserve_window(&main, 0, 64), (0, false));
+        assert_eq!(reserve_window(&main, 110, 64), (0, false));
+        assert_eq!(reserve_window(&small, 71, 32), (32, false));
+        assert_eq!(reserve_window(&main, 110, 64), (64, false));
+        assert_eq!(reserve_window(&main, 112, 64), (18, true));
+        assert_eq!(reserve_window(&main, 1, 64), (0, false));
+        assert_eq!(reserve_window(&main, 200, 64), (0, false));
+    }
+
+    #[test]
     fn shared_rotation_preserves_the_original_order_and_priority_candidates() {
         use crate::metal::small_looks::TEST_MODE;
         let before = TEST_MODE.replace(Some(SmallMode::Shared));
@@ -4788,6 +4862,26 @@ mod tests {
         assert_eq!(pick(10, 0), None);
         assert_eq!(pick(3, 0), Some(68));
         assert!(priority_check(&viewed, &indices, 0, 0, (256, 32, 1), indices.len()).is_none());
+    }
+
+    #[test]
+    fn priority_rotation_matches_the_original_window_at_both_bounds() {
+        let n = 129usize;
+        let shape = (256, 32, 10);
+        let t = atlas_candidate_for_test();
+        let viewed: Vec<_> = (0..n).map(|_| ViewedEntry::new(t.clone())).collect();
+        let indices: Vec<_> = (0..n).collect();
+        for start in [0, 1, 64, 65, 66, 97, 128, 129, 230, usize::MAX] {
+            for cursor in [0, 2, 44, 64, 65, 83, 128, 129, usize::MAX] {
+                for limit in [0, 1, 32, 65, 92, n, n + 1] {
+                    let span = n.min(limit);
+                    let expected = (0..span).map(|k| (cursor % span + k) % span)
+                        .find(|&i| (i + n - start % n) % n >= CHECKS_PER_FRAME);
+                    let got = priority_check(&viewed, &indices, start, cursor, shape, limit);
+                    assert_eq!(got.map(|(i, _)| i), expected, "{start} {cursor} {limit}");
+                }
+            }
+        }
     }
 
     #[test]
