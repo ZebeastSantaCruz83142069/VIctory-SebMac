@@ -347,8 +347,10 @@ list_complete() {
     [ -s "$list" ] && [ -f "$list" ] && [ ! -L "$list" ] || return 1
     # At EARLY_MAX the runtime deliberately drops the least recent entries.
     # Do not keep rebuilding them on every launch of a well-travelled cache.
-    LC_ALL=C awk '
-        NR == FNR { wanted[$0] = 1; next }
+    # Gameplay can record even a failed pipeline. Its return to a warm
+    # list should not force another preparation on every rollback start.
+    LC_ALL=C awk -v omit="$omit_pipeline" '
+        NR == FNR { if ($0 != omit) wanted[$0] = 1; next }
         length != 32 || !/^[a-f0-9]+$/ { bad=1; exit }
         !seen[$0]++ { count++; delete wanted[$0] }
         END { if (bad) exit 1; if (count < 8192) for (k in wanted) exit 1 }
@@ -364,8 +366,10 @@ seed_pipelines() {
     fi
     mkdir -p "$cache/pipelines" || return 1
     pending=$(mktemp "$cache/pipelines/.early.XXXXXXXX") || return 1
-    if LC_ALL=C awk '{ sub(/\r$/, "") } length == 32 && /^[a-f0-9]+$/ && !seen[$0]++ { print }' \
-        "$earlier" "$own/first-pipelines.txt" > "$pending" && [ -s "$pending" ]; then
+    if LC_ALL=C awk -v omit="$omit_pipeline" '
+        { sub(/\r$/, "") }
+        length == 32 && /^[a-f0-9]+$/ && $0 != omit && !seen[$0]++ { print }
+    ' "$earlier" "$own/first-pipelines.txt" > "$pending" && [ -s "$pending" ]; then
         if cmp -s "$pending" "$list"; then rm -f "$pending"; return 0; fi
         mv -f "$pending" "$list" && return 0
     fi
@@ -453,12 +457,22 @@ prepare_shaders() {
     case "$cache" in /*) ;; *) return 0 ;; esac
     [ -x "$wine" ] && [ -f "$rt/$layer" ] || return 0
     list="$cache/pipelines/early-pipelines.txt"
+    # Only v0.2.0 and later can repair the dual-source blend on this
+    # single-output shader. Older R7 packages share the same history.
+    # Limit the exception to known releases in the verified manifest.
+    omit_pipeline=
+    if [ -f "$rt/PROVENANCE.txt" ] && LC_ALL=C grep -Fqx \
+        -e 'Runtime release v0.1.4' -e 'Runtime release V1.05' -e 'Runtime release v0.1.6' -e 'Runtime release v1.0.6' \
+        -e 'Runtime release v0.1.7' -e 'Runtime release v0.1.8' -e 'Runtime release v0.1.9' "$rt/PROVENANCE.txt"; then
+        omit_pipeline=22b3807dbcc21fc2868256a7434511d6
+    fi
     # Done before with this translator, this Metal bridge, these switches and these files of the game: nothing to do, and
     # nothing is started. What Metal built holds for one version of macOS.
     mark=$({
         grep -F -e "$layer" -e target/metal-forja/ -e libmetalirconverter.dylib -e tools/macos/forjavi-play.sh \
             -e tools/macos/play-main-mac.sh -e tools/macos/victory.sh RELEASE.sha256 || true
         /usr/bin/shasum -a 256 < "$own/first-pipelines.txt" || true
+        [ -z "$omit_pipeline" ] || printf 'omit pipeline %s\n' "$omit_pipeline"
         /usr/bin/sw_vers -buildVersion 2>/dev/null || true
         env | LC_ALL=C grep '^VICTORY_' | LC_ALL=C grep -vE "^VICTORY_($apart)=" | LC_ALL=C sort
         # Match the complete set passed to the translator, including additional packs and libraries.

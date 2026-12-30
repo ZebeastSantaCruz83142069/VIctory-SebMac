@@ -629,6 +629,36 @@ PYTIME
     play; same 'updated segment, warm restart' "$states" "$without"
     rm "$extra"; play; same 'missing earlier segment' "$states" "$with"
     play; same 'remaining segment, warm restart' "$states" "$without"
+
+    # Roll back with the v0.2.0 list already on disk. Change only the
+    # verified provenance so the fixture also checks preparation identity.
+    local history="$cache/pipelines/early-pipelines.txt" incompatible=22b3807dbcc21fc2868256a7434511d6
+    local rollback="$top/expected-rollback" upgraded="$top/expected-return"
+    grep -Fqx "$incompatible" "$history" && ok || no 'v0.2.0 did not seed the repaired pipeline'
+    { echo abcdef0123456789abcdef0123456789; cat "$history"; } > "$top/learned" || exit 2
+    cp "$top/learned" "$history" || exit 2
+    grep -Fvx "$incompatible" "$history" > "$rollback" || exit 2
+    { cat "$rollback"; echo "$incompatible"; } > "$upgraded" || exit 2
+    echo 'Runtime release v0.1.9' > "$b/PROVENANCE.txt"
+    (echo "$list"; cd "$b" && shasum -a 256 PROVENANCE.txt) > "$b/RELEASE.sha256"
+    play; same 'v0.1.9 prepares after rollback' "$states" "$with"
+    cmp -s "$rollback" "$history" && ok || no 'rollback must omit only the incompatible key from both lists'
+    play; same 'v0.1.9 stays warm without the omitted key' "$states" "$without"
+    cmp -s "$rollback" "$history" && ok || no 'warm rollback changed the learned order'
+    # A failed draw can reintroduce the key. The next preparation must
+    # filter it again, but a warm launch should leave the history alone.
+    echo "$incompatible" >> "$history"
+    play; same 'a learned incompatible key does not force another pass' "$states" "$without"
+    cmp -s "$upgraded" "$history" && ok || no 'warm rollback rewrote gameplay history'
+    echo "VICTORY_POSTFX_BLOOM=$((n + 2))" > "$o"
+    play; same 'changed settings prepare on rollback' "$states" "$with"
+    cmp -s "$rollback" "$history" && ok || no 'rollback retained the incompatible key on re-preparation'
+    echo 'Runtime release v0.2.0' > "$b/PROVENANCE.txt"
+    (echo "$list"; cd "$b" && shasum -a 256 PROVENANCE.txt) > "$b/RELEASE.sha256"
+    play; same 'return to v0.2.0 prepares the complete list' "$states" "$with"
+    cmp -s "$upgraded" "$history" && ok || no 'upgrade must restore the repaired key after all learned entries'
+    play; same 'v0.2.0 stays warm after rollback' "$states" "$without"
+    cmp -s "$upgraded" "$history" && ok || no 'warm upgrade changed the restored list'
 }
 
 check_start || exit 1
