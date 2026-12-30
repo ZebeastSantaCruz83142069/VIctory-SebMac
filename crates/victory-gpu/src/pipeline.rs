@@ -901,12 +901,19 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// with the bindings of a draw already recorded with the base shader.
 /// With `VICTORY_LOD_MASK_ALL=1` a variant not there is asked for.
 #[cfg(windows)]
-pub(crate) fn lod_pipeline<'a>(this: This) -> Option<&'a (metal::MetalPipeline, Option<metal::PullPipeline>)> {
+pub(crate) fn lod_pipeline<'a>(
+    this: This, geometry: bool, rect: bool,
+) -> Option<&'a (metal::MetalPipeline, Option<metal::PullPipeline>)> {
     if this.is_null() { return None; }
     let host = &pipeline(this).host;
     let lod = host.lod.get();
     if lod.is_none() && crate::mask_count::all() {
         make::want_lod(host);
+    }
+    let available = lod.map(|pair| (pair.0.geometry.is_some(), pair.0.rect_vertex.is_some()));
+    let refused = lod.is_none() && host.lod_refused.load(std::sync::atomic::Ordering::Relaxed);
+    if !crate::mask_count::drawn(available, geometry, rect, refused) {
+        return None;
     }
     lod
 }

@@ -60,6 +60,7 @@ pub(crate) struct Pending {
     /// whether a worker has it to make or has tried.
     pub(super) lod: OnceLock<(super::metal::MetalPipeline, Option<super::metal::PullPipeline>)>,
     lod_asked: AtomicBool,
+    pub(super) lod_refused: AtomicBool,
     /// A pass over the screen (see [`screen`]).
     screen: bool,
     /// mac: permanent decorations and lighting tables, even with vertex input or depth.
@@ -146,6 +147,7 @@ impl Pending {
             pull: OnceLock::new(),
             lod: OnceLock::new(),
             lod_asked: AtomicBool::new(false),
+            lod_refused: AtomicBool::new(false),
             skipped_shader,
             used: AtomicBool::new(false),
             lifetime: FrameWait::new(),
@@ -245,8 +247,17 @@ impl Pending {
             && self.shaders.iter().any(|s| s.stage == "pixel" && crate::mask_count::selected(&s.hash))
             && !self.lod_asked.swap(true, Ordering::Relaxed)
         {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.prepare_lod()));
+            self.try_lod();
         }
+    }
+
+    fn try_lod(&self) -> bool {
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.prepare_lod()));
+        if matches!(made, Ok(Some(()))) {
+            return true;
+        }
+        self.lod_refused.store(true, Ordering::Relaxed);
+        false
     }
 
     fn prepare_lod(&self) -> Option<()> {
@@ -493,8 +504,7 @@ pub(super) fn want_lod(p: &Arc<Pending>) {
                 loop {
                     let next = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok(p) = next else { break };
-                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.prepare_lod())).ok().flatten();
-                    if made.is_none() {
+                    if !p.try_lod() {
                         tracing::info!(shaders = ?p.shaders, "no variant for draws under a sample mask; they are drawn whole");
                     }
                 }
@@ -505,7 +515,9 @@ pub(super) fn want_lod(p: &Arc<Pending>) {
         }
         asked
     });
-    let _ = asked.send(p.clone());
+    if asked.send(p.clone()).is_err() {
+        p.lod_refused.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Starts making `p` now, without waiting for it.
