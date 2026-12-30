@@ -13959,12 +13959,13 @@ static const char *CLAMP_SOURCE =
     "#endif\n"
     "kernel void clamp_batch(device const ClampJob *jobs [[buffer(0)]], device atomic_uint *budget [[buffer(1)]],\n"
     "                        device uchar *dest_base [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],\n"
-    "                        uint lane [[thread_index_in_threadgroup]] CUTS) {\n"
+    "                        uint lane [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],\n"
+    "                        uint groups [[simdgroups_per_threadgroup]] CUTS) {\n"
     "    ClampJob r = jobs[tg];\n"
     "    device const uchar *args = (device const uchar *)r.in_gpu;\n"
     "    device const uint *count = (device const uint *)r.count_gpu;\n"
     "    device uint *dest = (device uint *)(dest_base + r.out_off);\n"
-    "    threadgroup uint costs[64];\n"
+    "    threadgroup uint costs[64], subtotal[2];\n"
     "    uint walked = r.counted ? min(r.records, count[0]) : r.records;\n"
     "    uint words = r.kind >= 4 ? 8u : 5u;\n"
     "    for (uint tile = 0; tile < (r.records + 63) / 64; tile++) {\n"
@@ -13976,13 +13977,25 @@ static const char *CLAMP_SOURCE =
     "            for (uint j = 0; j < words; j++) d[j] = 0;\n"
     "        }\n"
     "        costs[lane] = cost;\n"
+    "        // A record costs at most 2^26. Each half fits in a uint, but a\n"
+    "        // full tile can cost exactly 2^32. Keep the two totals separate.\n"
+    "        if (groups == 2u) {\n"
+    "            uint sum = simd_sum(cost);\n"
+    "            if (simd_is_first()) subtotal[sg] = sum;\n"
+    "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        if (lane == 0 && tile * 64 < walked) {\n"
     "            uint used = atomic_load_explicit(budget, memory_order_relaxed);\n"
     "            uint left = (1u << 27) - min(used, 1u << 27);\n"
     "            uint spent = 0;\n"
-    "            for (uint i = 0; i < 64; i++) {\n"
-    "                if (costs[i] > left) { costs[i] = 0xffffffffu; left = 0; } else { left -= costs[i]; spent += costs[i]; }\n"
+    "            if (groups == 2u && subtotal[0] <= left && subtotal[1] <= left - subtotal[0]) {\n"
+    "                spent = subtotal[0] + subtotal[1];\n"
+    "            } else {\n"
+    "                // Near the cap, cut in record order from the first miss.\n"
+    "                const uint live = min(64u, walked - tile * 64u);\n"
+    "                for (uint i = 0; i < live; i++) {\n"
+    "                    if (costs[i] > left) { costs[i] = 0xffffffffu; left = 0; } else { left -= costs[i]; spent += costs[i]; }\n"
+    "                }\n"
     "            }\n"
     "            if (spent) atomic_fetch_add_explicit(budget, spent, memory_order_relaxed);\n"
     "        }\n"
@@ -17792,7 +17805,20 @@ static const char *PULL_SOURCE =
     "    const ulong limit = ulong(p.ring_bytes);\n"
     // 1: the pass's bytes, and its place.
     "    ulong mine = 0ul;\n"
-    "    for (uint t = 0u; t < tiles; t++) {\n"
+    "#ifdef PULL_SIMD\n"
+    "    // Both scans assign the same first job to this lane. Keep its\n"
+    "    // count so a short pass needs only one indirect read per draw.\n"
+    "    uint firstGroups = 0u;\n"
+    "    if (lane < p.jobs) {\n"
+    "        const PullJob firstJob = jobs[lane];\n"
+    "        firstGroups = groups_of(firstJob);\n"
+    "        mine = need_of(firstJob, firstGroups);\n"
+    "    }\n"
+    "    constexpr uint firstTile = 1u;\n"
+    "#else\n"
+    "    constexpr uint firstTile = 0u;\n"
+    "#endif\n"
+    "    for (uint t = firstTile; t < tiles; t++) {\n"
     "        uint i = t * width + lane;\n"
     "        if (i < p.jobs) { PullJob j = jobs[i]; mine += need_of(j, groups_of(j)); }\n"
     "    }\n"
@@ -17861,7 +17887,11 @@ static const char *PULL_SOURCE =
     "        uint i = t * width + lane;\n"
     "        bool has = i < p.jobs;\n"
     "        PullJob j = jobs[has ? i : 0u];\n"
+    "#ifdef PULL_SIMD\n"
+    "        uint groups = t == 0u ? firstGroups : (has ? groups_of(j) : 0u);\n"
+    "#else\n"
     "        uint groups = has ? groups_of(j) : 0u;\n"
+    "#endif\n"
     "        ulong need = has ? need_of(j, groups) : 0ul;\n"
     "#ifdef PULL_SIMD\n"
     "        uint3 partial = simd_prefix_inclusive_sum(pull_parts(need));\n"
@@ -19354,6 +19384,20 @@ static inline int needs_draw_clamp(const u64 *c, const int32_t *merge_role, cons
     return c[0] != 2 && c[4] && c[1] && !(merge_role && merge_role[k]) && !(pull_ind && pull_ind[k]);
 }
 
+// Indirect draws often share a buffer. Reuse its immutable GPU base
+// only for this scan. Every draw keeps its own offset, and only the
+// GPU reads the arguments or decides how many groups to dispatch.
+struct pull_source { u64 handle, base; };
+static inline u64 pull_argument_address(struct pull_source *last, const u64 *c)
+{
+    if (last->handle != c[1]) {
+        __unsafe_unretained id<MTLBuffer> ib = OBJ(c[1]);
+        last->base = ib.gpuAddress;
+        last->handle = c[1];
+    }
+    return last->base + c[2];
+}
+
 // Called with submit_lock held. On a split, words becomes the exact prefix
 // length so every lookahead (including the indirect clamp batch) stops here.
 static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
@@ -20605,6 +20649,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                 u64 prepared_clamps = 0;
                 int counted_clamps = pull_draws && scratch;
                 if (counted_clamps) {
+                    struct pull_source source = {0};
                     const u64 *pp = NULL; // the K_PARGS since the last mesh draw
                     #define PULL_TAKE(role, gpu, n_groups) do { \
                         u64 plen = pp[1], o_off = (scratch_used + 15) & ~15ull; \
@@ -20628,8 +20673,7 @@ static id<MTLCommandBuffer> submit_piece(struct submit_args *a, u64 cull)
                         else if (hk == K_PARGS && l == 16) pp = c;
                         else if (hk == K_INDIRECT && l == 17) {
                             if (pp && c[0] == 3 && c[4] == 1 && !c[5] && c[1] && pull_ind && !(merge_role && merge_role[k])) {
-                                __unsafe_unretained id<MTLBuffer> ib = OBJ(c[1]);
-                                PULL_TAKE(pull_ind[k], ib.gpuAddress + c[2], 0);
+                                PULL_TAKE(pull_ind[k], pull_argument_address(&source, c), 0);
                             }
                             if (clamped_at && needs_draw_clamp(c, merge_role, pull_ind, k)) prepared_clamps++;
                             pp = NULL;
