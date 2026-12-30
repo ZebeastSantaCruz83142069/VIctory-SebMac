@@ -17,6 +17,7 @@ use super::*;
 
 /// A ring of the last [`HISTORY`] entries, and behind them the empty one
 /// that reference 0 means.
+#[derive(Clone)]
 struct Ring<T>(Box<[T]>);
 
 impl<T: Copy + Default> Ring<T> {
@@ -120,19 +121,30 @@ struct Control {
     subsets: u8,
 }
 
-/// What does not change from one BC7 texture to the next: the meaning of
-/// every control code, or nothing where the tables hold something the fast
-/// way has no room for.
-pub(super) struct Controls(Option<Box<[Option<Control>]>>);
+/// Immutable transforms of the BC7 tables. Each decoder still receives
+/// private history rings. A table unsupported by the wide path must never
+/// reach the index shifts in Bc7Start::new.
+pub(super) struct Controls {
+    codes: Option<Box<[Option<Control>]>>,
+    initial: std::sync::OnceLock<Bc7Start>,
+}
+
+struct Bc7Start {
+    rows: Ring<Rows>,
+    sets: Ring<Sets>,
+}
 
 impl Controls {
-    pub(super) fn new(t: &Tables) -> Controls {
+    fn new(t: &Tables) -> Controls {
         // A control word of 0 is no block at all.
         let controls: Box<[Option<Control>]> =
             t.ctrl7.iter().map(|&c| if c == 0 { None } else { Control::new(c) }).collect();
         let fits = t.ctrl7.iter().zip(&controls).all(|(&c, made)| c == 0 || made.is_some())
             && t.bc7.iter().all(|(_, ix)| ix.bits.iter().all(|&b| b <= 8));
-        Controls(fits.then_some(controls))
+        Controls {
+            codes: fits.then_some(controls),
+            initial: std::sync::OnceLock::new(),
+        }
     }
 }
 
@@ -154,21 +166,25 @@ pub(super) enum Blocks<'t> {
 }
 
 impl<'t> Blocks<'t> {
-    pub(super) fn new(bc: u8, t: &'t Tables, controls: &'t Controls) -> Option<Blocks<'t>> {
+    /// The models, controls and prepared history must belong to the
+    /// exact tables being decoded. Never accept them independently.
+    pub(super) fn new(bc: u8, t: &'t Tables) -> Option<(&'t super::wide::Models, Self)> {
+        let (models, controls) = t.wide.get_or_init(|| (super::wide::Models::new(t), Controls::new(t)));
         let plain = |entries: &[Plain], rank: &[u8; 256]| PlainRings {
             ends: Ring::new(|k| Ends(entries[k].ep)),
             indices: Ring::new(|k| Indices(entries[k].ix)),
             quads: Box::new(rank.map(|r| u32::from_le_bytes([r & 3, r >> 2 & 3, r >> 4 & 3, r >> 6]))),
         };
-        Some(match bc {
+        let blocks = match bc {
             1 => Blocks::Plain(1, t, plain(&t.bc1, &t.rank1)),
             3 => Blocks::Plain(3, t, plain(&t.bc3, &t.rank3c)),
             4 => Blocks::Plain(4, t, plain(&t.bc4, &[0; 256])),
             5 => Blocks::Plain(5, t, plain(&t.bc5, &[0; 256])),
             6 => Blocks::Bc6(&t.bc6, vec![Default::default(); HISTORY]),
-            7 => Blocks::Bc7(Bc7Rings::new(t, controls.0.as_ref()?)),
+            7 => Blocks::Bc7(Bc7Rings::new(t, controls)?),
             _ => return None,
-        })
+        };
+        Some((models, blocks))
     }
 
     /// Blocks `first..`, one per record, into `out`.
@@ -456,8 +472,20 @@ impl Control {
 }
 
 impl<'t> Bc7Rings<'t> {
-    fn new(t: &Tables, controls: &'t [Option<Control>]) -> Bc7Rings<'t> {
-        Bc7Rings {
+    fn new(t: &Tables, controls: &'t Controls) -> Option<Self> {
+        let codes = controls.codes.as_deref()?;
+        let start = controls.initial.get_or_init(|| Bc7Start::new(t));
+        Some(Self {
+            rows: start.rows.clone(),
+            sets: start.sets.clone(),
+            controls: codes,
+        })
+    }
+}
+
+impl Bc7Start {
+    fn new(t: &Tables) -> Self {
+        Self {
             rows: Ring::new(|k| {
                 let ep = &t.bc7[k].0;
                 let has = usize::from((ep.ctrl & 0xff) >> 6);
@@ -469,7 +497,6 @@ impl<'t> Bc7Rings<'t> {
                     ix.ix[set].map(|v| if ix.bits[set] == 0 { 0 } else { ((v as u16) << (8 - ix.bits[set])) as u8 })
                 }))
             }),
-            controls,
         }
     }
 }
