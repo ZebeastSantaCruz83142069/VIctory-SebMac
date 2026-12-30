@@ -3067,6 +3067,19 @@ impl MetalHeap {
     /// entry of a texture waiting for its upload this way; that switch is
     /// not here.
     fn set(&self, index: u32, entry: Entry, late: bool, old: Option<&Arc<crate::metal::texture::MetalTexture>>) {
+        self.set_with_hold(index, entry, late, || old.cloned());
+    }
+
+    // A remake can transfer the displaced texture directly to its late
+    // entry. Other writers keep their own hold through the stripe unlock.
+    #[inline]
+    fn set_with_hold(
+        &self,
+        index: u32,
+        entry: Entry,
+        late: bool,
+        hold: impl FnOnce() -> Option<Arc<crate::metal::texture::MetalTexture>>,
+    ) {
         let i = index as usize;
         if let Some(s) = self.slot_mip_idents.get(i) {
             s.store(0, Ordering::Relaxed);
@@ -3085,7 +3098,7 @@ impl MetalHeap {
         waits.last = (turn, entry);
         self.late_bits[i >> 6].fetch_or(bit, Ordering::Release);
         LATE_PENDING.fetch_add(1, Ordering::Release);
-        LATE.lock().unwrap_or_else(|e| e.into_inner()).push(Late { heap: me, index, turn, _old: old.cloned() });
+        LATE.lock().unwrap_or_else(|e| e.into_inner()).push(Late { heap: me, index, turn, _old: hold() });
         LATE_WRITES.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -3095,42 +3108,42 @@ impl MetalHeap {
     /// recorded before the next [`take_late`]. The slot holds the new texture
     /// from here; the old one is held by the late entry until the GPU has run
     /// it. False: the slot was written since.
-    fn remake(&self, index: u32, key: u64, view: &View) -> bool {
+    fn remake(
+        &self,
+        stripe: &mut SlotTextures<Arc<crate::metal::texture::MetalTexture>>,
+        index: u32,
+        key: u64,
+        view: &View,
+    ) -> bool {
         if index >= self.count {
             return false;
         }
         let i = index as usize;
         let bit = 1u64 << (i & 63);
-        let old = {
-            let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
-            let mut stripe = self.slot_locks[(i >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
-            if self.keys[i].load(Ordering::Acquire) != key {
-                return false;
+        if self.keys[i].load(Ordering::Acquire) != key {
+            return false;
+        }
+        let mut meta = SlotMeta::default();
+        let entry = entry(view, self.sampler, &mut meta);
+        let ident = if meta.mip_null { 0 } else { meta.mip_ident };
+        self.note_picture(i, meta.texture.as_ref());
+        let old = match meta.texture {
+            Some(t) => {
+                self.tex_bits[i >> 6].fetch_or(bit, Ordering::Release);
+                stripe.insert(index, t)
             }
-            let mut meta = SlotMeta::default();
-            let entry = entry(view, self.sampler, &mut meta);
-            let ident = if meta.mip_null { 0 } else { meta.mip_ident };
-            self.note_picture(i, meta.texture.as_ref());
-            let old = match meta.texture {
-                Some(t) => {
-                    self.tex_bits[i >> 6].fetch_or(bit, Ordering::Release);
-                    stripe.insert(index, t)
-                }
-                None => {
-                    self.tex_bits[i >> 6].fetch_and(!bit, Ordering::Release);
-                    stripe.remove(&index)
-                }
-            };
-            if let Some(old) = &old {
-                crate::metal::texture::remove_slot(old);
+            None => {
+                self.tex_bits[i >> 6].fetch_and(!bit, Ordering::Release);
+                stripe.remove(&index)
             }
-            self.set(index, entry, true, old.as_ref());
-            if let Some(s) = self.slot_mip_idents.get(i) {
-                s.store(ident, Ordering::Relaxed);
-            }
-            old
         };
-        drop(old);
+        if let Some(old) = &old {
+            crate::metal::texture::remove_slot(old);
+        }
+        self.set_with_hold(index, entry, true, || old);
+        if let Some(s) = self.slot_mip_idents.get(i) {
+            s.store(ident, Ordering::Relaxed);
+        }
         true
     }
 
@@ -3854,14 +3867,67 @@ fn forget_missed_heap(heap: usize) {
     }
 }
 
-/// `VICTORY_MIPS_ON_CARD`: slot `index` of the heap at `heap`, made from
-/// record `key` as the view `(resource, desc)` of a mip handle, is written
-/// again for the texture the handle shows now, late ([`MetalHeap::remake`]).
-/// False: the heap is gone or the slot was written since, and the handle
-/// forgets it.
-pub(crate) fn remake_mip(heap: usize, index: u32, key: u64, unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> bool {
-    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|l| l.get(&heap)?.upgrade());
-    live.is_some_and(|h| h.remake(index, key, &View::Placed(unordered, *resource, *desc)))
+/// A single live heap pin per mip drain. Reuse the common heap even for
+/// handles that each have just one slot. Never retain a failed lookup.
+#[derive(Default)]
+pub(crate) struct MipBatch {
+    heap: Option<Arc<MetalHeap>>,
+}
+
+impl MipBatch {
+    fn live(&mut self, addr: usize) -> Option<&MetalHeap> {
+        if self.heap.as_ref().is_none_or(|h| Arc::as_ptr(h) as usize != addr) {
+            let next = {
+                let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+                live.as_ref()?.get(&addr)?.upgrade()?
+            };
+            // The previous heap's destructor also needs LIVE.
+            self.heap = Some(next);
+        }
+        self.heap.as_deref()
+    }
+}
+
+/// Process the slots of one exchange in their snapshot order. Share
+/// BUILDING and a single stripe lock only across short, consecutive runs.
+/// Every slot still validates its own record key under that lock and
+/// resolves its own view. Never cache a null, alternate or writable view.
+pub(crate) fn remake_mip<S>(
+    batch: &mut MipBatch,
+    mut slots: &[((usize, u32), S)],
+    stale: &mut Vec<((usize, u32), u64)>,
+    parts: impl Fn(&S) -> (u64, bool, &[u32; 14], &[u32; 16]),
+) -> u64 {
+    let stripe_id = |index: u32| (index as usize >> 8) & (SLOT_LOCKS - 1);
+    let mut remade = 0;
+    while let Some(&((addr, index), _)) = slots.first() {
+        let sid = stripe_id(index);
+        let mut n = 1;
+        while n < slots.len().min(8) {
+            let (heap, next) = slots[n].0;
+            if heap != addr || stripe_id(next) != sid {
+                break;
+            }
+            n += 1;
+        }
+        let (run, tail) = slots.split_at(n);
+        slots = tail;
+        let Some(heap) = batch.live(addr) else {
+            stale.extend(run.iter().map(|(at, slot)| (*at, parts(slot).0)));
+            continue;
+        };
+        let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        let mut stripe = heap.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
+        for (at, slot) in run {
+            let (key, unordered, resource, desc) = parts(slot);
+            if heap.remake(&mut stripe, at.1, key, &View::Placed(unordered, *resource, *desc)) {
+                remade += 1;
+            } else {
+                stale.push((*at, key));
+            }
+        }
+    }
+    remade
 }
 
 /// An entry for the GPU to write ([`MetalHeap::set`]): its slot, its turn

@@ -719,6 +719,101 @@ fn a_preview_proof_does_not_follow_a_rewritten_slot() {
     none_left(name);
 }
 
+/// Multiple heaps, stripes, writable slots and stale records in one
+/// exchange. A second drop exercises the displaced texture holds and the
+/// keys kept after pruning the stale registrations.
+#[test]
+fn batched_mip_slots_keep_each_generation_and_view_kind() {
+    let name = "batched_mip_slots_keep_each_generation_and_view_kind";
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x2ccc_15ad);
+    let image = Image::new(28, (256, 256), 1, 9, 0x109, random.next());
+    let other = hand_out(&image.range(Kind::Whole, 4, None));
+    let reads = image.reads(other, 4, 9);
+    issued(other);
+    image.land(&reads, &mut random);
+    submit(m, |_| {});
+    let handle = hand_out(&image.range(Kind::InPlace, 3, None));
+    let reads = image.reads(handle, 3, 9);
+    issued(handle);
+    let heaps = [MetalHeap::new(false, 520).unwrap(), MetalHeap::new(false, 520).unwrap()];
+    let mut words = vec![[0u32; 4]; 1041];
+    let mut bind = |h: &MetalHeap, record: usize, index: u32, owner: u64, write: bool, level: u32| {
+        let mut desc = [0u32; 16];
+        desc[0] = 28;
+        desc[1] = 4;
+        desc[2] = if write { level } else { 0x1688 };
+        if !write {
+            desc[4] = level;
+            desc[5] = 1;
+        }
+        (desc[10], desc[11]) = (owner as u32, (owner >> 32) as u32);
+        let slot = words[record].as_mut_ptr() as u64;
+        if write {
+            crate::descriptor::create_placed_uav(std::ptr::null(), &image.desc, &desc, slot);
+        } else {
+            // SAFETY: the descriptions and slot belong to this test.
+            unsafe { super::view(&image.desc, &desc, slot) };
+        }
+        h.mirror(index, slot);
+    };
+    let indices: Vec<u32> = (0..48).chain([254, 255, 256, 257, 511, 512, 513, 519]).collect();
+    let orphan = MetalHeap::new(false, 8).unwrap();
+    bind(&orphan, 1040, 5, handle, false, 3);
+    for (id, h) in heaps.iter().enumerate() {
+        for &index in &indices {
+            bind(h, 520 * id + index as usize, index, handle, index % 2 == 1, 3 + index % 5);
+        }
+    }
+    submit(m, |_| {});
+    drop(orphan);
+    let mut live = 0;
+    for (id, h) in heaps.iter().enumerate() {
+        for &index in &indices {
+            if index % 7 == id as u32 {
+                bind(h, 520 * id + index as usize, index, other, false, 5);
+            } else {
+                live += 1;
+            }
+        }
+    }
+    drop(bind);
+    submit(m, |_| {});
+    let other_tex = mipcard::shown_and_ident(other, false, None).0.unwrap();
+    let other_view = other_tex.view((other_tex.format, other_tex.kind, 5, 1, 0, 1, 0)).unwrap().resource_id;
+    drop(other_tex);
+    for first in [3, 6] {
+        let alone = hold();
+        let before = crate::descriptor::metal::late_writes().0;
+        if first == 3 {
+            image.land(&reads, &mut random);
+        } else {
+            set_levels(handle, first);
+            issued(handle);
+        }
+        submit_held(m, alone, |_| {});
+        assert_eq!(crate::descriptor::metal::late_writes().0 - before, live, "only current slots");
+        let t = mipcard::shown_and_ident(handle, false, None).0.unwrap();
+        assert_eq!(t.drop, first);
+        for (id, h) in heaps.iter().enumerate() {
+            for &index in &indices {
+                let expected = if index % 7 == id as u32 {
+                    other_view
+                } else {
+                    t.view((t.format, t.kind, 3 + index % 5, 1, 0, 1, 0)).unwrap().resource_id
+                };
+                assert_eq!(h.entry_at(index).view, expected, "heap {id}, slot {index}, resident {first}");
+            }
+        }
+        drop(t);
+        check(m, handle, &image, first, name);
+    }
+    release(handle);
+    release(other);
+    drop(heaps);
+    none_left(name);
+}
+
 /// The title's order once its reads have landed: the exchange is recorded and
 /// submitted behind work that still reads the slot, and only then does the
 /// title write its view again in the same slot, when the handle shows the new

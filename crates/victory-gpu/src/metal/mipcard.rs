@@ -672,6 +672,7 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
     // retained by either list, only descriptor words and keys.
     let mut slots: Vec<((usize, u32), Slot)> = Vec::new();
     let mut stale = Vec::new();
+    let mut batch = crate::descriptor::metal::MipBatch::default();
     for op in ops {
         match op {
             Op::Upload { into, buffer, staging: memory, pieces } => {
@@ -718,7 +719,7 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                         if e.shown.is_none() && e.first_null != 0 {
                             note_null_wait(crate::frame::current().saturating_sub(e.first_null - 1));
                         }
-                        // Inspired by Florida Driving Sim v1.5.0, mipcard::drain
+                        // Inspired by Florida Driving Sim v1.5.0, mipcard::record
                         // (NOTICE.md). Prove the binding per slot, since another
                         // handle can win resolution here.
                         // The weak reference keeps this allocation's identity
@@ -746,13 +747,9 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                 // Outside the registry's lock: a making takes its heap's
                 // stripe lock, then the registry's ([`shown`], [`slot_made`]).
                 stale.clear();
-                for ((heap, index), slot) in &slots {
-                    if crate::descriptor::metal::remake_mip(*heap, *index, slot.key, slot.unordered, &slot.resource, &slot.desc) {
-                        remade += 1;
-                    } else {
-                        stale.push(((*heap, *index), slot.key));
-                    }
-                }
+                remade += crate::descriptor::metal::remake_mip(&mut batch, &slots, &mut stale, |slot| {
+                    (slot.key, slot.unordered, &slot.resource, &slot.desc)
+                });
                 forget_slots(handle, &stale);
             }
         }

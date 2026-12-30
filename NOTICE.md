@@ -330,3 +330,7 @@ by RobinWithoutBatman and contributors, GPL-3.0-or-later. See their
 and [source history](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/docs/provenance.md).
 SebMac verifies the binding of each read-only slot separately. Writable,
 partial, replaced and alternate views still take the ordinary update path.
+The batched update in the same files adapts the idea of sharing heap and lock
+lookups from Florida’s [descriptor updates](https://codeberg.org/RobinWithoutBatman/florida-driving-sim/src/tag/v1.5.0/crates/fds-gpu/src/descriptor/metal.rs).
+SebMac preserves exchange order, retains the displaced texture until the GPU
+has finished and checks the ownership of every slot before updating it.
