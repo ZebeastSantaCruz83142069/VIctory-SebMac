@@ -50,6 +50,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
 
+pub(super) mod lod_history;
+
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps the pipeline library and the early list in `dir` from now on.
@@ -845,6 +847,7 @@ pub(crate) fn save(now: bool) {
     };
     if crate::metal::on() {
         save_history(dir, true, now);
+        lod_history::save(now);
         return;
     }
     {

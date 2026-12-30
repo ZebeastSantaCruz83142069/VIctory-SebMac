@@ -56,7 +56,7 @@ pub(crate) fn all() -> bool {
 static UNDER_MASK: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Binding {
+pub(crate) enum Binding {
     Ready,
     Pending,
     Refused,
@@ -76,10 +76,10 @@ fn binding(variant: Option<(bool, bool)>, geometry: bool, rect: bool, refused: b
 
 /// Count and return the same decision. This measures bindings, before any
 /// later recording failure, and excludes draws discarded by an empty mask.
-pub(crate) fn drawn(variant: Option<(bool, bool)>, geometry: bool, rect: bool, refused: bool) -> bool {
+pub(crate) fn drawn(variant: Option<(bool, bool)>, geometry: bool, rect: bool, refused: bool) -> Binding {
     let choice = binding(variant, geometry, rect, refused);
     UNDER_MASK[choice as usize].fetch_add(1, Ordering::Relaxed);
-    choice == Binding::Ready
+    choice
 }
 
 /// Only the pixel programs observed in LOD transitions get a different
@@ -314,6 +314,8 @@ pub(crate) fn counts() -> [u64; 4] {
 /// and starts the next; nothing while the switch is off. With
 /// `VICTORY_LOD_MASK_ALL=1`, how many of the draws under a mask obeyed it.
 pub(crate) fn log(frames: f64) {
+    #[cfg(windows)]
+    crate::pipeline::log_lod_history();
     let [ready, pending, refused, geometry, rectangle] = UNDER_MASK.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
     let fallback = pending + refused + geometry + rectangle;
     if all() && ready + fallback > 0 {

@@ -912,10 +912,9 @@ pub(crate) fn lod_pipeline<'a>(
     }
     let available = lod.map(|pair| (pair.0.geometry.is_some(), pair.0.rect_vertex.is_some()));
     let refused = lod.is_none() && host.lod_refused.load(std::sync::atomic::Ordering::Relaxed);
-    if !crate::mask_count::drawn(available, geometry, rect, refused) {
-        return None;
-    }
-    lod
+    let binding = crate::mask_count::drawn(available, geometry, rect, refused);
+    host.observed_lod(binding);
+    if binding == crate::mask_count::Binding::Ready { lod } else { None }
 }
 
 /// Tests: a title pipeline of rectangle lists (kept for good) into a depth
@@ -2004,7 +2003,11 @@ mod shadow_pairs;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
+pub use library::lod_history::load as load_lod_history;
+#[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) use make::lod_jobs::log as log_lod_history;
 // ZverDVD 0.6.5, WinMac #718. Reuse the existing absolute screen deadline.
 #[cfg(windows)]
 mod once;
