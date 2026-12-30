@@ -1,39 +1,39 @@
 # VIctory-SebMac
 
-**R7 Visual for Apple silicon · macOS 26 or later**
+**[v0.2.0 · R7 Visual](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.0)**  ·  Apple silicon  ·  macOS 26 or later
 
 VIctory-SebMac pairs a native Mac launcher with a runtime you build locally. Choose a build, tune MetalFX and frame generation, and review frame timing after play.
 
-**[v0.1.9](docs/changes-v0.1.9.md) · Launcher 1.1.12 (build 16).** In chase view, the renderer now checks road motion under the rear bumper to reduce streaks near the tires. It tracks overhead wires across both real frames. After a long stall, the renderer can skip one generated frame to avoid blending across the gap.
+**[Download Launcher 1.1.13 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.0/VIctory-SebMac-v0.2.0-macOS-arm64.zip)** · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.0/VIctory-SebMac-v0.2.0-macOS-arm64.zip.sha256) · [Setup](docs/sebmac-setup.md) · [What changed](docs/changes-v0.2.0.md)
 
-**Standard** keeps 1080p output and frame generation. The optional MetalFX edge correction stays off by default. In controlled tests it improved some real frames while making edges less accurate in the generated frames.
+### What to look for in v0.2.0
 
-| Choose a release | Download | What to expect |
-| --- | --- | --- |
-| **[v0.1.9 stable](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.9)** | [Launcher 1.1.12 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.9/VIctory-SebMac-v0.1.9-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.9/VIctory-SebMac-v0.1.9-macOS-arm64.zip.sha256) | Fewer trails behind the car and on the windshield, steadier overhead wires, lighting fixes and better recovery after a stall. [Changes and known issues](docs/changes-v0.1.9.md) |
-| [v0.1.8](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.8) | [Launcher 1.1.11 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip.sha256) | First person with F6, a five-page F7 menu and fixes for moving edges, glass and shadows. [Changes and known issues](docs/changes-v0.1.8.md) |
-| [v0.1.7 prerelease](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.7) | [Launcher 1.1.10 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.7/VIctory-SebMac-v0.1.7-macOS-arm64.zip) | Earlier F7 menu and chip presets. [Setup](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.7/docs/sebmac-setup.md) |
-| [v0.1.6](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.6) | [Launcher 1.1.9 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.6/VIctory-SebMac-v0.1.6-macOS-arm64.zip) | Earlier release for rollback. [Setup](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.6/docs/sebmac-setup.md) |
+- **Driving at speed.** The renderer follows the road under the rear bumper separately from the car. It checks both frames before reusing detail around passing traffic, posts and reflections.
+- **Streetlights and glass.** The lighting pass uses depth and coverage to keep bright lamps on the correct side of poles and windows. It clears stale reflections after a missing frame.
+- **Fast camera turns.** MetalFX checks for gaps in trees and fences. The texture loader can keep compatible detail visible while it retries a partial upload.
+- **Frame pacing.** R7 prepares more road shaders before play. On a 24-core GPU M1 Max, the frame-generation pass took **4.2–5.7% less GPU time** than v0.1.9 in five synthetic scenes. [See what that means for play](#benchmarks).
 
-Find v0.1.9 under **Builds → Check for updates** or download it here. Choose the **macOS-arm64.zip** asset for the app. GitHub’s automatic source archives contain source only.
+**Recommended for M1 Max** · Start with **Standard** for 1280 × 720 rendering, 1920 × 1080 output and UI, MetalFX and 2× frame generation. Leave the optional measured edge limit off.
 
-**Known issues** include uneven frame times, residual trails and occasional brake-light flicker. Night driving and sustained performance need more testing. Keep a save backup and your previous build.
+**Known limits** · Fast motion and reflections can still leave trails. Brake lights can flicker and loading scenery can interrupt frame delivery. Keep your previous runtime and a save backup.
 
-[Setup](docs/sebmac-setup.md) · [Menu controls](#victory-sebmac-mod-menu) · [Presets](#choose-a-preset) · [Benchmarks](#benchmarks) · [Release history](WHATS-NEW.md)
+[Menu controls](#victory-sebmac-mod-menu) · [Presets](#choose-a-preset) · [Benchmarks](#benchmarks) · [Release history](WHATS-NEW.md)
 
 ## Get started
 
-1. **Verify the ZIP.** Save the ZIP and its checksum in the same folder. For v0.1.9, open Terminal in that folder and run the command below. Wait for `OK` before extracting.
+Open **Builds → Check for updates** or download the **macOS-arm64.zip** asset above. GitHub’s automatic source archives contain source only.
+
+1. **Verify the ZIP.** Save the ZIP and its checksum in the same folder. For v0.2.0, open Terminal in that folder and run the command below. Wait for `OK` before extracting.
 
    ```sh
-   shasum -a 256 -c VIctory-SebMac-v0.1.9-macOS-arm64.zip.sha256
+   shasum -a 256 -c VIctory-SebMac-v0.2.0-macOS-arm64.zip.sha256
    ```
 
 2. **Keep your previous build and back up your saves.** Extract the ZIP and read `START HERE.txt`. The app is ad hoc signed and unnotarized. It opens without a runtime.
 3. **Build R7 locally to play.** Follow the [setup guide](docs/sebmac-setup.md). You supply your own compatible game files, [texture table](docs/sebmac-setup.md#packed-textures) and local dependencies. The game and playable runtime stay on your Mac.
-4. **Open Builds → Refresh.** Select the **v0.1.9 runtime**, choose **Verify files** and check the **Selected** badge. A launcher upgrade preserves your previous selection. Let shader preparation finish before the first play.
+4. **Open Builds → Refresh.** Select the **v0.2.0 runtime**, choose **Verify files** and check the **Selected** badge. A launcher upgrade preserves your previous selection. Let shader preparation finish before the first play.
 
-**To roll back**, quit the game, select your previous runtime in **Builds**, verify its files and reopen the previous launcher. R7 builds share the play prefix. Changing builds keeps the same saves. [Upgrade and rollback guide](launcher/app/README.md#upgrade-an-existing-installation)
+**To roll back**, quit the game and use Launcher 1.1.13 to select your previous runtime in **Builds**. Choose **Verify files**. The new launcher handles an older shader preparation issue. R7 builds share the play prefix. Changing builds keeps the same saves. [Upgrade and rollback guide](launcher/app/README.md#upgrade-an-existing-installation)
 
 ## Victory-SebMac Mod Menu
 
@@ -68,9 +68,33 @@ Generic **Pro** and **Max** remain available. The **16, 32 and 64 GB** options s
 
 ## Benchmarks
 
-Standard uses a 1280 × 720 scene, 1920 × 1080 output and UI, MetalFX, frame generation and a 4 GiB texture cache. Optional 1440p presentation can increase GPU time.
+The frame-generation pass used less GPU time in all five paired tests on a 64 GB M1 Max with a 24-core GPU. Each row covers 48 pairs. The last column is the median of the changes within pairs.
 
-**v0.1.9 improves the generated frames. It does not raise the frame rate.** All results come from one 64 GB M1 Max with 24 GPU cores. [Full report and commands](docs/benchmarks-v0.1.9.md)
+| Scene | v0.1.9 median | v0.2.0 median | GPU time change |
+| --- | ---: | ---: | ---: |
+| Chase | 4.016 ms | 3.853 ms | −5.73% |
+| Bridge | 3.987 ms | 3.784 ms | −5.37% |
+| Shade | 3.201 ms | 3.076 ms | −4.82% |
+| Slow | 3.042 ms | 2.915 ms | −4.20% |
+| Idle | 2.257 ms | 2.160 ms | −4.44% |
+
+These are **synthetic GPU timings**. Simulation, streaming, drawing the scene and presentation all affect in-game FPS. All 220 test outputs from the specialized path matched the full v0.2.0 path byte for byte across two color formats. This comparison cannot detect a defect shared by both paths.
+
+During two v0.2.0 road tests, the M1 Max delivered **17.02 and 16.68 rendered FPS**, or **33.99 and 33.36 displayed FPS** including generated frames. Traffic and stops differed between versions, so the drives cannot establish an FPS gain. The longest display interval on the measured road was 54.2 ms. A longer hitch occurred elsewhere in the warm drive.
+
+[Full v0.2.0 report and commands](docs/benchmarks-v0.2.0.md) · [Earlier v0.1.9 report](docs/benchmarks-v0.1.9.md)
+
+## Earlier releases
+
+| Earlier release | Download | What to expect |
+| --- | --- | --- |
+| [v0.1.9](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.9) | [Launcher 1.1.12 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.9/VIctory-SebMac-v0.1.9-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.9/VIctory-SebMac-v0.1.9-macOS-arm64.zip.sha256) | Fewer trails behind the car and on the windshield, steadier overhead wires, lighting fixes and better recovery after a stall. [Changes and known issues](docs/changes-v0.1.9.md) |
+| [v0.1.8](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.8) | [Launcher 1.1.11 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.8/VIctory-SebMac-v0.1.8-macOS-arm64.zip.sha256) | First person with F6, a five-page F7 menu and fixes for moving edges, glass and shadows. [Changes and known issues](docs/changes-v0.1.8.md) |
+| [v0.1.7 prerelease](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.7) | [Launcher 1.1.10 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.7/VIctory-SebMac-v0.1.7-macOS-arm64.zip) | Earlier F7 menu and chip presets. [Setup](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.7/docs/sebmac-setup.md) |
+| [v0.1.6](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.1.6) | [Launcher 1.1.9 and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.1.6/VIctory-SebMac-v0.1.6-macOS-arm64.zip) | Earlier release for rollback. [Setup](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.6/docs/sebmac-setup.md) |
+
+<details>
+<summary>Earlier motion tests and driving results through v0.1.9</summary>
 
 ### Picture quality, v0.1.8 against v0.1.9
 
@@ -129,6 +153,8 @@ These controlled tests use synthetic scenes with a known midpoint. Lower values 
 | Brightness outliers in dim light, out of 586,232 samples | 13,409 | 5,471 |
 
 Sliding reflections still break up in the harder test. Some text embedded in the scene is slightly less accurate. See [measurements and reproduction steps](docs/benchmarks-v0.1.7.md), [changes and limitations](docs/changes-v0.1.7.md) and the [v0.1.6 report](docs/benchmarks-v0.1.6.md).
+
+</details>
 
 ## Project
 

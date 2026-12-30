@@ -118,6 +118,19 @@ Later work replaces the Windows host underneath the title. That needs a Rosetta 
 
 Run `./setup.sh` from the top of the repository. It checks the Mac, installs the Homebrew tools, builds checksum-verified x86_64 GMP, Nettle, GnuTLS, FreeType and SDL2, builds CrossOver Wine, adds D3DMetal from the Game Porting Toolkit in Downloads, and builds VIctory. The only manual step is downloading the toolkit from Apple. A clean run on an M4 on 24 November 2026 finished without help, and the full suite then passed (343 passed, 0 failed).
 
+### R7 defaults in v0.2.0
+
+Standard retains 1280 × 720 rendering, 1920 × 1080 output, MetalFX, 2× frame generation and a 4 GiB texture cache. The [R7 script](../tools/macos/zver-r7.sh) adds the following controls to the v0.1.9 profile.
+
+- `VICTORY_METAL_SHARPEN_LINEAR=1` protects bright highlights during sharpening. `VICTORY_METALFX_REPAIR=1` reconstructs nonfinite components from nearby matching surfaces before temporal upscaling.
+- `VICTORY_METALFX_FOLIAGE=1` checks motion and depth through small gaps in cutout geometry.
+- `VICTORY_AMBIENT_POSTS=1`, `VICTORY_AMBIENT_COVERAGE=1`, `VICTORY_AMBIENT_GRID=1` and `VICTORY_AMBIENT_BULBS=1` preserve narrow light sources and check occlusion across foreground edges.
+- `VICTORY_MIP_REUSE_TAIL=1` and `VICTORY_MIP_EARLY_VIEW=1` allow earlier access to complete levels and retain compatible texture detail during streaming.
+- `VICTORY_METAL_LOD_HISTORY=1` remembers compatible pipeline variants with partial sample masks so later runs can prepare them early.
+- `VICTORY_METAL_SMALL_LOOKS=shared` shares the existing 64 rotating texture checks. Small CPU uploads get full checks, including on reuse.
+
+Eligible 720p to 1080p SDR pairs can split the frame-generation work between a specialized path and the general path. Other sizes, HDR and reset pairs keep the general path. See the [test results](benchmarks-v0.2.0.md) and [validation checklist](r7-validation.md).
+
 ### R7 defaults in v0.1.9
 
 R7 keeps the v0.1.8 settings below and adds these switches. The [launch script](../tools/macos/zver-r7.sh) lists every default.
@@ -649,7 +662,7 @@ For the rear test, `ghost_pct` uses only cases where the endpoint is already far
 
 ## Selected ZverDVD changes
 
-See [v0.1.9 changes and test scope](changes-v0.1.9.md).
+See [v0.1.9 changes and test scope](changes-v0.1.9.md). For the subsequent release, see [v0.2.0 changes](changes-v0.2.0.md) and the [Florida v1.5.0 review](florida-v1.5.0-review.md).
 
 For current values, see [R7 defaults in v0.1.7](#r7-defaults-in-v017).
 See [source credits](../NOTICE.md#selected-changes-through-zverdvd-040) for the
