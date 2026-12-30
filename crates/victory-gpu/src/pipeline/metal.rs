@@ -33,6 +33,8 @@ use crate::metal::format::{self, mtl};
 use crate::metal::stream::GeometrySizes;
 use crate::metal::{DepthArgs, Handle, Program, RenderTargets, VertexInput, blend_word};
 
+mod listed_alpha;
+
 /// What a draw sets besides the pipeline: `MTLCullMode`, `MTLWinding`,
 /// `MTLTriangleFillMode`, depth bias, slope and clamp, `MTLDepthClipMode`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -403,16 +405,17 @@ impl MetalPipeline {
     /// pixel shaders with the graphics state `g`; `None` (said once per
     /// reason, counted in [`refused`]) when it cannot be made.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
-        Self::build(shaders, g, false)
+        Self::build(shaders, g, None)
     }
 
     /// `VICTORY_MERGE_DRAWS`: a mesh pipeline's variant for merged runs of
     /// draws (`super::translate_merged`); `None` for other pipelines.
-    pub(crate) fn new_merged(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
-        Self::build(shaders, g, true)
+    pub(crate) fn new_merged(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, base: &MetalPipeline) -> Option<MetalPipeline> {
+        Self::build(shaders, g, Some(&base.raster))
     }
 
-    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, merged: bool) -> Option<MetalPipeline> {
+    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, merged_base: Option<&Raster>) -> Option<MetalPipeline> {
+        let merged = merged_base.is_some();
         let m = crate::metal::metal()?;
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
@@ -559,7 +562,7 @@ impl MetalPipeline {
         } else {
             None
         };
-        let (targets, depth_args, depth_used, raster) = match graphics(g) {
+        let (mut targets, depth_args, depth_used, mut raster) = match graphics(g) {
             Ok(t) => t,
             Err(why) => return refuse(2, why, shaders),
         };
@@ -597,6 +600,12 @@ impl MetalPipeline {
             None if is_mesh => Program::Mesh(&containers[0]),
             None => Program::Vertex(&containers[0]),
         };
+        // A converter may accept the missing secondary output or refuse
+        // it on every draw. Resolve the one verified mismatch before
+        // conversion, including hits in the IR cache.
+        if grid.is_none() {
+            listed_alpha::resolve(shaders, g, &mut targets, &mut raster, fragment, merged_base)?;
+        }
         // The system's shader compiler can drop its connection under load
         // (XPC_ERROR_CONNECTION_INTERRUPTED, seen while merged-draw variants
         // are made beside the pipelines): such a pipeline is tried again, three
@@ -664,7 +673,6 @@ impl MetalPipeline {
         // mac (`VICTORY_WIRE_OVERLAY`): a wire pipeline with no input layout and no geometry program, whose
         // programs write no memory, heap or root UAV (counters are not scene geometry), and that is no merged
         // variant, gets its overlay variant here. Counted either way while the switch is on.
-        let mut raster = raster;
         if inputs.is_empty() && geometry.is_none() && !merged && stops == 0
             && let (Some(ps), Some(vs), None) = (find("pixel"), find("vertex"), mesh) {
             raster.small = crate::list::metal::small_passes::of(&ps.hash, &vs.hash);
@@ -1163,6 +1171,7 @@ impl PullPipeline {
             None => None,
         };
         let (mut targets, ..) = graphics(g).ok()?;
+        listed_alpha::inherit(&mut targets, &base.raster, fragment.as_deref())?;
         // Triangles, whatever the mesh pipeline's state names.
         targets.topology = 3;
         let made = |render: Handle, touched: bool, compute: Arc<MetalPipeline>, merged: Option<MetalPipeline>| {

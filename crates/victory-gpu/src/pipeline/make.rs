@@ -203,9 +203,12 @@ impl Pending {
                     "metal pipeline made"
                 );
                 let _ = self.metal.set(made);
-                if super::merge_draws() && self.metal.get().is_some_and(|m| m.as_ref().is_some_and(|m| m.mesh)) {
+                if super::merge_draws()
+                    && let Some(Some(base)) = self.metal.get()
+                    && base.mesh
+                {
                     let merged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        super::metal::MetalPipeline::new_merged(&self.shaders, self.graphics.as_deref())
+                        super::metal::MetalPipeline::new_merged(&self.shaders, self.graphics.as_deref(), base)
                     }))
                     .ok()
                     .flatten();
