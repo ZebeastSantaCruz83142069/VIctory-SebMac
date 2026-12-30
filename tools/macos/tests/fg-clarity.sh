@@ -92,15 +92,16 @@ int main(void){@autoreleasepool {
   for(int j=m*192;j<(m+1)*192;j++)for(int i=0;i<W;i++){
    if(i%32<10||i%32>=22||j%32<10||j%32>=22)continue;
    int k=j*W+i,h=i/32%8,t=C[k]&255;
+   if(!isfinite(p[k][0])||!isfinite(p[k][1]))return 1;
    int l=lround(p[k][0]),r=lround(p[k][1]),a=abs(l-t),b=abs(r-t);
    n++;changed+=l!=r;best+=b<a;worst+=b>a;stable+=!h&&l!=r;major+=a<=1&&b>2;pk=fmax(pk,b-a);u+=a;v+=b;
    if(h){w+=labs(l-lround(p[k-32][0]));z+=labs(r-lround(p[k-32][1]));}
-   if(!isfinite(p[k][1])||((m==6||m==7||m>=10)&&l!=r))fail++;
+   if((m==6||m==7||m>=10)&&l!=r)fail++;
   }
   if(m<12)printf("detail %02d n=%d better=%d worse=%d peak=%d static=%d outliers=%d MAE %.4f -> %.4f phase %d -> %d\n",
                  m,n,best,worst,pk,stable,major,(double)u/n,(double)v/n,w,z);
   else printf("opposed %d n=%d changed=%d\n", m-12,n,changed);
-  fail+=stable;
+  fail+=stable+major;
   if(m<10 && (v>u || z>w || pk>5))fail++;
   if((m==0||m==1||m==3) && v*100>95*u)fail++;
  }

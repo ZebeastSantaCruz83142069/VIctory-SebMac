@@ -3597,8 +3597,13 @@ static void fg_turn_go(int now)
     atomic_store(&fg_turn_going, 0);
 }
 static dispatch_queue_t fg_hand_queue; // what is handed over after an answer of the display's (VICTORY_FRAMEGEN_HAND)
+static inline double fg_display_time(double at)
+{
+    return isfinite(at) && at > 0.0 ? at : 0.0;
+}
 static void fg_turn_seen(u64 pair, double at, int hand)
 {
+    at = fg_display_time(at);
     os_unfair_lock_lock(&fg_turn_lock);
     if (pair <= fg_seen_pair) { os_unfair_lock_unlock(&fg_turn_lock); return; }
     fg_seen_pair = pair;
@@ -3618,7 +3623,11 @@ static void fg_turn_first(void)
     const double deadline = fg_clock() + 0.025;
     for (int i = 0; i < 100; i++) {
         os_unfair_lock_lock(&fg_turn_lock);
-        const int waits = fg_turn.drawable != nil;
+        // A display callback can be queued behind another handoff.
+        // Its answer is already protected by this lock. fg_turn_go(1)
+        // claims the title once and preserves the exact timed target.
+        const int waits = fg_turn.drawable != nil &&
+                          fg_seen_pair < fg_turn.pair && fg_late_pair < fg_turn.pair;
         os_unfair_lock_unlock(&fg_turn_lock);
         if (!waits) break;
         const double left = deadline - fg_clock();
@@ -3631,9 +3640,14 @@ static void fg_turn_first(void)
 static void fg_turn_shown(u64 pair, double at, double half)
 {
     os_unfair_lock_lock(&fg_turn_lock);
-    if (!(at > 0.0) || pair <= fg_shown_pair || pair < fg_gone_pair) { os_unfair_lock_unlock(&fg_turn_lock); return; }
+    if (!fg_display_time(at) || pair <= fg_shown_pair || pair < fg_gone_pair ||
+        (pair == fg_seen_pair && at < fg_seen_at)) {
+        os_unfair_lock_unlock(&fg_turn_lock);
+        return;
+    }
     fg_shown_pair = pair;
-    if (half > 0.0 && pair == fg_seen_pair && pair == fg_timed_pair && fg_seen_at > 0.0) {
+    // A pair coalesced onto one refresh is not a measurement of lead.
+    if (half > 0.0 && pair == fg_seen_pair && pair == fg_timed_pair && fg_seen_at > 0.0 && at > fg_seen_at) {
         double late = at - fg_seen_at - half;
         if (fabs(late) < 0.025) fg_lead = fmax(-0.0085, fmin(0.0085, fg_lead + 0.1 * late));
     }
@@ -10302,7 +10316,7 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
                 double at = shown.presentedTime, told = (double)now_ns() * 1e-9;
                 if (rhythm == 2) { if (generated) fg_turn_seen(couple, at, hand); else fg_turn_shown(couple, at, half); }
                 fg_presented(generated, half > 0.0, at);
-                if (at > 0.0) mod_feedback(mod_frame, MOD_SEEN);
+                if (fg_display_time(at)) mod_feedback(mod_frame, MOD_SEEN);
                 if (fg_times()) fprintf(stderr, "victory_metal: framegen times: %llu %s handed %.4f hold %.4f shown %.4f own %d pace %d told %.4f half %.4f put %.4f woke %.4f drawable %.4f through %.4f side %d\n",
                                         n, generated ? "made" : "title", handed, hold, at, own, rhythm, told, half, put, woke, drawable_at, through_at, side);
             }];
@@ -10317,7 +10331,7 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
             }];
         } else if (mod_frame) {
             [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-                if (shown.presentedTime > 0.0) mod_feedback(mod_frame, MOD_SEEN);
+                if (fg_display_time(shown.presentedTime)) mod_feedback(mod_frame, MOD_SEEN);
             }];
         }
         if (half > 0.0) {} // below
@@ -10836,7 +10850,7 @@ static NTSTATUS present(void *p)
         }
         const u64 mod_frame = mod_encoded(mod_draw_panel(encoder, target, mods));
         if (mod_frame) [drawable addPresentedHandler:^(id<MTLDrawable> shownFrame) {
-            if (shownFrame.presentedTime > 0.0) mod_feedback(mod_frame, MOD_SEEN);
+            if (fg_display_time(shownFrame.presentedTime)) mod_feedback(mod_frame, MOD_SEEN);
         }];
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];

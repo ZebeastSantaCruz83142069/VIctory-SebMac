@@ -292,6 +292,61 @@ static void cases(void)
     shown(4, clock_now + 7, 0.030); // a title's frame from before the last one handed over
     NEAR(fg_due, clock_now + 1);
 
+    // A coalesced pair or a clock that steps back cannot teach us the
+    // display lead. A non-finite timestamp cannot be a target.
+    for (int i = 0; i < 2; ++i) {
+        reset();
+        made(1);
+        title(1, 0.020);
+        seen(1, clock_now);
+        shown(1, clock_now - i * 0.001, 0.020);
+        assert(fg_lead == 0.0 && logged == 2);
+        NEAR(fg_due, i ? clock_now + 0.020 : clock_now);
+    }
+    for (int i = 0; i < 3; ++i) {
+        reset();
+        const double invalid[] = { INFINITY, -INFINITY, NAN };
+        made(1);
+        title(1, 0.020);
+        seen(1, invalid[i]);
+        assert(logged == 2 && log_[1].at == 0.0 && fg_timed_pair == 0);
+        assert(fg_seen_at == 0.0 && isfinite(fg_due));
+        double due = fg_due;
+        shown(1, invalid[i], 0.020);
+        assert(!fg_shown_pair && fg_lead == 0.0 && fg_due == due);
+        shown(1, clock_now + 0.030, 0.020);
+        NEAR(fg_due, clock_now + 0.030);
+    }
+
+    // If Core Animation has answered but the serial handoff queue is
+    // stalled, the display thread can use the answer immediately.
+    if (hand) for (int i = 0; i < 2; ++i) {
+        reset();
+        made(1);
+        title(1, 0.030);
+        dispatch_suspend(fg_hand_queue);
+        double received = clock_now;
+        answering = 1;
+        fg_turn_seen(1, i ? received : 0.0, 1);
+        answering = 0;
+        assert(logged == 1);
+        fg_turn_first();
+        assert(logged == 2 && !log_[1].made && log_[1].pair == 1);
+        NEAR(log_[1].at, i ? received + 0.030 : 0.0);
+        NEAR(log_[1].asked, received);
+        assert(clock_now == received && !fg_n_hurried && !inside);
+        dispatch_resume(fg_hand_queue);
+        settle();
+        assert(logged == 2);
+    }
+    reset();
+    made(1);
+    title(1, 0.030);
+    fg_late_pair = 1;
+    double late_before = clock_now;
+    fg_turn_first();
+    assert(clock_now == late_before && fg_n_hurried == 1 && logged == 2 && !log_[1].made);
+
     // Before another picture is handed over the waiting one goes, after 25 ms if nothing is heard (both ways alike).
     reset();
     title(1, 0.030);
