@@ -859,13 +859,24 @@ fn an_overflowing_debt_does_not_disappear() {
 }
 
 #[test]
-fn a_single_growth_can_name_its_finer_base_without_releasing_the_old_range() {
-    assert_eq!(finer_base(7, 1, 3, 1, 1, 1), Some(4));
+fn only_a_terminal_growth_can_expose_a_finer_base_before_release() {
+    assert_eq!(finer_base(7, 1, 3, 1, 1, 1), None);
+    assert_eq!(finer_base(3, 1, 3, 1, 1, 1), Some(0));
+    assert_eq!(finer_base(8, 3, 7, 1, 3, 3), Some(1));
+    for entries in 2..=8 {
+        for first in 1..entries.min(7) {
+            for second in first + 1..entries.min(7) {
+                // Even with one known job, a later growth could follow.
+                assert_eq!(finer_base(entries, first, second, 1, first as u8, first as u8), None);
+            }
+        }
+    }
     assert_eq!(finer_base(7, 3, 7, 1, 3, 3), Some(0));
     for (cur, wanted, pending, requested, resident) in [
         (0, 2, 1, 0, 0), (2, 2, 1, 2, 2), (3, 1, 1, 3, 3), (3, 8, 1, 3, 3),
         (2, 3, 2, 2, 2), (2, 3, 0, 2, 2), (2, 3, 1, 1, 2), (2, 3, 1, 2, 1),
-        (2, 3, 1, 3, 3),
+        (2, 3, 1, 3, 3), (0, 7, 1, 0, 0), (2, 7, 1, 3, 3), (2, 7, 1, 2, 1),
+        (2, 7, 1, 1, 2), (2, 7, 2, 2, 2), (2, 7, 0, 2, 2),
     ] {
         assert_eq!(finer_base(7, cur, wanted, pending, requested, resident), None);
     }

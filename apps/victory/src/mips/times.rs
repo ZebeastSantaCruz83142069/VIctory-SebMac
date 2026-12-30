@@ -23,6 +23,7 @@ const EVERY: Duration = Duration::from_secs(5);
 /// A texture's change under way: when it was asked for, and when it came in.
 #[derive(Clone, Copy)]
 struct Open {
+    change: (u32, u32),
     asked: Instant,
     came_in: Option<Instant>,
 }
@@ -43,14 +44,14 @@ struct Times {
 }
 
 impl Times {
-    fn asked(&mut self, texinfo: usize, now: Instant) {
+    fn asked(&mut self, texinfo: usize, change: (u32, u32), now: Instant) {
         self.grows += 1;
-        self.open.insert(texinfo, Open { asked: now, came_in: None });
+        self.open.insert(texinfo, Open { change, asked: now, came_in: None });
     }
 
     /// `ends`: the finer view base is set at the swap.
-    fn came_in(&mut self, texinfo: usize, ends: bool, now: Instant) {
-        let Some(open) = self.open.get_mut(&texinfo).filter(|o| o.came_in.is_none()) else { return };
+    fn came_in(&mut self, texinfo: usize, change: (u32, u32), ends: bool, now: Instant) {
+        let Some(open) = self.open.get_mut(&texinfo).filter(|o| o.change == change && o.came_in.is_none()) else { return };
         open.came_in = Some(now);
         self.came_in_ms.push((now - open.asked).as_secs_f32() * 1e3);
         if ends {
@@ -58,16 +59,16 @@ impl Times {
         }
     }
 
-    fn shown(&mut self, texinfo: usize, now: Instant) {
-        if let Some(came_in) = self.open.get(&texinfo).and_then(|o| o.came_in) {
+    fn shown(&mut self, texinfo: usize, change: (u32, u32), now: Instant) {
+        if let Some(came_in) = self.open.get(&texinfo).filter(|o| o.change == change).and_then(|o| o.came_in) {
             self.shown_ms.push((now - came_in).as_secs_f32() * 1e3);
             self.open.remove(&texinfo);
         }
     }
 
-    fn early(&mut self, texinfo: usize, now: Instant) {
+    fn early(&mut self, texinfo: usize, change: (u32, u32), now: Instant) {
         let before = self.shown_ms.len();
-        self.shown(texinfo, now);
+        self.shown(texinfo, change, now);
         if self.shown_ms.len() != before {
             self.early += 1;
         }
@@ -138,20 +139,25 @@ fn with(f: impl FnOnce(&mut Times)) {
     }
 }
 
-pub(super) fn asked(texinfo: usize) {
-    with(|t| t.asked(texinfo, Instant::now()));
+/// A drop can overtake an earlier request before it has changed the view.
+pub(super) fn superseded(texinfo: usize) {
+    with(|t| { t.open.remove(&texinfo); });
 }
 
-pub(super) fn came_in(texinfo: usize, ends: bool) {
-    with(|t| t.came_in(texinfo, ends, Instant::now()));
+pub(super) fn asked(texinfo: usize, change: (u32, u32)) {
+    with(|t| t.asked(texinfo, change, Instant::now()));
 }
 
-pub(super) fn early(texinfo: usize) {
-    with(|t| t.early(texinfo, Instant::now()));
+pub(super) fn came_in(texinfo: usize, change: (u32, u32), ends: bool) {
+    with(|t| t.came_in(texinfo, change, ends, Instant::now()));
 }
 
-pub(super) fn shown(texinfo: usize) {
-    with(|t| t.shown(texinfo, Instant::now()));
+pub(super) fn early(texinfo: usize, change: (u32, u32)) {
+    with(|t| t.early(texinfo, change, Instant::now()));
+}
+
+pub(super) fn shown(texinfo: usize, change: (u32, u32)) {
+    with(|t| t.shown(texinfo, change, Instant::now()));
 }
 
 /// A residency update of `entries` entries ends; writes the line when due.
@@ -173,15 +179,33 @@ mod tests {
         let mut t = Times::default();
         let start = Instant::now();
         assert_eq!(t.line(start), None);
-        t.asked(1, start);
-        t.came_in(1, false, start + Duration::from_millis(60));
-        t.early(1, start + Duration::from_millis(62));
-        t.shown(1, start + Duration::from_millis(198));
-        t.early(2, start + Duration::from_millis(211));
+        t.asked(1, (1, 2), start);
+        t.came_in(1, (1, 2), false, start + Duration::from_millis(60));
+        t.early(1, (1, 2), start + Duration::from_millis(62));
+        t.shown(1, (1, 2), start + Duration::from_millis(198));
+        t.early(2, (1, 2), start + Duration::from_millis(211));
         assert_eq!(t.shown_ms, [2.0]);
         let line = t.line(start + EVERY).unwrap();
         assert!(line.ends_with("; 1 finer views at swap"));
         assert!(t.line(start + EVERY * 2).is_some_and(|l| !l.contains("finer views at swap")));
+    }
+
+    #[test]
+    fn an_old_swap_or_release_cannot_finish_a_different_growth() {
+        let mut t = Times::default();
+        let now = Instant::now();
+        let ms = |n| now + Duration::from_millis(n);
+        t.asked(1, (1, 2), now);
+        t.asked(1, (2, 4), ms(1));
+        t.came_in(1, (1, 2), false, ms(12));
+        t.early(1, (1, 2), ms(13));
+        t.came_in(1, (2, 4), false, ms(15));
+        t.shown(1, (1, 2), ms(16));
+        assert_eq!(t.early, 0);
+        assert_eq!(t.came_in_ms, [14.0]);
+        assert!(t.shown_ms.is_empty());
+        t.shown(1, (2, 4), ms(35));
+        assert_eq!(t.shown_ms, [20.0]);
     }
 
     #[test]
@@ -190,16 +214,16 @@ mod tests {
         let t0 = Instant::now();
         let ms = |n: u64| t0 + Duration::from_millis(n);
         assert_eq!(t.line(t0), None);
-        t.asked(1, ms(0));
-        t.asked(2, ms(0));
-        t.asked(3, ms(100));
+        t.asked(1, (1, 2), ms(0));
+        t.asked(2, (1, 2), ms(0));
+        t.asked(3, (1, 2), ms(100));
         t.job(3, 0);
-        t.came_in(1, false, ms(40));
-        t.came_in(1, false, ms(90)); // already in: not counted twice
-        t.came_in(2, true, ms(60));
-        t.shown(2, ms(70)); // ended at its swap
-        t.shown(1, ms(140));
-        t.shown(9, ms(140)); // never asked for
+        t.came_in(1, (1, 2), false, ms(40));
+        t.came_in(1, (1, 2), false, ms(90)); // already in: not counted twice
+        t.came_in(2, (1, 2), true, ms(60));
+        t.shown(2, (1, 2), ms(70)); // ended at its swap
+        t.shown(1, (1, 2), ms(140));
+        t.shown(9, (1, 2), ms(140)); // never asked for
         t.job(1, 1);
         assert_eq!(t.line(ms(4_999)), None);
         let line = t.line(ms(5_100)).expect("due");

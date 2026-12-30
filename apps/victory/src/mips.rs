@@ -738,6 +738,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                 entries_seen += 1;
                 if cur >= w {
                     drops_seen += 1;
+                    times::superseded(texinfo);
                     // A drop to a coarser whole set (or the
                     // same): one read of the set into a new whole range.
                     if w >= 1 && n >= w {
@@ -753,7 +754,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         t.slot(texinfo).set_requested(entry.wanted());
                     }
                 } else {
-                    times::asked(texinfo);
+                    times::asked(texinfo, (cur, w));
                     if cur == 0 {
                         let texture = if n >= w {
                             // The first residency, whole.
@@ -1013,9 +1014,6 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
     let slot = t.slot(texinfo);
     let class = t.class(texinfo);
     let n = class.n();
-    if w > cur {
-        times::shown(texinfo);
-    }
     if n >= cur {
         // The old whole range.
         slot.set_requested(w);
@@ -1023,10 +1021,14 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
         if slot.pending().load(Ordering::SeqCst) == 0 {
             slot.set_resident(entry.wanted());
             let first = slot.shown(class);
-            if class.late_view() {
-                t.set_min_mip(slot.texture(), first);
+            let changed = if class.late_view() {
+                t.set_min_mip(slot.texture(), first)
             } else {
                 t.slot_set_min_mip(texinfo, first);
+                true
+            };
+            if w > cur && changed {
+                times::shown(texinfo, (cur, w));
             }
         }
         let size = t.round_size(u32::from(class.pages(class.first(entry.cur()))) << 12);
@@ -1120,10 +1122,14 @@ fn early_view() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_MIP_EARLY_VIEW").as_deref() == Ok("1"))
 }
 
-/// A changing range with exactly one job outstanding. The requested and
-/// resident counts must still describe the same, older whole range.
+/// Only the last possible growth. A second growth before the release
+/// would otherwise put the coarser view back for a frame. The job stores
+/// a three-bit count even for a class with eight entries. Both slot counts
+/// must describe the same complete old range, with one pending swap.
 fn finer_base(entries: u32, cur: u32, wanted: u32, pending: u8, requested: u8, resident: u8) -> Option<u32> {
-    if pending == 1 && cur != 0 && wanted > cur && requested == resident && u32::from(resident) == cur {
+    if wanted == entries.min(7) && wanted > cur && cur != 0 && pending == 1
+        && requested == resident && u32::from(resident) == cur
+    {
         entries.checked_sub(wanted)
     } else {
         None
@@ -1141,8 +1147,8 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
     let class = t.class(texinfo);
     let n = class.n();
     if w > cur {
-        // A texture whose memory changes shows the finer levels at its release.
-        times::came_in(texinfo, cur == 0 || (n < cur && n < w));
+        // A memory change may need a second view update at release.
+        times::came_in(texinfo, (cur, w), cur == 0 || (n < cur && n < w));
     }
     if cur != 0 && (n >= cur || n >= w) {
         let old = memory(texture);
@@ -1184,7 +1190,7 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
             None
         };
         if t.set_min_mip(slot.texture(), finer.unwrap_or(first)) && finer.is_some() {
-            times::early(texinfo);
+            times::early(texinfo, (cur, w));
         }
     }
 }
