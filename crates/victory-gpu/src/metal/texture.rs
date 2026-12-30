@@ -2571,10 +2571,20 @@ impl Drop for StagingChunk {
 struct StagingBatch {
     done: Vec<StagingChunk>,
     current: Option<(StagingChunk, usize)>,
+    /// Fail this batch after n allocations without exhausting the pool.
+    #[cfg(test)]
+    refuse_after: Option<usize>,
 }
 
 impl StagingBatch {
     fn alloc(&mut self, bytes: usize) -> Option<(Handle, u64, *mut u8, usize)> {
+        #[cfg(test)]
+        if let Some(left) = &mut self.refuse_after {
+            if *left == 0 {
+                return None;
+            }
+            *left -= 1;
+        }
         let aligned = bytes.next_multiple_of(256).max(256);
         let need_new = match &self.current {
             Some((chunk, used)) => used.checked_add(aligned).is_none_or(|end| end > chunk.raw().len),
@@ -4148,7 +4158,7 @@ impl MetalTexture {
             return;
         }
         ensure_tiled(&mut tiled_vec);
-        {
+        let incomplete = {
             let tiled = &mut tiled_vec[..len];
             // Read only the tiled bytes actually needed by the plan.
             let mut read_spans: Vec<(usize, usize)> = Vec::new();
@@ -4285,7 +4295,9 @@ impl MetalTexture {
                 }
                 let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else {
                     #[cfg(test)]
-                    TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
+                    if batch.refuse_after.is_none() {
+                        TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
+                    }
                     failed_subs.push(sub);
                     break;
                 };
@@ -4403,7 +4415,8 @@ impl MetalTexture {
             if uploaded_any && self.small && tried {
                 super::small_looks::uploaded();
             }
-        }
+            !failed_subs.is_empty()
+        };
         TILED.with(|buf| {
             let mut slot = buf.borrow_mut();
             if tiled_vec.capacity() > slot.capacity() {
@@ -4415,7 +4428,21 @@ impl MetalTexture {
                 count.fetch_add(n, Ordering::Relaxed);
             }
         }
-        self.sum.store(sum, Ordering::Relaxed);
+        if !is_tracked && incomplete {
+            // An untracked image may have staged only its first few levels.
+            // Never cache a checksum for the whole input in that case. Zero
+            // matches neither sampled_sum nor whole_sum. Leave good levels'
+            // hashes intact so the next look can skip their uploads.
+            let had_sum = self.sum.swap(0, Ordering::Relaxed) != 0;
+            // Give one early retry at the next ordinary sweep if still used.
+            // On repeated failure the regular rotation still checks it,
+            // without making a permanent error a job every frame.
+            if !tried || had_sum {
+                self.needs_mip_upload.store(true, Ordering::Release);
+            }
+        } else {
+            self.sum.store(sum, Ordering::Relaxed);
+        }
         self.uploading.store(false, Ordering::Release);
     }
 }
@@ -4948,6 +4975,65 @@ mod tests {
             VirtualFree(plain as *mut _, 0, MEM_RELEASE);
             VirtualFree(out as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    /// Exercise the real staging and checksum paths. Refuse the second
+    /// allocation twice, both on a first upload and on changed memory.
+    #[test]
+    fn incomplete_untracked_upload_retries_only_missing_levels() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED incomplete_untracked_upload_retries_only_missing_levels: no Metal bridge");
+            return;
+        };
+        let (_, mut desc) = crate::resource::texture_memory(crate::resource::test_texture(64, 64, 28, 1)).expect("desc");
+        desc.mip_levels = 4;
+        let len = crate::resource::texture_layout(&desc).unwrap().planes[0].layout.size as usize;
+        let mut input = vec![0; len];
+        let t = Arc::new(make(input.as_ptr() as usize, &desc, 0, None).expect("texture"));
+        const OUT: usize = 1 << 16;
+        // SAFETY: a fresh test allocation, released after GPU completion.
+        let out = unsafe { VirtualAlloc(std::ptr::null(), OUT, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize };
+        assert_ne!(out, 0);
+        let w = m.wrap(out as *const u8, OUT).unwrap();
+        let errors = m.errors();
+        for (start, colour) in [(1, 0x52u8), (10, 0x7b)] {
+            input.fill(colour);
+            let mut s = Stream::default();
+            let mut holds = Vec::new();
+            for (i, refusal) in [Some(1), Some(0), None].into_iter().enumerate() {
+                let frame = start + i as u64;
+                let dirty = t.take_dirty(frame).expect("the same input is eligible after a staging refusal");
+                assert!(!dirty.tracked);
+                let mut batch = StagingBatch { refuse_after: refusal, ..Default::default() };
+                let mut cmds = Vec::new();
+                t.detile_dirty(&dirty, &mut cmds, &mut batch);
+                assert!(t.take_dirty(frame).is_none(), "no retry in the same sweep");
+                assert_eq!(t.needs_mip_upload.load(Ordering::Acquire), i == 0, "only one priority retry");
+                assert_eq!(t.sum.load(Ordering::Relaxed), if refusal.is_some() { 0 } else { dirty.sum });
+                let expected: &[u32] = match i { 0 => &[0], 1 => &[], _ => &[1, 2, 3] };
+                assert_eq!(cmds.iter().map(|c| c.mip).collect::<Vec<_>>(), expected);
+                for c in cmds {
+                    s.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+                }
+                holds.push(batch.finish());
+            }
+            assert!(t.take_dirty(start + 3).is_none(), "the successful retry cached the input");
+            for level in 0..4 {
+                s.download(t.handle, level, 0, [0; 3], [1; 3], w.handle, 256 * u64::from(level), 256, 256);
+            }
+            let serial = m.submit(&mut s).unwrap();
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            assert_eq!(m.errors(), errors);
+            for level in 0..4 {
+                // SAFETY: readback completed, each output row is 256 bytes.
+                let pixel = unsafe { ((out + 256 * level) as *const [u8; 4]).read() };
+                assert_eq!(pixel, [colour; 4], "level {level}");
+            }
+            drop(holds);
+        }
+        m.release(w.handle);
+        // SAFETY: our allocation with no remaining GPU users.
+        unsafe { VirtualFree(out as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]
