@@ -1162,6 +1162,100 @@ fn the_growth_after_a_failed_one_shows_every_level() {
     assert_eq!(BUFFERS.load(Relaxed), 0);
 }
 
+/// A compatible stand-in can reach a slot after hand-out. Losing its
+/// original handle and store entry must not erase the slot's own hold.
+#[test]
+fn a_failed_chain_keeps_its_bound_sibling_after_the_owner_leaves() {
+    let name = "a_failed_chain_keeps_its_bound_sibling_after_the_owner_leaves";
+    if !on() || std::env::var("VICTORY_METAL_MIP_KEEP").is_ok_and(|v| v.trim() == "0") {
+        println!("SKIPPED {name}: needs mip slot identities and stand-ins");
+        return;
+    }
+    let Some((m, _one)) = bridge(name) else { return };
+    let mut random = Random(0x619e_f72a);
+    let mut picture = Picture::new(m);
+    let image = Image::new(28, (256, 256), 1, 9, 0x109, random.next());
+    let texel = |level| <[u8; 4]>::try_from(&image.level(level, 0)[..4]).unwrap();
+    let content = Some(Content { path: 0x5d20_d901, index: 83 });
+
+    // There is no weak preview at the time of the first request.
+    let h = hand_out(&image.range(Kind::InPlace, 3, content));
+    with_mips(|m| mip_record(m, h).unwrap().gap.on = true);
+    let missing = image.reads(h, 3, 9);
+    issued(h);
+    let sibling = hand_out(&image.range(Kind::Whole, 6, content));
+    let coarse = image.reads(sibling, 6, 9);
+    issued(sibling);
+    image.land(&coarse, &mut random);
+    submit(m, |_| {});
+    picture.view(&image, h, 3);
+    submit(m, |s| picture.draw(s, false, 0));
+    assert_eq!(picture.colours(0, name), [texel(6); 2], "initial stand-in");
+
+    let previous = Arc::downgrade(&mipcard::shown_and_ident(sibling, false, None).0.unwrap());
+    release(sibling);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    for &(to, _, len) in &missing {
+        landed(destination(to, len), false);
+    }
+    submit(m, |s| picture.draw(s, true, 0));
+    let after = picture.colours(0, name);
+    with_mips(|m| {
+        let r = mip_record(m, h).unwrap();
+        assert!(!r.shown_whole && r.gap.short && r.shown_name.is_none());
+    });
+    {
+        let old = previous.upgrade().expect("only the slot still owns the prior image");
+        let srv = [28, 4, 0x1688, 0, 3, 6, 0, 0, 0, 0, h as u32, (h >> 32) as u32, 0, 0, 0, 0];
+        let pick = |res: &[u32; 14], view: &[u32; 16]| {
+            mipcard::shown_in_slot(h, true, Some((res, view)), |_| Some(&old)).2
+        };
+        assert!(pick(&image.desc, &srv));
+        let mut changed = image.desc;
+        changed[4] *= 2;
+        assert!(!pick(&changed, &srv));
+        for (word, value) in [(0, 71), (1, 5), (2, 0x1924), (4, 7), (5, 1), (6, 1), (7, 1)] {
+            let mut bad = srv;
+            bad[word] = value;
+            assert!(!pick(&image.desc, &bad));
+        }
+        let unavailable = |_: u64| -> Option<&'static Arc<MetalTexture>> { panic!("unexpected slot lookup") };
+        assert!(!mipcard::shown_in_slot(h, true, None, unavailable).2);
+        assert!(!mipcard::shown_in_slot(h, false, Some((&image.desc, &srv)), unavailable).2);
+    }
+    assert_eq!(set_levels(h, 1), Some(9));
+    let retry = image.reads(h, 1, 9);
+    issued(h);
+    picture.view(&image, h, 1);
+    submit(m, |s| picture.draw(s, false, 0));
+    let during = picture.colours(0, name);
+    image.land(&retry, &mut random);
+    submit(m, |s| picture.draw(s, true, 0));
+    let restored = picture.colours(0, name);
+
+    // Same dimensions, same slot, different asset. A prior binding cannot
+    // be carried forward by geometry alone, including on a fresh write.
+    let other = hand_out(&image.range(Kind::InPlace, 3, Some(Content { path: 0x5d20_d901, index: 84 })));
+    let failed = image.reads(other, 3, 9);
+    issued(other);
+    for &(to, _, len) in &failed {
+        landed(destination(to, len), false);
+    }
+    submit(m, |_| {});
+    picture.view(&image, other, 3);
+    submit(m, |_| {});
+    let expected = mipcard::shown_and_ident(other, false, None).0.unwrap().resource_id;
+    assert_eq!(picture.heap.glass_slot(SLOT), Some(expected));
+    release(other);
+    release(h);
+    drop(picture);
+    with_mips(|m| while m.store.drop_oldest(0).is_some() {});
+    none_left(name);
+    assert_eq!(after, [texel(6); 2], "failed read replaced the slot's complete image");
+    assert_eq!(during, [texel(6); 2], "lost the old image on rebinding");
+    assert_eq!(restored, [texel(1); 2], "the successful retry must still win");
+}
+
 /// When a named texture already has a complete level set on another
 /// handle, a missing first read must not displace it with unfilled levels.
 /// The failed change stays visible to the retry logic on its own handle.

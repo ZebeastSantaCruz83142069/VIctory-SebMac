@@ -118,7 +118,7 @@ struct SlotMeta {
     /// from ([`made::typed`]; `made::typed::NO`: it is none).
     typed: u8,
     /// `VICTORY_MIPS_ON_CARD`: the view is of a mip handle: which texture its
-    /// levels are (`mipcard::shown_and_ident`), and whether the handle showed
+    /// levels are (`mipcard::shown_in_slot`), and whether the handle showed
     /// none yet (the entry made is null).
     mip: bool,
     mip_ident: u64,
@@ -3124,7 +3124,7 @@ impl MetalHeap {
             return false;
         }
         let mut meta = SlotMeta::default();
-        let entry = entry(view, self.sampler, &mut meta);
+        let entry = entry_at(view, self.sampler, &mut meta, Some((self, stripe, index)));
         let ident = if meta.mip_null { 0 } else { meta.mip_ident };
         self.note_picture(i, meta.texture.as_ref());
         let old = match meta.texture {
@@ -3206,7 +3206,7 @@ impl MetalHeap {
             None
         };
         let entry = match view.as_deref() {
-            Some(v) => entry(v, self.sampler, &mut meta),
+            Some(v) => entry_at(v, self.sampler, &mut meta, Some((self, stripe, index))),
             None => unwritten(self.sampler),
         };
         #[cfg(test)]
@@ -4151,6 +4151,13 @@ fn latest_late_slots(late: &[Late], live: impl Fn(usize) -> bool) -> Vec<&Late> 
 ///
 /// From the WinMac port (GPL-3.0).
 pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> (Option<crate::metal::texture::Staging>, Taken) {
+    take_late_with(stream, crate::metal::texture::stage)
+}
+
+fn take_late_with(
+    stream: &mut crate::metal::Stream,
+    stage: impl FnOnce(usize) -> Option<(Handle, *mut u8, crate::metal::texture::Staging)>,
+) -> (Option<crate::metal::texture::Staging>, Taken) {
     let (late, heaps) = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         let late = std::mem::take(&mut *LATE.lock().unwrap_or_else(|e| e.into_inner()));
@@ -4165,7 +4172,12 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> (Option<crate::met
     let only = if heaps.len() == 1 { heaps.keys().next().copied() } else { None };
     let last = latest_late_slots(&late, |heap| only.map_or_else(|| heaps.contains_key(&heap), |h| h == heap));
     let size = size_of::<Entry>();
-    let staged = (!last.is_empty()).then(|| crate::metal::texture::stage(last.len() * size)).flatten();
+    let staged = if last.is_empty() {
+        None
+    } else {
+        let bytes = last.len() * size;
+        stage(bytes).or_else(|| crate::metal::texture::spare_for_late(bytes))
+    };
     let mut runs: Vec<(usize, u32, usize, u32)> = Vec::new();
     let mut kept = Vec::with_capacity(late.len());
     let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4257,6 +4269,12 @@ pub(crate) fn buffer_range(desc: &[u32; 10], unordered: bool, len: u64) -> (u64,
 }
 
 fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
+    entry_at(view, sampler, meta, None)
+}
+
+type PreviousSlot<'a> = (&'a MetalHeap, &'a SlotTextures<Arc<crate::metal::texture::MetalTexture>>, u32);
+
+fn entry_at(view: &View, sampler: bool, meta: &mut SlotMeta, previous: Option<PreviousSlot<'_>>) -> Entry {
     // mac: what the slot is made, for the heap sync's counts (log only): a
     // null view, and a view nothing is made for, stay `kind::EMPTY`.
     use crate::metal::upload_stats::kind;
@@ -4310,7 +4328,14 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 // written again when its texture changes ([`remake_mip`]).
                 let words: Option<&[u32; 10]> = desc[..10].try_into().ok();
                 let srv = (!*unordered).then_some((resource, desc));
-                let (shown, ident, stood) = crate::metal::mipcard::shown_and_ident(address, mip_keep_on(), srv);
+                let (shown, ident, stood) = crate::metal::mipcard::shown_in_slot(address, mip_keep_on(), srv, |ident| {
+                    // Both indices are local to this stripe. A UAV and an
+                    // incomplete slot with no stand-in always have id zero.
+                    let (heap, stripe, index) = previous?;
+                    let prior = heap.slot_mip_idents.get(index as usize)?.load(Ordering::Relaxed);
+                    if prior != ident { return None; }
+                    stripe.get(&index)
+                });
                 meta.mip = true;
                 meta.mip_ident = ident;
                 if stood {
@@ -5829,6 +5854,48 @@ mod tests {
 
     fn numbered(v: u64) -> Entry {
         Entry { gpu: v, view: v + 1, metadata: v + 2 }
+    }
+
+    #[test]
+    fn failed_late_staging_uses_an_idle_chunk_before_any_cpu_write() {
+        let (Some(m), Some(h)) = (crate::metal::metal(), MetalHeap::new(false, 8)) else {
+            println!("SKIPPED failed_late_staging_uses_an_idle_chunk_before_any_cpu_write: no Metal bridge");
+            return;
+        };
+        let _alone = crate::metal::queue::hold_late_alone();
+        let (_, desc) = crate::resource::texture_memory(crate::resource::test_texture(16, 16, 28, 1)).unwrap();
+        let old = Arc::new(crate::metal::texture::for_handle(&desc, 0).expect("displaced texture"));
+        let weak = Arc::downgrade(&old);
+        // Return a full upload chunk to the free pool for the cold path.
+        drop(crate::metal::texture::stage(8 << 20).expect("spare upload chunk"));
+        // SAFETY: these two entries are initialized, sampled only before
+        // submission and after completion, under the test's exclusive lock.
+        let read = || unsafe { [h.entries.add(2).read_volatile(), h.entries.add(3).read_volatile()] };
+        h.set(2, numbered(10), false, None);
+        h.set(3, numbered(11), false, None);
+        h.set(2, numbered(20), true, Some(&old));
+        h.set(2, numbered(30), false, None);
+        h.set(3, numbered(40), true, None);
+        drop(old);
+
+        let errors = m.errors();
+        let mut stream = crate::metal::Stream::default();
+        // Refuse the ordinary stage, including its wrapped-allocation fallback.
+        let (staging, taken) = take_late_with(&mut stream, |_| None);
+        let before = read();
+        let kept = weak.strong_count() > 0;
+        let serial = (!stream.is_empty()).then(|| m.submit(&mut stream).expect("ordered descriptor copies"));
+        late_queued(taken);
+        if let Some(serial) = serial {
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        }
+        drop(staging);
+        assert_eq!(before, [numbered(10), numbered(11)], "the CPU exposed an upload too soon");
+        assert!(kept && weak.upgrade().is_none(), "hold the old texture until the copies retire");
+        assert!(serial.is_some() && settled(&h, 2) && settled(&h, 3));
+        assert_eq!(read(), [numbered(30), numbered(40)]);
+        assert_eq!(h.late_missed.load(Ordering::Relaxed), 0);
+        assert_eq!(m.errors(), errors);
     }
 
     #[test]

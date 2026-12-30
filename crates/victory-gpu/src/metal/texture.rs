@@ -2655,6 +2655,25 @@ pub(crate) fn stage(bytes: usize) -> Option<(Handle, *mut u8, Staging)> {
     Some((handle, at, Staging { _late: None, first_write: None, _chunks: vec![chunk] }))
 }
 
+/// A late descriptor copy normally owns a small staging buffer. On a failed
+/// allocation only, take one idle upload chunk instead, if it fits. No new
+/// Metal allocation or wait for an active chunk. Return it via the ordinary pool
+/// on retirement, after any outstanding staged descriptor references.
+#[cold]
+pub(crate) fn spare_for_late(bytes: usize) -> Option<(Handle, *mut u8, Staging)> {
+    let chunk = StagingChunk { raw: Some(take_spare(bytes, &FREE_CHUNKS)?) };
+    let raw = chunk.raw();
+    let (handle, at) = (raw.handle, raw.at);
+    Some((handle, at, Staging { _late: None, first_write: None, _chunks: vec![chunk] }))
+}
+
+fn take_spare<T>(bytes: usize, available: &Mutex<Vec<T>>) -> Option<T> {
+    if bytes == 0 || bytes > CHUNK_BYTES {
+        return None;
+    }
+    available.lock().unwrap_or_else(|e| e.into_inner()).pop()
+}
+
 struct FirstWrite {
     texture: std::sync::Weak<MetalTexture>,
     hash: u64,
@@ -4659,6 +4678,20 @@ mod tests {
         todo[1].gpu_written.store(true, Ordering::Release);
         assert!(Arc::ptr_eq(choose_blank(3, &todo, shape).unwrap(), &todo[0]));
         assert!(choose_blank(4, &todo, shape).is_none());
+    }
+
+    #[test]
+    fn failed_late_staging_respects_the_available_chunk_capacity() {
+        // Use small tokens instead of live Metal allocations.
+        let free = Mutex::new(Vec::new());
+        assert!(take_spare(24, &free).is_none());
+        free.lock().unwrap().extend([1, 2]);
+        for bad in [0, CHUNK_BYTES + 1, usize::MAX] {
+            assert!(take_spare(bad, &free).is_none());
+        }
+        assert_eq!(take_spare(CHUNK_BYTES, &free), Some(2));
+        assert_eq!(take_spare(24, &free), Some(1));
+        assert!(take_spare(24, &free).is_none());
     }
 
     #[test]

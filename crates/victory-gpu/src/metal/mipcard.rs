@@ -477,13 +477,41 @@ fn complete_stand_in(
         .then(|| t.clone())
 }
 
+/// A normal, full SRV may still hold its last complete texture after
+/// the source handle and even its cache entry have been released. Use
+/// only a direct read-only binding with matching live dimensions. No
+/// new owner is added to the store and the chain stays partial.
+#[cfg(windows)]
+fn held_stand_in(t: &MetalTexture, own: &Hosted, resource: &[u32; 14], srv: &[u32; 16]) -> bool {
+    let d = resource_desc(&own.key);
+    own.key == desc_key(resource)
+        && d.dimension == 3 && d.depth_or_array_size == 1 && d.sample_count == 1 && d.flags & 15 == 0
+        && d.format == t.console_format && u32::from(d.mip_levels) == t.mips
+        && d.width == u64::from(t.width) && d.height == t.height
+        && t.card && !t.target && t.usage & 2 == 0 && t.drop < t.mips
+        && t.samples == 1 && t.kind == super::texture::kind::TWO && t.depth_or_layers == 1
+        && srv[1] == 4 && matches!(srv[2], 0 | 0x1688) && srv[4] <= t.drop
+        && (srv[5] == 0 || srv[5] >= t.mips - srv[4]) && srv[6] == 0 && srv[7] == 0
+        && (srv[0] == 0 || super::format::pixel(crate::resource::pc_format(srv[0])) == t.format)
+}
+
 /// mac: the texture `handle` shows now (none before its first exchange) and its [`Entry::ident`]. With `stand_in`,
 /// a handle that shows none yet gets the texture another handle of the same texture of the title's shows (another
 /// level set of it), and says so (the third value). Without an SRV only
 /// the handle's own texture is eligible and the returned identity is zero.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(crate) fn shown_and_ident(
     handle: u64, stand_in: bool, srv: Option<(&[u32; 14], &[u32; 16])>,
+) -> (Option<Arc<MetalTexture>>, u64, bool) {
+    shown_in_slot(handle, stand_in, srv, |_| None)
+}
+
+/// Only call the holder when an incomplete read lacks another compatible
+/// backing. The caller already holds the slot stripe for the entire lookup.
+#[cfg(windows)]
+pub(crate) fn shown_in_slot<'a>(
+    handle: u64, stand_in: bool, srv: Option<(&[u32; 14], &[u32; 16])>,
+    previous: impl FnOnce(u64) -> Option<&'a Arc<MetalTexture>>,
 ) -> (Option<Arc<MetalTexture>>, u64, bool) {
     let read_only = srv.is_some();
     let visible = |e: &Entry| Some(e.shown.as_ref()?.texture()?.clone());
@@ -511,6 +539,11 @@ pub(crate) fn shown_and_ident(
                         .and_then(|o| o.shown.as_deref()).and_then(valid);
                     if let Some(old) = prior.or_else(|| e.preview.upgrade().as_deref().and_then(valid)) {
                         return (Some(old), ident, true);
+                    }
+                    if let Some(old) = previous(ident)
+                        && held_stand_in(old, own, resource, view)
+                    {
+                        return (Some(old.clone()), ident, true);
                     }
                 }
                 return (Some(t), 0, false);
