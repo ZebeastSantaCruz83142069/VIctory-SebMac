@@ -2,13 +2,13 @@
 
 **Local candidate, not released.** These measurements cover one 64 GB M1 Max with a 24-core GPU running macOS 26.6.2. Standard renders at 1280 × 720 with MetalFX, a 1920 × 1080 output and UI, and 2× frame generation. The reference is v0.2.0.
 
-Most numbers come from commit `56201a29`. The last change, `3163de56`, has its own section. It leaves pictures without the game's shift the same to the last bit. TO FILL: repeat the full suite and the timings on the final commit.
+Most numbers come from commit `56201a29`. The last change, `3163de56`, has its own section. It leaves pictures without the game's shift the same to the last bit. All 46 steps of the test suite were repeated on `3cb49c4a`, the commit of the local preview, and passed. Its picture tests gave the same numbers.
 
 ## Picture tests
 
 The tests draw every scene themselves: a road with dashes and joints, a wall with thin lines, posts, lamps and the player's car. So the correct picture half way between two others is known. Errors are in 8-bit levels from 0 to 255. Lower is better. Speed is given as the distance between two real pictures: at 17 rendered pictures a second, 2.6 m is about 160 km/h.
 
-**These are simple shapes, not the game.** A lower error here does not prove that a player sees a difference. TO FILL: comparison on recorded pictures of the game.
+**These are simple shapes, not the game.** A lower error here does not prove that a player sees a difference. [Recorded pictures of the game](#recorded-pictures-of-the-game) settle nothing yet.
 
 ### Random drives
 
@@ -27,6 +27,21 @@ Mean error of the generated picture against the exact one. The first five sets w
 | 3, used for tuning | 1.3 m | 0.782 | 0.479 | −39% |
 
 Every set improved. For these sets we kept the mean of each set, not the result of each drive.
+
+After the last change, 36 new drives were scored once. They include the game's shift of up to half a pixel.
+
+| Drives | Distance per picture | v0.2.0 | v0.2.2 | Change |
+| --- | ---: | ---: | ---: | ---: |
+| 5 | 2.6 m | 1.017 | 0.745 | −27% |
+| 5 | 2.6 m | 1.273 | 0.869 | −32% |
+| 5 | 2.0 m | 1.013 | 0.577 | −43% |
+| 4 | 1.3 m | 0.782 | 0.698 | −11% |
+| 4 | 1.3 m | 0.816 | 0.654 | −20% |
+| 3 | 0.7 m | 0.447 | 0.405 | −9% |
+| 5, at 960 × 540 | 2.6 m | 1.251 | 0.859 | −31% |
+| 5, at 960 × 540 | 2.0 m | 1.416 | 0.730 | −48% |
+
+34 drives got better and 2 got worse, one of them by only 0.001. **The other one shows a new fault:** its error rose from 0.703 to 0.835, because pieces of violet posts stay on a dark road beside the car. 8,102 pixels are violet where none belong, against 1,448 in v0.2.0 and 994 in `56201a29`. So the last change brought it. With posts in a stronger color the same drive has fewer of these pixels than v0.2.0. The cause is not known yet.
 
 ### Posts that pass
 
@@ -88,7 +103,22 @@ R7 sets `VICTORY_FRAMEGEN_LAMP=2`. If you turn that switch off, three of these s
 - 35 random drives that were not used before: mean error 0.711 before and 0.689 after. 26 drives got better, 3 stayed the same and 6 got worse, by 0.016 at most.
 - `fg-road-behind.sh`, new pass at 960 × 540: 8,689 wrong pixels on the road before and 5,525 after, 3,090 and 2,658 in the car's shadow.
 
-TO FILL: v0.2.0 on the same 35 drives and in the new pass.
+In the new pass v0.2.0 has 10,461 wrong pixels on the road and 3,128 in the shadow. It was not scored on these 35 drives, only on the 36 new ones above.
+
+### Recorded pictures of the game
+
+Seven recorded drives at 640 × 360 contain 105 usable groups of three pictures. The middle one is the truth for a picture made from the other two.
+
+| Pictures | Groups | v0.2.0 | v0.2.2 |
+| --- | ---: | ---: | ---: |
+| Driving | 24 | 10.17 | 10.19 |
+| Slow, turning or on foot | 81 | 6.10 | 6.10 |
+
+**This does not show a gain or a loss.** On posts (14.32 and 14.44) and at the sky line (15.40 and 15.48) v0.2.2 is slightly worse. There are never more than three pictures in a row, and the remembered road needs about 34 m of driving. The game's shift is not known for these recordings, so the last change has no effect here.
+
+### Memory of the graphics processor
+
+With Metal's shader validation on, the final shader ran at 13 picture sizes and in 7 special cases: HDR, depth stored the other way round, no road plane, a scene cut, a standstill, a changed size and a short range. It never read or wrote outside its memory. Deliberate errors in the same setup were reported.
 
 ## GPU time for one generated picture
 
@@ -96,13 +126,13 @@ Each scene uses eight views over six repetitions. For each of the 48 pairs both 
 
 | Synthetic scene | v0.2.0 median | v0.2.2 median | v0.2.0 p95 | v0.2.2 p95 | Paired change |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Chase | 3.751 ms | 3.996 ms | 3.976 ms | 4.228 ms | +6.71% |
-| Bridge | 3.718 ms | 3.985 ms | 3.919 ms | 4.193 ms | +6.76% |
-| Shade | 2.997 ms | 3.096 ms | 3.374 ms | 3.538 ms | +3.38% |
-| Slow | 2.879 ms | 2.947 ms | 2.927 ms | 2.995 ms | +2.25% |
-| Idle | 2.116 ms | 2.246 ms | 2.152 ms | 2.289 ms | +6.17% |
+| Chase | 3.781 ms | 4.015 ms | 3.989 ms | 4.276 ms | +6.92% |
+| Bridge | 3.718 ms | 4.011 ms | 3.939 ms | 4.222 ms | +6.98% |
+| Shade | 3.027 ms | 3.121 ms | 3.403 ms | 3.569 ms | +3.51% |
+| Slow | 2.965 ms | 3.020 ms | 3.131 ms | 3.191 ms | +2.27% |
+| Idle | 2.187 ms | 2.317 ms | 2.352 ms | 2.478 ms | +5.97% |
 
-**v0.2.2 is slower here in all five scenes.** On a drive that is 0.24 to 0.27 ms for each generated picture. Two copies of the same shader differed by 0.00% in the control run. TO FILL: the same table on the final commit.
+**v0.2.2 is slower here in all five scenes.** On a drive that is 0.23 to 0.29 ms for each generated picture. Two copies of the same shader differed by 0.01% in the control run. The table was measured on `3cb49c4a`.
 
 ## Driving
 
@@ -113,7 +143,7 @@ An early v0.2.2 preview (`56201a29`) and v0.2.0 drove the same daytime route fro
 | v0.2.0 | 3 | 33.90 (33.68–34.12) | 55.10 ms | 37.5 ms | 0 |
 | v0.2.2 preview | 2 | 33.78 (33.24–34.32) | 54.83 ms | 37.5 ms | 0 |
 
-**This is no verdict.** Drives of the same build differ by more than the 0.26 ms that the shader tests predict. Traffic differed, and a small battery draw was recorded on AC in every drive. Four more preview drives were not counted: the first start, one that did not finish the route, one that prepared the caches and one that was interrupted by another window. The five valid drives reported no GPU error. TO FILL: drives with the final build, if there are any.
+**This is no verdict.** Drives of the same build differ by more than the 0.26 ms that the shader tests predict. Traffic differed, and a small battery draw was recorded on AC in every drive. Four more preview drives were not counted: the first start, one that did not finish the route, one that prepared the caches and one that was interrupted by another window. The five valid drives reported no GPU error. There are no drives with the final build yet.
 
 ## Repeat the synthetic checks
 

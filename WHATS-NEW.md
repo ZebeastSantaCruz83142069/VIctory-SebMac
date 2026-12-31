@@ -7,9 +7,9 @@
 - **Posts.** In generated pictures, the road no longer covers the lower part of a near post that passes. In the tests, about four of five wrong pixels on posts are gone, and more than nine of ten of the traces they left beside them.
 - **Road behind the car.** Remembered road stays in its place and as bright as it was seen. Lane dashes and joints hold together better. The renderer now accounts for the game's shift of up to half a pixel when it looks up the road's depth.
 - **Night.** Remembered road no longer turns dark by itself, and stripes are mistaken for light less often. The edge of a light on the road can be less exact than in v0.2.0.
-- **TO FILL.** Distant trees, fading detail, small lamps and short pauses, as far as they were measured.
 - **Cost.** One generated picture takes about a quarter of a millisecond more GPU time on a drive with an M1 Max. Frames per second do not rise.
-- **Tested on.** Synthetic drives only, on one 64 GB M1 Max. In five sets that were held back while the changes were made, the mean error fell by 21 to 54%.
+- **Tested on.** Synthetic drives only, on one 64 GB M1 Max. In five sets that were held back while the changes were made, the mean error fell by 21 to 54%. In 36 new drives scored at the end it fell in 34 and rose in 2.
+- **Known fault.** In one of these 36 drives, on a dark road, generated pictures leave pieces of passing posts on the road beside the car.
 
 The launcher, settings, controls and saves are the same as in v0.2.0. There is no public v0.2.1. That number was used for local previews only. Keep v0.2.0 available for rollback.
 

@@ -13,23 +13,20 @@ All of them are in frame generation, the step that draws one extra picture betwe
 - **Where the game draws.** The game shifts every picture by up to half a pixel, in 18 places that repeat. MetalFX takes the shift out of the picture, but the depth still has it, so the remembered road moved a little from picture to picture. The renderer now looks the depth up where the game drew it.
 - **Light on the road at night.** Remembered road no longer turns dark by itself. A place with hardly any light takes the light of its neighbors. Stripes on the road, such as the bars of a crossing, are mistaken for light less often.
 - **Colored edges.** Where a dark line on a wall meets a colored post, the edge keeps its red and blue.
-- **TO FILL: distant trees after a quick turn.** Add only what was measured, or remove this line.
-- **TO FILL: fading between levels of detail.** Add only what was measured, or remove this line.
-- **TO FILL: brake lights and small lamps at night.** Add only what was measured, or remove this line.
-- **TO FILL: short pauses.** Add only what was measured, or remove this line.
 
 ## Results and limits
 
-**Picture quality was measured on synthetic drives only**, where the correct picture between two others is known. In five sets of drives that were held back while the changes were made, the mean error fell by 21 to 54%. TO FILL: v0.2.0 against the final build on the 35 drives nobody has tuned on. TO FILL: comparison on recorded pictures of the game.
+**Picture quality was measured on synthetic drives only**, where the correct picture between two others is known. In five sets of drives that were held back while the changes were made, the mean error fell by 21 to 54%. In 36 new drives, scored once at the end, it fell in 34 and rose in 2. On recorded pictures of the game neither version is better. Those recordings are too short to show what the remembered road does.
 
-**There is no gain in frames per second.** One generated picture takes about a quarter of a millisecond more GPU time on a drive, 4.00 instead of 3.75 ms. A picture of the game takes about 55 ms on this Mac. Five drives in the game showed no difference larger than that between two drives of the same build. The series was cut short and gives no verdict. See the [benchmarks](benchmarks-v0.2.2.md) for all numbers, including the cases that got worse.
+**There is no gain in frames per second.** One generated picture takes about a quarter of a millisecond more GPU time on a drive, 4.02 instead of 3.78 ms. A picture of the game takes about 55 ms on this Mac. Five drives in the game showed no difference larger than that between two drives of the same build. The series was cut short and gives no verdict. See the [benchmarks](benchmarks-v0.2.2.md) for all numbers, including the cases that got worse.
 
 Known limits:
 
+- **Pieces of posts on the road.** In one of the 36 new drives, on a dark road, pieces of passing posts stay on the road beside the car in the color of the post. That drive is worse than in v0.2.0. The last change, where the depth is looked up, brought it. It is not fixed.
 - The edge of a light on the road can be less exact than in v0.2.0.
-- In single synthetic drives a dark joint beside the car is missing, or a dash that the car hides begins too early. The dash behind the car can look patchy. TO FILL: update if the work on dashes is added.
+- In single synthetic drives a dark joint beside the car is missing, or a dash that the car hides begins too early. The dash behind the car can look patchy.
 - After a camera cut the renderer has to learn the road again. For the first 35 to 45 m, pale patches can appear on the road behind the car.
-- Distant trees can look soft or sparkle for a second or two after a quick turn. Brake lights and small lamps can flicker. Fast motion and reflections can still leave trails.
+- Distant trees can look soft or sparkle for a second or two after a quick turn. Brake lights and small lamps can flicker. In synthetic scenes a mask in the upscaler causes most of that, but without the mask other lamps get worse. It stays as it was. Fast motion and reflections can still leave trails.
 - Texture streaming and shader preparation can still cause brief stalls.
 - Only one 64 GB M1 Max with a 24-core GPU was tested. Other chips and memory sizes need separate testing.
 
