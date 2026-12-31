@@ -160,10 +160,10 @@ do
     # shellcheck disable=SC2086 # (nine numbers)
     "$d/behind-$width" $pass || result=1
 done <<'PASSES'
-1280 2.6 0 18 4 5 11500 1850 6000 2250
-1280 1.3 0 32 2 15 7200 50 2100 1200
+1280 2.6 0 18 4 5 11000 1850 6000 2250
+1280 1.3 0 32 2 15 5700 50 2100 1200
 1280 1.3 0 32 2 13 1100 50 1300 1150
-960 1.3 0.5 32 1 12 18500 50 2300 3700
+960 1.3 0.5 32 1 12 18500 50 2700 3700
 PASSES
 [ "$result" = 0 ] || { echo "the road behind the car is not whole"; exit 1; }
 echo "the road behind the car is whole"
