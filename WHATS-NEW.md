@@ -1,5 +1,18 @@
 # VIctory-SebMac release history
 
+## v0.2.3 · Local candidate, not released
+
+[Changes and test scope](docs/changes-v0.2.3.md) · [Benchmarks](docs/benchmarks-v0.2.3.md) · [Current release v0.2.0](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.0)
+
+- **Cost.** One generated picture takes 6 to 26% less GPU time than in v0.2.2, for the same picture. On a drive that is level with v0.2.0 again. Frames per second do not rise.
+- **Posts.** The known fault of v0.2.2 is fixed: pieces of passing posts no longer stay on a dark road.
+- **Road behind the car.** The road is now also learned up close, while it lies in your car's shadow. Paint and joints behind the car hold together better.
+- **Distant trees.** Crowns keep more of their detail while you drive, and after a turn that goes on.
+- **Not better.** Small distant lamps flicker as much as before. The edge of a light on the road at night is still less exact than in v0.2.0.
+- **Tested on.** Drawn test scenes only, on one 64 GB M1 Max. In 36 new drives scored once at the end, the mean error was lower than in v0.2.2 in 30 and higher in 2.
+
+v0.2.3 contains all changes of v0.2.2. The launcher, settings, controls and saves are the same as in v0.2.0. Keep v0.2.0 available for rollback.
+
 ## v0.2.2 · Local candidate, not released
 
 [Changes and test scope](docs/changes-v0.2.2.md) · [Benchmarks](docs/benchmarks-v0.2.2.md) · [Current release v0.2.0](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.0)
