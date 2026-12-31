@@ -33,7 +33,7 @@ enum Builds {
 
     /// The releases whose runtime prepares Metal pipelines, the newest first, by the name the packer writes into
     /// PROVENANCE.txt. pack-r7.py and start.sh know the same ones.
-    static let releases = ["v0.2.0", "v0.1.9", "v0.1.8", "v0.1.7", "v0.1.6", "V1.05", "v0.1.4"]
+    static let releases = ["v0.2.2", "v0.2.0", "v0.1.9", "v0.1.8", "v0.1.7", "v0.1.6", "V1.05", "v0.1.4"]
     static let wineBus = "target/wine-cx/lib/wine/x86_64-unix/winebus.so"
 
     /// The controller driver and feature markers arrived together. Updating the

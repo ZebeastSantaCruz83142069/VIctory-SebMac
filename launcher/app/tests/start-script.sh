@@ -157,7 +157,7 @@ X
     cp "$b/RELEASE.sha256" "$top/complete"
     grep -v 'zver-r7.sh' "$top/complete" > "$b/RELEASE.sha256"
     t=$(run "$h" -- "$b" "$o" "$g"); has 'an incomplete manifest' "$t" 'PROBLEM The build is incomplete'
-    for x in v0.1.7 v0.1.8 v0.1.9 v0.2.0; do
+    for x in v0.1.7 v0.1.8 v0.1.9 v0.2.0 v0.2.2; do
         echo "Runtime release $x" > "$b/PROVENANCE.txt"
         grep -v '/winebus.so$' "$top/complete" > "$b/RELEASE.sha256"
         (cd "$b" && shasum -a 256 PROVENANCE.txt >> RELEASE.sha256)
@@ -593,7 +593,7 @@ PYTIME
     # A current bridge that could not initialize its archive must never
     # use the pre-release fallback, even when older archives survive.
     local list release n=0; list=$(cat "$b/RELEASE.sha256")
-    for release in v0.1.4 V1.05 v0.1.6 v1.0.6 v0.1.7 v0.1.8 v0.1.9 v0.2.0; do
+    for release in v0.1.4 V1.05 v0.1.6 v1.0.6 v0.1.7 v0.1.8 v0.1.9 v0.2.0 v0.2.2; do
         n=$((n + 1)); echo "Runtime release $release" > "$b/PROVENANCE.txt"
         (echo "$list"; cd "$b" && shasum -a 256 PROVENANCE.txt) > "$b/RELEASE.sha256"
         echo "VICTORY_POSTFX_BLOOM=$n" > "$o"
@@ -630,11 +630,11 @@ PYTIME
     rm "$extra"; play; same 'missing earlier segment' "$states" "$with"
     play; same 'remaining segment, warm restart' "$states" "$without"
 
-    # Roll back with the v0.2.0 list already on disk. Change only the
+    # Roll back with the v0.2.2 list already on disk. Change only the
     # verified provenance so the fixture also checks preparation identity.
     local history="$cache/pipelines/early-pipelines.txt" incompatible=22b3807dbcc21fc2868256a7434511d6
     local rollback="$top/expected-rollback" upgraded="$top/expected-return"
-    grep -Fqx "$incompatible" "$history" && ok || no 'v0.2.0 did not seed the repaired pipeline'
+    grep -Fqx "$incompatible" "$history" && ok || no 'v0.2.2 did not seed the repaired pipeline'
     { echo abcdef0123456789abcdef0123456789; cat "$history"; } > "$top/learned" || exit 2
     cp "$top/learned" "$history" || exit 2
     grep -Fvx "$incompatible" "$history" > "$rollback" || exit 2
@@ -653,12 +653,18 @@ PYTIME
     echo "VICTORY_POSTFX_BLOOM=$((n + 2))" > "$o"
     play; same 'changed settings prepare on rollback' "$states" "$with"
     cmp -s "$rollback" "$history" && ok || no 'rollback retained the incompatible key on re-preparation'
+    echo 'Runtime release v0.2.2' > "$b/PROVENANCE.txt"
+    (echo "$list"; cd "$b" && shasum -a 256 PROVENANCE.txt) > "$b/RELEASE.sha256"
+    play; same 'return to v0.2.2 prepares the complete list' "$states" "$with"
+    cmp -s "$upgraded" "$history" && ok || no 'upgrade must restore the repaired key after all learned entries'
+    play; same 'v0.2.2 stays warm after rollback' "$states" "$without"
+    cmp -s "$upgraded" "$history" && ok || no 'warm upgrade changed the restored list'
+    # v0.2.0 supports the same repaired blend. With identical fixture binaries,
+    # changing the version alone must preserve every learned pipeline.
     echo 'Runtime release v0.2.0' > "$b/PROVENANCE.txt"
     (echo "$list"; cd "$b" && shasum -a 256 PROVENANCE.txt) > "$b/RELEASE.sha256"
-    play; same 'return to v0.2.0 prepares the complete list' "$states" "$with"
-    cmp -s "$upgraded" "$history" && ok || no 'upgrade must restore the repaired key after all learned entries'
-    play; same 'v0.2.0 stays warm after rollback' "$states" "$without"
-    cmp -s "$upgraded" "$history" && ok || no 'warm upgrade changed the restored list'
+    play; same 'v0.2.0 accepts a compatible warm marker' "$states" "$without"
+    cmp -s "$upgraded" "$history" && ok || no 'v0.2.0 lost a supported pipeline'
 }
 
 check_start || exit 1

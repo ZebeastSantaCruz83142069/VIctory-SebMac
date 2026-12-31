@@ -26,7 +26,7 @@ known = re.search(
     r"grep -Fqx ((?:-e 'Runtime release [^']+'\s+)+)\"\$rt/PROVENANCE\.txt\"; then\s+track_segments=1 archive_tag_required=1",
     start_sh,
 )
-driver_releases = ("v0.1.7", "v0.1.8", "v0.1.9", pack["RELEASE"])
+driver_releases = ("v0.1.7", "v0.1.8", "v0.1.9", "v0.2.0", pack["RELEASE"])
 assert known and set(driver_releases) <= set(re.findall(r"-e 'Runtime release ([^']+)'", known.group(1))), known
 
 
