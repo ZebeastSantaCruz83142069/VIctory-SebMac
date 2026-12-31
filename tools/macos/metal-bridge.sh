@@ -9663,6 +9663,8 @@ static const char *MVFG_SOURCE =
     "    const int2 p = int2(id.xy) + int2(0, int(k.osz.y / 2u));\n"
     "    if (p.x >= int(k.osz.x) || p.y >= int(k.osz.y))\n"
     "        return;\n"
+    "    if (saturate(way_of(now, WAY_B_A).w.w * 10.0f - 2.5f) < 1.0f) // (as in road_at: nothing is left to do then)\n"
+    "        return;\n"
     "    device uchar *made = (device uchar *)(keys + MADE_AT(k)) + (id.y * k.osz.x + id.x);\n"
     "    const uint way = uint(made[0]);\n"
     "    if (way < 2u)\n"
