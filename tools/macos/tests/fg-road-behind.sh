@@ -184,7 +184,7 @@ done <<'PASSES'
 1280 1.3 0 32 2 13 0 1100 50 800 1150
 960 1.3 0.5 32 1 12 0 15500 50 1600 3700
 960 2.0 0 35 2 64 1 7000 50 2900 2400
-1280 2.6 0 27 1 101 1 12000 1300 2300 950
+1280 2.6 0 27 1 101 1 9000 1300 2300 950
 PASSES
 [ "$result" = 0 ] || { echo "the road behind the car is not whole"; exit 1; }
 echo "the road behind the car is whole"
