@@ -1,14 +1,14 @@
 # v0.2.2 measurements on M1 Max
 
-**Local candidate, not released.** These measurements cover one 64 GB M1 Max with a 24-core GPU running macOS 26.6.2. Standard renders at 1280 × 720 with MetalFX, a 1920 × 1080 output and UI, and 2× frame generation. The reference is v0.2.0.
+These measurements cover one 64 GB M1 Max with a 24-core GPU running macOS 26.6.2. Standard renders at 1280 × 720 with MetalFX, a 1920 × 1080 output and UI, and 2× frame generation. The reference is v0.2.0. Some image tests also cover lower resolutions.
 
-Most numbers come from commit `56201a29`. The last change, `3163de56`, has its own section. It leaves pictures without the game's shift the same to the last bit. All 46 steps of the test suite were repeated on `3cb49c4a`, the commit of the local preview, and passed. Its picture tests gave the same numbers.
+The release preserves the rendering code tested at `3cb49c4a`. Earlier development results at `56201a29` predate the subpixel depth lookup in `3163de56`. That change leaves unshifted inputs unchanged. The new 36-drive set and the five GPU timing comparisons use the final rendering code. The two [gameplay sessions](#gameplay-with-the-release-renderer) use the same code. The [earlier daytime comparison](#earlier-daytime-comparison) used a different preview.
 
 ## Picture tests
 
-The tests draw every scene themselves: a road with dashes and joints, a wall with thin lines, posts, lamps and the player's car. So the correct picture half way between two others is known. Errors are in 8-bit levels from 0 to 255. Lower is better. Speed is given as the distance between two real pictures: at 17 rendered pictures a second, 2.6 m is about 160 km/h.
+The tests draw a road with dashes and joints, a wall with thin lines, posts, lamps and a car. They can render the exact midpoint between two input frames and measure the error of the generated frame on a 0–255 scale. Lower is better. At 17 rendered frames per second, moving 2.6 m between frames corresponds to about 160 km/h.
 
-**These are simple shapes, not the game.** A lower error here does not prove that a player sees a difference. [Recorded pictures of the game](#recorded-pictures-of-the-game) settle nothing yet.
+These synthetic scenes isolate specific errors. The separate [recorded gameplay check](#recorded-pictures-of-the-game) found no clear visual difference.
 
 ### Random drives
 
@@ -28,7 +28,9 @@ Mean error of the generated picture against the exact one. The first five sets w
 
 Every set improved. For these sets we kept the mean of each set, not the result of each drive.
 
-After the last change, 36 new drives were scored once. They include the game's shift of up to half a pixel.
+### Final set of 36 drives
+
+After the depth change we scored 36 new synthetic drives once, including shifts of up to half a pixel. Giving each drive equal weight, mean midpoint error fell from **1.044 to 0.709** (about **32%**). We used the 36 individual scores rounded to three decimals. The rows below group different numbers of drives, so averaging the eight rows would give a different result.
 
 | Drives | Distance per picture | v0.2.0 | v0.2.2 | Change |
 | --- | ---: | ---: | ---: | ---: |
@@ -41,7 +43,7 @@ After the last change, 36 new drives were scored once. They include the game's s
 | 5, at 960 × 540 | 2.6 m | 1.251 | 0.859 | −31% |
 | 5, at 960 × 540 | 2.0 m | 1.416 | 0.730 | −48% |
 
-34 drives got better and 2 got worse, one of them by only 0.001. **The other one shows a new fault:** its error rose from 0.703 to 0.835, because pieces of violet posts stay on a dark road beside the car. 8,102 pixels are violet where none belong, against 1,448 in v0.2.0 and 994 in `56201a29`. So the last change brought it. With posts in a stronger color the same drive has fewer of these pixels than v0.2.0. The cause is not known yet.
+**34 drives improved and two regressed.** In one, error rose from 0.358 to 0.359. In the other, it rose from 0.703 to 0.835. Violet fragments of passing posts remained on a dark road beside the car. The test counted 8,102 violet pixels in the wrong place, versus 1,448 in v0.2.0 and 994 in `56201a29`. This regression appeared after the depth lookup changed. The same drive with a different post color produced fewer traces than v0.2.0. The cause remains unresolved.
 
 ### Posts that pass
 
@@ -114,7 +116,7 @@ Seven recorded drives at 640 × 360 contain 105 usable groups of three pictures.
 | Driving | 24 | 10.17 | 10.19 |
 | Slow, turning or on foot | 81 | 6.10 | 6.10 |
 
-**This does not show a gain or a loss.** On posts (14.32 and 14.44) and at the sky line (15.40 and 15.48) v0.2.2 is slightly worse. There are never more than three pictures in a row, and the remembered road needs about 34 m of driving. The game's shift is not known for these recordings, so the last change has no effect here.
+**The recorded sequences are inconclusive.** On posts (14.32 and 14.44) and at the sky line (15.40 and 15.48) v0.2.2 is slightly worse. There are never more than three pictures in a row, and the remembered road needs about 34 m of driving. The game's shift is not known for these recordings, so the last change has no effect here.
 
 ### Memory of the graphics processor
 
@@ -132,18 +134,31 @@ Each scene uses eight views over six repetitions. For each of the 48 pairs both 
 | Slow | 2.965 ms | 3.020 ms | 3.131 ms | 3.191 ms | +2.27% |
 | Idle | 2.187 ms | 2.317 ms | 2.352 ms | 2.478 ms | +5.97% |
 
-**v0.2.2 is slower here in all five scenes.** On a drive that is 0.23 to 0.29 ms for each generated picture. Two copies of the same shader differed by 0.01% in the control run. The table was measured on `3cb49c4a`.
+**v0.2.2 is slower here in all five scenes.** The chase and bridge medians rose by 0.23 and 0.29 ms per generated frame, respectively. Two copies of the same shader differed by 0.01% in the control run. The table was measured on `3cb49c4a`.
 
-## Driving
+## Gameplay with the release renderer
 
-An early v0.2.2 preview (`56201a29`) and v0.2.0 drove the same daytime route from the same starting save, on AC power, with warm caches and a 120 Hz display. The series was planned as three pairs and was cut short after five valid drives.
+Two local v0.2.2 Preview1 sessions used the same Metal bridge source as this release (`3cb49c4a`) with motion-vector frame generation, road history and the default lamp setting. The launcher and release packaging changed afterward. The sessions were ordinary play with no paired v0.2.0 run.
 
-| Build | Valid drives | Displayed FPS, mean (range) | GPU time, mean | Displayed p99 | Gaps of 90 ms or more |
+| Session | Windows | Sampled delivery time | Median rendered FPS | Median displayed FPS | Gaps ≥90 ms | Longest gap | Unshown frames |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 86 | 432.64 s | 18.32 | 36.57 | 2 | 550.00 ms | 65 |
+| B | 22 | 110.47 s | 17.68 | 35.26 | 2 | 529.17 ms | 31 |
+
+The calculation follows [the launcher’s session reader](../launcher/app/Sources/Sessions.swift). Each sample covers roughly five seconds. The reader keeps summaries with positive rendered FPS and GPU time of at least 20 ms to filter out most menus and loading screens. It pairs each summary with the most recent delivery report since the previous summary. The two reports use independent clocks, so the sampled time is approximate. Displayed FPS includes generated frames. Each FPS column is the median of the reported rates in that session, rounded to two decimals.
+
+Both longest gaps fell in the first counted window. The other two gaps measured 91.67 ms and 95.83 ms. These observations include the transition into play and cannot determine the cause of an individual hitch. Neither session reported a GPU error. The routes and conditions were uncontrolled. These measurements cannot establish a frame-rate or pacing change against v0.2.0.
+
+## Earlier daytime comparison
+
+An earlier local preview (`56201a29`, before the subpixel depth change) and v0.2.0 followed the same daytime route from the same starting save on AC power with warm caches and a 120 Hz display. Three pairs were planned. The comparison ended after five qualifying drives.
+
+| Build | Valid drives | Displayed FPS, mean (range) | GPU time, mean | Displayed p99 | Gaps ≥90 ms |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | v0.2.0 | 3 | 33.90 (33.68–34.12) | 55.10 ms | 37.5 ms | 0 |
-| v0.2.2 preview | 2 | 33.78 (33.24–34.32) | 54.83 ms | 37.5 ms | 0 |
+| Earlier preview | 2 | 33.78 (33.24–34.32) | 54.83 ms | 37.5 ms | 0 |
 
-**This is no verdict.** Drives of the same build differ by more than the 0.26 ms that the shader tests predict. Traffic differed, and a small battery draw was recorded on AC in every drive. Four more preview drives were not counted: the first start, one that did not finish the route, one that prepared the caches and one that was interrupted by another window. The five valid drives reported no GPU error. There are no drives with the final build yet.
+Traffic differed and the battery discharged slightly on AC during every drive. Four preview runs were excluded for first startup, an incomplete route, cache preparation and interruption by another window. The five qualifying drives reported no GPU errors. The within-build spread and incomplete series prevent a reliable comparison. These means cover a different build and route from the two session medians above.
 
 ## Repeat the synthetic checks
 
@@ -161,6 +176,6 @@ do
 done
 ```
 
-The first command includes the tests for posts, the road behind the car and the wall edge. Each of these also takes the path of another bridge script, so you can score v0.2.0 with it. The random drives were a separate development test.
+The first command includes the tests for posts, the road behind the car and the wall edge. Each of these also takes the path of another bridge script, so you can score v0.2.0 with it. The randomized drives used a separate development harness. The public commands reproduce the individual fixtures and GPU timing procedure only.
 
 [Changes](changes-v0.2.2.md) · [v0.2.0 results](benchmarks-v0.2.0.md) · [Validation procedure](r7-validation.md)

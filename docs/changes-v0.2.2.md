@@ -1,43 +1,37 @@
 # VIctory-SebMac v0.2.2
 
-**Not released yet.** This page describes a local candidate. The current release is [v0.2.0](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.0). There is no public v0.2.1. That number was used for local previews only.
+**[Download v0.2.2](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.2)** · [Launcher 1.1.14 (build 18) and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.2/VIctory-SebMac-v0.2.2-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.2/VIctory-SebMac-v0.2.2-macOS-arm64.zip.sha256) · [Setup](sebmac-setup.md)
 
-For M1 Max, start with **Standard**. It keeps the 1280 × 720 scene, 1920 × 1080 output and UI, MetalFX, 2× frame generation and the 4 GiB texture cache. Settings, controls, the list of 4,705 pipeline keys and your saves stay as they were in v0.2.0.
+v0.2.2 follows [v0.2.0](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.0). The v0.2.1 builds were local previews. This release includes their rendering changes.
 
 ## Changes since v0.2.0
 
-All of them are in frame generation, the step that draws one extra picture between two pictures of the game.
+R7 draws an extra frame between two frames rendered by the game. This update changes how that intermediate frame handles surfaces that come into view.
 
-- **Posts beside the road.** Half way between two pictures a near post stands where both of them show bare road. v0.2.0 painted road over its lower part and left pieces of the post beside it. In the tests, about four of five wrong pixels on posts are gone, and more than nine of ten beside them.
-- **The road behind your car.** The renderer remembers the road ahead and shows it again where it comes out from behind the car. It now keeps every row, puts it where it belongs and leaves it as bright as it was seen. Lane dashes and joints hold together better.
-- **Where the game draws.** The game shifts every picture by up to half a pixel, in 18 places that repeat. MetalFX takes the shift out of the picture, but the depth still has it, so the remembered road moved a little from picture to picture. The renderer now looks the depth up where the game drew it.
-- **Light on the road at night.** Remembered road no longer turns dark by itself. A place with hardly any light takes the light of its neighbors. Stripes on the road, such as the bars of a crossing, are mistaken for light less often.
-- **Colored edges.** Where a dark line on a wall meets a colored post, the edge keeps its red and blue.
+- **Passing posts.** A foreground post can cross a patch of road between frames. The renderer checks where the post should be at the midpoint and preserves more of its lower edge.
+- **Road markings.** R7 remembers the pavement before it passes under the car. It now stores every row, keeps more of the original brightness and places dashes, seams and shadows more accurately as they reappear.
+- **Camera motion.** The game shifts the image by up to half a pixel in a repeating pattern. The new depth lookup accounts for that shift after MetalFX has aligned the color image.
+- **Night lighting.** Dim pavement uses nearby lighting samples. The renderer is less likely to treat a stripe of paint as a change in illumination.
+- **Colored edges.** Thin lines retain more red and blue detail where they cross a colored post.
+- **Launcher 1.1.14.** Builds recognizes v0.2.2, checks its controller component and verifies its shader cache before reuse. It retains support for v0.2.0 and earlier R7 releases.
 
 ## Results and limits
 
-**Picture quality was measured on synthetic drives only**, where the correct picture between two others is known. In five sets of drives that were held back while the changes were made, the mean error fell by 21 to 54%. In 36 new drives, scored once at the end, it fell in 34 and rose in 2. On recorded pictures of the game neither version is better. Those recordings are too short to show what the remembered road does.
+Across 36 new synthetic drives, 34 had lower midpoint error and two had higher error. The mean fell from 1.044 to 0.709 on a 0–255 scale. In 105 short sequences from recorded gameplay, the difference was inconclusive.
 
-**There is no gain in frames per second.** One generated picture takes about a quarter of a millisecond more GPU time on a drive, 4.02 instead of 3.78 ms. A picture of the game takes about 55 ms on this Mac. Five drives in the game showed no difference larger than that between two drives of the same build. The series was cut short and gives no verdict. See the [benchmarks](benchmarks-v0.2.2.md) for all numbers, including the cases that got worse.
+All five synthetic scenes took more GPU time to generate a frame. The median increase within pairs ranged from **2.27% to 6.98%**. In the chase scene the median rose from 3.781 to 4.015 ms. Two ordinary sessions with the release rendering code recorded median displayed rates of 36.57 and 35.26 FPS, including generated frames. No matched comparison establishes a change in gameplay FPS. See [measurements and methods](benchmarks-v0.2.2.md).
 
-Known limits:
-
-- **Pieces of posts on the road.** In one of the 36 new drives, on a dark road, pieces of passing posts stay on the road beside the car in the color of the post. That drive is worse than in v0.2.0. The last change, where the depth is looked up, brought it. It is not fixed.
-- The edge of a light on the road can be less exact than in v0.2.0.
-- In single synthetic drives a dark joint beside the car is missing, or a dash that the car hides begins too early. The dash behind the car can look patchy.
-- After a camera cut the renderer has to learn the road again. For the first 35 to 45 m, pale patches can appear on the road behind the car.
-- Distant trees can look soft or sparkle for a second or two after a quick turn. Brake lights and small lamps can flicker. In synthetic scenes a mask in the upscaler causes most of that, but without the mask other lamps get worse. It stays as it was. Fast motion and reflections can still leave trails.
-- Texture streaming and shader preparation can still cause brief stalls.
-- Only one 64 GB M1 Max with a 24-core GPU was tested. Other chips and memory sizes need separate testing.
-
-TO FILL: result of the day and night playtest with the exact build.
+- **Dark roads.** One synthetic drive left 8,102 violet pixels from passing posts beside the car, up from 1,448 in v0.2.0. The regression appeared with the subpixel depth change.
+- **Lighting.** The edge of a pool of light can be less precise. Leave `VICTORY_FRAMEGEN_LAMP=2` at its default. Some night scenes deteriorate further when it is disabled.
+- **After a camera cut.** The renderer needs to see the road again. Pale patches can appear for the first 35–45 m. Some dashes begin too early or look patchy, and a dark pavement joint can disappear.
+- **Motion and loading.** Reflections and fast movement can leave trails. Trees may sparkle or soften briefly after a turn. Brake lights and small lamps can flicker. Streaming and shader preparation can cause stalls. Both measured sessions had a display gap over half a second in the first counted window.
+- **Test coverage.** The measurements cover one 64 GB M1 Max with a 24-core GPU. There was no controlled day and night comparison of the final renderer against v0.2.0.
 
 ## Install or roll back
 
-There is no download for v0.2.2 yet.
+1. Back up your saves and keep your previous build. Follow the [setup guide](sebmac-setup.md) to build the v0.2.2 runtime in a new folder. The download contains the launcher and source. You supply the game, texture table and local dependencies.
+2. Quit the game and open **Builds → Refresh**. Select **v0.2.2**, choose **Verify files** and confirm the **Selected** badge. Updating the launcher alone keeps the old selection.
+3. Allow time to prepare shaders on first launch. Standard retains 1280 × 720 rendering, 1920 × 1080 output and UI, MetalFX, 2× frame generation and the 4 GiB texture cache. The launcher still supplies 4,705 pipeline keys.
+4. To roll back, quit the game and select and verify **v0.2.0** in the same launcher. R7 runtimes share a play prefix and saves. Switching builds leaves your profiles and controls in place.
 
-1. A local build goes into a folder of its own beside v0.2.0. Quit the game, open **Builds → Refresh**, select the build and choose **Verify files**.
-2. The Metal bridge is new, so the first start prepares shaders once more. Let it finish before driving.
-3. To go back, quit the game, then select and verify v0.2.0. Both builds share the same play prefix and saves.
-
-[Release history](../WHATS-NEW.md) · [R7 settings](macos.md#r7-defaults-in-v020) · [Validation procedure](r7-validation.md)
+[Release history](../WHATS-NEW.md) · [R7 settings](macos.md#r7-defaults-in-v022) · [Validation procedure](r7-validation.md)
