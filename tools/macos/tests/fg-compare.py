@@ -159,7 +159,7 @@ scene = change(scene, "    return m->keys != nil;", """
     }
     return m->keys != nil;""".replace("EXTRA_KERNELS", ", ".join(f'@"{name}"' for name in parts)))
 src += scene + """
-_Static_assert(sizeof(struct fg_k) == 64 && DW == 1280 && DH == 720 &&
+_Static_assert(sizeof(struct fg_k) == 72 && DW == 1280 && DH == 720 &&
                OW == 1920 && OH == 1080 && HELD == 602944, "Unexpected Standard ABI");
 """
 

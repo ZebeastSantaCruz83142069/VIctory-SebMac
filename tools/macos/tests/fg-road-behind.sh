@@ -7,9 +7,11 @@
 # one it has left the picture. Paint on it has to be whole there, with no
 # blotches of another color, and its own shadow has to stay as it was. Nor may
 # the foot of a post by the roadside be taken for road, or road be painted over
-# it. In a last pass the road is brighter far away than close by, as light from
+# it. In one pass the road is brighter far away than close by, as light from
 # the sky makes it: what the car hides for thirty pictures has to follow that,
-# and nothing else.
+# and nothing else. In the last one depth and motion are drawn up to half a
+# pixel off, a little elsewhere in every picture, as the title draws them for
+# its upscaler: the pictures themselves are not, and the road has to fit those.
 # The exact midpoint, drawn by the CPU, is the judge.
 # Accepts an optional path to the bridge script. Requires macOS with Metal.
 set -eu
@@ -35,6 +37,19 @@ drive = part(motion, r'^// A drive drawn by the CPU', r'^static BOOL drive\(')
 drive = change(drive[:drive.rindex('\n') + 1],
     ('DW = 1280, DH = 720', 'DW = WIDE, DH = WIDE*9/16'),
     ('#define STEP 2.6f', 'static float STEP;'),
+    ('static void measure(const struct scene *s, float at,', '''// How far off the title draws a picture, in its own pixels: eighteen places, then the first again.
+static void shift_of(float at, float j[2]) {
+    const double n = (int)lroundf(at/STEP) % 18;
+    j[0] = shifted ? 0.5 - fmod(0.5 + n*0.7548776662466927, 1) : 0;
+    j[1] = shifted ? 0.5 - fmod(0.5 + n*0.5698402909980532, 1) : 0;
+}
+static void measure(const struct scene *s, float at,'''),
+    ('const float x = (px + 0.5f - 0.5f*DW)/(0.5f*DW), y = ((float)py + 0.5f - 0.5f*DH)/(0.5f*DW); float c[3], z, d[3];',
+     'float j[2]; shift_of(at, j); const float x = (px + 0.5f - j[0] - 0.5f*DW)/(0.5f*DW), y = ((float)py + 0.5f - j[1] - 0.5f*DH)/(0.5f*DW); float c[3], z, d[3];'),
+    ('struct shot { id<MTLTexture> picture, depth, move; };', 'struct shot { id<MTLTexture> picture, depth, move; float shift[2]; };'),
+    ('uint8_t *p = paint(s, at); measure(s, at, d, m);', 'uint8_t *p = paint(s, at); measure(s, at, d, m); shift_of(at, o.shift);'),
+    # (A bridge that does not tell the shader about it is judged all the same.)
+    ('id<MTLTexture> prev = m->prior[m->now];', ('memcpy(k.jitter_b, b.shift, sizeof k.jitter_b); ' if 'float jitter_b[2]' in bridge else '') + 'id<MTLTexture> prev = m->prior[m->now];'),
     ('c[0] = 0.45f; c[1] = 0.55f; c[2] = 0.75f; // sky', 'c[0] = 0.45f; c[1] = 0.55f; c[2] = 0.75f; kind = OTHER; // sky'),
     ('c[0] = 0.35f*w; c[1] = 0.5f*w;', 'kind = OTHER; c[0] = 0.35f*w; c[1] = 0.5f*w;'),
     ('const float g = Z < 60', 'kind = ROAD; const float g = Z < 60'),
@@ -61,6 +76,7 @@ enum { OTHER, ROAD, PAINT, BAND, SHADOW, POST, KINDS };
 enum { LAST = 19 }; // (the number of the picture after the one that is judged)
 static __thread int kind;
 static float radius, sheen, post[3];
+static int shifted;
 ''' + drive + r'''
 static uint32_t dice;
 static float any(float a, float b) {
@@ -78,11 +94,12 @@ static BOOL seen(const struct scene *s, float mid, float x, float y, float z, fl
     return fabsf(other - w) < 0.02f*w + 0.02f;
 }
 int main(int argc, char **argv) { @autoreleasepool {
-    if (argc != 10) return 2;
+    if (argc != 11) return 2;
     STEP = strtof(argv[1], NULL);
     sheen = strtof(argv[2], NULL);
     const int warm = atoi(argv[3]), drives = atoi(argv[4]);
     dice = (uint32_t)atoi(argv[5]);
+    shifted = atoi(argv[6]);
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [dev newCommandQueue];
     struct maker m = {0};
@@ -139,17 +156,17 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     const long road = (wrong[ROAD] + wrong[PAINT] + wrong[BAND])/drives, shadow = wrong[SHADOW]/drives, posts = wrong[POST]/drives;
     hidden /= drives;
-    const int fail = (road > atol(argv[6])) + (hidden > atol(argv[7])) + (shadow > atol(argv[8])) + (posts > atol(argv[9]));
-    printf("%d wide, %.1f m a picture%s, %d drives: wrong pixels a picture: %ld on the road and its paint, %ld that neither picture shows, "
+    const int fail = (road > atol(argv[7])) + (hidden > atol(argv[8])) + (shadow > atol(argv[9])) + (posts > atol(argv[10]));
+    printf("%d wide, %.1f m a picture%s%s, %d drives: wrong pixels a picture: %ld on the road and its paint, %ld that neither picture shows, "
            "%ld in the car's shadow, %ld on posts, mean error %.3f, findings %d\n",
-           DW, STEP, sheen > 0 ? ", brighter far away" : "", drives, road, hidden, shadow, posts, (double)all/pixels, fail);
+           DW, STEP, sheen > 0 ? ", brighter far away" : "", shifted ? ", depth up to half a pixel off" : "", drives, road, hidden, shadow, posts, (double)all/pixels, fail);
     return fail != 0;
 } }
 ''')
 PY
 # Render width, meters a picture, how much brighter the road is 40 m away, pictures before the one that counts, drives and
-# where their dice begin. Then the most wrong pixels a picture may have: on the road and its paint, behind the car where
-# neither picture shows it, in the shadow of the car, and on posts.
+# where their dice begin, and 1 where depth and motion are off as the title's are. Then the most wrong pixels a picture may
+# have: on the road and its paint, behind the car where neither picture shows it, in the shadow of the car, and on posts.
 for width in 1280 960
 do
     xcrun clang -O3 -fobjc-arc -framework Foundation -framework Metal -DWIDE="$width" "$d/behind.m" -o "$d/behind-$width"
@@ -157,13 +174,14 @@ done
 result=0
 while read -r width pass
 do
-    # shellcheck disable=SC2086 # (nine numbers)
+    # shellcheck disable=SC2086 # (ten numbers)
     "$d/behind-$width" $pass || result=1
 done <<'PASSES'
-1280 2.6 0 18 4 5 8800 900 5200 2250
-1280 1.3 0 32 2 15 4100 50 1700 1200
-1280 1.3 0 32 2 13 1100 50 800 1150
-960 1.3 0.5 32 1 12 15500 50 1600 3700
+1280 2.6 0 18 4 5 0 8800 900 5200 2250
+1280 1.3 0 32 2 15 0 4100 50 1700 1200
+1280 1.3 0 32 2 13 0 1100 50 800 1150
+960 1.3 0.5 32 1 12 0 15500 50 1600 3700
+960 2.0 0 35 2 64 1 7000 50 2900 2400
 PASSES
 [ "$result" = 0 ] || { echo "the road behind the car is not whole"; exit 1; }
 echo "the road behind the car is whole"

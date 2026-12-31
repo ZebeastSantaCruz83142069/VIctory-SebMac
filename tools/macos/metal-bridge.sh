@@ -3846,7 +3846,10 @@ static int fg_too_fast(double dt)
 // All of it is touched under submit_lock alone. VICTORY_FRAMEGEN_OFF=<names, comma separated> turns single rules off
 // for comparing (nogap, noedge, noshade, nocore, noboth, nofringe; mvflip: the vectors point the other way), and
 // nogen takes the copies and generates nothing.
-struct fg_k { uint32_t rsz[2], rsz_a[2], osz[2]; float vscale[2], vscale_a[2], t; uint32_t level, flags; float nearp, farp; uint32_t pad; };
+//
+// The title draws each frame up to half a pixel off, a little elsewhere every time (its jitter), and the upscaler takes that out
+// of the picture. The depth and the motion still have it: jitter_b says how far off those of the newer frame are, in their pixels.
+struct fg_k { uint32_t rsz[2], rsz_a[2], osz[2]; float vscale[2], vscale_a[2], t; uint32_t level, flags; float nearp, farp; uint32_t pad; float jitter_b[2]; };
 struct fg_inputs { int valid, reset; uint32_t rsz[2], inverted; float vscale[2], planes[2], jitter[2], fov; u64 meter, wire_target, wire_size, wire_serial; };
 static id<MTLTexture> fg_depth[FG_SLOTS], fg_motion[FG_SLOTS], fg_gen[FG_SLOTS], fg_pdepth, fg_pmotion, fg_dil, fg_lvl;
 static id<MTLBuffer> fg_pbuf, fg_keys;
@@ -4143,6 +4146,7 @@ static const char *MVFG_SOURCE =
     "    float nearp;\n"
     "    float farp;\n"
     "    uint pad0;\n"
+    "    float2 jitterB; // (pixel q of depthB and mvB shows the place q + 0.5 - jitterB)\n"
     "};\n"
     "#define F_DEPTH_INVERTED 1u\n"
     "#define F_HDR 2u\n"
@@ -7606,7 +7610,7 @@ static const char *MVFG_SOURCE =
     "        const uint x = i % GROUND_X, y = i / GROUND_X;\n"
     "        const int2 o = int2(float2((float(x) + ((y & 1u) != 0u ? 0.75f : 0.25f)) / float(GROUND_X), 0.48f + 0.5f * (float(y) + 0.5f) / float(GROUND_Y)) * s);\n"
     "        const float rz = rzB(o), z = meters(k, rz);\n"
-    "        const float2 at = float2(o) + 0.5f;\n"
+    "        const float2 at = float2(o) + 0.5f - k.jitterB;\n"
     "        const bool ok = camera && rz > 0.0f && z < 16.0f && (floor_at(k, depthB, k.rsz, o, rz, rows_under(float3(0.0f), k.rsz, o)) || (linked && floor_at(k, depthB, k.rsz, o, rz, rows_under(last_, k.rsz, o))))\n"
     "                     && still_at(c, at, s, z, mB(o));\n"
     "        spot[i] = packed_float3(float3(to_unit(at, s), ok ? 1.0f / z : -1.0f));\n"
@@ -7704,9 +7708,9 @@ static const char *MVFG_SOURCE =
     "        const float iz = dot(G, float3(to_unit(at, s), 1.0f));\n"
     "        float v = 9.0f;\n"
     "        if (rows && iz > 0.8f * ROAD_FAR && iz < 1.0f / 12.0f) {\n"
-    "            const int2 o = int2(at);\n"
+    "            const int2 o = int2(at + k.jitterB);\n"
     "            const float rz = rzB(o), z = meters(k, rz);\n"
-    "            const float2 p = float2(o) + 0.5f;\n"
+    "            const float2 p = float2(o) + 0.5f - k.jitterB;\n"
     "            // (A floor by the plane's own slope: this close to the horizon the one of the picture's middle does not hold.)\n"
     "            const float lean = rz > 0.0f ? (1.0f / meters(k, max(rzB(o + int2(0, 4)), 1e-9f)) - 1.0f / meters(k, max(rzB(o - int2(0, 4)), 1e-9f))) * (0.0625f * s.x) / max(G.y, 1e-6f) : 0.0f;\n"
     "            if (lean > 0.4f && lean < 3.0f && still_at(c, p, s, z, mB(o)))\n"
@@ -8166,11 +8170,11 @@ static const char *MVFG_SOURCE =
     "        const float lay = then.w > 0.05f ? dot(then.rgb, LUM3) : 0.0f;\n"
     "        for (int i = 0; i < 9; ++i) {\n"
     "            const float2 p = at + (float2(id.xy) + (float2(i % 3, i / 3) + 0.5f) / 3.0f) * cell, u = to_unit(p, lim);\n"
-    "            const float iz = dot(plane, float3(u, 1.0f)), rz = rz_for(k, iz * exp(rise_at(now, p.y, lim.y))), d = rzB(int2(p / sc));\n"
+    "            const float iz = dot(plane, float3(u, 1.0f)), rz = rz_for(k, iz * exp(rise_at(now, p.y, lim.y))), d = rzB(int2(p / sc + k.jitterB));\n"
     "            if (iz < ROAD_FAR || d < 0.95f * rz)\n"
     "                continue;\n"
-    "            if (!open_at(k, depthB, k.rsz, p / sc, rz)) {\n"
-    "                const int2 o = int2(p / sc);\n"
+    "            if (!open_at(k, depthB, k.rsz, p / sc + k.jitterB, rz)) {\n"
+    "                const int2 o = int2(p / sc + k.jitterB);\n"
     "                if (d > 1.12f * rz && !still_at(cam_of(k, keys, CAM_B_A), float2(o) + 0.5f, float2(k.rsz), meters(k, d), mB(o))) {\n"
     "                    // (The camera's own car, or one that keeps up with it, stands still on the screen while the road runs under it.)\n"
     "                    const float3 a = carried(cam_of(k, keys, CAM_B_A), float4(u, 1.0f, iz));\n"
@@ -8179,10 +8183,10 @@ static const char *MVFG_SOURCE =
     "                }\n"
     "                continue;\n"
     "            }\n"
-    "            if (!lies_flat(k, depthB, k.rsz, int2(p / sc), rz, plane))\n"
+    "            if (!lies_flat(k, depthB, k.rsz, int2(p / sc + k.jitterB), rz, plane))\n"
     "                continue;\n"
     "            // (The depth is that of the middle of its pixel, up to half a row above or below this place: far ahead the remembered road lay a hand's breadth off.)\n"
-    "            const float off = -log(meters(k, d) * dot(plane, float3(to_unit((float2(int2(p / sc)) + 0.5f) * sc, lim), 1.0f))), own = iz * exp(off);\n"
+    "            const float off = -log(meters(k, d) * dot(plane, float3(to_unit((float2(int2(p / sc + k.jitterB)) + 0.5f - k.jitterB) * sc, lim), 1.0f))), own = iz * exp(off);\n"
     "            lie += float2(off, 1.0f);\n"
     "            const float3 here = bilinear(k, frameB, p).rgb;\n"
     "            plain += float2(log(dot(here, LUM3) + 3.0f), 1.0f);\n"
@@ -8637,7 +8641,7 @@ static const char *MVFG_SOURCE =
     "        cell[0] = had;\n"
     "        return;\n"
     "    }\n"
-    "    bool seen = open_at(k, depthB, k.rsz, p / sc, rz_for(k, iz), rz_for(k, iz + max(plane.y, 0.0f) * exp(lie.x) * 10.0f / float(k.rsz.x))) && !foot_at(k, depthB, k.rsz, int2(p / sc), rz_for(k, iz), iz, plane);\n"
+    "    bool seen = open_at(k, depthB, k.rsz, p / sc + k.jitterB, rz_for(k, iz), rz_for(k, iz + max(plane.y, 0.0f) * exp(lie.x) * 10.0f / float(k.rsz.x))) && !foot_at(k, depthB, k.rsz, int2(p / sc + k.jitterB), rz_for(k, iz), iz, plane);\n"
     "#if TRAIL_FG\n"
     "    // At the tire contact patch, trim can fall inside open_at's depth\n"
     "    // tolerance. Do not bake it into the road that comes out from under\n"
@@ -8649,7 +8653,7 @@ static const char *MVFG_SOURCE =
     "        if (side[1] > side[0] && xy.x >= float(side[0]) - 4.0f && xy.x <= float(side[1]) + 4.0f &&\n"
     "            xy.y >= float(side[2]) - 16.0f && xy.y <= float(side[2]) + 8.0f) {\n"
     "            bool measured;\n"
-    "            const float2 motion = mT(k, mvB, int2(p / sc), k.rsz, k.vscale, measured);\n"
+    "            const float2 motion = mT(k, mvB, int2(p / sc + k.jitterB), k.rsz, k.vscale, measured);\n"
     "            const float3 a = carried(cam_of(k, keys, CAM_B_A), float4(to_unit(p, lim), 1.0f, iz));\n"
     "            if (measured && a.z > 0.1f) {\n"
     "                const float way = length((to_pixel(a.xy / a.z, lim) - p) / sc);\n"
@@ -10818,7 +10822,8 @@ static BOOL fg_generate(int a, int b, int prev)
     for (int i = 0; i < 2 && road; i++)
         if (!(fg_road_mem[i] = fg_buf(fg_road_mem[i], FG_ROAD_BYTES))) return NO;
     struct fg_k k = { { ib->rsz[0], ib->rsz[1] }, { ia->rsz[0], ia->rsz[1] }, { (uint32_t)pb.width, (uint32_t)pb.height },
-                      { ib->vscale[0], ib->vscale[1] }, { ia->vscale[0], ia->vscale[1] }, 0.5f, 0, flags, ib->planes[0], ib->planes[1], 0 };
+                      { ib->vscale[0], ib->vscale[1] }, { ia->vscale[0], ia->vscale[1] }, 0.5f, 0, flags, ib->planes[0], ib->planes[1], 0,
+                      { ib->jitter[0], ib->jitter[1] } };
     // Only the standard, same-grid SDR pair uses these kernels. With
     // even heights the exact render-grid midpoint is output row 540.
     const BOOL useParts = road && flags == (1u | FG_PLANE_BIT) &&
@@ -11383,10 +11388,12 @@ static void fg_dump(u64 frame, int l, int w)
     if (seen++ % every) return;
     armed--;
     id<MTLTexture> t[7] = { fg_ring[l], fg_ring[w], fg_gen[w], fg_depth[w], fg_motion[w], fg_depth[l], fg_motion[l] };
-    struct { uint32_t magic, version, frame, generated; struct fg_k k; struct { uint32_t w, h, format, row; u64 at; } t[7]; u64 pad; } h;
+    struct { uint32_t magic, version, frame, generated; uint8_t k[offsetof(struct fg_k, jitter_b)]; struct { uint32_t w, h, format, row; u64 at; } t[7]; float jitter_b[2]; } h;
     _Static_assert(sizeof h == 256, "FGD1 header");
     memset(&h, 0, sizeof h);
-    h.magic = 0x31444746u; h.version = 1; h.frame = (uint32_t)frame; h.generated = 1; h.k = fg_last_k;
+    h.magic = 0x31444746u; h.version = 1; h.frame = (uint32_t)frame; h.generated = 1;
+    memcpy(h.k, &fg_last_k, sizeof h.k);
+    memcpy(h.jitter_b, fg_last_k.jitter_b, sizeof h.jitter_b);
     u64 at = sizeof h;
     for (int i = 0; i < 7; i++) {
         if (!t[i]) return;
