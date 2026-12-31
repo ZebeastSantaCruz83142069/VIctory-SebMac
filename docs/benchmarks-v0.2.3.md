@@ -2,7 +2,7 @@
 
 **Local candidate, not released.** These measurements cover one 64 GB M1 Max with a 24-core GPU running macOS 26.6.2. Standard renders at 1280 × 720 with MetalFX, a 1920 × 1080 output and UI, and 2× frame generation. The reference is the local candidate v0.2.2 (`2ab73f06`). v0.2.0, the current release, is given where it was measured in the same run.
 
-All numbers come from commit `84d37d0c` unless a section says otherwise. All 47 steps of the test suite passed on it. Two tests were changed for this version, see [the road](#the-road-behind-the-car) and [the trees](#distant-trees).
+All numbers come from commit `84d37d0c` unless a section says otherwise. 49 of the 50 steps of the test suite passed on it. The other one, `fg-trailing.sh`, failed and passed after its scene was changed, see [the road](#the-road-behind-the-car). A test for [the trees](#distant-trees) was changed too.
 
 **The scenes are drawn by the tests. Nothing here was measured in the game.** A lower error does not prove that a player sees a difference.
 
@@ -44,10 +44,10 @@ These eight sets were set aside at the beginning and scored once, on the final s
 | 5 | 2.6 m | 1.167 | 0.773 | 0.769 | 4 / 0 |
 | 5, at 960 × 540 | 2.6 m | 1.492 | 0.908 | 0.878 | 5 / 0 |
 | 5, at 960 × 540 | 2.0 m | 1.379 | 0.687 | 0.684 | 4 / 1 |
-| 5 | 2.0 m | 1.167 | 0.799 | 0.782 | 5 / 0 |
-| 4 | 1.3 m | 1.265 | 0.962 | 0.955 | 2 / 0 |
+| 5 | 2.0 m | 1.167 | 0.800 | 0.782 | 5 / 0 |
+| 4 | 1.3 m | 1.265 | 0.962 | 0.954 | 2 / 0 |
 | 4 | 1.3 m | 1.281 | 0.547 | 0.527 | 3 / 0 |
-| 3 | 0.7 m | 0.538 | 0.518 | 0.505 | 3 / 0 |
+| 3 | 0.7 m | 0.538 | 0.518 | 0.506 | 3 / 0 |
 
 Together: 30 of 36 drives better than v0.2.2, 2 worse, the worst by 0.006. Compared with v0.2.0: 36 better, 0 worse.
 

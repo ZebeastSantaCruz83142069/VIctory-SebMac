@@ -6,7 +6,7 @@ For M1 Max, start with **Standard**. It keeps the 1280 × 720 scene, 1920 × 108
 
 ## Changes since v0.2.2
 
-- **Less GPU time for generated pictures.** Eleven changes to the shader let it wait less for memory. The pictures they make are the same to the last bit. In the tests a generated picture takes 6 to 26% less GPU time than in v0.2.2.
+- **Less GPU time for generated pictures.** Eleven changes to the shader let it wait less for memory. The pictures they make are the same to the last bit. In the tests a generated picture takes 6 to 27% less GPU time than in v0.2.2.
 - **No more pieces of posts on the road.** This was the known fault of v0.2.2. The renderer remembers the road ahead and took the middle of wide posts, walls and parked cars for road. It now leaves out whatever does not recede like the ground.
 - **The road that comes out from behind your car.** That ground lies in your car's shadow first. The renderer now learns it there, up close. Before, it kept what it had seen of it forty meters ahead, so paint could look soft or end too early.
 - **Distant trees while you drive.** Crowns went soft as soon as the car moved, because MetalFX filled the gaps between leaves with old pictures. It now takes less of the old pictures there. This is in the upscaler, so it helps every picture, not only the generated ones.
