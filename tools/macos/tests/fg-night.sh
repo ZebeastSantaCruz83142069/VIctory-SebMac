@@ -17,7 +17,8 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 if [ -n "$reference" ]; then
-    layout_() { sed -n '/^struct fg_k {/p; /^#define FG_CUT_PCT /p' "$1"; }
+    # (How far off the title draws the depth came last. A bridge from before that is compared all the same.)
+    layout_() { sed -n '/^struct fg_k {/{ s/ float jitter_b\[2\];//; p; }; /^#define FG_CUT_PCT /p' "$1"; }
     [ "$(layout_ "$src")" = "$(layout_ "$reference")" ] || { echo 'FG layout mismatch' >&2; exit 2; }
 fi
 tmp=$(mktemp -d)

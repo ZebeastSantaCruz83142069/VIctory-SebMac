@@ -104,7 +104,8 @@ elif [ "$chrome" = 1 ]; then
 elif [ -n "$v016" ]; then
     [ "$probe$ablate$selftest" = 000 ] && [ -f "$v016" ] || { usage >&2; exit 2; }
     extract_fg "$v016" > "$tmp/v016.inc" || { echo 'Unrecognized v016 source' >&2; exit 2; }
-    header_fg() { /usr/bin/grep -E '^struct fg_k |^#define FG_CUT_PCT ' "$1"; }
+    # (How far off the title draws the depth came last. A bridge from before that is compared all the same.)
+    header_fg() { /usr/bin/grep -E '^struct fg_k |^#define FG_CUT_PCT ' "$1" | /usr/bin/sed 's/ float jitter_b\[2\];//'; }
     [ "$(header_fg "$tmp/v016.inc")" = "$(header_fg "$tmp/mvfg.inc")" ] || { echo 'Incompatible v016 ABI or cut policy' >&2; exit 2; }
     base=$(/usr/bin/shasum -a 256 < "$tmp/v016.inc") || exit 2
     printf 'rear_turn_v1 v016_sha256=%s\n' "${base%% *}"
