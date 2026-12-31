@@ -7860,7 +7860,7 @@ static const char *MVFG_SOURCE =
     "    float4 l = lit_sample<true>(m, p, size, unknown, plain);\n"
     "    if (unknown > 0.05f)\n"
     "        return float4(0.0f);\n"
-    "    if (l.w > 0.05f || m[0] == 0u)\n"
+    "    if (l.w > 0.08f || m[0] == 0u) // (less than that is no light to road_long)\n"
     "        return l;\n"
     "    float4 sum = float4(l.rgb * l.w, l.w);\n"
     "    const float r = 9.0f * size.y / 1080.0f;\n"
