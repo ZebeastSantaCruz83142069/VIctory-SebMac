@@ -1,5 +1,15 @@
 # VIctory-SebMac release history
 
+## v0.2.3 · R7 Visual and VIctory Launcher 1.1.15
+
+**[Download v0.2.3](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.3)** · [Launcher 1.1.15 (build 19) and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.3/VIctory-SebMac-v0.2.3-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.3/VIctory-SebMac-v0.2.3-macOS-arm64.zip.sha256) · [Setup](docs/sebmac-setup.md)
+
+[Changes and known issues](docs/changes-v0.2.3.md) · [Benchmarks](docs/benchmarks-v0.2.3.md) · [Previous stable release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.2)
+
+- **Road and trees.** The renderer rejects upright objects when tracking the road, reads paint closer to the car and uses less old imagery around moving leaves.
+- **Performance.** Generating one frame used 6.21–26.56% less GPU time across five synthetic scenes than in v0.2.2. Image error fell in 30 of 36 synthetic drives, tied in four and increased in two. Five ordinary sessions still showed occasional stalls. There was no matched in-game FPS comparison.
+- **Upgrade.** Keep your previous launcher and runtime. Build v0.2.3 separately, then choose **Builds → Refresh → v0.2.3 → Verify files**. To roll back, select and verify v0.2.2.
+
 ## v0.2.2 · R7 Visual and VIctory Launcher 1.1.14
 
 **[Download v0.2.2](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.2)** · [Launcher 1.1.14 (build 18) and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.2/VIctory-SebMac-v0.2.2-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.2/VIctory-SebMac-v0.2.2-macOS-arm64.zip.sha256) · [Setup](docs/sebmac-setup.md)

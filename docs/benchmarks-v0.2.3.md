@@ -1,10 +1,10 @@
 # v0.2.3 measurements on M1 Max
 
-**Local candidate, not released.** These measurements cover one 64 GB M1 Max with a 24-core GPU running macOS 26.6.2. Standard renders at 1280 × 720 with MetalFX, a 1920 × 1080 output and UI, and 2× frame generation. The reference is the local candidate v0.2.2 (`2ab73f06`). v0.2.0, the current release, is given where it was measured in the same run.
+Tests used one M1 Max with 64 GB of memory and a 24-core GPU running macOS 26.6.2. Standard renders at 1280 × 720 with MetalFX, 1920 × 1080 output and UI, and 2× frame generation.
 
-All numbers come from commit `84d37d0c` unless a section says otherwise. 49 of the 50 steps of the test suite passed on it. The other one, `fg-trailing.sh`, failed and passed after its scene was changed, see [the road](#the-road-behind-the-car). A test for [the trees](#distant-trees) was changed too.
+[Gameplay](#gameplay-on-m1-max) reports five ordinary sessions. The comparisons below use synthetic scenes where the correct image is known. A lower pixel error may be hard to see in play. The synthetic comparisons used the same Metal bridge as the public releases. The v0.2.2 baseline was `2ab73f06` and the v0.2.3 measurements used `84d37d0c` unless otherwise indicated.
 
-**The scenes are drawn by the tests. Nothing here was measured in the game.** A lower error does not prove that a player sees a difference.
+The initial suite passed 49 of 50 steps. The [trailing paint test](#the-road-behind-the-car) failed, then passed after the scene geometry was corrected. The [tree test](#distant-trees) also changed its expectation. Both changes are described below.
 
 ## GPU time for one generated picture
 
@@ -12,13 +12,13 @@ Each scene uses eight views over six repetitions. For each of the 48 pairs both 
 
 | Synthetic scene | v0.2.2 median | v0.2.3 median | Paired change |
 | --- | ---: | ---: | ---: |
-| Chase | 4.123 ms | 3.766 ms | −6.62% |
-| Bridge | 4.032 ms | 3.752 ms | −6.21% |
-| Shade | 3.137 ms | 2.865 ms | −8.82% |
-| Slow | 2.979 ms | 2.643 ms | −11.13% |
-| Idle | 2.318 ms | 1.700 ms | −26.56% |
+| Chase | 4.1226 ms | 3.7656 ms | −6.62% |
+| Bridge | 4.0324 ms | 3.7518 ms | −6.21% |
+| Shade | 3.1368 ms | 2.8646 ms | −8.82% |
+| Slow | 2.9791 ms | 2.6434 ms | −11.13% |
+| Idle | 2.3181 ms | 1.7005 ms | −26.56% |
 
-Against v0.2.0:
+For comparison, a separate run used v0.2.0 as the baseline.
 
 | Synthetic scene | v0.2.0 median | v0.2.3 median | Paired change (middle half) |
 | --- | ---: | ---: | ---: |
@@ -49,9 +49,9 @@ These eight sets were set aside at the beginning and scored once, on the final s
 | 4 | 1.3 m | 1.281 | 0.547 | 0.527 | 3 / 0 |
 | 3 | 0.7 m | 0.538 | 0.518 | 0.506 | 3 / 0 |
 
-Together: 30 of 36 drives better than v0.2.2, 2 worse, the worst by 0.006. Compared with v0.2.0: 36 better, 0 worse.
+Against v0.2.2, 30 of 36 drives improved, 4 tied and 2 got worse. The largest increase in error was 0.006. All 36 improved over v0.2.0.
 
-The known fault of v0.2.2, the drive with pieces of violet posts on a dark road: its error was 0.703 in v0.2.0 and 0.835 in v0.2.2. It is 0.459 now, and the wrong pixels on the road fell from 16,719 to 2,475. This was measured before the last road change was added.
+An intermediate build reduced violet fragments on the dark road. Mean error in that scene measured 0.703 in v0.2.0, 0.835 in v0.2.2 and 0.459 in the intermediate build. Incorrect road pixels fell from 16,719 to 2,475. This measurement predates the final road change.
 
 ## The road behind the car
 
@@ -106,13 +106,25 @@ Drawn trees against the true picture, five scenes that were used neither to tune
 
 With Metal's shader validation on, the final shader ran at 13 picture sizes and in 7 special cases. It never read or wrote outside its memory. Deliberate errors in the same setup were reported.
 
-## Not measured yet
+## Gameplay on M1 Max
 
-Frames per second, uneven frame times, loading time, brake lights and night driving in the game.
+Five ordinary Preview1 sessions used the same rendering code as v0.2.3, with motion-based frame generation, road history and the default lamp setting. Each FPS column gives the median of the launcher’s roughly five-second gameplay samples for that session. The launcher counts samples with positive FPS and at least 20 ms of GPU time. **Displayed FPS includes generated frames.** A gap measures the interval between displayed frames.
+
+| Session | Samples | Rendered FPS | Displayed FPS | Gaps over 90 ms | Longest gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 156 | 16.99 | 33.48 | 4 | 1420.83 ms |
+| 2 | 151 | 17.06 | 33.76 | 2 | 466.67 ms |
+| 3 | 64 | 16.20 | 32.20 | 1 | 95.83 ms |
+| 4 | 11 | 16.04 | 31.79 | 1 | 108.33 ms |
+| 5 | 102 | 17.04 | 33.84 | 2 | 570.83 ms |
+
+The 484 samples cover about 40.6 minutes. They include 10 gaps over 90 ms, with a longest gap of 1.42 seconds. The runtime reported zero GPU errors across these sessions. These counts do not identify the cause of any pause.
+
+The routes, traffic, cache state and time of day were uncontrolled. There was no matched v0.2.2 run, so these sessions cannot establish an FPS or frame-pacing gain. Loading times, brake lights and night driving still need a controlled comparison.
 
 ## Repeat the synthetic checks
 
-Use an idle Mac with Metal, Xcode command line tools and Rosetta. Run from the v0.2.3 checkout with the v0.2.0 tag present. Run one command at a time.
+Use an idle Mac with Metal, Xcode command line tools and Rosetta. Run from the v0.2.3 checkout with the v0.2.2 tag present. Run one command at a time.
 
 ```sh
 sh tools/macos/tests/visual-stability.sh
@@ -122,7 +134,7 @@ sh tools/macos/tests/fg-rear.sh --r7-lamps --scale 5/3
 python3 -B tools/macos/tests/fg-compare.py --self
 for scene in chase bridge shade slow idle
 do
-    python3 -B tools/macos/tests/fg-compare.py --base v0.2.0 --scene "$scene"
+    python3 -B tools/macos/tests/fg-compare.py --base v0.2.2 --scene "$scene"
 done
 ```
 
