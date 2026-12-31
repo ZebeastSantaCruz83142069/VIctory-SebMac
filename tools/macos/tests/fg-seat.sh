@@ -46,8 +46,9 @@ while [ "$#" -gt 0 ]; do
     esac
     shift 2
 done
-# (The layout the test was written for: a bridge with another one would be given wrong inputs.)
-layout_() { sed -n '/^struct fg_k {/p; /^#define FG_CUT_PCT /p' "$1"; }
+# (The layout the test was written for: a bridge with another one would be given wrong inputs. How far off the title draws the
+# depth came last. A bridge from before that is compared all the same.)
+layout_() { sed -n '/^struct fg_k {/{ s/ float jitter_b\[2\];//; p; }; /^#define FG_CUT_PCT /p' "$1"; }
 [ "$(layout_ "$src")" = "$(layout_ "$here/../metal-bridge.sh")" ] || { echo 'FG layout mismatch' >&2; exit 2; }
 grep -q 'CABIN_FG' "$src" && has=1 || has=0
 if [ -n "${FG_SEAT_MIRROR:-}" ]; then

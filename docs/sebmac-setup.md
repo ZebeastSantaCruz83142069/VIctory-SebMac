@@ -1,10 +1,10 @@
-# Build R7 for VIctory-SebMac v0.2.0
+# Build R7 for VIctory-SebMac v0.2.2
 
-To get v0.2.0, use **Builds → Check for updates** or download the macOS arm64 ZIP below. Keep your v0.1.9 runtime for rollback. If you need to rebuild it, follow the [v0.1.9 setup guide](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.1.9/docs/sebmac-setup.md) in a separate checkout.
+To get v0.2.2, use **Builds → Check for updates** or download the macOS arm64 ZIP below. Keep your v0.2.0 runtime for rollback. If you need to rebuild it, follow the [v0.2.0 setup guide](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/blob/v0.2.0/docs/sebmac-setup.md) in a separate checkout.
 
-[Download VIctory Launcher 1.1.13 (build 17) and the matching source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.0/VIctory-SebMac-v0.2.0-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.0/VIctory-SebMac-v0.2.0-macOS-arm64.zip.sha256) · [Release notes](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.0)
+[Download VIctory Launcher 1.1.14 (build 18) and the matching source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.2/VIctory-SebMac-v0.2.2-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.2/VIctory-SebMac-v0.2.2-macOS-arm64.zip.sha256) · [Release notes](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.2)
 
-The [release launcher](../launcher/app/README.md) runs on Apple silicon with macOS 26 or later. You can open it without a runtime. To play with the [v0.2.0 rendering changes](changes-v0.2.0.md), build the matching R7 runtime on your Mac and select it in **Builds**. The [developer apps](#developer-apps) have separate runtime and save locations.
+The [release launcher](../launcher/app/README.md) runs on Apple silicon with macOS 26 or later. You can open it without a runtime. To play with the [v0.2.2 rendering changes](changes-v0.2.2.md), build the matching R7 runtime on your Mac and select it in **Builds**. The [developer apps](#developer-apps) have separate runtime and save locations.
 
 **Before you build**, check that you have your own compatible game files and an authorized local `bcpack-tables.bin` for packed textures. The download, source and runtime packer supply neither. If you used R7 before, [check your existing installation](#packed-textures) first. You can run the [source and launcher checks](../README.md#project) without either input.
 
@@ -15,8 +15,8 @@ You need Rosetta 2, Homebrew, Git, Xcode Command Line Tools, Python 3 and your o
 Start in a folder with room for a new checkout. The stamped build and packer read Git metadata, so use a clone of the release tag. The source snapshot in the ZIP is suitable for reviewing the code or [rebuilding the Swift app](../launcher/app/README.md#build-the-launcher).
 
 ```sh
-git clone --depth 1 --branch v0.2.0 https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac.git VIctory-SebMac-v0.2.0
-cd VIctory-SebMac-v0.2.0
+git clone --depth 1 --branch v0.2.2 https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac.git VIctory-SebMac-v0.2.2
+cd VIctory-SebMac-v0.2.2
 ```
 
 Close other Wine sessions. Review [setup.sh](../setup.sh) before running it. It installs missing Homebrew packages, configures Rust, points a shared cache alias at this checkout, builds Wine, adds Apple’s D3DMetal locally and checks the executable under Wine. Run one setup at a time. Continue in the same checkout for the remaining steps.
@@ -39,7 +39,7 @@ Keep your files outside the checkout. New R7 builds look for `game_scarlett_mast
 Use only a local copy you have permission to use. The launcher checks the SHA-256 before every start. The compatible file is 77,982 bytes and its digest is `1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b`.
 
 - **Fresh setup.** In **Launch options → Packed textures**, choose **Choose file…** and select your `bcpack-tables.bin`. The launcher remembers the path and leaves the file in place. Alternatively, the standard lookup location for both release and developer apps is `~/Library/Application Support/VIctory-SebMac/bcpack-tables.bin`.
-- **Upgrade.** Quit the old launcher and keep it in place if it supplies your only copy. Rename the **new** app to `VIctory Launcher 1.1.13.app` before moving it into `~/Applications` so Finder can keep both. Automatic lookup checks `~/Applications/VIctory Launcher.app/Contents/Resources`, local R7 runtimes under `~/Skydive` and `runtime-dev` in the support folder. A v1.0.2 runtime may hold the file at `launcher/app/Resources/bcpack-tables.bin`.
+- **Upgrade.** Quit the old launcher and keep it in place if it supplies your only copy. Rename the **new** app to `VIctory Launcher 1.1.14.app` before moving it into `~/Applications` so Finder can keep both. Automatic lookup checks `~/Applications/VIctory Launcher.app/Contents/Resources`, local R7 runtimes under `~/Skydive` and `runtime-dev` in the support folder. A v1.0.2 runtime may hold the file at `launcher/app/Resources/bcpack-tables.bin`.
 - **Older app elsewhere.** If the old app has a different name or lives in `/Applications`, use **Show Package Contents** in Finder and locate `Contents/Resources/bcpack-tables.bin`. In the new app, open **Launch options → Packed textures → Choose file…** and press `⇧⌘G` to enter the full path to that folder. Select the file there and keep the old app in place.
 - **If a selected file moves**, choose it again or select **Use automatic lookup**. A manual choice takes priority even if the file is missing or incompatible. Without a compatible file, the launcher stops before starting Wine.
 
@@ -73,11 +73,11 @@ Use the explicit destination below so VIctory Launcher can find your build. This
 
 ```sh
 mkdir -p "$HOME/Skydive"
-python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v0.2.0"
+python3 -B tools/macos/pack-r7.py "$HOME/Skydive/VIctory-SebMac-1.0.0-R7-v0.2.2"
 ```
 
 1. Open **VIctory Launcher → Builds → Refresh**.
-2. Select **v0.2.0** with its short manifest ID and choose **Verify files**. Check the **Selected** badge before playing. To roll back, quit the game, select **v0.1.9** and choose **Verify files** again. Your saves and profile stay in place. The internal `1.0.0-R7` name preserves the existing folder layout.
+2. Select **v0.2.2** with its short manifest ID and choose **Verify files**. Check the **Selected** badge before playing. To roll back, quit the game, select **v0.2.0** and choose **Verify files** again. Your saves and profile stay in place. The internal `1.0.0-R7` name preserves the existing folder layout.
 3. Check your game folder and packed textures in **Launch options**. In **Profiles**, choose the [presets for your chip and memory](../launcher/app/README.md#presets-for-your-mac) if you like. Close other Wine sessions and press **Play**. Allow time for [shader preparation](../launcher/app/README.md#shaders-before-the-first-start). The launcher starts with 4,705 pipeline entries. The number Metal can prepare depends on your local files.
 4. In the game, park and press **F6** or **Fn + F6** to switch first person on or off. Press **F7** or **Fn + F7** to open the optional [Victory-SebMac Mod Menu](mod-menu.md). Check the camera status on **3 View** and press **Esc** to close the panel.
 
@@ -101,7 +101,7 @@ For another local runtime, pass an unused absolute destination to the packer and
 ## Troubleshooting
 
 - **No build found.** Check the destination in step 3. It must be a real folder directly under `~/Skydive` with a `RELEASE.sha256` file and `tools/macos/zver-r7.sh`. Click **Refresh**.
-- **Destination exists.** To keep both builds, choose an unused suffix such as `VIctory-SebMac-1.0.0-R7-v0.2.0-local`. Select the new suffix in **Builds**.
+- **Destination exists.** To keep both builds, choose an unused suffix such as `VIctory-SebMac-1.0.0-R7-v0.2.2-local`. Select the new suffix in **Builds**.
 - **Missing stamp, wrong revision or binary mismatch.** Use a clean checkout of the tag, run `sh tools/macos/build-stamped.sh` and wait for it to finish before packing. Keep the generated files together in that checkout.
 - **Verification failed.** Check the file list and executable permissions. Stage a fresh copy in a new folder if files are missing or damaged.
 - **Missing or incompatible BCPack tables.** Check [the file and its location](#packed-textures). Rebuilding R7 does not create the file.

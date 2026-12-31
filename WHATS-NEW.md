@@ -1,5 +1,18 @@
 # VIctory-SebMac release history
 
+## v0.2.2 · R7 Visual and VIctory Launcher 1.1.14
+
+**[Download v0.2.2](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.2)** · [Launcher 1.1.14 (build 18) and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.2/VIctory-SebMac-v0.2.2-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.2/VIctory-SebMac-v0.2.2-macOS-arm64.zip.sha256) · [Setup](docs/sebmac-setup.md)
+
+[Changes and known issues](docs/changes-v0.2.2.md) · [Benchmarks](docs/benchmarks-v0.2.2.md) · [Previous stable release](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.0)
+
+- **Motion.** Generated frames preserve more of a passing post and keep lane markings together as they emerge from behind the car. Road depth now accounts for subpixel camera shifts.
+- **Lighting.** Previously visible pavement retains its brightness more consistently. Crosswalks are less likely to be interpreted as light boundaries.
+- **Results.** Midpoint error fell in 34 of 36 synthetic drives. One dark-road scene left more violet trails and some light edges lost accuracy. Generating one frame took 2.27–6.98% more GPU time across five scenes on M1 Max. Gameplay measurements do not establish an FPS gain.
+- **Launcher.** Build 18 recognizes v0.2.2 and keeps existing profiles, saves and runtime selection. Stage v0.2.2 separately, then use **Builds → Refresh → v0.2.2 → Verify files**. Keep v0.2.0 for rollback.
+
+The v0.2.1 builds were local previews. v0.2.2 includes that work and is the next public release after v0.2.0.
+
 ## v0.2.0 · R7 Visual and VIctory Launcher 1.1.13
 
 **[Download v0.2.0](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.0)** · [Launcher 1.1.13 (build 17) and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.0/VIctory-SebMac-v0.2.0-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.0/VIctory-SebMac-v0.2.0-macOS-arm64.zip.sha256) · [Setup](docs/sebmac-setup.md)

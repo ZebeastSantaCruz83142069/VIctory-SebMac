@@ -118,6 +118,10 @@ Later work replaces the Windows host underneath the title. That needs a Rosetta 
 
 Run `./setup.sh` from the top of the repository. It checks the Mac, installs the Homebrew tools, builds checksum-verified x86_64 GMP, Nettle, GnuTLS, FreeType and SDL2, builds CrossOver Wine, adds D3DMetal from the Game Porting Toolkit in Downloads, and builds VIctory. The only manual step is downloading the toolkit from Apple. A clean run on an M4 on 24 November 2026 finished without help, and the full suite then passed (343 passed, 0 failed).
 
+### R7 defaults in v0.2.2
+
+v0.2.2 adds no switch and changes no default. The settings of v0.2.0 below still apply. Its changes are part of `VICTORY_FRAMEGEN=mvfg` and its road memory, `VICTORY_FRAMEGEN_ROAD=1`. Keep `VICTORY_FRAMEGEN_LAMP=2`. With `0`, lights on the road behind the car are less exact than in v0.2.0. See the [changes](changes-v0.2.2.md) and [test results](benchmarks-v0.2.2.md).
+
 ### R7 defaults in v0.2.0
 
 Standard retains 1280 × 720 rendering, 1920 × 1080 output, MetalFX, 2× frame generation and a 4 GiB texture cache. The [R7 script](../tools/macos/zver-r7.sh) adds the following controls to the v0.1.9 profile.

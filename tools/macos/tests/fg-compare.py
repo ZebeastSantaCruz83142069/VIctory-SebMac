@@ -61,8 +61,14 @@ def require(condition, why):
         raise ValueError(why)
 
 
+def begins(older, newer, end):
+    """An older shader may know fewer constants, if those are the first ones of the newer."""
+    return newer.startswith(older[:older.rindex(end)])
+
+
 def validate(bridge):
-    require(layout(bridge) == layout(current) and len(layout(current).splitlines()) == 2,
+    old, new = layout(bridge).splitlines(), layout(current).splitlines()
+    require(len(old) == len(new) == 2 and old[1] == new[1] and begins(old[0], new[0], " };"),
             "the shader constants do not match")
     program = shader(bridge)
     require(bridge.count("static const char *MVFG_SOURCE =") == 1 and
@@ -70,7 +76,7 @@ def validate(bridge):
     # Only shader string literals from the two selected files go to the host compiler.
     for row in program.splitlines()[1:]:
         require(re.fullmatch(r'\s*"(?:[^"\\]|\\.)*";?\s*(?://.*)?', row), "unexpected shader source layout")
-    require(between(program, '"struct K {', '"};') == between(shader(current), '"struct K {', '"};'),
+    require(between(shader(current), '"struct K {', '"};').startswith(between(program, '"struct K {', '"};')),
             "Metal constant layout changed")
     found = sorted(re.findall(r"kernel void (mvfg_\w+)\(", program))
     require(found in (sorted(names), sorted(names + parts)), "unexpected FG kernel set")
@@ -159,7 +165,7 @@ scene = change(scene, "    return m->keys != nil;", """
     }
     return m->keys != nil;""".replace("EXTRA_KERNELS", ", ".join(f'@"{name}"' for name in parts)))
 src += scene + """
-_Static_assert(sizeof(struct fg_k) == 64 && DW == 1280 && DH == 720 &&
+_Static_assert(sizeof(struct fg_k) == 72 && DW == 1280 && DH == 720 &&
                OW == 1920 && OH == 1080 && HELD == 602944, "Unexpected Standard ABI");
 """
 
