@@ -217,8 +217,8 @@ def scores(path):
 
 old, new = map(scores, sys.argv[1:])
 for i,(a,b) in enumerate(zip(old,new)):
-    if i in (0,1,2,4,8):
-        # Day, slow yaw, layered trees, fast sky motion, hard reversal.
+    if i in (0,1,2,3,4,8):
+        # Day, slow yaw, layered trees, parallax, fast sky motion, hard reversal.
         assert b["mae"] < a["mae"]*.985 and b["shimmer"] < a["shimmer"]*.985, i
         assert b["contrast"] >= a["contrast"] and b["p95"] <= a["p95"], i
         assert all(b[k] < a[k] for k in ("bright50","dark50","err30")), i
@@ -227,7 +227,7 @@ for i,(a,b) in enumerate(zip(old,new)):
         assert b["mae"] <= a["mae"]+.005 and b["shimmer"] <= a["shimmer"]+.005, i
         assert b["contrast"] >= a["contrast"]-.001 and b["clip"] <= a["clip"], i
     else:
-        # Parallax, close range, parked, slow movement, coplanar pattern,
+        # Close range, parked, slow movement, coplanar pattern,
         # fences and uncertain background motion.
         assert b==a, i
 print("18 MetalFX cutout and motion checks passed")
