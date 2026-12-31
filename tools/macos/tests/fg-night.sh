@@ -598,9 +598,10 @@ static BOOL exposure_steps(const struct maker *day, struct shot a, uint8_t *cons
 }
 int main(void) { @autoreleasepool {
     // most: how far off it may be beside the car, behind it and along the light's edge; or 0: no farther than before, but for "more".
+    // With both the first holds for either column: the remembered road once turned dark there, where the lamps' light covered it up.
     static const struct { const char *what; float most[3], more; } cases[] = {
         {"day", {0}, 0.3f}, {"out of the dark into light", {10,20,10}, 0}, {"the same, softer", {10,20,8}, 0}, {"a round pool of light", {6,14,12}, 0},
-        {"out of the light into the dark", {0}, 0.3f}, {"half the road in the dark", {0}, 0.3f}, {"street lamps", {0}, 0.3f}, {"a crossing's bars", {0}, 0.3f},
+        {"out of the light into the dark", {4,4,9}, 0.3f}, {"half the road in the dark", {0}, 0.3f}, {"street lamps", {0}, 0.3f}, {"a crossing's bars", {0}, 0.3f},
         // (Bands as far apart as a step look the same in every frame: nobody could tell them from a light that stands still. Wrong before as well.)
         {"bands a step apart", {0}, 4}, {"flashes", {0}, 0.3f} };
     enum { CASES = sizeof cases/sizeof *cases };
@@ -651,7 +652,10 @@ int main(void) { @autoreleasepool {
             }
         }
         BOOL ok = YES;
-        for (int i = 0; i < 3; ++i) ok &= cases[l].most[0] > 0 ? off[1][i] <= cases[l].most[i] : off[1][i] <= off[0][i] + cases[l].more;
+        for (int i = 0; i < 3; ++i) {
+            const float most = cases[l].most[0] > 0 ? cases[l].most[i] : 1e9f, more = cases[l].more;
+            ok &= off[1][i] <= most && (more <= 0 || (off[0][i] <= most && off[1][i] <= off[0][i] + more));
+        }
         printf("  %-32s %5.1f %5.1f %5.1f   %5.1f %5.1f %5.1f   %s\n", cases[l].what, off[0][0], off[0][1], off[0][2], off[1][0], off[1][1], off[1][2], ok ? "ok" : "WRONG");
         bad += !ok;
     }
