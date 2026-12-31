@@ -3663,6 +3663,18 @@ static double fg_made_due(double hold, double now)
     const double at = fg_due > 0.0 ? fg_due + hold : 0.0;
     return at <= now + 0.0005 || at > now + 0.1 ? 0.0 : at;
 }
+// VICTORY_METAL_AB=made_time (a trial, in alternating blocks of AB_FRAMES presents; R7's hand-over): the generated picture goes to
+// the display with a time, as the title's frame does, in place of a hold. In six drives (30 December 2026, 34,961 pairs) 294
+// generated pictures were not on the screen 14 ms after they were finished and their hold was over, and in 227 of those pairs
+// the title's frame took their place. Of the title's frames, which go with a time, 2 came 12 ms late. The title's frame before
+// this one has been handed over by now (fg_turn_first), so when it is due is known, to about 3 ms. 0: it is not, so a hold.
+static double fg_made_time(double hold)
+{
+    os_unfair_lock_lock(&fg_turn_lock);
+    const double due = hold > 0.0 ? fg_made_due(hold, fg_clock()) : 0.0, at = due > 0.0 ? due - fg_lead : 0.0;
+    os_unfair_lock_unlock(&fg_turn_lock);
+    return at;
+}
 // How long past its time a generated picture is waited for: twice what the middle one of the last 15 took to be heard of, so
 // that none is given up on that is only on its way to a display with longer steps (60 Hz; a ProMotion display in Low Power
 // Mode). 14 ms at least, which is what it comes to at 120 Hz (the usual there is 6 ms), and 35 ms at most. Under fg_turn_lock.
@@ -3740,7 +3752,7 @@ static void fg_watch(u64 pair, double wait) // looks for the generated picture o
         if (more > 0.0) fg_watch(pair, more);
     });
 }
-static int fg_watch_trial;
+static int fg_watch_trial, fg_time_trial;
 static int fg_hand_now; // for the frame at work (the display thread's alone)
 static int fg_hand(void)
 {
@@ -3752,6 +3764,8 @@ static int fg_hand(void)
             const char *trial = getenv("VICTORY_METAL_AB");
             fg_watch_trial = trial && !strcmp(trial, "watch18");
             if (fg_watch_trial) fprintf(stderr, "victory_metal: watch18 trial B uses an 18 ms rescue floor\n");
+            fg_time_trial = trial && !strcmp(trial, "made_time");
+            if (fg_time_trial) fprintf(stderr, "victory_metal: made_time trial B gives the generated picture a time in place of a hold\n");
             fg_hand_queue = dispatch_queue_create("victory hand over", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
             fprintf(stderr, "victory_metal: VICTORY_FRAMEGEN_HAND=1: a title's frame waits 14 ms for a generated picture that is due, or twice the display's usual delay, up to 35 ms\n");
         }
@@ -11212,7 +11226,9 @@ static BOOL fg_show(int p, int l, double hold, double half, int rhythm)
                 if (fg_display_time(shown.presentedTime)) mod_feedback(mod_frame, MOD_SEEN);
             }];
         }
+        const double at = fg_time_trial && p == -2 && rhythm == 2 && own && fg_hand_now && atomic_load(&ab_b) ? fg_made_time(hold) : 0.0;
         if (half > 0.0) {} // below
+        else if (at > 0.0) [commands presentDrawable:drawable atTime:at];
         else if (hold > 0.0) [commands presentDrawable:drawable afterMinimumDuration:hold];
         else [commands presentDrawable:drawable];
         [commands commit];
@@ -18320,7 +18336,7 @@ static int pull_batch_level(void)
     return level;
 }
 // VICTORY_METAL_AB=<cull|pad|tile16|merge|bounds|rcp|loops;
-// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, skip, gpu_times, display_free, display_first, display, hand, order, sort, fragwait, reactive, tour, cull, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
+// not by these windows: clearpass and rects, `ab_clearpass`, and nofence, slots, light2, one_enc, copies, barriers, bounds_all, skip, gpu_times, display_free, display_first, display, hand, watch18, made_time, order, sort, fragwait, reactive, tour, cull, `ab_by_frames`> (a measure, off by default): the switch named works only in every other mesh pull
 // window (`pull_say`), so one drive gives both halves at the same time of day and place; the mesh pull line says
 // "ab A" (without) or "ab B" (with) for the window it closes.
 static const char *ab_name(void);
@@ -18333,7 +18349,7 @@ static int ab_by_frames(void)
     static int on = -1;
     if (on < 0) {
         static const char *const names[] = {"nofence", "slots", "light2", "one_enc", "copies", "barriers", "bounds_all", "skip", "gpu_times",
-                                          "display_free", "display_first", "display", "hand", "watch18", "order", "sort", "fragwait", "reactive", "tour", "cull"};
+                                          "display_free", "display_first", "display", "hand", "watch18", "made_time", "order", "sort", "fragwait", "reactive", "tour", "cull"};
         const char *v = ab_name();
         on = 0;
         for (size_t i = 0; v && i < sizeof names / sizeof *names; i++) on |= strcmp(v, names[i]) == 0;

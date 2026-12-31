@@ -347,6 +347,20 @@ static void cases(void)
     fg_turn_first();
     assert(clock_now == late_before && fg_n_hurried == 1 && logged == 2 && !log_[1].made);
 
+    // VICTORY_METAL_AB=made_time: a generated picture's own time is the title's before it and the hold, asked for as much
+    // earlier as the display is late. If nobody knows when that title's frame is due, or a clock jumped, a hold it is.
+    reset();
+    fg_lead = 0.004;
+    fg_due = clock_now + 0.025;
+    NEAR(fg_made_time(0.0235), clock_now + 0.025 + 0.0235 - 0.004);
+    assert(fg_made_time(0.0) == 0.0);
+    fg_due = 0;
+    assert(fg_made_time(0.0235) == 0.0);
+    fg_due = clock_now - 0.030;
+    assert(fg_made_time(0.0235) == 0.0);
+    fg_due = clock_now + 30;
+    assert(fg_made_time(0.0235) == 0.0);
+
     // Before another picture is handed over the waiting one goes, after 25 ms if nothing is heard (both ways alike).
     reset();
     title(1, 0.030);
@@ -553,6 +567,89 @@ static void ahead(void)
     for (u64 i = 175; i < FRAMES - 4; i++) assert(fabs(r.late[i] - usual) < 0.010);
 }
 
+// A display that forgets: what was seen of the reference display in six drives (30 December 2026), made up again. It takes the
+// newest picture that is finished and due, drops the older ones, and has steps of 1/240 s, two at least for a picture. A
+// picture given with a hold is now and then not looked at again until another one is handed over (0.84% there; every 50th
+// here), one given with a time always is (all but 2 of 34,667). That is all this knows of the display: that a generated
+// picture with a time is not forgotten either is what VICTORY_METAL_AB=made_time is to find out in the game.
+struct given { u64 pair; int made, forgotten; double at, hold, ready; };
+struct seen_of { int lost, late, pairs; double worst, off; };
+static struct seen_of forgets(int timed)
+{
+    enum { N = 1000 };
+    static struct given q[3 * N];
+    static double made_at[N + 2], title_at[N + 2], ready[N + 2], given_at[N + 2], free_at[N + 2];
+    memset(made_at, 0, sizeof made_at); memset(title_at, 0, sizeof title_at); memset(free_at, 0, sizeof free_at);
+    reset();
+    struct seen_of r = { 0 };
+    const double pair_s = 0.0588, half = pair_s * 0.5, hold = pair_s * 0.4, start = clock_now + 1, step = 1.0 / 240, tick = 0.0001;
+    unsigned seed = 7;
+    for (int i = 1; i <= N; i++) {
+        ready[i] = start + i * pair_s + (rand_r(&seed) % 4000 - 2000) * 1e-6; // when the GPU has finished it: up to 2 ms off
+        given_at[i] = start + i * pair_s - 0.0498;                            // and handed over that much before (measured)
+    }
+    int n = 0, read = 0, told = 0, next = 1, finished_n = 1;
+    double last = 0, watch = 0, tell_at = 0, now_step = 0;
+    u64 watched = 0; struct given tell = { 0 };
+    for (double t = given_at[1] - 0.001; t < ready[N] + 0.2; t += tick) {
+        clock_now = t;
+        // As fg_show does for a pair, once it has a drawable: the layer has three, and one is free again when the screen has changed.
+        if (next <= N && t >= given_at[next] && (next == 1 || (free_at[next - 1] > 0.0 && t >= free_at[next - 1]))) {
+            fg_turn_first();
+            const double at = timed ? fg_made_time(hold) : 0.0;
+            for (int i = 0; i < n; i++) q[i].forgotten = 0;
+            q[n++] = (struct given){ .pair = (u64)next, .made = 1, .at = at, .hold = at > 0.0 ? 0.0 : hold, .ready = ready[next], .forgotten = at == 0.0 && next % 50 == 25 };
+            fg_pair = fg_at_work = (u64)next;
+            title((u64)next, half);
+            next++;
+        }
+        if (finished_n <= N && t >= ready[finished_n]) {
+            const double wait = fg_made_done((u64)finished_n, hold, 0);
+            if (wait > 0.0) { watch = t + wait; watched = (u64)finished_n; }
+            finished_n++;
+        }
+        if (watch > 0.0 && t >= watch) { const double more = fg_made_late(watched); watch = more > 0.0 ? t + more : 0.0; }
+        if (tell_at > 0.0 && t >= tell_at) { // the display's answer
+            tell_at = 0.0;
+            if (tell.made) seen(tell.pair, made_at[tell.pair]); else shown(tell.pair, title_at[tell.pair], half);
+        }
+        for (; read < logged; read++) { // the title's frames the shipping code has handed over
+            for (int i = 0; i < n; i++) q[i].forgotten = 0;
+            q[n++] = (struct given){ .pair = log_[read].pair, .at = log_[read].at, .ready = ready[log_[read].pair] + 0.0004 };
+        }
+        if (t < now_step) continue;
+        now_step = ceil(t / step + 1e-6) * step;
+        if (last > 0.0 && t < last + 2 * step - tick) continue;
+        int take = -1;
+        for (int i = told; i < n; i++)
+            if (!q[i].forgotten && q[i].ready + 0.002 <= t && q[i].at <= t && (q[i].hold <= 0.0 || last <= 0.0 || t >= last + q[i].hold)) take = i;
+        if (take < 0) continue;
+        for (int i = told; i <= take; i++) if (q[i].made) free_at[q[i].pair] = t + 0.0036;
+        for (int i = told; i < take; i++) if (q[i].made) { r.lost++; seen(q[i].pair, 0.0); }
+        told = take + 1;
+        if (q[take].made) made_at[q[take].pair] = t; else title_at[q[take].pair] = t;
+        if (last > 0.0 && t - last > r.worst) r.worst = t - last;
+        last = t; tell = q[take]; tell_at = t + 0.0006;
+    }
+    for (int i = 2; i < N; i++) {
+        assert(title_at[i] > title_at[i - 1]); // each of the title's frames once and in order
+        if (made_at[i] <= 0.0) continue;
+        const double off = fabs((made_at[i] - title_at[i - 1]) - (title_at[i] - made_at[i])) * 0.5;
+        r.pairs++; r.off += off; r.late += off > 0.008;
+    }
+    r.off /= r.pairs;
+    return r;
+}
+static void forgetful(void)
+{
+    const struct seen_of held = forgets(0), timed = forgets(1);
+    printf("A display that forgets every 50th picture with a hold: held %d lost, %d late, worst %.1f ms, off the middle by %.2f ms; "
+           "with a time %d lost, %d late, worst %.1f ms, %.2f ms\n", held.lost, held.late, held.worst * 1e3, held.off * 1e3,
+           timed.lost, timed.late, timed.worst * 1e3, timed.off * 1e3);
+    assert(held.lost + held.late >= 19 && held.worst > 0.044); // the fault, as it was measured
+    assert(!timed.lost && !timed.late && timed.worst < 0.040 && timed.off < held.off + 0.0005);
+}
+
 // Three threads, as in the game: the display thread, the GPU's completed handlers and the display's answers. Now and
 // then a picture is lost, or finished late. Every picture goes once, each title's frame after its own generated one, and
 // nothing stops.
@@ -636,6 +733,7 @@ int main(void)
             cases();
             waits();
             ahead();
+            if (hand && !order) forgetful(); // R7's settings
             threads();
         }
     }
