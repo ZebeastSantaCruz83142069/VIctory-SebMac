@@ -127,7 +127,7 @@ v0.2.2 adds no switch and changes no default. The settings of v0.2.0 below still
 Standard retains 1280 × 720 rendering, 1920 × 1080 output, MetalFX, 2× frame generation and a 4 GiB texture cache. The [R7 script](../tools/macos/zver-r7.sh) adds the following controls to the v0.1.9 profile.
 
 - `VICTORY_METAL_SHARPEN_LINEAR=1` protects bright highlights during sharpening. `VICTORY_METALFX_REPAIR=1` reconstructs nonfinite components from nearby matching surfaces before temporal upscaling.
-- `VICTORY_METALFX_FOLIAGE=1` checks motion and depth through small gaps in cutout geometry.
+- `VICTORY_METALFX_FOLIAGE=1` checks motion and depth through small gaps in cutout geometry. MetalFX takes a little less history there where a background with a pattern moves otherwise than the leaves.
 - `VICTORY_AMBIENT_POSTS=1`, `VICTORY_AMBIENT_COVERAGE=1`, `VICTORY_AMBIENT_GRID=1` and `VICTORY_AMBIENT_BULBS=1` preserve narrow light sources and check occlusion across foreground edges.
 - `VICTORY_MIP_REUSE_TAIL=1` and `VICTORY_MIP_EARLY_VIEW=1` allow earlier access to complete levels and retain compatible texture detail during streaming.
 - `VICTORY_METAL_LOD_HISTORY=1` remembers compatible pipeline variants with partial sample masks so later runs can prepare them early.

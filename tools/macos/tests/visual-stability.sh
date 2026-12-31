@@ -8,7 +8,7 @@ case "$#:${1-}" in
     *) echo "usage: $0 [--syntax-only]" >&2; exit 2 ;;
 esac
 for test in fg-camera-support fg-fringe-turn fg-edge-colors fg-wall-edge fg-passing-post fg-road-behind fg-lamp-halo \
-            lamp-coverage lamp-corners upscale-foliage upscale-foliage-motion
+            lamp-coverage lamp-corners upscale-foliage upscale-foliage-motion upscale-leaves
 do
     sh -n "./$test.sh"
     if [ "$#" -eq 0 ]; then
