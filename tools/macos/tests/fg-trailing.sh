@@ -32,8 +32,8 @@ enum { OW=1920, OH=1080, MW=768, MH=480, MEM=1024, CELLS=240*81,
        LIT=MEM+MW*MH, LIE=LIT+2*CELLS, WORDS=LIT+12*CELLS,
        CHART=688, BACK=700, FIRST=724, SAME=726, SIDE=978, WAY=982,
        X0=920, Y0=978, NX=80, NY=4 };
-enum { case_lock, case_bend, case_cold, case_paint, case_missing, case_slow, case_away, case_tests };
-static const char *kind[]={"locked","turning","unseeded","moving paint","missing motion","slow","away"};
+enum { case_lock, case_bend, case_cold, case_paint, case_missing, case_slow, case_away, case_stands, case_tests };
+static const char *kind[]={"locked","turning","unseeded","moving paint","missing motion","slow","away","standing"};
 static const uint8_t grey[]={96,96,96}, cyan[]={20,216,235};
 static void matrix(uint32_t *p,float yaw,float step) {
     float s=sinf(yaw),c=cosf(yaw), a[]={c,0,s,0, 0,1,0,0, -s,0,c,step};
@@ -116,10 +116,12 @@ int main(void) { @autoreleasepool {
             const int i=y*w+x;
             const float px=(x+.5f)*OW/w, py=(y+.5f)*OH/h, z=2880.f/fmaxf(py-OH/2,1);
             const int trim=px>=840 && px<1080 && py>=860 && py<934;
-            // The unseeded case has road depth through the trim.
-            depth[i]=trim && test!=case_cold ? rz(8.0625f)*1.095f : rz(z);
+            // The unseeded case has road depth through the trim. Paint on ground that is a little higher recedes as the ground does.
+            // What the car carries has one depth, and so has a wall or a parked car: that goes by like paint, but it is no road.
+            const int upright=test==case_lock || test==case_bend || test==case_stands;
+            depth[i]=trim && test!=case_cold ? rz(upright ? 8.0625f : z)*1.095f : rz(z);
             if (test==case_missing) motion[i][0]=65504;
-            else if (!trim || test==case_paint) {
+            else if (!trim || test==case_paint || test==case_stands) {
                 const float u=x+.5f-w/2, v=y+.5f-h/2;
                 const float az=cs-sn*u/(.5f*w)+step/z;
                 motion[i][0]=(cs*u+sn*.5f*w)/az-u;
@@ -142,7 +144,7 @@ int main(void) { @autoreleasepool {
         [c dispatchThreadgroups:MTLSizeMake(MW/8,MH/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
         [c endEncoding];
         if (!finished(cb)) return 2;
-        const uint8_t *want=(test==case_lock || test==case_bend) ? grey : cyan;
+        const uint8_t *want=(test==case_lock || test==case_bend || test==case_stands) ? grey : cyan;
         int bad=0, leaks=0, absent=0;
         for (int dx=-16;dx<16;++dx) {
             uint32_t v=chart[MEM+32*MW+MW/2+dx];

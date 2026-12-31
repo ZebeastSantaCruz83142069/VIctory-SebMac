@@ -9,9 +9,11 @@
 # the foot of a post by the roadside be taken for road, or road be painted over
 # it. In one pass the road is brighter far away than close by, as light from
 # the sky makes it: what the car hides for thirty pictures has to follow that,
-# and nothing else. In the last one depth and motion are drawn up to half a
-# pixel off, a little elsewhere in every picture, as the title draws them for
+# and nothing else. In the last two depth and motion are drawn up to half a
+# pixel off, somewhere else in every picture, as the title draws them to help
 # its upscaler: the pictures themselves are not, and the road has to fit those.
+# The very last has posts as wide as a man: none of their color may be found on
+# the road beside them.
 # The exact midpoint, drawn by the CPU, is the judge.
 # Accepts an optional path to the bridge script. Requires macOS with Metal.
 set -eu
@@ -182,6 +184,7 @@ done <<'PASSES'
 1280 1.3 0 32 2 13 0 1100 50 800 1150
 960 1.3 0.5 32 1 12 0 15500 50 1600 3700
 960 2.0 0 35 2 64 1 7000 50 2900 2400
+1280 2.6 0 27 1 101 1 9000 1300 2300 950
 PASSES
 [ "$result" = 0 ] || { echo "the road behind the car is not whole"; exit 1; }
 echo "the road behind the car is whole"

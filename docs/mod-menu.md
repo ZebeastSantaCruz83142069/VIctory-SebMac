@@ -4,7 +4,7 @@
 
 ## Open it
 
-1. With the game closed, open **Builds → Refresh** in VIctory Launcher 1.1.14 (build 18). Select the [v0.2.2 R7 runtime](sebmac-setup.md#3-stage-the-release-runtime), choose **Verify files** and check the **Selected** badge. The launcher lists builds already on your Mac. To roll back, quit the game, select **v0.2.0** and choose **Verify files** again. The v0.1.7 release has the earlier single-list menu.
+1. With the game closed, open **Builds → Refresh** in VIctory Launcher 1.1.15 (build 19). Select the [v0.2.3 R7 runtime](sebmac-setup.md#3-stage-the-release-runtime), choose **Verify files** and check the **Selected** badge. The launcher lists builds already on your Mac. To roll back, quit the game, select **v0.2.2** and choose **Verify files** again. The v0.1.7 release has the earlier single-list menu.
 2. Under **Controls → In-game overlay**, leave **Victory-SebMac Mod Menu** on. The switch is on by default. If you added a custom `VICTORY_MOD_MENU` line in **All switches**, that line takes precedence. Remove it to use the toggle.
 3. Press **Play**. Once the game is in front and has drawn a picture, tap **F7**. **⌘ Shift M** is an alternative when Wine forwards the Command key. Opening the panel takes the keyboard. Once it is open, a controller works it too.
 
