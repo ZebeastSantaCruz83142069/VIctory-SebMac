@@ -118,16 +118,16 @@ Later work replaces the Windows host underneath the title. That needs a Rosetta 
 
 Run `./setup.sh` from the top of the repository. It checks the Mac, installs the Homebrew tools, builds checksum-verified x86_64 GMP, Nettle, GnuTLS, FreeType and SDL2, builds CrossOver Wine, adds D3DMetal from the Game Porting Toolkit in Downloads, and builds VIctory. The only manual step is downloading the toolkit from Apple. A clean run on an M4 on 24 November 2026 finished without help, and the full suite then passed (343 passed, 0 failed).
 
-### R7 defaults in v0.2.2
+### R7 defaults in v0.2.3 and v0.2.2
 
-v0.2.2 adds no switch and changes no default. The settings of v0.2.0 below still apply. Its changes are part of `VICTORY_FRAMEGEN=mvfg` and its road memory, `VICTORY_FRAMEGEN_ROAD=1`. Keep `VICTORY_FRAMEGEN_LAMP=2`. With `0`, lights on the road behind the car are less exact than in v0.2.0. See the [changes](changes-v0.2.2.md) and [test results](benchmarks-v0.2.2.md).
+v0.2.3 and v0.2.2 add no switch and change no default. The settings of v0.2.0 below still apply. Their changes are part of `VICTORY_FRAMEGEN=mvfg` and its road memory, `VICTORY_FRAMEGEN_ROAD=1`. The change to distant trees in v0.2.3 is part of `VICTORY_METALFX_FOLIAGE=1`. Keep `VICTORY_FRAMEGEN_LAMP=2`. With `0`, lights on the road behind the car are less exact than in v0.2.0. See the [changes](changes-v0.2.3.md) and [test results](benchmarks-v0.2.3.md), and those of [v0.2.2](changes-v0.2.2.md).
 
 ### R7 defaults in v0.2.0
 
 Standard retains 1280 × 720 rendering, 1920 × 1080 output, MetalFX, 2× frame generation and a 4 GiB texture cache. The [R7 script](../tools/macos/zver-r7.sh) adds the following controls to the v0.1.9 profile.
 
 - `VICTORY_METAL_SHARPEN_LINEAR=1` protects bright highlights during sharpening. `VICTORY_METALFX_REPAIR=1` reconstructs nonfinite components from nearby matching surfaces before temporal upscaling.
-- `VICTORY_METALFX_FOLIAGE=1` checks motion and depth through small gaps in cutout geometry.
+- `VICTORY_METALFX_FOLIAGE=1` checks motion and depth through small gaps in cutout geometry. MetalFX takes a little less history there where a background with a pattern moves otherwise than the leaves.
 - `VICTORY_AMBIENT_POSTS=1`, `VICTORY_AMBIENT_COVERAGE=1`, `VICTORY_AMBIENT_GRID=1` and `VICTORY_AMBIENT_BULBS=1` preserve narrow light sources and check occlusion across foreground edges.
 - `VICTORY_MIP_REUSE_TAIL=1` and `VICTORY_MIP_EARLY_VIEW=1` allow earlier access to complete levels and retain compatible texture detail during streaming.
 - `VICTORY_METAL_LOD_HISTORY=1` remembers compatible pipeline variants with partial sample masks so later runs can prepare them early.
