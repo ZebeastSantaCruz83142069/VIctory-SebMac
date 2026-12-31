@@ -28,15 +28,15 @@ For comparison, a separate run used v0.2.0 as the baseline.
 | Slow | 2.900 ms | 2.620 ms | −9.46% (−10.12 to −8.85%) |
 | Idle | 2.146 ms | 1.699 ms | −20.76% (−21.07 to −20.63%) |
 
-v0.2.2 was slower than v0.2.0 in all five scenes. **On a drive (chase and bridge) v0.2.3 is level with v0.2.0**: the difference is as small as the spread between repetitions. Two copies of the same shader differed by −0.01% in the control run.
+The v0.2.2 frame-generation pass took longer than v0.2.0 in all five scenes. In the chase and bridge tests, v0.2.3 returned to within 0.12% of v0.2.0. That difference was smaller than the variation between runs. Two copies of the same shader differed by −0.01% in the control run.
 
-The changes for speed were compared byte by byte with the shader before them: 53 drawn drives, 795 pairs of pictures, by day and at night, at several sizes, with traffic, a cut, stops and HDR. No byte of a picture or of the remembered road differed.
+The performance changes were also tested separately from the image-quality changes. Across 53 synthetic drives and 795 pairs of images, the optimized shader produced byte-identical frames and road history. Tests covered day and night, multiple resolutions, traffic, camera cuts, stops and HDR.
 
 ## Random drives
 
-Mean error of the generated picture against the exact one, in 8-bit levels from 0 to 255. Lower is better. Speed is given as the distance between two real pictures: at 17 rendered pictures a second, 2.6 m is about 160 km/h. The scenes include the game's shift of up to half a pixel.
+Each row reports mean image error against a known reference on a 0–255 scale. Lower is better. At 17 rendered frames per second, traveling 2.6 m between frames corresponds to about 160 km/h. The scenes include the game's shift of up to half a pixel.
 
-These eight sets were set aside at the beginning and scored once, on the final shader.
+These eight sets were held out during development and scored once on the final shader.
 
 | Drives | Distance per picture | v0.2.0 | v0.2.2 | v0.2.3 | Better / worse than v0.2.2 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -84,7 +84,7 @@ The last pass is new. Its posts are as wide as a person. On a road that is brigh
 
 ## Distant trees
 
-Drawn trees against the true picture, five scenes that were used neither to tune nor to choose, leaves that move 0.25 to 2 pixels a picture. Measured on the upscaler's mask and MetalFX alone.
+Five additional synthetic scenes measured the upscaler mask and MetalFX in isolation. Leaves moved 0.25 to 2 pixels per frame. These scenes were held out during tuning and selection.
 
 | Trees | Error, v0.2.2 | Error, v0.2.3 | Detail kept, v0.2.2 | Detail kept, v0.2.3 |
 | --- | ---: | ---: | ---: | ---: |
@@ -102,7 +102,7 @@ Drawn trees against the true picture, five scenes that were used neither to tune
 
 **Small lamps did not improve.** Every form that brought their flicker down took 1.8 to 3.7 times the GPU time of this step. None is included.
 
-## Memory of the graphics processor
+## GPU memory validation
 
 With Metal's shader validation on, the final shader ran at 13 picture sizes and in 7 special cases. It never read or wrote outside its memory. Deliberate errors in the same setup were reported.
 
@@ -110,7 +110,7 @@ With Metal's shader validation on, the final shader ran at 13 picture sizes and 
 
 Five ordinary Preview1 sessions used the same rendering code as v0.2.3, with motion-based frame generation, road history and the default lamp setting. Each FPS column gives the median of the launcher’s roughly five-second gameplay samples for that session. The launcher counts samples with positive FPS and at least 20 ms of GPU time. **Displayed FPS includes generated frames.** A gap measures the interval between displayed frames.
 
-| Session | Samples | Rendered FPS | Displayed FPS | Gaps over 90 ms | Longest gap |
+| Session | Samples | Rendered FPS | Displayed FPS | Gaps ≥90 ms | Longest gap |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1 | 156 | 16.99 | 33.48 | 4 | 1420.83 ms |
 | 2 | 151 | 17.06 | 33.76 | 2 | 466.67 ms |
@@ -118,7 +118,7 @@ Five ordinary Preview1 sessions used the same rendering code as v0.2.3, with mot
 | 4 | 11 | 16.04 | 31.79 | 1 | 108.33 ms |
 | 5 | 102 | 17.04 | 33.84 | 2 | 570.83 ms |
 
-The 484 samples cover about 40.6 minutes. They include 10 gaps over 90 ms, with a longest gap of 1.42 seconds. The runtime reported zero GPU errors across these sessions. These counts do not identify the cause of any pause.
+The 484 samples cover about 40.6 minutes. They include 10 gaps of 90 ms or more, with a longest gap of 1.42 seconds. The runtime reported zero GPU errors across these sessions. These counts do not identify the cause of any pause.
 
 The routes, traffic, cache state and time of day were uncontrolled. There was no matched v0.2.2 run, so these sessions cannot establish an FPS or frame-pacing gain. Loading times, brake lights and night driving still need a controlled comparison.
 

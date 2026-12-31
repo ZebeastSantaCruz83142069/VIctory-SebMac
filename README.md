@@ -70,7 +70,7 @@ Generic **Pro** and **Max** remain available. The **16, 32 and 64 GB** options s
 
 ### Gameplay
 
-Five Preview1 sessions on a **24-core M1 Max with 64 GB** used the same rendering code as v0.2.3. Session medians ranged from **16.04 to 17.06 rendered FPS** and **31.79 to 33.84 displayed FPS** with frame generation. Across 484 gameplay samples, the launcher counted 10 gaps over 90 ms. The longest lasted 1.42 seconds. These sessions had no matched v0.2.2 run, so we can’t infer an in-game FPS gain.
+Five Preview1 sessions on a **24-core M1 Max with 64 GB** used the same rendering code as v0.2.3. Session medians ranged from **16.04 to 17.06 rendered FPS** and **31.79 to 33.84 displayed FPS** with frame generation. Across 484 gameplay samples, the launcher counted 10 gaps of 90 ms or more. The longest lasted 1.42 seconds. These sessions had no matched v0.2.2 run, so we can’t infer an in-game FPS gain.
 
 ### GPU time per generated frame
 
