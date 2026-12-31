@@ -1215,7 +1215,8 @@ static BOOL drive(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
           strip[0], strip[1], under[0], under[1], side[0], side[1], post[0], post[1], open_[0], open_[1], words[0], words[1]);
     if (!(strip[0] > 12 && strip[1] < 11 && side[0] > 5.8 && side[1] < 5.3)) { NSLog(@"the road the car hides is not better with its memory than without"); ok = NO; }
     if (!(under[0] > 9.5 && under[1] < 7)) { NSLog(@"a shadow across the road stops at the edge of the strip behind the car"); ok = NO; }
-    if (!(post[0] > 9 && post[1] < 8 && open_[1] < 1 && words[1] < 0.5)) { NSLog(@"posts, what they uncover or text are off"); ok = NO; }
+    // (A post that passes in front of the road stays whole: 3.4 with the road's memory before that was asked for.)
+    if (!(post[0] > 7 && post[1] < 1 && open_[1] < 1 && words[1] < 0.5)) { NSLog(@"posts, what they uncover or text are off"); ok = NO; }
     return ok;
 }
 // Exercise the compiler fallback and the optimized dispatch on identical
