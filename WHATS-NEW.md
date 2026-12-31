@@ -1,5 +1,18 @@
 # VIctory-SebMac release history
 
+## v0.2.2 · Local candidate, not released
+
+[Changes and test scope](docs/changes-v0.2.2.md) · [Benchmarks](docs/benchmarks-v0.2.2.md) · [Current release v0.2.0](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.0)
+
+- **Posts.** In generated pictures, the road no longer covers the lower part of a near post that passes. In the tests, about four of five wrong pixels on posts are gone, and more than nine of ten of the traces they left beside them.
+- **Road behind the car.** Remembered road stays in its place and as bright as it was seen. Lane dashes and joints hold together better. The renderer now accounts for the game's shift of up to half a pixel when it looks up the road's depth.
+- **Night.** Remembered road no longer turns dark by itself, and stripes are mistaken for light less often. The edge of a light on the road can be less exact than in v0.2.0.
+- **TO FILL.** Distant trees, fading detail, small lamps and short pauses, as far as they were measured.
+- **Cost.** One generated picture takes about a quarter of a millisecond more GPU time on a drive with an M1 Max. Frames per second do not rise.
+- **Tested on.** Synthetic drives only, on one 64 GB M1 Max. In five sets that were held back while the changes were made, the mean error fell by 21 to 54%.
+
+The launcher, settings, controls and saves are the same as in v0.2.0. There is no public v0.2.1. That number was used for local previews only. Keep v0.2.0 available for rollback.
+
 ## v0.2.0 · R7 Visual and VIctory Launcher 1.1.13
 
 **[Download v0.2.0](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/tag/v0.2.0)** · [Launcher 1.1.13 (build 17) and source](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.0/VIctory-SebMac-v0.2.0-macOS-arm64.zip) · [SHA-256](https://github.com/ZebeastSantaCruz83142069/VIctory-SebMac/releases/download/v0.2.0/VIctory-SebMac-v0.2.0-macOS-arm64.zip.sha256) · [Setup](docs/sebmac-setup.md)
