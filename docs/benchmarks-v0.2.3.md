@@ -22,11 +22,11 @@ For comparison, a separate run used v0.2.0 as the baseline.
 
 | Synthetic scene | v0.2.0 median | v0.2.3 median | Paired change (middle half) |
 | --- | ---: | ---: | ---: |
-| Chase | 3.780 ms | 3.781 ms | 0.00% (−0.62 to +0.66%) |
-| Bridge | 3.743 ms | 3.780 ms | +0.12% (−0.59 to +0.52%) |
-| Shade | 3.022 ms | 2.864 ms | −6.42% (−7.15 to −4.48%) |
-| Slow | 2.900 ms | 2.620 ms | −9.46% (−10.12 to −8.85%) |
-| Idle | 2.146 ms | 1.699 ms | −20.76% (−21.07 to −20.63%) |
+| Chase | 3.7795 ms | 3.7814 ms | 0.00% (−0.62 to +0.66%) |
+| Bridge | 3.7427 ms | 3.7805 ms | +0.12% (−0.59 to +0.52%) |
+| Shade | 3.0216 ms | 2.8639 ms | −6.42% (−7.15 to −4.48%) |
+| Slow | 2.9001 ms | 2.6199 ms | −9.46% (−10.12 to −8.85%) |
+| Idle | 2.1457 ms | 1.6988 ms | −20.76% (−21.07 to −20.63%) |
 
 The v0.2.2 frame-generation pass took longer than v0.2.0 in all five scenes. In the chase and bridge tests, v0.2.3 returned to within 0.12% of v0.2.0. That difference was smaller than the variation between runs. Two copies of the same shader differed by −0.01% in the control run.
 
@@ -45,7 +45,7 @@ These eight sets were held out during development and scored once on the final s
 | 5, at 960 × 540 | 2.6 m | 1.492 | 0.908 | 0.878 | 5 / 0 |
 | 5, at 960 × 540 | 2.0 m | 1.379 | 0.687 | 0.684 | 4 / 1 |
 | 5 | 2.0 m | 1.167 | 0.800 | 0.782 | 5 / 0 |
-| 4 | 1.3 m | 1.265 | 0.962 | 0.954 | 2 / 0 |
+| 4 | 1.3 m | 1.266 | 0.962 | 0.954 | 2 / 0 |
 | 4 | 1.3 m | 1.281 | 0.547 | 0.527 | 3 / 0 |
 | 3 | 0.7 m | 0.538 | 0.518 | 0.506 | 3 / 0 |
 
